@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import sqlite3
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -33,6 +34,25 @@ def open_verdicts(db_path):
     return conn
 
 
+FIRST_SOLUTION_SQL = """
+    WITH accepted AS (
+        SELECT goldbach_leases.run_id AS run_id,
+               ROW_NUMBER() OVER (
+                   PARTITION BY COALESCE(target, goldbach_leases.gap)
+                   ORDER BY COALESCE(kernel_verified_at, finished_at), finished_at, goldbach_leases.run_id
+               ) AS position
+        FROM goldbach_leases LEFT JOIN goldbach_resolution_targets USING (gap)
+        WHERE kind != 'cut' AND verdict = 'ACCEPTED' AND run_id IS NOT NULL AND finished_at <= ?
+    )
+    SELECT 1 FROM accepted WHERE run_id = ? AND position = 1
+"""
+
+
+def holds_first_solution_points(conn, run_id, now):
+    """Mirror the leaderboard first-solution rule in desk.public_status."""
+    return conn.execute(FIRST_SOLUTION_SQL, (now, run_id)).fetchone() is not None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -53,6 +73,11 @@ def main():
     parser.add_argument("--run-id", type=int, help="associated run ID (enforces idempotency)")
     parser.add_argument("--effective-at", type=int, help="unix timestamp used for ranking windows")
     parser.add_argument("--id", type=int, help="adjustment row ID (for --revoke)")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="credit even when the run already holds first-solution points",
+    )
     args = parser.parse_args()
 
     now = int(time.time())
@@ -106,6 +131,21 @@ def main():
             parser.error("--credit requires a non-empty --reason")
         if effective_at is None:
             effective_at = now
+
+        if args.run_id is not None and not args.force and holds_first_solution_points(conn, args.run_id, now):
+            print(
+                f"warning: run {args.run_id} is ACCEPTED and already holds first-solution points; "
+                "refusing to add an adjustment (pass --force to credit anyway)",
+                file=sys.stderr,
+            )
+            print(json.dumps({
+                "credited": False,
+                "blocked": True,
+                "run_id": args.run_id,
+                "reason": "run already holds first-solution points",
+                "hint": "pass --force to credit anyway",
+            }, ensure_ascii=False))
+            raise SystemExit(1)
 
         try:
             with conn:
