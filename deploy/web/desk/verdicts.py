@@ -19,6 +19,7 @@ else:
     import reductions
 
 from ..logging_util import emit_event
+from .authorization import authorization_reply, identity_mismatch
 from .protocol import (
     CHECK_SECONDS,
     HEAD,
@@ -197,33 +198,26 @@ class VerdictsMixin:
                 SELECT * FROM goldbach_leases WHERE pr = ? AND head = ? AND handle = ? AND gap = ?
                 ORDER BY (run_id = ?) DESC, claimed_at DESC, rowid DESC LIMIT 1
             """, (pr, head, handle, gap, run_id)).fetchone()
-            expected_hash = (
-                statement_hash
-                if statement_hash is not None
-                else (lease["statement_sha256"] if lease is not None else None)
-            )
-            if (
-                lease is None
-                or lease["released_at"] is not None
-                or lease["statement_sha256"] != expected_hash
-                or (not dry_run and lease["kind"] != body.get("kind", "prove"))
-                or ("kind" in body and lease["kind"] != body["kind"])
-                or (
-                    (not dry_run and (lease["kind"] != "prove" or reductions.GENERATED_ID.fullmatch(gap) or body.get("module")))
-                    and (lease["target_module"] or self.gaps.get(gap, {}).get("module")) != body.get("module")
-                )
-                or (
-                    dry_run
-                    and body.get("module") is not None
-                    and (lease["target_module"] or self.gaps.get(gap, {}).get("module")) != body.get("module")
-                )
-                or reductions.digest(reductions.catalogue(conn, self.gaps).get(gap, {}).get("statement", "")) != expected_hash
-            ):
-                return error(409, "no_matching_submission")
+            if lease is None:
+                return error(409, "lease_not_found")
+            expected_hash = statement_hash if statement_hash is not None else lease["statement_sha256"]
+            mismatch = identity_mismatch(lease, body, expected_hash, gap, self.gaps.get(gap, {}).get("module"), dry_run)
+            if mismatch:
+                return error(409, mismatch)
+            if lease["released_at"] is not None:
+                if lease["release_reason"] == "superseded":
+                    if not lease["reward_pool_id"] and gap in self.resolved_gaps(conn):
+                        return error(409, "gap_already_proved")
+                    return error(409, "lease_superseded")
+                return error(409, "lease_released")
+            catalogue = reductions.catalogue(conn, self.gaps)
+            current = catalogue.get(gap, {})
+            if reductions.digest(current.get("statement", "")) != expected_hash:
+                return error(409, "catalogue_statement_mismatch")
             if self.ban_status(lease["github_uid"], handle, now) is not None:
                 return error(409, "account_banned")
             if lease["run_id"] == run_id and lease["expires_at"] > now and lease["finished_at"] is None:
-                return 200, {"authorized": True}
+                return authorization_reply(conn, lease, catalogue, body)
             retry = (
                 lease["run_id"] is not None
                 and run_id > lease["run_id"]
@@ -240,8 +234,10 @@ class VerdictsMixin:
                     return error(503, "awaiting_upload_receipt")
                 if cutoff is not None and lease["received_at"] >= cutoff:
                     return error(409, "reward_window_closed")
-            if not retry and (lease["run_id"] is not None or (not pool_id and lease["expires_at"] <= now)):
+            if not retry and lease["run_id"] is not None:
                 return error(409, "submission_unavailable")
+            if not retry and not pool_id and lease["expires_at"] <= now:
+                return error(409, "lease_expired")
             if (not pool_id or cutoff is None) and gap in self.resolved_gaps(conn):
                 return error(409, "gap_already_proved")
             if conn.execute("SELECT 1 FROM goldbach_leases WHERE run_id = ?", (run_id,)).fetchone():
@@ -257,7 +253,7 @@ class VerdictsMixin:
                     UPDATE goldbach_leases SET run_id = ?, checking_at = ?, expires_at = ?, finished_at = NULL, verdict = NULL
                     WHERE token_hash = ?
                 """, (run_id, now, now + CHECK_SECONDS, lease["token_hash"]))
-            return 200, {"authorized": True}
+            return authorization_reply(conn, lease, catalogue, body)
 
     def kernel_verified(self, body, supplied, raw_body, now):
         if not self.signed(supplied, raw_body):
