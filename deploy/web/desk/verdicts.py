@@ -19,6 +19,7 @@ else:
     import reductions
 
 from ..logging_util import emit_event
+from .authorization import authorization_reply, identity_mismatch
 from .protocol import (
     CHECK_SECONDS,
     HEAD,
@@ -172,28 +173,6 @@ class VerdictsMixin:
             """, (run, gap, after)).fetchall()
             return 200, {"siblings": [dict(row) for row in rows]}
 
-    def _authorized_submission(self, conn, lease, catalogue, body):
-        reply = {"authorized": True}
-        if body.get("include_cut_peers") is not True or body.get("dry_run") or lease["kind"] != "prove":
-            return 200, reply
-        # Keep alternatives separate. These public module names are hints for a
-        # joint-import check; the CI independently pins published sources.
-        rows = conn.execute("""
-            SELECT r.run, r.module, peer.child FROM cut_premises own
-            JOIN reductions r ON r.run=own.run AND r.state='live'
-            JOIN cut_premises peer ON peer.run=own.run
-            WHERE own.child=? ORDER BY r.run,peer.position LIMIT 96
-        """, (lease["gap"],))
-        groups = {}
-        for run, parent_module, child in rows:
-            group = groups.setdefault(run, [parent_module])
-            module = catalogue.get(child, {}).get("module")
-            if child != lease["gap"] and module:
-                group.append(module)
-        if groups:
-            reply["cut_peers"] = list(groups.values())
-        return 200, reply
-
     def authorize(self, body, supplied, raw_body, now):
         if not self.signed(supplied, raw_body):
             return error(401, "invalid_signature")
@@ -222,17 +201,9 @@ class VerdictsMixin:
             if lease is None:
                 return error(409, "lease_not_found")
             expected_hash = statement_hash if statement_hash is not None else lease["statement_sha256"]
-            if lease["statement_sha256"] != expected_hash:
-                return error(409, "statement_mismatch")
-            if (not dry_run or "kind" in body) and lease["kind"] != body.get("kind", "prove"):
-                return error(409, "kind_mismatch")
-            module = body.get("module")
-            require_module = not dry_run and (
-                lease["kind"] != "prove" or reductions.GENERATED_ID.fullmatch(gap) or module
-            )
-            if require_module or (dry_run and module is not None):
-                if (lease["target_module"] or self.gaps.get(gap, {}).get("module")) != module:
-                    return error(409, "module_mismatch")
+            mismatch = identity_mismatch(lease, body, expected_hash, gap, self.gaps.get(gap, {}).get("module"), dry_run)
+            if mismatch:
+                return error(409, mismatch)
             if lease["released_at"] is not None:
                 if lease["release_reason"] == "superseded":
                     if not lease["reward_pool_id"] and gap in self.resolved_gaps(conn):
@@ -246,7 +217,7 @@ class VerdictsMixin:
             if self.ban_status(lease["github_uid"], handle, now) is not None:
                 return error(409, "account_banned")
             if lease["run_id"] == run_id and lease["expires_at"] > now and lease["finished_at"] is None:
-                return self._authorized_submission(conn, lease, catalogue, body)
+                return authorization_reply(conn, lease, catalogue, body)
             retry = (
                 lease["run_id"] is not None
                 and run_id > lease["run_id"]
@@ -282,7 +253,7 @@ class VerdictsMixin:
                     UPDATE goldbach_leases SET run_id = ?, checking_at = ?, expires_at = ?, finished_at = NULL, verdict = NULL
                     WHERE token_hash = ?
                 """, (run_id, now, now + CHECK_SECONDS, lease["token_hash"]))
-            return self._authorized_submission(conn, lease, catalogue, body)
+            return authorization_reply(conn, lease, catalogue, body)
 
     def kernel_verified(self, body, supplied, raw_body, now):
         if not self.signed(supplied, raw_body):
