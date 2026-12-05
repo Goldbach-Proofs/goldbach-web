@@ -313,6 +313,8 @@ class PostRoutesMixin:
         self.reply(200, b'{"status":"stored"}')
 
     def do_POST(self):
+        if urlsplit(self.path).path == "/internal/governance":
+            return self.governance_request()
         if self.path == "/api/presence":
             visitor = self.headers.get("X-Goldbach-Visit", "")
             if not re.fullmatch(r"[0-9a-f]{32}", visitor):

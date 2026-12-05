@@ -176,6 +176,20 @@ class ZhihuOAuth:
         token = cls.session_token(headers)
         return digest(token) if token else ""
 
+    def authenticated_session(self, headers):
+        if not self.config or headers.get("Host", "").lower() not in CANONICAL_HOSTS:
+            return None
+        sid = self.session_id(headers)
+        if not sid:
+            return None
+        with closing(sqlite3.connect(self.db, timeout=5)) as db:
+            return db.execute("SELECT subject,csrf FROM sessions WHERE sid=? AND expires>? AND subject IS NOT NULL",
+                              (sid, int(time.time()))).fetchone()
+
+    @staticmethod
+    def valid_session_post(headers, supplied, expected):
+        return headers.get("Origin") == ORIGIN and hmac.compare_digest(digest(supplied), digest(expected))
+
     def renew_cookie(self, headers):
         if not self.config or headers.get("Host", "").lower() not in CANONICAL_HOSTS:
             return None
@@ -335,8 +349,7 @@ class ZhihuOAuth:
             if method != "POST" or path not in (BASE+"/start", BASE+"/challenge", BASE+"/bind", BASE+"/unlink", BASE+"/logout",
                                                BASE+"/github-start", BASE+"/github-bind"):
                 return err(404, "此页面不存在", "Page not found")
-            if (not row or headers.get("Origin") != ORIGIN or
-                    not hmac.compare_digest(digest(params.get("csrf", "")), digest(row["csrf"]))):
+            if not row or not self.valid_session_post(headers, params.get("csrf", ""), row["csrf"]):
                 return err(403, "请重新打开绑定页面", "Reopen the account linking page")
             if path == BASE + "/start":
                 if row["subject"]:

@@ -460,6 +460,8 @@ class GetRoutesMixin:
     def do_GET(self):
         app = self.APP
         url = urlsplit(self.path)
+        if url.path == "/internal/governance":
+            return self.governance_request()
         if url.path == "/internal/workbench/online":
             return self._get_workbench_online()
         if url.path == "/api/metrics":

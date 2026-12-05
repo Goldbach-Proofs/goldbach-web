@@ -5,19 +5,60 @@ import time
 from urllib.parse import parse_qs, urlsplit
 from . import image_cdn
 
+from .governance import PATH as GOVERNANCE_PATH
+
 try:
     from desk import canonical_handle
     from github_identity import GithubProofError
     import sponsors
-    from zhihu_oauth import BASE as ZHIHU_PATH
+    from zhihu_oauth import BASE as ZHIHU_PATH, page as oauth_page, redirect as oauth_redirect
 except ImportError:
     from ..desk import canonical_handle
     from ..github_identity import GithubProofError
     from .. import sponsors
-    from ..zhihu_oauth import BASE as ZHIHU_PATH
+    from ..zhihu_oauth import BASE as ZHIHU_PATH, page as oauth_page, redirect as oauth_redirect
 
 
 class AuthAndSponsorMixin:
+    def governance_request(self):
+        def respond(status, content):
+            return self.oauth_response(GOVERNANCE_PATH, oauth_page(status, "内部治理权限", content))
+
+        if self.command not in ("GET", "POST"):
+            return self.reply(405, b"{}")
+        oauth = self.APP.ZHIHU
+        governance = self.APP.GOVERNANCE
+        try:
+            session = oauth.authenticated_session(self.headers)
+            if not session:
+                return respond(401, f'<p>需要有效的内部授权会话。</p><a href="{ZHIHU_PATH}">知乎登录</a>')
+            subject, csrf = session
+            permissions = governance.permissions(subject)
+            if not permissions:
+                return respond(403, "<p>当前账号未获治理授权。</p>")
+            if self.command == "GET":
+                return respond(200, governance.dashboard(permissions, csrf))
+            if "manage_access" not in permissions:
+                return respond(403, "<p>仅治理管理员可以修改授权。</p>")
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 8192 or self.headers.get_content_type() != "application/x-www-form-urlencoded":
+                return respond(400, "<p>无效表单。</p>")
+            self.connection.settimeout(8)
+            raw = self.rfile.read(size)
+            fields = parse_qs(raw.decode("utf-8"), keep_blank_values=True, max_num_fields=5, errors="strict")
+            if len(raw) != size or any(len(values) != 1 for values in fields.values()):
+                return respond(400, "<p>无效表单。</p>")
+            if not oauth.valid_session_post(self.headers, fields.get("csrf", [""])[0], csrf):
+                return respond(403, "<p>请从本站治理页面重新提交。</p>")
+            status = governance.change(subject, *(fields.get(key, [""])[0] for key in ("action", "target", "role", "reason")))
+            if status == 200:
+                return self.oauth_response(GOVERNANCE_PATH, oauth_redirect(GOVERNANCE_PATH))
+            return respond(status, "<p>变更未执行。请确认权限、表单和来源批准仍有效。</p>")
+        except (ValueError, OSError):
+            return respond(400, "<p>无法读取表单。</p>")
+        except sqlite3.Error:
+            return respond(503, "<p>治理权限存储暂不可用。</p>")
+
     def zhihu_request(self, path, query=""):
         app = self.APP
         if self.command == "HEAD":
