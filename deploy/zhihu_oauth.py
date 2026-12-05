@@ -107,11 +107,19 @@ def redirect(url, cookie=None, *, max_age=OAUTH_LIFETIME):
 
 
 class ZhihuOAuth:
+    def _connect(self, *, timeout=15, write=False):
+        db = sqlite3.connect(self.db, timeout=timeout)
+        db.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+        if write:
+            db.execute("PRAGMA synchronous=NORMAL")
+        return db
+
     def __init__(self, db_path, config, *, github_device=None):
         self.db = db_path
         self.github_device = github_device
         self.config = {k: config[k] for k in ("app_id", "app_key")} if config else None
-        with closing(sqlite3.connect(self.db)) as db:
+        with closing(self._connect(timeout=30, write=True)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS sessions (
                     sid TEXT PRIMARY KEY, csrf TEXT NOT NULL, lang TEXT NOT NULL, expires INTEGER NOT NULL,
@@ -134,7 +142,7 @@ class ZhihuOAuth:
     def public_profiles(self, handles=None):
         if handles is not None and not handles:
             return {}
-        with closing(sqlite3.connect(self.db)) as db:
+        with closing(self._connect()) as db:
             db.row_factory = sqlite3.Row
             result = {}
             # Stay below SQLite's variable limit even for large all-time rankings.
@@ -176,7 +184,7 @@ class ZhihuOAuth:
             return None
         now = int(time.time())
         sid = digest(token)
-        with closing(sqlite3.connect(self.db, timeout=1)) as db:
+        with closing(self._connect(timeout=5, write=True)) as db:
             cutoff = now + LOGIN_LIFETIME - RENEW_INTERVAL
             query = "WHERE sid=? AND subject IS NOT NULL AND expires>? AND expires<=?"
             if db.execute("SELECT 1 FROM sessions " + query, (sid, now, cutoff)).fetchone():
@@ -192,7 +200,7 @@ class ZhihuOAuth:
         url = f"{ORIGIN}{sponsors.DESK}?lang={lang}"
         sid = self.session_id(headers) if headers.get("Host","").lower() in CANONICAL_HOSTS else ""
         if sid:
-            with closing(sqlite3.connect(self.db)) as db:
+            with closing(self._connect()) as db:
                 record = db.execute("SELECT profile FROM sessions WHERE sid=? AND expires>? AND subject IS NOT NULL",
                                     (sid,int(time.time()))).fetchone()
             if record:
@@ -209,7 +217,7 @@ class ZhihuOAuth:
         sid = self.session_id(headers)
         if not sid:
             return False
-        with closing(sqlite3.connect(self.db, timeout=5)) as db:
+        with closing(self._connect(timeout=15)) as db:
             return db.execute("SELECT 1 FROM sessions WHERE sid=? AND expires>? AND subject IS NOT NULL",
                               (sid, int(time.time()))).fetchone() is not None
 
@@ -219,7 +227,7 @@ class ZhihuOAuth:
         sid = self.session_id(headers)
         if not sid:
             return False
-        with closing(sqlite3.connect(self.db, timeout=5)) as db:
+        with closing(self._connect(timeout=15)) as db:
             return db.execute("""
                 SELECT 1 FROM sessions s JOIN site_admins a ON s.subject=a.subject
                 WHERE s.sid=? AND s.expires>?
@@ -239,7 +247,7 @@ class ZhihuOAuth:
         sid = self.session_id(headers)
         if not sid:
             return "login", None
-        with closing(sqlite3.connect(self.db, timeout=5)) as db:
+        with closing(self._connect(timeout=15)) as db:
             db.row_factory = sqlite3.Row
             session = db.execute("SELECT subject FROM sessions WHERE sid=? AND expires>? AND subject IS NOT NULL",
                                  (sid, int(time.time()))).fetchone()
@@ -267,7 +275,7 @@ class ZhihuOAuth:
         if not self.config:
             return page(503, "OAuth unavailable", "")
         sid = self.session_id(headers)
-        with closing(sqlite3.connect(self.db, timeout=5)) as db, db:
+        with closing(self._connect(timeout=15, write=True)) as db, db:
             db.row_factory = sqlite3.Row
             row = db.execute("SELECT * FROM sessions WHERE sid=? AND expires>?", (sid, int(time.time()))).fetchone()
             if row:

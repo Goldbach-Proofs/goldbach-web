@@ -11,7 +11,29 @@ import urllib.error
 import urllib.request
 from contextlib import closing
 from hashlib import sha256
+from pathlib import Path
+from threading import Lock, RLock
 from urllib.parse import urlencode, urlsplit
+
+_DEVICE_LOCKS_GUARD = Lock()
+_DEVICE_LOCKS = {}
+
+
+def _device_lock(path):
+    key = str(Path(path).resolve())
+    with _DEVICE_LOCKS_GUARD:
+        lock = _DEVICE_LOCKS.get(key)
+        if lock is None:
+            lock = RLock()
+            _DEVICE_LOCKS[key] = lock
+        return lock
+
+
+def _open_device_db(path):
+    db = sqlite3.connect(path, timeout=30)
+    db.execute("PRAGMA busy_timeout=30000")
+    db.execute("PRAGMA synchronous=NORMAL")
+    return db
 
 PROOF_FILENAME = "goldbach-identity.txt"
 HANDLE = r"[a-z0-9]+(?:-[a-z0-9]+)*"
@@ -100,7 +122,8 @@ class GithubDeviceAuth:
             raise ValueError("invalid_github_client_id")
         self.path = path
         self.client_id = client_id
-        with closing(sqlite3.connect(path)) as db, db:
+        with _device_lock(path), closing(_open_device_db(path)) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS device_requests (
                     ticket TEXT PRIMARY KEY, purpose TEXT NOT NULL, handle TEXT,
@@ -111,7 +134,8 @@ class GithubDeviceAuth:
 
     def start(self, purpose, network, handle=None):
         now = int(time.time())
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with _device_lock(self.path), closing(_open_device_db(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("DELETE FROM device_starts WHERE started<=?", (now - 300,))
             db.execute("DELETE FROM device_requests WHERE expires<=?", (now,))
             starts, per_network = db.execute(
@@ -123,7 +147,8 @@ class GithubDeviceAuth:
         try:
             data = github_json(GITHUB_DEVICE_URL + "/code", form={"client_id": self.client_id})
         except GithubProofError:
-            with closing(sqlite3.connect(self.path)) as db, db:
+            with _device_lock(self.path), closing(_open_device_db(self.path)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
                 db.execute("DELETE FROM device_starts WHERE rowid=?", (start_rowid,))
             raise
         device_code, user_code = data.get("device_code"), data.get("user_code")
@@ -135,7 +160,8 @@ class GithubDeviceAuth:
             raise GithubProofError("github_device_unavailable", 503)
         interval = max(interval, 8)
         ticket = secrets.token_urlsafe(32)
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with _device_lock(self.path), closing(_open_device_db(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("INSERT INTO device_requests VALUES (?,?,?,?,?,?,?,?)",
                        (sha256(ticket.encode()).hexdigest(), purpose, handle, device_code,
                         user_code, now + lifetime, interval, now + interval))
@@ -147,7 +173,7 @@ class GithubDeviceAuth:
             raise GithubProofError("invalid_github_device_ticket", 400)
         key = sha256(ticket.encode()).hexdigest()
         now = int(time.time())
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with _device_lock(self.path), closing(_open_device_db(self.path)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM device_requests WHERE ticket=? AND purpose=?", (key, purpose)).fetchone()
@@ -168,14 +194,16 @@ class GithubDeviceAuth:
             interval = row["interval"]
             if error == "slow_down":
                 interval += 5
-                with closing(sqlite3.connect(self.path)) as db, db:
+                with _device_lock(self.path), closing(_open_device_db(self.path)) as db, db:
+                    db.execute("BEGIN IMMEDIATE")
                     db.execute("UPDATE device_requests SET interval=?,next_poll=max(next_poll,?) WHERE ticket=?",
                                (interval, int(time.time()) + interval, key))
             return {**pending, "retry_after": interval}
         if error not in ("access_denied", "expired_token") and (error is not None or
                 not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,1024}", token)):
             raise GithubProofError("github_device_unavailable", 503)
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with _device_lock(self.path), closing(_open_device_db(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             consumed = db.execute("DELETE FROM device_requests WHERE ticket=?", (key,)).rowcount
         if consumed != 1 or error == "expired_token":
             raise GithubProofError("github_device_expired", 410)

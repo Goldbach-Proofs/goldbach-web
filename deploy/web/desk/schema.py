@@ -26,6 +26,16 @@ else:
     import reductions
 
 from .protocol import NO_RESEARCH_DEADLINE
+from .sqlite_util import (
+    _AUX_SCHEMA_READY,
+    _DESK_SCHEMA_READY,
+    configure_connection,
+    db_write_lock,
+    ensure_verdicts_table,
+    is_schema_ready as _is_schema_ready,
+    mark_schema_ready as _mark_schema_ready,
+    sync_desk_openings_fast,
+)
 
 _MIGRATION_LOCKS_GUARD = Lock()
 _MIGRATION_LOCKS = {}
@@ -59,8 +69,13 @@ def _migration_lock(db_path):
 
 def init_display_db(display_db):
     """Initialize the cross-desk task-display heartbeat lease database (`task-display.sqlite3`)."""
-    with _migration_lock(display_db):
+    if _is_schema_ready(_AUX_SCHEMA_READY, "display", display_db):
+        return
+    with _migration_lock(display_db), db_write_lock(display_db):
+        if _is_schema_ready(_AUX_SCHEMA_READY, "display", display_db):
+            return
         with closing(sqlite3.connect(display_db, timeout=30)) as display, display:
+            configure_connection(display, timeout_ms=30000, write=True)
             display.execute("PRAGMA journal_mode=WAL")
             display.executescript("""
                 CREATE TABLE IF NOT EXISTS task_display_leases (
@@ -102,11 +117,18 @@ def init_display_db(display_db):
                 display.execute("ALTER TABLE task_display_leases ADD COLUMN handle TEXT NOT NULL DEFAULT ''")
             if "credited_hours" not in display_cols:
                 display.execute("ALTER TABLE task_display_leases ADD COLUMN credited_hours INTEGER NOT NULL DEFAULT 0")
+            display.commit()
+            _mark_schema_ready(_AUX_SCHEMA_READY, "display", display_db, display)
 
 
 def init_moderation_db(moderation_db):
-    with _migration_lock(moderation_db):
+    if _is_schema_ready(_AUX_SCHEMA_READY, "moderation", moderation_db):
+        return
+    with _migration_lock(moderation_db), db_write_lock(moderation_db):
+        if _is_schema_ready(_AUX_SCHEMA_READY, "moderation", moderation_db):
+            return
         with closing(sqlite3.connect(moderation_db, timeout=30)) as mconn, mconn:
+            configure_connection(mconn, timeout_ms=30000, write=True)
             mconn.execute("PRAGMA journal_mode=WAL")
             mconn.executescript("""
                 CREATE TABLE IF NOT EXISTS actor_identities (
@@ -148,11 +170,18 @@ def init_moderation_db(moderation_db):
                 CREATE INDEX IF NOT EXISTS moderation_events_actor
                     ON moderation_events(github_uid, handle, created_at DESC);
             """)
+            mconn.commit()
+            _mark_schema_ready(_AUX_SCHEMA_READY, "moderation", moderation_db, mconn)
 
 
 def init_desk_db(desk, openings):
     """Initialize and migrate the desk SQLite database, returning the gap openings dict."""
-    with _migration_lock(desk.db_path), closing(sqlite3.connect(desk.db_path, timeout=30)) as conn:
+    if _is_schema_ready(_DESK_SCHEMA_READY, "desk", desk.db_path):
+        sync_desk_openings_fast(desk, openings)
+        return
+
+    with _migration_lock(desk.db_path), db_write_lock(desk.db_path), closing(sqlite3.connect(desk.db_path, timeout=30)) as conn:
+        configure_connection(conn, timeout_ms=30000, write=True)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS goldbach_check_failures (
@@ -344,3 +373,4 @@ def init_desk_db(desk, openings):
             for token_hash, gap, submitted_at in legacy
         ])
         conn.commit()
+        _mark_schema_ready(_DESK_SCHEMA_READY, "desk", desk.db_path, conn)

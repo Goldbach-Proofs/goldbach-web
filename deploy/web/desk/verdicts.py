@@ -123,6 +123,15 @@ class VerdictsMixin:
         )
 
     def pending(self, now, limit=QUEUE_BATCH):
+        with self.transaction(write=False) as conn:
+            has_pending = conn.execute("""
+                SELECT 1 FROM goldbach_leases
+                WHERE pr > 0 AND run_id IS NULL AND released_at IS NULL AND expires_at > ?
+                  AND (last_polled_at IS NULL OR last_polled_at <= ?)
+                LIMIT 1
+            """, (now, now - QUEUE_RETRY_SECONDS)).fetchone()
+        if has_pending is None:
+            return 200, {"pending": []}
         with self.transaction(write=True) as conn:
             rows = conn.execute("""
                 SELECT token_hash, pr, head, handle, gap FROM goldbach_leases
@@ -130,10 +139,11 @@ class VerdictsMixin:
                   AND (last_polled_at IS NULL OR last_polled_at <= ?)
                 ORDER BY last_polled_at IS NOT NULL, last_polled_at, submitted_at, rowid LIMIT ?
             """, (now, now - QUEUE_RETRY_SECONDS, limit)).fetchall()
-            conn.executemany(
-                "UPDATE goldbach_leases SET last_polled_at = ? WHERE token_hash = ?",
-                [(now, row["token_hash"]) for row in rows],
-            )
+            if rows:
+                conn.executemany(
+                    "UPDATE goldbach_leases SET last_polled_at = ? WHERE token_hash = ?",
+                    [(now, row["token_hash"]) for row in rows],
+                )
             return 200, {"pending": [{key: row[key] for key in ("pr", "head", "handle", "gap")} for row in rows]}
 
     def proof_siblings(self, body, supplied, raw_body):

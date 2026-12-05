@@ -1083,6 +1083,53 @@ class DeskTests(unittest.TestCase):
             (200, {"stored": True, "released": 1, "protected": False}),
         )
 
+    def test_beat_empty_pending_and_hot_reload_init_do_not_take_write_lock(self):
+        token = self.claim()
+        # Hold an external SQLite write lock to prove beat, empty pending(), and hot-reload Desk() stay read-only.
+        with closing(sqlite3.connect(self.db, timeout=1)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            try:
+                beat_code, beat_body = self.request("beat", {}, token=token, now=START + 10)
+                self.assertEqual(beat_code, 200, beat_body)
+                pend_code, pend_body = self.desk.pending(START + 10)
+                self.assertEqual(pend_code, 200)
+                self.assertEqual(pend_body, {"pending": []})
+                reloaded = Desk(self.db, GAPS, SECRET)
+                self.assertIn(GAPS[0]["id"], reloaded.openings)
+            finally:
+                writer.rollback()
+
+    def test_concurrent_desk_writes_and_beats_have_no_lock_errors(self):
+        import concurrent.futures
+        tokens = [
+            self.claim(handle=f"agent{i}", ip=f"2001:db8:{i}::1")
+            for i in range(6)
+        ]
+        errors = []
+
+        def worker(idx):
+            try:
+                tok = tokens[idx % len(tokens)]
+                inst = f"{(idx % len(tokens)) + 1:032x}"
+                for step in range(8):
+                    if idx % 2 == 0:
+                        st, body = self.request("beat", {}, token=tok, now=START + step)
+                        assert st == 200, (st, body)
+                    else:
+                        st, body = self.request(
+                            "workbench-poll",
+                            {"instance_id": inst},
+                            token=tok,
+                            now=START + step,
+                        )
+                        assert st == 200, (st, body)
+            except Exception as exc:
+                errors.append(exc)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            list(pool.map(worker, range(12)))
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

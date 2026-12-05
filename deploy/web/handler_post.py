@@ -17,6 +17,7 @@ except ImportError:
     from ..zhihu_oauth import BASE as ZHIHU_PATH
 
 from .desk.protocol import submission_files_digest
+from .desk.schema import ensure_verdicts_table
 from .logging_util import emit_event
 
 
@@ -259,9 +260,7 @@ class PostRoutesMixin:
         except (ValueError, KeyError, TypeError, OSError):
             return self.reply(400, b"{}")
         try:
-            with closing(sqlite3.connect(desk.db_path, timeout=15)) as conn, conn:
-                conn.row_factory = sqlite3.Row
-                conn.execute("BEGIN IMMEDIATE")
+            with desk.transaction(write=True) as conn:
                 lease_row = conn.execute(
                     "SELECT pr, published_sha, source_sha256 FROM goldbach_leases WHERE run_id = ? AND gap = ? AND kind = ? "
                     "AND (? IS NULL OR head = ? OR published_sha = ?)"
@@ -278,14 +277,7 @@ class PostRoutesMixin:
                 if lease_row is not None and lease_row["pr"] == 0 and verdict != "ACCEPTED":
                     stored_record = {k: v for k, v in record.items() if k not in {"head_sha", "check_id"}}
                     stored_body = json.dumps(stored_record, ensure_ascii=False, separators=(",", ":")).encode()
-                conn.execute("CREATE TABLE IF NOT EXISTS verdicts (run_id INTEGER, attempt INTEGER, body BLOB, PRIMARY KEY (run_id, attempt))")
-                conn.execute("""CREATE INDEX IF NOT EXISTS accepted_lemma ON verdicts
-                             (json_extract(CAST(body AS TEXT),'$.lemma_id'), run_id, attempt)
-                             WHERE json_extract(CAST(body AS TEXT),'$.verdict')='ACCEPTED'""")
-                conn.execute("""CREATE INDEX IF NOT EXISTS accepted_proved_lemma ON verdicts
-                             (json_extract(CAST(body AS TEXT),'$.lemma_id'))
-                             WHERE json_extract(CAST(body AS TEXT),'$.verdict')='ACCEPTED'
-                               AND COALESCE(json_extract(CAST(body AS TEXT),'$.kind'),'prove')='prove'""")
+                ensure_verdicts_table(conn, desk.db_path)
                 if (
                     verdict == "ACCEPTED"
                     and kind in {"prove", "refute"}

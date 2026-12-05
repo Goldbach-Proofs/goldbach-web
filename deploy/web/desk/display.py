@@ -29,6 +29,7 @@ from .protocol import (
     positive_id,
     verify_contributor_pass,
 )
+from .schema import configure_connection, db_write_lock
 
 
 class DisplayMixin:
@@ -38,7 +39,8 @@ class DisplayMixin:
         if gap_id is not None:
             where += " AND gap=?"
             params += (gap_id,)
-        with closing(sqlite3.connect(self.display_db, timeout=5)) as db:
+        with closing(sqlite3.connect(self.display_db, timeout=15)) as db:
+            configure_connection(db, timeout_ms=15000, write=False)
             return {(gap, sha): count for gap, sha, count in db.execute(f"""
                 SELECT gap, statement_sha256, count(*) FROM task_display_leases
                 WHERE {where} GROUP BY gap,statement_sha256
@@ -72,7 +74,8 @@ class DisplayMixin:
                 elif gap.get("refutation") or self.gap_is_resolved(conn, gap_id):
                     return error(409, "task_closed")
                 sha = reductions.digest(gap["statement"])
-        with closing(sqlite3.connect(self.display_db, timeout=10)) as db, db:
+        with db_write_lock(self.display_db), closing(sqlite3.connect(self.display_db, timeout=30)) as db, db:
+            configure_connection(db, timeout_ms=30000, write=True)
             db.execute("BEGIN IMMEDIATE")
             now = int(time.time())
             deadline = now + WORKBENCH_WINDOW
@@ -145,7 +148,8 @@ class DisplayMixin:
             }
 
     def heartbeat_ranking_totals(self, now):
-        with closing(sqlite3.connect(self.display_db, timeout=5)) as db:
+        with closing(sqlite3.connect(self.display_db, timeout=15)) as db:
+            configure_connection(db, timeout_ms=15000, write=False)
             rows = db.execute("""
                 SELECT lower(handle) AS key,
                        MAX(handle) AS handle,

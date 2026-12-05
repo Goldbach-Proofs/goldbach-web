@@ -10,7 +10,7 @@
 - 通过 `_DeskModuleView` 向后兼容所有历史重导出与测试期 `unittest.mock.patch("deploy.desk.*")` 补丁。
 """
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import hmac
 import ipaddress
@@ -174,15 +174,19 @@ class Desk(
 
     @contextmanager
     def transaction(self, write=False):
-        with closing(sqlite3.connect(self.db_path, timeout=15)) as conn, conn:
+        lock = _schema.db_write_lock(self.db_path) if write else nullcontext()
+        with lock, closing(sqlite3.connect(self.db_path, timeout=30)) as conn, conn:
             conn.row_factory = sqlite3.Row
+            _schema.configure_connection(conn, timeout_ms=30000, write=write)
             conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield conn
 
     @contextmanager
     def moderation_tx(self, write=False):
-        with closing(sqlite3.connect(self.moderation_db, timeout=15)) as conn, conn:
+        lock = _schema.db_write_lock(self.moderation_db) if write else nullcontext()
+        with lock, closing(sqlite3.connect(self.moderation_db, timeout=30)) as conn, conn:
             conn.row_factory = sqlite3.Row
+            _schema.configure_connection(conn, timeout_ms=30000, write=write)
             conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield conn
 

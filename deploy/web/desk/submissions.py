@@ -432,7 +432,8 @@ class SubmissionsMixin:
         if token is None:
             return error(401, "invalid_lease")
         digest = self.token_hash(token[1])
-        with (nullcontext(connection) if connection is not None else self.transaction(write=True)) as conn:
+        write = action != "beat"
+        with (nullcontext(connection) if connection is not None else self.transaction(write=write)) as conn:
             lease = conn.execute("SELECT * FROM goldbach_leases WHERE token_hash = ?", (digest,)).fetchone()
             if lease is None:
                 return error(401, "invalid_lease")
