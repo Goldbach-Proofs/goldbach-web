@@ -172,6 +172,28 @@ class VerdictsMixin:
             """, (run, gap, after)).fetchall()
             return 200, {"siblings": [dict(row) for row in rows]}
 
+    def _authorized_submission(self, conn, lease, catalogue, body):
+        reply = {"authorized": True}
+        if body.get("include_cut_peers") is not True or body.get("dry_run") or lease["kind"] != "prove":
+            return 200, reply
+        # Keep alternatives separate. These public module names are hints for a
+        # joint-import check; the CI independently pins published sources.
+        rows = conn.execute("""
+            SELECT r.run, r.module, peer.child FROM cut_premises own
+            JOIN reductions r ON r.run=own.run AND r.state='live'
+            JOIN cut_premises peer ON peer.run=own.run
+            WHERE own.child=? ORDER BY r.run,peer.position LIMIT 96
+        """, (lease["gap"],))
+        groups = {}
+        for run, parent_module, child in rows:
+            group = groups.setdefault(run, [parent_module])
+            module = catalogue.get(child, {}).get("module")
+            if child != lease["gap"] and module:
+                group.append(module)
+        if groups:
+            reply["cut_peers"] = list(groups.values())
+        return 200, reply
+
     def authorize(self, body, supplied, raw_body, now):
         if not self.signed(supplied, raw_body):
             return error(401, "invalid_signature")
@@ -197,33 +219,34 @@ class VerdictsMixin:
                 SELECT * FROM goldbach_leases WHERE pr = ? AND head = ? AND handle = ? AND gap = ?
                 ORDER BY (run_id = ?) DESC, claimed_at DESC, rowid DESC LIMIT 1
             """, (pr, head, handle, gap, run_id)).fetchone()
-            expected_hash = (
-                statement_hash
-                if statement_hash is not None
-                else (lease["statement_sha256"] if lease is not None else None)
+            if lease is None:
+                return error(409, "lease_not_found")
+            expected_hash = statement_hash if statement_hash is not None else lease["statement_sha256"]
+            if lease["statement_sha256"] != expected_hash:
+                return error(409, "statement_mismatch")
+            if (not dry_run or "kind" in body) and lease["kind"] != body.get("kind", "prove"):
+                return error(409, "kind_mismatch")
+            module = body.get("module")
+            require_module = not dry_run and (
+                lease["kind"] != "prove" or reductions.GENERATED_ID.fullmatch(gap) or module
             )
-            if (
-                lease is None
-                or lease["released_at"] is not None
-                or lease["statement_sha256"] != expected_hash
-                or (not dry_run and lease["kind"] != body.get("kind", "prove"))
-                or ("kind" in body and lease["kind"] != body["kind"])
-                or (
-                    (not dry_run and (lease["kind"] != "prove" or reductions.GENERATED_ID.fullmatch(gap) or body.get("module")))
-                    and (lease["target_module"] or self.gaps.get(gap, {}).get("module")) != body.get("module")
-                )
-                or (
-                    dry_run
-                    and body.get("module") is not None
-                    and (lease["target_module"] or self.gaps.get(gap, {}).get("module")) != body.get("module")
-                )
-                or reductions.digest(reductions.catalogue(conn, self.gaps).get(gap, {}).get("statement", "")) != expected_hash
-            ):
-                return error(409, "no_matching_submission")
+            if require_module or (dry_run and module is not None):
+                if (lease["target_module"] or self.gaps.get(gap, {}).get("module")) != module:
+                    return error(409, "module_mismatch")
+            if lease["released_at"] is not None:
+                if lease["release_reason"] == "superseded":
+                    if not lease["reward_pool_id"] and gap in self.resolved_gaps(conn):
+                        return error(409, "gap_already_proved")
+                    return error(409, "lease_superseded")
+                return error(409, "lease_released")
+            catalogue = reductions.catalogue(conn, self.gaps)
+            current = catalogue.get(gap, {})
+            if reductions.digest(current.get("statement", "")) != expected_hash:
+                return error(409, "catalogue_statement_mismatch")
             if self.ban_status(lease["github_uid"], handle, now) is not None:
                 return error(409, "account_banned")
             if lease["run_id"] == run_id and lease["expires_at"] > now and lease["finished_at"] is None:
-                return 200, {"authorized": True}
+                return self._authorized_submission(conn, lease, catalogue, body)
             retry = (
                 lease["run_id"] is not None
                 and run_id > lease["run_id"]
@@ -240,8 +263,10 @@ class VerdictsMixin:
                     return error(503, "awaiting_upload_receipt")
                 if cutoff is not None and lease["received_at"] >= cutoff:
                     return error(409, "reward_window_closed")
-            if not retry and (lease["run_id"] is not None or (not pool_id and lease["expires_at"] <= now)):
+            if not retry and lease["run_id"] is not None:
                 return error(409, "submission_unavailable")
+            if not retry and not pool_id and lease["expires_at"] <= now:
+                return error(409, "lease_expired")
             if (not pool_id or cutoff is None) and gap in self.resolved_gaps(conn):
                 return error(409, "gap_already_proved")
             if conn.execute("SELECT 1 FROM goldbach_leases WHERE run_id = ?", (run_id,)).fetchone():
@@ -257,7 +282,7 @@ class VerdictsMixin:
                     UPDATE goldbach_leases SET run_id = ?, checking_at = ?, expires_at = ?, finished_at = NULL, verdict = NULL
                     WHERE token_hash = ?
                 """, (run_id, now, now + CHECK_SECONDS, lease["token_hash"]))
-            return 200, {"authorized": True}
+            return self._authorized_submission(conn, lease, catalogue, body)
 
     def kernel_verified(self, body, supplied, raw_body, now):
         if not self.signed(supplied, raw_body):

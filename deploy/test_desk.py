@@ -844,6 +844,56 @@ class DeskTests(unittest.TestCase):
             )
         self.assertEqual((code_f, body_f["count"]), (200, 1))
 
+    def test_authorization_returns_only_opted_in_live_sibling_groups(self):
+        token = self.claim()
+        self.assertEqual(self.submit(token)[0], 200)
+        first, second, third = [g["id"] for g in GAPS[:3]]
+        with self.desk.transaction(write=True) as db:
+            db.executemany("INSERT INTO reductions VALUES(?,?,?,?,NULL)",
+                           [(17, "P", "Conjectures.Cuts.CutA", "live"), (18, "Q", "Conjectures.Cuts.CutB", "live"),
+                            (19, "R", "Conjectures.Cuts.Old", "completed")])
+            db.executemany("INSERT INTO cut_premises VALUES(?,?,?)",
+                           [(17, 0, first), (17, 1, second), (18, 0, first), (18, 1, third), (19, 0, first)])
+        catalogue = {g["id"]: {**g, "module": "Conjectures.Test." + name}
+                     for g, name in zip(GAPS, ("One", "Two", "Three", "Four", "Five"))}
+        body = self.authorization(include_cut_peers=True)
+        with patch.object(reductions, "catalogue", return_value=catalogue):
+            self.assertEqual(self.request("authorize", body | {"dry_run": True}, sign=True), (200, {"authorized": True}))
+            self.assertEqual(self.request("authorize", self.authorization(), sign=True), (200, {"authorized": True}))
+            self.assertEqual(self.request("authorize", body, sign=True), (200, {"authorized": True, "cut_peers": [
+                ["Conjectures.Cuts.CutA", "Conjectures.Test.Two"], ["Conjectures.Cuts.CutB", "Conjectures.Test.Three"],
+            ]}))
+
+    def test_authorization_refusals_identify_the_failed_check_without_claiming_a_run(self):
+        token = self.claim()
+        self.assertEqual(self.submit(token)[0], 200)
+        request = self.authorization()
+
+        def refused(code, **overrides):
+            self.assertEqual(self.request("authorize", {**request, **overrides}, sign=True), (409, {"error": code}))
+
+        refused("lease_not_found", handle="Other")
+        refused("statement_mismatch", statement_sha256="0" * 64)
+        refused("kind_mismatch", kind="cut")
+        refused("module_mismatch", module="Conjectures.Test.Other")
+        with self.desk.transaction(write=True) as db:
+            db.execute("UPDATE goldbach_leases SET expires_at=?", (START - 1,))
+        refused("lease_expired")
+        with self.desk.transaction(write=True) as db:
+            db.execute("UPDATE goldbach_leases SET released_at=?", (START,))
+        refused("lease_released")
+        with self.desk.transaction(write=True) as db:
+            db.execute("UPDATE goldbach_leases SET release_reason='superseded'")
+        refused("lease_superseded")
+        with patch.object(self.desk, "resolved_gaps", return_value={GAPS[0]["id"]}):
+            refused("gap_already_proved", dry_run=True)
+        with self.desk.transaction(write=True) as db:
+            db.execute("UPDATE goldbach_leases SET released_at=NULL")
+        with patch.object(reductions, "catalogue", return_value={}):
+            refused("catalogue_statement_mismatch")
+        with self.desk.transaction(write=False) as db:
+            self.assertIsNone(db.execute("SELECT run_id FROM goldbach_leases").fetchone()[0])
+
     def test_authorize_dry_run_checks_eligibility_without_locking_lease(self):
         token = self.claim(handle="Alice")
         self.assertEqual(self.submit(token)[0], 200)
@@ -864,10 +914,10 @@ class DeskTests(unittest.TestCase):
         # Subsequent dry_run for a different run_id now sees head_already_authorized / submission_unavailable.
         self.assertEqual(self.request("authorize", dry_body | {"run_id": 104}, sign=True)[0], 409)
         self.record(103, GAPS[0]["id"], "ACCEPTED")
-        # Another contributor on a parallel or pre-existing lease sees gap_already_proved on dry_run.
+        # A request with no matching lease receives no information about another contributor.
         self.assertEqual(
             self.request("authorize", dry_body | {"handle": "Bob", "pr": 9}, sign=True),
-            (409, {"error": "no_matching_submission"}),
+            (409, {"error": "lease_not_found"}),
         )
 
     def test_claim_summary_anonymizes_claimers_and_tracks_history_and_settled_points(self):
