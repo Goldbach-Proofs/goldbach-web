@@ -144,6 +144,8 @@ class PostRoutesMixin:
                     if isinstance(gap, str):
                         desk = app.gap_desk(gap) or app.DESK
                 status, result = desk.dispatch(path, body, self.headers, str(self.client_ip()), raw)
+                if status == 200 and path in {"/api/desk/display-register", "/api/desk/display-renew", "/api/desk/display-switch"}:
+                    app.BOARD_CACHE.invalidate_display_counts(desk)
                 if path == "/api/desk/published" and status == 200:
                     app.invalidate_desk_cache(desk, verdicts=True)
                 elif status == 200 and path == "/api/desk/supersede" and result.get("released"):

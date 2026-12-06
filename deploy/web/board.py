@@ -27,6 +27,7 @@ ENDPOINT = "L-goldbach-binary-pointwise-positivity"
 SNAPSHOT_TTL = 10
 SNAPSHOT_STALE_MAX = 60
 CLAIM_COUNTS_TTL = 2
+DISPLAY_COUNTS_TTL = 2
 RESOLVED_CACHE_TTL = 5.0
 GLOBAL_GRAPH_TTL = 5.0
 
@@ -63,6 +64,7 @@ class BoardCache:
         self.refreshing = set()
         self.refresh_lock = Lock()
         self.claim_counts = {}
+        self.display_counts = {}
         self.verdict_gen = {}
         self.verdict_cache = {}
         self.verdict_lock = Lock()
@@ -113,6 +115,9 @@ class BoardCache:
     def invalidate_claim_counts(self, desk):
         self.claim_counts.pop(desk, None)
 
+    def invalidate_display_counts(self, desk):
+        self.display_counts.pop(desk, None)
+
 
 def verdict_summary(prefix="", *, manifest=False):
     body = f"CAST({prefix}body AS TEXT)"
@@ -153,6 +158,18 @@ def desk_claim_counts(cache, desk):
     with desk.transaction() as conn:
         counts = desk.claim_counts(conn, int(time.time()))
     cache.claim_counts[desk] = (time.monotonic() + CLAIM_COUNTS_TTL, counts)
+    return counts
+
+
+def desk_display_counts(cache, desk):
+    now_mono = time.monotonic()
+    with cache.refresh_lock:
+        gen = cache.gen.get(desk, 0)
+    cached = cache.display_counts.get(desk)
+    if cached and cached[0] > now_mono and cached[1] == gen:
+        return cached[2]
+    counts = desk.display_counts(int(time.time()))
+    cache.display_counts[desk] = (time.monotonic() + DISPLAY_COUNTS_TTL, gen, counts)
     return counts
 
 
@@ -671,7 +688,7 @@ def available_tasks_cached(
         and (include_challenges or not gap.get("challenge_only"))
         and (not ready_only or gap.get("readiness", "ready") == "ready")
     ]
-    counts = desk.display_counts(int(time.time()))
+    counts = desk_display_counts(app.BOARD_CACHE, desk)
     rep = {gap["id"]: reported_users(counts, gap) for gap in available}
     available.sort(key=lambda gap: (
         int(gap.get("readiness", "ready") == "awaiting_premises"),
@@ -898,7 +915,7 @@ def board_task(primary_desk, desk, data, gap, counts=None):
     }
 
 
-def task_page(primary_desk, desk, data, query):
+def task_page(primary_desk, desk, data, query, cache=None):
     source = data["gaps"]
     assignments = data["desk"]["assignments"]
     lang = query.get("lang", "en")
@@ -986,7 +1003,7 @@ def task_page(primary_desk, desk, data, query):
         page = next((i // limit + 1 for i, gap in enumerate(source) if gap["id"] == focus), page)
     total = len(source)
     page = min(page, max(1, (total + limit - 1) // limit))
-    counts = desk.display_counts(int(time.time()))
+    counts = desk_display_counts(cache, desk) if cache is not None else desk.display_counts(int(time.time()))
     return {
         "page": page,
         "total": total,
