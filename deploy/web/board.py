@@ -56,7 +56,7 @@ class BoardCache:
     def __init__(self):
         # Bound the memory used by concurrent full-history renders across all problem desks.
         self.detail_slots = BoundedSemaphore(16)
-        self.status_build = BoundedSemaphore(2)
+        self.status_build = BoundedSemaphore(4)
         self.snapshots = {}
         self.locks = {}
         self.gen = {}
