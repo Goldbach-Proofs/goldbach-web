@@ -329,42 +329,55 @@ class ControlPlane:
                     return
                 if path == "/api/v1/desks":
                     viewer = optional_auth()
-                    is_admin = bool(viewer and "admin" in viewer.get("scopes", ()))
-                    vis = q1("visibility") or None
+                    scopes = set(viewer.get("scopes", ())) if viewer else set()
+                    is_admin = "admin" in scopes
+                    can_view_reserve = is_admin or ("publish" in scopes)
+                    vis = (q1("visibility") or "").strip().lower() or None
                     inc = q1("include_hidden") in ("1", "true", "yes")
-                    if not is_admin:
-                        vis = "public"
-                        inc = False
-                    self._send_json(handler, 200, {"desks": self.store.list_desks(include_hidden=inc, visibility=vis)})
+                    if is_admin:
+                        desks_list = self.store.list_desks(include_hidden=inc, visibility=vis)
+                    elif can_view_reserve:
+                        if vis == "deleted":
+                            raise StoreError("forbidden", "viewing deleted desks requires admin scope", status=403)
+                        if vis == "reserve":
+                            desks_list = self.store.list_desks(include_hidden=True, visibility="reserve")
+                        elif inc or vis == "all":
+                            desks_list = [d for d in self.store.list_desks(include_hidden=True) if d.get("visibility") != "deleted"]
+                        else:
+                            desks_list = self.store.list_desks(include_hidden=False, visibility="public")
+                    else:
+                        desks_list = self.store.list_desks(include_hidden=False, visibility="public")
+                    self._send_json(handler, 200, {"desks": desks_list})
                     return
                 if path == "/api/v1/routes":
                     viewer = optional_auth()
                     scopes = set(viewer.get("scopes", ())) if viewer else set()
                     is_admin = "admin" in scopes
-                    can_see_pending = is_admin or ("publish" in scopes)
+                    can_see_non_approved = is_admin or ("publish" in scopes)
                     req_status = (q1("status", "approved") or "approved").strip().lower()
-                    if req_status != "approved" and not can_see_pending:
+                    if req_status != "approved" and not can_see_non_approved:
                         raise StoreError("forbidden", "viewing non-approved routes requires publish or admin scope", status=403)
                     routes = self.store.list_routes(
                         desk=q1("desk") or None,
                         status=req_status,
-                        include_all=can_see_pending and req_status != "approved",
+                        include_all=can_see_non_approved and req_status != "approved",
                     )
                     self._send_json(handler, 200, {"routes": routes})
                     return
                 if path == "/api/v1/tasks":
                     viewer = optional_auth()
-                    is_admin = bool(viewer and "admin" in viewer.get("scopes", ()))
+                    scopes = set(viewer.get("scopes", ())) if viewer else set()
+                    can_view_reserve = ("admin" in scopes) or ("publish" in scopes)
                     req_vis = (q1("visibility", "public") or "public").strip().lower()
-                    if req_vis != "public" and not is_admin:
-                        raise StoreError("forbidden", "viewing reserve-pool tasks requires admin scope", status=403)
+                    if req_vis != "public" and not can_view_reserve:
+                        raise StoreError("forbidden", "viewing reserve-pool tasks requires publish or admin scope", status=403)
                     res = self.store.list_tasks(
                         desk=q1("desk") or None,
                         status=q1("status", "open"),
                         ready_only=q1("ready_only") in ("1", "true", "yes"),
                         query=q1("q") or None,
-                        visibility=req_vis if is_admin else "public",
-                        is_admin=is_admin,
+                        visibility=req_vis if can_view_reserve else "public",
+                        can_view_reserve=can_view_reserve,
                         limit=int(q1("limit", "50")),
                         offset=int(q1("offset", "0")),
                     )
@@ -373,8 +386,9 @@ class ControlPlane:
                 m = re.fullmatch(r"/api/v1/tasks/([^/]+)", path)
                 if m:
                     viewer = optional_auth()
-                    is_admin = bool(viewer and "admin" in viewer.get("scopes", ()))
-                    self._send_json(handler, 200, self.store.get_task(m.group(1), is_admin=is_admin))
+                    scopes = set(viewer.get("scopes", ())) if viewer else set()
+                    can_view_reserve = ("admin" in scopes) or ("publish" in scopes)
+                    self._send_json(handler, 200, self.store.get_task(m.group(1), can_view_reserve=can_view_reserve))
                     return
                 if path == "/api/v1/submissions":
                     subs = self.store.list_submissions(
@@ -591,7 +605,7 @@ class ControlPlane:
                         actor_handle=actor["handle"],
                         is_admin=is_admin,
                     )
-                    if is_admin and self.app_view is not None:
+                    if self.app_view is not None:
                         bridge.invalidate_desk_views(self.app_view, {desk_slug})
                     self._send_json(handler, 201 if res.get("status") == "approved" else 202, res)
                     return

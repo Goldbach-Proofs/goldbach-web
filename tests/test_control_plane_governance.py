@@ -185,55 +185,29 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertNotIn("L-goldbach-move-me", self.goldbach_desk.gaps)
         self.assertIn("L-goldbach-move-me", self.erdos_desk.gaps)
 
-    def test_member_route_proposal_requires_admin_approval_before_frontend(self):
-        # Member proposes a new route -> 202 pending
+    def test_member_can_create_route_directly_and_admin_can_modify_or_delete(self):
+        # Member creates a new route directly -> 201 approved immediately on frontend
         st, data = self._call(
             "POST",
             "/api/v1/routes",
             {"desk": "goldbach", "id": "analytic-new", "title_zh": "新解析方向", "title_en": "New Analytic"},
             token=self.member_tok,
         )
-        self.assertEqual(st, 202, data)
-        self.assertEqual(data["status"], "pending")
+        self.assertEqual(st, 201, data)
+        self.assertEqual(data["status"], "approved")
 
-        # Public GET /api/v1/routes does NOT show pending route
+        # Immediately appears in public GET /api/v1/routes and frontend desk_routes
         st, pub = self._call("GET", "/api/v1/routes?desk=goldbach")
         self.assertEqual(st, 200)
-        self.assertEqual([r["id"] for r in pub["routes"]], [])
-
-        # Frontend desk_routes does NOT include pending route
-        approved_before = self.store.list_routes(desk="goldbach", status="approved")
-        fe_before = desk_routes(
+        self.assertEqual([r["id"] for r in pub["routes"]], ["analytic-new"])
+        fe_routes = desk_routes(
             "goldbach", "zh",
             desks=self.app.DESKS, gaps=[], problems=self.app.PROBLEMS,
-            goldbach_catalogue={"tracks": []}, approved_routes=approved_before,
+            goldbach_catalogue={"tracks": []}, approved_routes=pub["routes"],
         )
-        self.assertNotIn("analytic-new", [r[0] for r in fe_before])
+        self.assertIn("analytic-new", [r[0] for r in fe_routes])
 
-        # Member CANNOT approve own route
-        st, _ = self._call("POST", "/api/v1/routes/goldbach/analytic-new/approve", {}, token=self.member_tok)
-        self.assertEqual(st, 403)
-
-        # Admin sees pending route and approves it
-        st, pend = self._call("GET", "/api/v1/routes?desk=goldbach&status=pending", token=self.admin_tok)
-        self.assertEqual(st, 200)
-        self.assertEqual([r["id"] for r in pend["routes"]], ["analytic-new"])
-
-        st, app_res = self._call("POST", "/api/v1/routes/goldbach/analytic-new/approve", {"note": "LGTM"}, token=self.admin_tok)
-        self.assertEqual(st, 200, app_res)
-        self.assertEqual(app_res["status"], "approved")
-
-        # Now public GET /api/v1/routes and frontend desk_routes show it!
-        st, pub2 = self._call("GET", "/api/v1/routes?desk=goldbach")
-        self.assertEqual([r["id"] for r in pub2["routes"]], ["analytic-new"])
-        fe_after = desk_routes(
-            "goldbach", "zh",
-            desks=self.app.DESKS, gaps=[], problems=self.app.PROBLEMS,
-            goldbach_catalogue={"tracks": []}, approved_routes=pub2["routes"],
-        )
-        self.assertIn("analytic-new", [r[0] for r in fe_after])
-
-        # Member CANNOT overwrite an already approved route
+        # Member CANNOT overwrite or delete an existing route
         st, _ = self._call(
             "POST",
             "/api/v1/routes",
@@ -241,25 +215,57 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
             token=self.member_tok,
         )
         self.assertEqual(st, 403)
+        st, _ = self._call("DELETE", "/api/v1/routes/goldbach/analytic-new", {}, token=self.member_tok)
+        self.assertEqual(st, 403)
 
-    def test_reserve_pool_tasks_and_desk_deletion_are_admin_only(self):
+        # Admin CAN update and delete routes
+        st, upd = self._call(
+            "POST",
+            "/api/v1/routes",
+            {"desk": "goldbach", "id": "analytic-new", "title_zh": "管理员调整方向名", "title_en": "Admin Tuned"},
+            token=self.admin_tok,
+        )
+        self.assertEqual(st, 201, upd)
+        self.assertEqual(upd["title_zh"], "管理员调整方向名")
+        st, deleted = self._call("DELETE", "/api/v1/routes/goldbach/analytic-new", {"reason": "prune"}, token=self.admin_tok)
+        self.assertEqual(st, 200, deleted)
+        self.assertTrue(deleted["deleted"])
+
+    def test_reserve_pool_visible_and_publishable_by_member_but_only_admin_moves_or_deletes_desks(self):
+        # Member CAN submit new task directly into reserve pool
+        st, mem_res = self._call(
+            "POST",
+            "/api/v1/tasks",
+            {"desk": "goldbach", "id": "L-goldbach-mem-res", "statement": "∀ z : Nat, z = z", "visibility": "reserve"},
+            token=self.member_tok,
+        )
+        self.assertEqual(st, 202, mem_res)
+        self.assertEqual(mem_res["status"], "checking")
+
+        # Admin-created reserve task: hidden from public frontend and anonymous API
         self._create_admin_task("L-goldbach-res-a", "∀ x : Nat, 0 + x = x", visibility="reserve")
-        # Not on live frontend or public API
         self.assertNotIn("L-goldbach-res-a", self.goldbach_desk.gaps)
         st, pub_tasks = self._call("GET", "/api/v1/tasks?desk=goldbach")
         self.assertEqual(st, 200)
         self.assertEqual([t["id"] for t in pub_tasks["tasks"]], [])
-        # Public/member cannot query reserve pool or fetch reserve task directly
-        st, _ = self._call("GET", "/api/v1/tasks?visibility=reserve", token=self.member_tok)
+        st, _ = self._call("GET", "/api/v1/tasks?visibility=reserve")
         self.assertEqual(st, 403)
-        st, _ = self._call("GET", "/api/v1/tasks/L-goldbach-res-a", token=self.member_tok)
+        st, _ = self._call("GET", "/api/v1/tasks/L-goldbach-res-a")
         self.assertEqual(st, 404)
 
-        # Admin CAN see reserve pool and promote task to public frontend
-        st, res_tasks = self._call("GET", "/api/v1/tasks?visibility=reserve", token=self.admin_tok)
-        self.assertEqual(st, 200)
-        self.assertEqual([t["id"] for t in res_tasks["tasks"]], ["L-goldbach-res-a"])
+        # Member (publish) CAN view reserve pool tasks and fetch reserve task detail
+        st, mem_view = self._call("GET", "/api/v1/tasks?visibility=reserve", token=self.member_tok)
+        self.assertEqual(st, 200, mem_view)
+        self.assertEqual([t["id"] for t in mem_view["tasks"]], ["L-goldbach-res-a"])
+        st, mem_one = self._call("GET", "/api/v1/tasks/L-goldbach-res-a", token=self.member_tok)
+        self.assertEqual(st, 200, mem_one)
+        self.assertEqual(mem_one["visibility"], "reserve")
 
+        # Member CANNOT toggle reserve <-> public visibility (admin controls frontend placement)
+        st, _ = self._call("POST", "/api/v1/tasks/L-goldbach-res-a/visibility", {"visibility": "public"}, token=self.member_tok)
+        self.assertEqual(st, 403)
+
+        # Admin CAN promote reserve task to public frontend
         st, prom = self._call("POST", "/api/v1/tasks/L-goldbach-res-a/visibility", {"visibility": "public"}, token=self.admin_tok)
         self.assertEqual(st, 200, prom)
         self.assertIn("L-goldbach-res-a", self.goldbach_desk.gaps)
@@ -270,15 +276,25 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         st, _ = self._call("DELETE", "/api/v1/desks/erdos", {}, token=self.member_tok)
         self.assertEqual(st, 403)
 
-        # Admin CAN hide erdos into reserve pool and delete it; flagship goldbach is protected
+        # Admin CAN move erdos into reserve pool: hidden from public, visible to member & admin
         st, _ = self._call("POST", "/api/v1/desks/erdos/visibility", {"visibility": "reserve"}, token=self.admin_tok)
         self.assertEqual(st, 200)
         self.assertIn("erdos", self.store.hidden_desk_slugs())
         st, pub_desks = self._call("GET", "/api/v1/desks")
         self.assertNotIn("erdos", [d["slug"] for d in pub_desks["desks"]])
-        st, all_desks = self._call("GET", "/api/v1/desks?include_hidden=1", token=self.admin_tok)
-        self.assertIn("erdos", [d["slug"] for d in all_desks["desks"]])
+        st, mem_res_desks = self._call("GET", "/api/v1/desks?visibility=reserve", token=self.member_tok)
+        self.assertIn("erdos", [d["slug"] for d in mem_res_desks["desks"]])
 
+        # Member CAN publish into reserve desk directly
+        st, mem_in_res_desk = self._call(
+            "POST",
+            "/api/v1/tasks",
+            {"desk": "erdos", "id": "L-erdos-res-item", "statement": "∀ k : Nat, k = k"},
+            token=self.member_tok,
+        )
+        self.assertEqual(st, 202, mem_in_res_desk)
+
+        # Flagship goldbach is protected; admin can delete erdos
         st, _ = self._call("DELETE", "/api/v1/desks/goldbach", {}, token=self.admin_tok)
         self.assertEqual(st, 409)
         st, del_erdos = self._call("DELETE", "/api/v1/desks/erdos", {"reason": "retired"}, token=self.admin_tok)

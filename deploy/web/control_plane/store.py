@@ -721,10 +721,10 @@ class PlatformStore:
                 )
                 self._audit_locked("route.upsert", actor_handle, f"{desk}/{route_id}", {"title_en": title_en, "status": "approved"})
             else:
-                if existing and existing["status"] == "approved":
+                if existing:
                     raise StoreError(
                         "forbidden",
-                        "modifying an existing approved route requires admin scope",
+                        "modifying an existing route requires admin scope",
                         status=403,
                     )
                 self._conn.execute(
@@ -733,18 +733,13 @@ class PlatformStore:
                         desk, id, title_zh, title_en, description_zh, description_en,
                         feeds_json, status, requested_by, reviewed_by, reviewed_at, review_note, created_at
                     ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(desk, id) DO UPDATE SET
-                        title_zh=excluded.title_zh, title_en=excluded.title_en,
-                        description_zh=excluded.description_zh, description_en=excluded.description_en,
-                        feeds_json=excluded.feeds_json, status='pending',
-                        requested_by=excluded.requested_by, reviewed_by='', reviewed_at=NULL, review_note=''
                     """,
                     (
                         desk, route_id, title_zh, title_en, description_zh, description_en,
-                        json.dumps(feeds or []), "pending", actor_handle, "", None, "", now,
+                        json.dumps(feeds or []), "approved", actor_handle, actor_handle, now, "", now,
                     ),
                 )
-                self._audit_locked("route.request", actor_handle, f"{desk}/{route_id}", {"title_en": title_en, "status": "pending"})
+                self._audit_locked("route.create", actor_handle, f"{desk}/{route_id}", {"title_en": title_en, "status": "approved"})
             row = self._conn.execute("SELECT * FROM routes WHERE desk=? AND id=?", (desk, route_id)).fetchone()
             out = dict(row)
             out["feeds"] = json.loads(out.pop("feeds_json", "[]") or "[]")
@@ -872,13 +867,13 @@ class PlatformStore:
         ready_only: bool = False,
         query: str | None = None,
         visibility: str = "public",
-        is_admin: bool = False,
+        can_view_reserve: bool = False,
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
         limit = max(1, min(200, int(limit)))
         offset = max(0, int(offset))
-        vis = visibility if is_admin else "public"
+        vis = visibility if can_view_reserve else "public"
         if vis not in ("public", "reserve", "all"):
             raise StoreError("invalid_visibility", "visibility must be public, reserve, or all")
         with self._lock:
@@ -901,6 +896,7 @@ class PlatformStore:
                 clauses.append("d.visibility = 'public'")
             elif vis == "reserve":
                 clauses.append("(t.visibility = 'reserve' OR d.visibility = 'reserve')")
+                clauses.append("d.visibility != 'deleted'")
             if query:
                 q = f"%{query.strip()}%"
                 clauses.append("(t.id LIKE ? OR t.statement LIKE ? OR t.metadata_json LIKE ?)")
@@ -918,7 +914,7 @@ class PlatformStore:
             total = len(items)
             return {"total": total, "limit": limit, "offset": offset, "tasks": items[offset : offset + limit]}
 
-    def get_task(self, task_id: str, *, is_admin: bool = True) -> dict[str, Any]:
+    def get_task(self, task_id: str, *, can_view_reserve: bool = True) -> dict[str, Any]:
         with self._lock:
             row = self._conn.execute(
                 "SELECT t.*, d.visibility AS desk_visibility FROM tasks t JOIN desks d ON d.slug = t.desk WHERE t.id = ?",
@@ -926,7 +922,7 @@ class PlatformStore:
             ).fetchone()
             if not row:
                 raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
-            if not is_admin and (row["visibility"] != "public" or row["desk_visibility"] != "public"):
+            if not can_view_reserve and (row["visibility"] != "public" or row["desk_visibility"] != "public"):
                 raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
             proved_ids = {
                 r["id"] for r in self._conn.execute("SELECT id FROM tasks WHERE status = 'proved'").fetchall()
@@ -984,8 +980,6 @@ class PlatformStore:
             raise StoreError("unknown_desk", f"unknown desk: {desk!r}", status=404)
         if desk_row["visibility"] == "deleted":
             raise StoreError("desk_deleted", f"desk {desk!r} has been removed", status=409)
-        if desk_row["visibility"] == "reserve" and not is_admin:
-            raise StoreError("forbidden", f"desk {desk!r} is in reserve pool; admin scope required", status=403)
         if not items or len(items) > 64:
             raise StoreError("invalid_batch", "tasks batch must contain 1..64 items")
 
@@ -1039,8 +1033,6 @@ class PlatformStore:
             item_vis = str(raw.get("visibility") or "public").strip().lower()
             if item_vis not in ("public", "reserve"):
                 raise StoreError("invalid_visibility", f"{tid}: visibility must be 'public' or 'reserve'")
-            if item_vis == "reserve" and not is_admin:
-                raise StoreError("forbidden", f"{tid}: placing tasks in reserve pool requires admin scope", status=403)
             batch_ids.add(tid)
             batch_mods.add(module.casefold())
             batch_stmts.add(stmt_sha)
@@ -1256,7 +1248,7 @@ class PlatformStore:
                 detail["old_desk"] = old_desk
                 detail["new_desk"] = new_desk
             self._audit_locked(action, actor_handle, task_id, detail)
-        out = self.get_task(task_id, is_admin=True)
+        out = self.get_task(task_id, can_view_reserve=True)
         out["_old_desk"] = old_desk
         return out
 
@@ -1359,7 +1351,7 @@ class PlatformStore:
                 (new_status, reason if closed else "", int(time.time()), task_id),
             )
             self._audit_locked("task.close" if closed else "task.reopen", actor_handle, task_id, {"reason": reason})
-        return self.get_task(task_id, is_admin=True)
+        return self.get_task(task_id, can_view_reserve=True)
 
     def delete_task(
         self,
