@@ -182,7 +182,6 @@ FAILING_CUT_CLAIMS_CLOSED = frozenset({
     "L-goldbach-cut-4a6a74cea6a44b6b11720817",
     "L-goldbach-cut-667935a6d7527be3ee921f31",
     "L-goldbach-cut-6d87ee809bbf383799992c4c",
-    "L-goldbach-cut-784adf3ee775545957178eba",
     "L-goldbach-cut-792bba92cd6ba2aa675ab0a4",
     "L-goldbach-cut-7c492909635718c9eca0ecc7",
     "L-goldbach-cut-85008696dacdbb297f3a27f7",
