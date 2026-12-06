@@ -464,6 +464,61 @@ def remove_task_from_desk(app: Any, slug: str, tid: str, *, reason: str = "remov
     return existed
 
 
+def _copy_rows_between_tables(src_conn: sqlite3.Connection, dst_conn: sqlite3.Connection, table: str, where_sql: str, params: tuple[Any, ...]) -> int:
+    has_src = src_conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+    has_dst = dst_conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+    if not has_src or not has_dst:
+        return 0
+    src_cols = [r[1] for r in src_conn.execute(f"PRAGMA table_info({table})").fetchall()]
+    dst_cols = {r[1] for r in dst_conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    common = [c for c in src_cols if c in dst_cols and not (table == "additional_proofs" and c == "id")]
+    if not common:
+        return 0
+    cols_sql = ", ".join(common)
+    ph = ", ".join("?" for _ in common)
+    rows = src_conn.execute(f"SELECT {cols_sql} FROM {table} WHERE {where_sql}", params).fetchall()
+    copied = 0
+    for r in rows:
+        cur = dst_conn.execute(f"INSERT OR IGNORE INTO {table}({cols_sql}) VALUES ({ph})", tuple(r))
+        if cur.rowcount:
+            copied += 1
+    return copied
+
+
+def migrate_task_records_between_desks(app: Any, old_slug: str, new_slug: str, tid: str) -> dict[str, int]:
+    """Idempotently copy proof/verdict/lease history for `tid` when moved across desks (preserving task ID & credits)."""
+    counts = {"leases": 0, "verdicts": 0, "assembled": 0, "additional": 0, "openings": 0}
+    if app is None or not old_slug or not new_slug or old_slug == new_slug:
+        return counts
+    desks = getattr(app, "DESKS", None) or {}
+    old_desk = desks.get(old_slug)
+    new_desk = desks.get(new_slug)
+    if old_desk is None or new_desk is None:
+        return counts
+    try:
+        with old_desk.transaction(write=False) as sconn, new_desk.transaction(write=True) as dconn:
+            counts["leases"] = _copy_rows_between_tables(sconn, dconn, "goldbach_leases", "gap = ?", (tid,))
+            has_leases = sconn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='goldbach_leases'").fetchone()
+            run_ids: list[int] = []
+            if has_leases:
+                run_ids = [
+                    r[0]
+                    for r in sconn.execute(
+                        "SELECT DISTINCT run_id FROM goldbach_leases WHERE gap = ? AND run_id IS NOT NULL",
+                        (tid,),
+                    ).fetchall()
+                ]
+            if run_ids:
+                ph = ", ".join("?" for _ in run_ids)
+                counts["verdicts"] = _copy_rows_between_tables(sconn, dconn, "verdicts", f"run_id IN ({ph})", tuple(run_ids))
+            counts["assembled"] = _copy_rows_between_tables(sconn, dconn, "assembled_proofs", "gap = ?", (tid,))
+            counts["additional"] = _copy_rows_between_tables(sconn, dconn, "additional_proofs", "gap = ?", (tid,))
+            counts["openings"] = _copy_rows_between_tables(sconn, dconn, "goldbach_task_openings", "gap = ?", (tid,))
+    except (sqlite3.Error, AttributeError):
+        pass
+    return counts
+
+
 def _release_closed_task_leases(desk_obj: Any, tid: str, reason: str) -> None:
     """Release unsubmitted active Desk leases and display heartbeats for a closed task."""
     now = int(time.time())
@@ -534,7 +589,17 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
             ).fetchall()
         else:
             rows = store._conn.execute(
-                "SELECT * FROM tasks WHERE origin != 'seed' OR status = 'closed' OR visibility != 'public' ORDER BY created_at ASC"
+                """
+                SELECT * FROM tasks
+                WHERE origin != 'seed'
+                   OR status = 'closed'
+                   OR visibility != 'public'
+                   OR metadata_json LIKE '%"desk_overridden": true%'
+                   OR metadata_json LIKE '%"desk_overridden":true%'
+                   OR metadata_json LIKE '%"route_overridden": true%'
+                   OR metadata_json LIKE '%"route_overridden":true%'
+                ORDER BY created_at ASC
+                """
             ).fetchall()
 
     hidden_desks = store.hidden_desk_slugs()
@@ -553,9 +618,10 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
         tid = row["id"]
         vis = str(row["visibility"] if "visibility" in row.keys() else "public")
         if vis != "public" or slug in hidden_desks:
-            if remove_task_from_desk(app, slug, tid, reason="reserve_pool", invalidate=False):
-                touched_desks.add(slug)
-                synced += 1
+            for dslug, dobj in desks.items():
+                if tid in dobj.gaps and remove_task_from_desk(app, dslug, tid, reason="reserve_pool", invalidate=False):
+                    touched_desks.add(dslug)
+                    synced += 1
             continue
         meta = json.loads(row["metadata_json"] or "{}")
         status = str(row["status"] or "open")
@@ -563,9 +629,42 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
 
         if row["origin"] == "seed":
             existing = desk_obj.gaps.get(tid)
+            moved_from = None
             if existing is None:
-                continue
-            if task_ids is None and closed_reason == "seed_claims_closed" and existing.get("claims_closed"):
+                # Seed task was moved across desks: pull its static descriptor from its original desk
+                candidates: list[str] = []
+                if isinstance(meta.get("moved_from_desk"), str) and meta["moved_from_desk"] in desks:
+                    candidates.append(meta["moved_from_desk"])
+                candidates.extend(s for s in desks if s != slug and s not in candidates)
+                for src_slug in candidates:
+                    src_gap = desks[src_slug].gaps.get(tid)
+                    if src_gap is not None:
+                        existing = dict(src_gap)
+                        moved_from = src_slug
+                        break
+                if existing is None:
+                    # Fallback: reconstruct from platform.sqlite3 row if already removed from source desk
+                    existing = {
+                        "id": tid,
+                        "module": row["module"],
+                        "file": row["file"],
+                        "statement": row["statement"],
+                        "plain_statement": _normalize_plain_statement(meta.get("plain_statement"), tid),
+                        "brief": _normalize_brief(meta.get("brief")),
+                        "source": str(meta.get("source") or ""),
+                        "program": str(meta.get("program") or ""),
+                        "track": row["route_id"] or "default",
+                        "parallel": True,
+                        "assumptions": [],
+                        "depends_on": json.loads(row["depends_on_json"] or "[]"),
+                        "imports": json.loads(row["imports_json"] or "[]"),
+                        "role": "lemma",
+                    }
+            if moved_from is not None:
+                migrate_task_records_between_desks(app, moved_from, slug, tid)
+                remove_task_from_desk(app, moved_from, tid, reason="moved", invalidate=False)
+                touched_desks.add(moved_from)
+            if task_ids is None and moved_from is None and not meta.get("desk_overridden") and not meta.get("route_overridden") and closed_reason == "seed_claims_closed" and existing.get("claims_closed"):
                 continue
             gap = dict(existing)
             if isinstance(meta.get("plain_statement"), dict) and (
@@ -578,7 +677,7 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
                 gap["source"] = str(meta.get("source") or "")
             if "program" in meta:
                 gap["program"] = str(meta.get("program") or "")
-            if task_ids is not None:
+            if task_ids is not None or moved_from is not None or meta.get("desk_overridden") or meta.get("route_overridden"):
                 gap["depends_on"] = json.loads(row["depends_on_json"] or "[]")
                 gap["imports"] = json.loads(row["imports_json"] or "[]")
                 route_id = str(row["route_id"] or "").strip()
@@ -594,6 +693,9 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
                 gap.pop("claims_closed", None)
                 gap.pop("claims_closed_reason", None)
             desk_obj.gaps[tid] = gap
+            desk_obj.statement_hashes[tid] = hashlib.sha256(row["statement"].encode("utf-8")).hexdigest()
+            if isinstance(gap_desks, dict):
+                gap_desks[tid] = slug
             if slug == "goldbach":
                 _upsert_gap_list(goldbach_gaps, tid, gap)
             elif isinstance(problems, dict) and slug in problems:

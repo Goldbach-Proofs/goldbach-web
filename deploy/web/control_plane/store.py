@@ -955,11 +955,17 @@ class PlatformStore:
             task["verified_proof"] = dict(proof) if proof else None
             return task
 
-    def _check_desk_dag_locked(self, desk: str, overrides: dict[str, set[str]]) -> None:
-        all_known = {r["id"] for r in self._conn.execute("SELECT id FROM tasks WHERE desk = ?", (desk,)).fetchall()} | set(overrides.keys())
-        graph: dict[str, set[str]] = {}
-        for r in self._conn.execute("SELECT id, depends_on_json FROM tasks WHERE desk = ?", (desk,)).fetchall():
-            graph[r["id"]] = set(json.loads(r["depends_on_json"] or "[]"))
+    def _check_desk_dag_locked(self, desk: str, overrides: dict[str, set[str]], *, allow_cross_desk: bool = False) -> None:
+        if allow_cross_desk:
+            all_known = {r["id"] for r in self._conn.execute("SELECT id FROM tasks").fetchall()} | set(overrides.keys())
+            graph: dict[str, set[str]] = {}
+            for r in self._conn.execute("SELECT id, depends_on_json FROM tasks").fetchall():
+                graph[r["id"]] = set(json.loads(r["depends_on_json"] or "[]"))
+        else:
+            all_known = {r["id"] for r in self._conn.execute("SELECT id FROM tasks WHERE desk = ?", (desk,)).fetchall()} | set(overrides.keys())
+            graph = {}
+            for r in self._conn.execute("SELECT id, depends_on_json FROM tasks WHERE desk = ?", (desk,)).fetchall():
+                graph[r["id"]] = set(json.loads(r["depends_on_json"] or "[]"))
         for tid, deps in overrides.items():
             for d in deps:
                 if d not in all_known:
@@ -1187,14 +1193,11 @@ class PlatformStore:
             if "desk" in patch:
                 cand_desk = str(patch["desk"]).strip()
                 if cand_desk and cand_desk != old_desk:
-                    if row["origin"] == "seed":
-                        raise StoreError("seed_immutable_desk", "seed tasks cannot be moved across desks", status=409)
                     drow = self._conn.execute("SELECT visibility FROM desks WHERE slug = ?", (cand_desk,)).fetchone()
                     if not drow:
                         raise StoreError("unknown_desk", f"unknown target desk: {cand_desk!r}", status=404)
                     if drow["visibility"] == "deleted":
                         raise StoreError("desk_deleted", f"target desk {cand_desk!r} has been removed", status=409)
-                    self._check_no_desk_dependents_locked(old_desk, task_id)
                     new_desk = cand_desk
 
             meta = json.loads(row["metadata_json"] or "{}")
@@ -1203,10 +1206,13 @@ class PlatformStore:
             points_base = int(row["points_base"] or 1)
             imports = json.loads(row["imports_json"] or "[]")
             deps = json.loads(row["depends_on_json"] or "[]")
-            if new_desk != old_desk and "depends_on" not in patch:
-                deps = []
+            if new_desk != old_desk:
+                meta.setdefault("moved_from_desk", old_desk)
+                meta["desk_overridden"] = True
             if "route_id" in patch:
                 route_id = str(patch["route_id"]).strip() or "default"
+                if row["origin"] == "seed":
+                    meta["route_overridden"] = True
             if "visibility" in patch:
                 vis = str(patch["visibility"]).strip().lower()
                 if vis not in ("public", "reserve"):
@@ -1231,7 +1237,7 @@ class PlatformStore:
                 imports = new_imports
             if "depends_on" in patch or new_desk != old_desk:
                 new_deps = [str(d).strip() for d in (patch["depends_on"] if "depends_on" in patch else deps) if str(d).strip()]
-                self._check_desk_dag_locked(new_desk, {task_id: set(new_deps)})
+                self._check_desk_dag_locked(new_desk, {task_id: set(new_deps)}, allow_cross_desk=(new_desk != old_desk or is_admin))
                 deps = new_deps
             now = int(time.time())
             self._conn.execute(

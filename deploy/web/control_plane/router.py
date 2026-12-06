@@ -537,8 +537,10 @@ class ControlPlane:
                     old_desk = res.pop("_old_desk", None)
                     if self.app_view is not None:
                         if old_desk and old_desk != res.get("desk"):
-                            bridge.remove_task_from_desk(self.app_view, old_desk, m.group(1), reason="moved")
+                            bridge.migrate_task_records_between_desks(self.app_view, old_desk, res["desk"], m.group(1))
                         bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=[m.group(1)])
+                        if old_desk and old_desk != res.get("desk"):
+                            bridge.remove_task_from_desk(self.app_view, old_desk, m.group(1), reason="moved")
                     self._send_json(handler, 200, res)
                     return
 
@@ -813,8 +815,10 @@ class ControlPlane:
                     old_desk = res.pop("_old_desk", None)
                     if self.app_view is not None:
                         if old_desk and old_desk != res.get("desk"):
-                            bridge.remove_task_from_desk(self.app_view, old_desk, m.group(1), reason="moved")
+                            bridge.migrate_task_records_between_desks(self.app_view, old_desk, res["desk"], m.group(1))
                         bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=[m.group(1)])
+                        if old_desk and old_desk != res.get("desk"):
+                            bridge.remove_task_from_desk(self.app_view, old_desk, m.group(1), reason="moved")
                     self._send_json(handler, 200, res)
                     return
                 m = re.fullmatch(r"/api/v1/desks/([^/]+)", path)

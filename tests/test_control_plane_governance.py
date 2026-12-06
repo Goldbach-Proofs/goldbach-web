@@ -301,6 +301,148 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertEqual(st, 200, del_erdos)
         self.assertTrue(del_erdos["deleted"])
 
+    def test_admin_can_move_seed_tasks_across_desks_preserving_id_deps_verdicts_and_restarts(self):
+        import sqlite3
+        from contextlib import contextmanager
+
+        class _SqliteDesk:
+            def __init__(self, slug: str, db_path: Path):
+                self.slug = slug
+                self.db_path = db_path
+                self.gaps: dict[str, dict] = {}
+                self.statement_hashes: dict[str, str] = {}
+                conn = sqlite3.connect(str(db_path))
+                conn.executescript(
+                    """
+                    CREATE TABLE goldbach_leases (
+                        token_hash TEXT PRIMARY KEY, gap TEXT NOT NULL, handle TEXT NOT NULL,
+                        run_id INTEGER UNIQUE, verdict TEXT, finished_at INTEGER, points INTEGER
+                    );
+                    CREATE TABLE verdicts (run_id INTEGER, attempt INTEGER, body BLOB, PRIMARY KEY (run_id, attempt));
+                    CREATE TABLE goldbach_task_openings (gap TEXT PRIMARY KEY, opened_at INTEGER NOT NULL);
+                    """
+                )
+                conn.commit()
+                conn.close()
+
+            @contextmanager
+            def transaction(self, write: bool = False):
+                conn = sqlite3.connect(str(self.db_path))
+                try:
+                    yield conn
+                    if write:
+                        conn.commit()
+                finally:
+                    conn.close()
+
+            def proved_gaps(self, conn):
+                return {r[0] for r in conn.execute("SELECT DISTINCT gap FROM goldbach_leases WHERE verdict='ACCEPTED'").fetchall()}
+
+        gb_db = Path(self.tmp.name) / "gb.sqlite3"
+        sp_db = Path(self.tmp.name) / "sp.sqlite3"
+        gb_desk = _SqliteDesk("goldbach", gb_db)
+        sp_desk = _SqliteDesk("sieve-parity", sp_db)
+
+        gap_a = {
+            "id": "L-sieve-parity-base",
+            "module": "Conjectures.SieveParity.Base",
+            "file": "lean/Conjectures/SieveParity/Base.lean",
+            "statement": "∀ n : Nat, n = n",
+            "plain_statement": {"zh": "筛法基础", "en": "Sieve base"},
+            "brief": {"zh": "说明A", "en": "Brief A"},
+            "track": "sieve-base",
+            "depends_on": [],
+            "imports": [],
+        }
+        gap_b = {
+            "id": "L-sieve-parity-step",
+            "module": "Conjectures.SieveParity.Step",
+            "file": "lean/Conjectures/SieveParity/Step.lean",
+            "statement": "∀ n : Nat, n + 0 = n",
+            "plain_statement": {"zh": "筛法推进", "en": "Sieve step"},
+            "brief": {"zh": "说明B", "en": "Brief B"},
+            "track": "sieve-base",
+            "depends_on": ["L-sieve-parity-base"],
+            "imports": [],
+        }
+        sp_desk.gaps = {gap_a["id"]: dict(gap_a), gap_b["id"]: dict(gap_b)}
+
+        # Seed a real ACCEPTED verdict record for gap_a in sieve-parity.sqlite3
+        with sp_desk.transaction(write=True) as sc:
+            sc.execute(
+                "INSERT INTO goldbach_leases VALUES('th_1', 'L-sieve-parity-base', 'alice', 9001, 'ACCEPTED', 1700000000, 10)"
+            )
+            sc.execute("INSERT INTO verdicts VALUES(9001, 1, X'7b7d')")
+            sc.execute("INSERT INTO goldbach_task_openings VALUES('L-sieve-parity-base', 1699999000)")
+
+        app2 = SimpleNamespace(
+            DESKS={"goldbach": gb_desk, "sieve-parity": sp_desk},
+            GAP_DESKS={"L-sieve-parity-base": "sieve-parity", "L-sieve-parity-step": "sieve-parity"},
+            TASK_ROUTE={"L-sieve-parity-base": "sieve-base", "L-sieve-parity-step": "sieve-base"},
+            GAPS=[],
+            PROBLEMS={"sieve-parity": {"gaps": [dict(gap_a), dict(gap_b)], "roadmap": []}},
+            BOARD_CACHE=None,
+        )
+        bridge.seed_tasks_from_desks(self.store, app2.DESKS)
+        router2 = ControlPlane(self.store, public_origin="https://www.goldbach.tech", cli_path=Path(self.tmp.name) / "gb.py", app_view=app2)
+
+        def call2(method, path, body, tok):
+            h = _FakeHandler(method, path, body=body, token=tok)
+            router2.handle_request(h, method)
+            return h.status, h.json()
+
+        # Member CANNOT move seed task
+        st, _ = call2("POST", "/api/v1/tasks/L-sieve-parity-base/move", {"desk": "goldbach"}, self.member_tok)
+        self.assertEqual(st, 403)
+
+        # Admin moves proved seed task A first (even while B in old desk still depends on A!), preserving ID & verdicts
+        st, res_a = call2(
+            "POST",
+            "/api/v1/tasks/L-sieve-parity-base/move",
+            {"desk": "goldbach", "route_id": "sieve-migrated", "reason": "merge sieve-parity into goldbach"},
+            self.admin_tok,
+        )
+        self.assertEqual(st, 200, res_a)
+        self.assertEqual(res_a["id"], "L-sieve-parity-base")
+        self.assertEqual(res_a["desk"], "goldbach")
+        self.assertEqual(res_a["route_id"], "sieve-migrated")
+        self.assertEqual(res_a["status"], "proved")
+        self.assertNotIn("L-sieve-parity-base", sp_desk.gaps)
+        self.assertIn("L-sieve-parity-base", gb_desk.gaps)
+        self.assertEqual(gb_desk.gaps["L-sieve-parity-base"]["track"], "sieve-migrated")
+
+        # Verify proof/verdict records were copied to goldbach DB
+        with gb_desk.transaction() as gc:
+            self.assertIn("L-sieve-parity-base", gb_desk.proved_gaps(gc))
+            v_cnt = gc.execute("SELECT COUNT(*) FROM verdicts WHERE run_id = 9001").fetchone()[0]
+            self.assertEqual(v_cnt, 1)
+
+        # Admin moves dependent open seed task B next, preserving depends_on!
+        st, res_b = call2(
+            "POST",
+            "/api/v1/tasks/L-sieve-parity-step/move",
+            {"desk": "goldbach", "route_id": "sieve-migrated"},
+            self.admin_tok,
+        )
+        self.assertEqual(st, 200, res_b)
+        self.assertEqual(res_b["depends_on"], ["L-sieve-parity-base"])
+        self.assertIn("L-sieve-parity-step", gb_desk.gaps)
+        self.assertNotIn("L-sieve-parity-step", sp_desk.gaps)
+
+        # Simulate container restart: static catalogue puts A and B back into sp_desk, then hydrate runs
+        sp_desk.gaps = {gap_a["id"]: dict(gap_a), gap_b["id"]: dict(gap_b)}
+        gb_desk.gaps = {}
+        app2.GAPS = []
+        app2.GAP_DESKS = {"L-sieve-parity-base": "sieve-parity", "L-sieve-parity-step": "sieve-parity"}
+        bridge.seed_tasks_from_desks(self.store, app2.DESKS)
+        bridge.sync_dynamic_tasks_to_desks(app2, self.store, task_ids=None)
+        self.assertNotIn("L-sieve-parity-base", sp_desk.gaps)
+        self.assertNotIn("L-sieve-parity-step", sp_desk.gaps)
+        self.assertIn("L-sieve-parity-base", gb_desk.gaps)
+        self.assertIn("L-sieve-parity-step", gb_desk.gaps)
+        self.assertEqual(gb_desk.gaps["L-sieve-parity-base"]["track"], "sieve-migrated")
+        self.assertEqual(gb_desk.gaps["L-sieve-parity-step"]["depends_on"], ["L-sieve-parity-base"])
+
 
 if __name__ == "__main__":
     unittest.main()
