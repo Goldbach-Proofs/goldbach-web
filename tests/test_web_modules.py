@@ -199,6 +199,311 @@ class WebModulesTests(unittest.TestCase):
         server_lines = (ROOT / "deploy/server.py").read_text(encoding="utf-8").splitlines()
         self.assertLess(len(server_lines), 500, f"deploy/server.py grew to {len(server_lines)} lines")
 
+    def _snapshot_app(self, cache, research_status):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(BOARD_CACHE=cache, research_status=research_status)
+
+    @staticmethod
+    def _snapshot_payload(marker):
+        return {"gaps": [], "counts": {"accepted": 0, "published": 0}, "marker": marker}
+
+    @staticmethod
+    def _soft_invalidate(cache, desk):
+        """Invalidate like PR #56 does for non-current desks: gen moves, but the entry stays
+        in cache.snapshots with an already-past expiry instead of being popped."""
+        import inspect
+        import time
+
+        if "soft" in inspect.signature(cache.invalidate).parameters:
+            cache.invalidate(desk, soft=True)
+            return
+        entry = cache.snapshots.get(desk)
+        cache.invalidate(desk)
+        if entry is not None:
+            with cache.refresh_lock:
+                cache.snapshots[desk] = (time.monotonic() - 0.001, entry[1], entry[2])
+
+    def test_board_snapshot_stores_fresh_snapshot_when_generation_is_unchanged(self):
+        import time
+        from web import board as board_mod
+
+        desk = object()
+        cache = BoardCache()
+        calls = []
+
+        def research_status(_desk, **_kwargs):
+            calls.append(len(calls))
+            return self._snapshot_payload("fresh")
+
+        with patch.object(board_mod, "trigger_background_refresh") as refresh:
+            data, _ = board_mod.board_snapshot_bundle(self._snapshot_app(cache, research_status), desk)
+
+        self.assertEqual(len(calls), 1)
+        expires, stored_data, _ = cache.snapshots[desk]
+        self.assertIs(stored_data, data)
+        self.assertGreater(expires, time.monotonic() + board_mod.SNAPSHOT_TTL - 1)
+        refresh.assert_not_called()
+
+    def test_board_snapshot_rebuilds_after_a_hard_invalidation(self):
+        from web import board as board_mod
+
+        desk = object()
+        cache = BoardCache()
+        calls = []
+        cache.snapshots[desk] = (999999.0, self._snapshot_payload("stale"), {})
+
+        def research_status(_desk, **_kwargs):
+            calls.append(len(calls))
+            return self._snapshot_payload("fresh")
+
+        cache.invalidate(desk)
+        with patch.object(board_mod, "trigger_background_refresh") as refresh:
+            data, _ = board_mod.board_snapshot_bundle(self._snapshot_app(cache, research_status), desk)
+
+        self.assertEqual(data["marker"], "fresh")
+        self.assertEqual(len(calls), 1)
+        refresh.assert_not_called()
+
+    def test_board_snapshot_stores_expired_snapshot_when_generation_changes_mid_build(self):
+        import time
+        from web import board as board_mod
+
+        desk = object()
+        cache = BoardCache()
+        calls = []
+        refreshes = []
+
+        def research_status(_desk, **_kwargs):
+            calls.append(len(calls))
+            if len(calls) == 1:
+                cache.invalidate(desk)
+            return self._snapshot_payload(f"build-{len(calls)}")
+
+        with patch.object(
+            board_mod, "trigger_background_refresh", side_effect=lambda _app, target: refreshes.append(target)
+        ):
+            data, _ = board_mod.board_snapshot_bundle(self._snapshot_app(cache, research_status), desk)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(data["marker"], "build-1")
+        expires, stored_data, _ = cache.snapshots[desk]
+        self.assertIs(stored_data, data)
+        now = time.monotonic()
+        self.assertLess(expires, now)
+        self.assertLessEqual(now - expires, board_mod.SNAPSHOT_STALE_MAX)
+        self.assertEqual(refreshes, [desk])
+
+    def test_board_snapshot_overwrites_expired_snapshot_when_generation_changes_mid_build(self):
+        import time
+        from web import board as board_mod
+
+        desk = object()
+        cache = BoardCache()
+        calls = []
+        refreshes = []
+        existing = (time.monotonic() - board_mod.SNAPSHOT_STALE_MAX - 1, self._snapshot_payload("existing"), {})
+
+        def research_status(_desk, **_kwargs):
+            calls.append(len(calls) + 1)
+            self._soft_invalidate(cache, desk)
+            return self._snapshot_payload(f"build-{len(calls)}")
+
+        cache.snapshots[desk] = existing
+        with patch.object(
+            board_mod, "trigger_background_refresh", side_effect=lambda _app, target: refreshes.append(target)
+        ):
+            data, _ = board_mod.board_snapshot_bundle(self._snapshot_app(cache, research_status), desk)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(data["marker"], "build-1")
+        expires, stored_data, _ = cache.snapshots[desk]
+        self.assertIs(stored_data, data)
+        self.assertLess(expires, time.monotonic())
+        self.assertEqual(refreshes, [desk])
+
+    def test_rebuild_snapshot_stores_expired_snapshot_and_refreshes_once(self):
+        import time
+        from web import board as board_mod
+
+        desk = object()
+        cache = BoardCache()
+        calls = []
+        refreshes = []
+
+        def research_status(_desk, **_kwargs):
+            calls.append(len(calls))
+            if len(calls) == 1:
+                cache.invalidate(desk)
+            return self._snapshot_payload(f"build-{len(calls)}")
+
+        with patch.object(
+            board_mod, "trigger_background_refresh", side_effect=lambda _app, target: refreshes.append(target)
+        ):
+            data, _ = board_mod.rebuild_snapshot(self._snapshot_app(cache, research_status), desk)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(data["marker"], "build-1")
+        expires, stored_data, _ = cache.snapshots[desk]
+        self.assertIs(stored_data, data)
+        self.assertLess(expires, time.monotonic())
+        self.assertEqual(refreshes, [desk])
+
+    def test_queued_reader_serves_soft_expired_snapshot_instead_of_rebuilding(self):
+        import time
+        from threading import Event, Thread
+        from web import board as board_mod
+
+        desk = object()
+        cache = BoardCache()
+        calls = []
+        refreshes = []
+        stale_data = self._snapshot_payload("stale")
+        stale_meta = {"marker": "stale"}
+        started = Event()
+        result = {}
+
+        def research_status(_desk, **_kwargs):
+            calls.append(len(calls))
+            return self._snapshot_payload("fresh")
+
+        def read():
+            started.set()
+            data, meta = board_mod.board_snapshot_bundle(self._snapshot_app(cache, research_status), desk)
+            result["data"], result["meta"] = data, meta
+
+        with patch.object(
+            board_mod, "trigger_background_refresh", side_effect=lambda _app, target: refreshes.append(target)
+        ):
+            with cache.desk_lock(desk):
+                reader = Thread(target=read, daemon=True)
+                reader.start()
+                self.assertTrue(started.wait(5))
+                time.sleep(0.3)
+                self.assertTrue(reader.is_alive(), "reader should be queued on desk_lock")
+                cache.snapshots[desk] = (time.monotonic() - 0.001, stale_data, stale_meta)
+            reader.join(10)
+
+        self.assertFalse(reader.is_alive())
+        self.assertIs(result["data"], stale_data)
+        self.assertIs(result["meta"], stale_meta)
+        self.assertEqual(calls, [])
+        self.assertEqual(refreshes, [desk])
+        self.assertEqual(cache.snapshot_hits, 1)
+        self.assertEqual(cache.snapshot_misses, 0)
+
+    def test_sustained_soft_invalidation_does_not_freeze_the_board(self):
+        import time
+        from web import board as board_mod
+
+        desk = object()
+        cache = BoardCache()
+        calls = []
+        refreshes = []
+        cache.snapshots[desk] = (time.monotonic() - 0.001, self._snapshot_payload("build-0"), {})
+
+        def research_status(_desk, **_kwargs):
+            calls.append(len(calls) + 1)
+            # An invalidation lands during every build, as when /api/desk/check-failed and
+            # display-renew heartbeats arrive at least as often as a render takes.
+            self._soft_invalidate(cache, desk)
+            return self._snapshot_payload(f"build-{len(calls)}")
+
+        app = self._snapshot_app(cache, research_status)
+        observed = []
+        with patch.object(
+            board_mod, "trigger_background_refresh", side_effect=lambda _app, target: refreshes.append(target)
+        ):
+            for _ in range(3):
+                # A background refresh rebuilds; the next reader then serves whatever is cached.
+                board_mod.rebuild_snapshot(app, desk)
+                data, _ = board_mod.board_snapshot_bundle(app, desk)
+                observed.append(data["marker"])
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(observed, ["build-1", "build-2", "build-3"])
+        self.assertEqual(cache.snapshots[desk][1]["marker"], "build-3")
+
+    def test_rebuild_snapshot_overwrites_soft_expired_snapshot_when_generation_changes_mid_build(self):
+        import time
+        from web import board as board_mod
+
+        desk = object()
+        cache = BoardCache()
+        calls = []
+        refreshes = []
+        soft_expired = (time.monotonic() - 0.001, self._snapshot_payload("soft-expired"), {})
+
+        def research_status(_desk, **_kwargs):
+            calls.append(len(calls) + 1)
+            self._soft_invalidate(cache, desk)
+            return self._snapshot_payload(f"build-{len(calls)}")
+
+        cache.snapshots[desk] = soft_expired
+        with patch.object(
+            board_mod, "trigger_background_refresh", side_effect=lambda _app, target: refreshes.append(target)
+        ):
+            data, _ = board_mod.rebuild_snapshot(self._snapshot_app(cache, research_status), desk)
+
+        self.assertEqual(data["marker"], "build-1")
+        expires, stored_data, _ = cache.snapshots[desk]
+        self.assertIs(stored_data, data)
+        self.assertLess(expires, time.monotonic())
+        self.assertEqual(refreshes, [desk])
+
+    def test_rebuild_snapshot_keeps_fresh_snapshot_when_generation_changes_mid_build(self):
+        import time
+        from web import board as board_mod
+
+        desk = object()
+        cache = BoardCache()
+        calls = []
+        refreshes = []
+        fresh = (time.monotonic() + board_mod.SNAPSHOT_TTL, self._snapshot_payload("fresh"), {})
+
+        def research_status(_desk, **_kwargs):
+            calls.append(len(calls) + 1)
+            # Only a direct gen bump can leave a still-fresh entry behind; invalidate() always
+            # pops or soft-expires, so this state is unreachable through the real API.
+            with cache.refresh_lock:
+                cache.gen[desk] = cache.gen.get(desk, 0) + 1
+            return self._snapshot_payload(f"build-{len(calls)}")
+
+        cache.snapshots[desk] = fresh
+        with patch.object(
+            board_mod, "trigger_background_refresh", side_effect=lambda _app, target: refreshes.append(target)
+        ):
+            data, _ = board_mod.rebuild_snapshot(self._snapshot_app(cache, research_status), desk)
+
+        self.assertEqual(data["marker"], "build-1")
+        self.assertIs(cache.snapshots[desk], fresh)
+        self.assertEqual(refreshes, [])
+
+    def test_snapshot_is_not_stored_when_verdict_generation_changes_mid_build(self):
+        from web import board as board_mod
+
+        for rebuild in (False, True):
+            desk = object()
+            cache = BoardCache()
+            refreshes = []
+
+            def research_status(_desk, **_kwargs):
+                cache.invalidate(desk, verdicts=True)
+                return self._snapshot_payload("pre-verdict")
+
+            app = self._snapshot_app(cache, research_status)
+            with patch.object(
+                board_mod, "trigger_background_refresh", side_effect=lambda _app, target: refreshes.append(target)
+            ):
+                if rebuild:
+                    data, _ = board_mod.rebuild_snapshot(app, desk)
+                else:
+                    data, _ = board_mod.board_snapshot_bundle(app, desk)
+
+            self.assertEqual(data["marker"], "pre-verdict")
+            self.assertNotIn(desk, cache.snapshots)
+            self.assertEqual(refreshes, [])
+
     def test_post_routes_supersede_routes_by_gap_and_invalidates_cache_on_release(self):
         import io
         from types import SimpleNamespace
