@@ -287,7 +287,11 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
     extra = {}
     gaps = []
     if db.exists():
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        # 5s, not 30s: this read runs while the caller holds desk_lock and a status_build
+        # slot, so a long busy wait can starve the semaphore and turn a fast 503 into
+        # worker-pool exhaustion.
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
+            conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("BEGIN")
             if desk is app.DESKS.get("quadratic-primes"):
                 extra["lpf_record"] = exponent_record(desk, conn)
