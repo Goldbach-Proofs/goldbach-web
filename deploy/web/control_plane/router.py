@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from ..logging_util import emit_event
 from . import bridge, policy
 from .store import PlatformStore, StoreError
 
@@ -640,6 +641,18 @@ class ControlPlane:
         except Exception as exc:
             LOG.exception("control-plane %s %s failed: %s", method, path, exc)
             traceback.print_exc()
+            # Never let the logging path mask the original failure: the 500 must always be sent.
+            try:
+                emit_event(
+                    "control_plane_error",
+                    level="ERROR",
+                    path=path,
+                    method=method,
+                    detail=repr(exc),
+                    traceback=traceback.format_exc(),
+                )
+            except Exception:
+                pass
             self._send_json(handler, 500, {"error": "internal_error", "message": str(exc)})
 
     def _handle_desk_upload(self, handler: Any) -> None:
