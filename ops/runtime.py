@@ -107,6 +107,7 @@ def request_handler():
         verified_imports_raw=verified_imports_path.read_bytes() if verified_imports_path.exists() else None
         verified_imports_map=json.loads(verified_imports_raw) if verified_imports_raw else {}
         verified_imports_gz=gzip.compress(verified_imports_raw,compresslevel=6,mtime=0) if verified_imports_raw is not None else None
+        overlay_cache={}
         catalogue_rev=(snapshot/"revision").read_text(encoding="ascii").strip() if (snapshot/"revision").exists() else snapshot.name
         runtime_overlay, overlay_from_fallback = _resolve_runtime_overlay(snapshot, catalogue_rev)
         spec=importlib.util.spec_from_file_location("goldbach_site",WEB/"server.py")
@@ -308,9 +309,14 @@ def request_handler():
                     cp_has_overlay=cp is not None and cp.store.overview().get("verified_imports_count",0)>0
                     if cp_has_overlay:
                         from web.control_plane.bridge import merge_verified_imports_bytes
-                        raw=merge_verified_imports_bytes(verified_imports_map,cp.store)
+                        key=cp.store.verified_imports_sha256()
+                        cached=overlay_cache.get("entry")
+                        if cached is None or cached[0]!=key:
+                            raw=merge_verified_imports_bytes(verified_imports_map,cp.store)
+                            cached=(key,raw,gzip.compress(raw,compresslevel=6,mtime=0))
+                            overlay_cache["entry"]=cached
                         compress=app.accepts_gzip(self.headers.get("Accept-Encoding",""))
-                        body=gzip.compress(raw,compresslevel=6,mtime=0) if compress else raw
+                        body=cached[2] if compress else cached[1]
                     else:
                         raw=verified_imports_raw if verified_imports_raw is not None else (snapshot/"verified-imports.json").read_bytes()
                         compress=app.accepts_gzip(self.headers.get("Accept-Encoding",""))
