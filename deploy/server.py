@@ -302,7 +302,7 @@ class Handler(
     APP = _APP
 
     def handle_one_request(self):
-        self._req_started = time.monotonic()
+        self._req_started = None
         self._req_id = _logging_util.new_request_id()
         self._body_consumed = False
         token = _logging_util.set_request_id(self._req_id)
@@ -310,6 +310,12 @@ class Handler(
             super().handle_one_request()
         finally:
             _logging_util.reset_request_id(token)
+
+    def parse_request(self):
+        parsed = super().parse_request()
+        if parsed:
+            self._req_started = time.monotonic()
+        return parsed
 
     def log_request(self, code="-", size="-"):
         started = getattr(self, "_req_started", None)
