@@ -5,6 +5,7 @@ import json
 import re
 import sqlite3
 import time
+import traceback
 from urllib.parse import parse_qs, urlsplit
 
 try:
@@ -413,6 +414,9 @@ class GetRoutesMixin:
             or int(query.get("limit", "24")) > 48
         ):
             return self.reply(400, b'{"error":"invalid board query"}')
+        status = 200
+        body = None
+        catalogue = False
         try:
             data = app.board_snapshot(desk)
             if path == "/api/overview":
@@ -420,10 +424,32 @@ class GetRoutesMixin:
             elif path == "/api/task-page":
                 payload = app.task_page(desk, data, query)
             else:
-                return self.public_json(app.catalogue_status(desk, data, query), catalogue=True)
-            return self.public_json(payload)
+                payload = app.catalogue_status(desk, data, query)
+                catalogue = True
         except sqlite3.Error:
-            return self.reply(503, b'{"error":"board unavailable"}')
+            status = 503
+            body = b'{"error":"board unavailable"}'
+        except Exception as error:
+            # Never let the logging path mask the original failure: the 500 must always be sent.
+            try:
+                emit_event(
+                    "board_internal_error",
+                    level="ERROR",
+                    desk=getattr(desk, "slug", None),
+                    path=path,
+                    detail=repr(error),
+                    traceback=traceback.format_exc(),
+                )
+                self.log_error("Board snapshot failed for %s: %r", path, error)
+            except Exception:
+                pass
+            status = 500
+            body = b'{"error":"board_internal_error"}'
+        if status == 200:
+            if catalogue:
+                return self.public_json(payload, catalogue=True)
+            return self.public_json(payload)
+        return self.reply(status, body)
 
     def _get_asset(self, slug, path, url):
         app = self.APP
