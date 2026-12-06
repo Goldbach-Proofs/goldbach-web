@@ -107,7 +107,7 @@ class PostRoutesMixin:
                     raise ValueError()
                 for scope in app.DESKS.values():
                     scope.record_check_failure(pr, head, run, int(time.time()))
-                    app.invalidate_desk_cache(scope)
+                    app.invalidate_desk_cache(scope, soft=True)
                 status, result = 200, {"status": "stored"}
             elif path in ("/api/desk/auth-device-start", "/api/desk/auth-device-poll"):
                 status, result = self.github_device_post(desk, path, body)
@@ -154,7 +154,7 @@ class PostRoutesMixin:
                     and path in {"/api/desk/display-register", "/api/desk/display-renew"}
                     and result.get("credited_now")
                 ):
-                    app.invalidate_desk_cache(desk)
+                    app.invalidate_desk_cache(desk, soft=True)
                 elif status in (200, 201) and path in {
                     "/api/desk/claim",
                     "/api/desk/submit",

@@ -1,0 +1,269 @@
+import io
+import json
+import sqlite3
+import sys
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "deploy"))
+
+from web.board import SNAPSHOT_STALE_MAX, BoardCache, board_snapshot_bundle
+from web.handler_post import PostRoutesMixin
+
+
+def _payload():
+    return {"gaps": []}, {"by_id": {}}
+
+
+class _Sluggable:
+    def __init__(self, slug):
+        self.slug = slug
+
+
+class SoftInvalidateTests(unittest.TestCase):
+    def test_soft_invalidate_keeps_snapshot_expired_but_servable(self):
+        cache = BoardCache()
+        desk = object()
+        data, meta = _payload()
+        cache.snapshots[desk] = (time.monotonic() + 10, data, meta)
+
+        cache.invalidate(desk, soft=True)
+
+        self.assertIn(desk, cache.snapshots)
+        expires, kept_data, kept_meta = cache.snapshots[desk]
+        self.assertIs(kept_data, data)
+        self.assertIs(kept_meta, meta)
+        now = time.monotonic()
+        self.assertLess(expires, now)
+        self.assertLessEqual(now - expires, SNAPSHOT_STALE_MAX)
+        self.assertEqual(cache.gen[desk], 1)
+
+    def test_soft_expired_snapshot_is_served_while_refreshing(self):
+        cache = BoardCache()
+        desk = _Sluggable("goldbach")
+        data, meta = _payload()
+        cache.snapshots[desk] = (time.monotonic() + 10, data, meta)
+        cache.invalidate(desk, soft=True)
+
+        class _App:
+            BOARD_CACHE = cache
+
+            def research_status(self, target, **kwargs):
+                raise sqlite3.Error("unavailable")
+
+        served_data, served_meta = board_snapshot_bundle(_App(), desk)
+        self.assertIs(served_data, data)
+        self.assertIs(served_meta, meta)
+        self.assertEqual(cache.snapshot_hits, 1)
+        self.assertEqual(cache.snapshot_misses, 0)
+
+    def test_verdict_invalidation_hard_clears_only_the_current_desk(self):
+        cache = BoardCache()
+        desks = {f"desk-{i}": object() for i in range(11)}
+        current = desks["desk-0"]
+        payloads = {}
+        for scope in desks.values():
+            payloads[scope] = _payload()
+            cache.snapshots[scope] = (time.monotonic() + 10, *payloads[scope])
+        cache.verdict_cache[current] = (("k",), ([], {}, 0))
+
+        cache.invalidate(current, verdicts=True, desks=desks)
+
+        self.assertNotIn(current, cache.snapshots)
+        self.assertNotIn(current, cache.verdict_cache)
+        self.assertEqual(cache.verdict_gen[current], 1)
+        now = time.monotonic()
+        for scope in desks.values():
+            self.assertEqual(cache.gen[scope], 1)
+            if scope is current:
+                continue
+            self.assertIn(scope, cache.snapshots)
+            expires, data, meta = cache.snapshots[scope]
+            self.assertIs(data, payloads[scope][0])
+            self.assertIs(meta, payloads[scope][1])
+            self.assertLess(expires, now)
+            self.assertLessEqual(now - expires, SNAPSHOT_STALE_MAX)
+
+    def test_default_invalidation_still_hard_clears_the_desk(self):
+        cache = BoardCache()
+        sentinel = object()
+        cache.snapshots[sentinel] = (999999.0, {"gaps": []}, {})
+        cache.rankings_snapshots[sentinel] = (999999.0, ({}, {}))
+        cache.verdict_cache[sentinel] = (("k",), ([], {}, 0))
+        cache.claim_counts[sentinel] = (999999.0, {"L-1": (1, 0)})
+
+        cache.invalidate(sentinel, verdicts=True)
+
+        self.assertNotIn(sentinel, cache.snapshots)
+        self.assertNotIn(sentinel, cache.rankings_snapshots)
+        self.assertNotIn(sentinel, cache.verdict_cache)
+        self.assertNotIn(sentinel, cache.claim_counts)
+        self.assertEqual(cache.gen[sentinel], 1)
+        self.assertEqual(cache.verdict_gen[sentinel], 1)
+
+    def test_desk_outside_desks_mapping_is_still_hard_cleared(self):
+        cache = BoardCache()
+        desks = {f"desk-{i}": object() for i in range(11)}
+        orphan = object()
+        data, meta = _payload()
+        cache.snapshots[orphan] = (time.monotonic() + 10, data, meta)
+        for scope in desks.values():
+            cache.snapshots[scope] = (time.monotonic() + 10, *_payload())
+
+        cache.invalidate(orphan, verdicts=True, desks=desks)
+
+        self.assertNotIn(orphan, cache.snapshots)
+        self.assertEqual(cache.gen[orphan], 1)
+        self.assertEqual(cache.verdict_gen[orphan], 1)
+        for scope in desks.values():
+            self.assertIn(scope, cache.snapshots)
+            self.assertEqual(cache.gen[scope], 1)
+
+
+class VerdictGenAtomicityTests(unittest.TestCase):
+    def test_verdict_gen_is_bumped_before_refresh_lock_is_released(self):
+        cache = BoardCache()
+        desk = object()
+        inner = cache.refresh_lock
+        observed = []
+
+        class _ReleaseProbe:
+            """Sample both generations while invalidate() still holds refresh_lock."""
+
+            def __enter__(self):
+                inner.acquire()
+                return self
+
+            def __exit__(self, *exc_info):
+                try:
+                    observed.append((cache.gen.get(desk, 0), cache.verdict_gen.get(desk, 0)))
+                finally:
+                    inner.release()
+                return False
+
+        cache.refresh_lock = _ReleaseProbe()
+        cache.invalidate(desk, verdicts=True)
+
+        self.assertEqual(observed, [(1, 1)])
+
+    def test_pre_verdict_build_cannot_store_an_expired_snapshot(self):
+        cache = BoardCache()
+        desk = object()
+        inner = cache.refresh_lock
+        pre_data, pre_meta = _payload()
+
+        # A reader captures both generations and starts a long research_status() build.
+        with cache.refresh_lock:
+            gen = cache.gen.get(desk, 0)
+            verdict_gen = cache.verdict_gen.get(desk, 0)
+
+        stored = []
+
+        class _StoreOnRelease:
+            """Run the snapshot-store guard at the instant invalidate() drops refresh_lock."""
+
+            def __enter__(self):
+                inner.acquire()
+                return self
+
+            def __exit__(self, *exc_info):
+                inner.release()
+                with inner:
+                    if cache.gen.get(desk, 0) == gen:
+                        cache.snapshots[desk] = (time.monotonic() + 10, pre_data, pre_meta)
+                        stored.append("fresh")
+                    elif desk not in cache.snapshots and cache.verdict_gen.get(desk, 0) == verdict_gen:
+                        cache.snapshots[desk] = (time.monotonic() - 0.001, pre_data, pre_meta)
+                        stored.append("stale")
+                return False
+
+        cache.refresh_lock = _StoreOnRelease()
+        cache.invalidate(desk, verdicts=True)
+
+        self.assertEqual(stored, [])
+        self.assertNotIn(desk, cache.snapshots)
+
+
+class HandlerSoftInvalidateTests(unittest.TestCase):
+    def _handler(self, app, payload):
+        class DummyHandler(PostRoutesMixin):
+            APP = app
+            connection = SimpleNamespace(settimeout=lambda _t: None)
+
+            def __init__(self, body):
+                raw = json.dumps(body).encode("utf-8")
+                self.rfile = io.BytesIO(raw)
+                self.headers = {"Content-Length": str(len(raw)), "X-Goldbach-Signature": "sha256=test"}
+                self.response = None
+
+            def client_ip(self):
+                return "127.0.0.1"
+
+            def reply(self, status, body):
+                self.response = (status, json.loads(body.decode("utf-8")))
+                return self.response
+
+        return DummyHandler(payload)
+
+    def test_check_failed_soft_invalidates_every_desk(self):
+        recorded = []
+
+        class _Scope:
+            def __init__(self, name):
+                self.name = name
+                self.slug = name
+                self.failures = None
+
+            def signed(self, signature, raw):
+                return True
+
+            def record_check_failure(self, pr, head, run, now):
+                self.failures = (pr, head, run, now)
+
+        scopes = {f"desk-{i}": _Scope(f"desk-{i}") for i in range(11)}
+        app = SimpleNamespace(
+            DESKS=scopes,
+            BOARD_CACHE=BoardCache(),
+            invalidate_desk_cache=lambda d, *, verdicts=False, soft=False: recorded.append((d, verdicts, soft)),
+        )
+
+        handler = self._handler(app, {"pr": 1, "head_sha": "a" * 40, "run_id": 7})
+        handler.desk_post(scopes["desk-0"], "/api/desk/check-failed", "goldbach")
+
+        self.assertEqual(handler.response, (200, {"status": "stored"}))
+        self.assertEqual({scope for scope, _, _ in recorded}, set(scopes.values()))
+        self.assertEqual(len(recorded), 11)
+        for scope, verdicts, soft in recorded:
+            self.assertIs(verdicts, False)
+            self.assertIs(soft, True)
+        for scope in scopes.values():
+            self.assertIsNotNone(scope.failures)
+
+    def test_display_register_heartbeat_soft_invalidates(self):
+        recorded = []
+
+        class _Desk:
+            slug = "goldbach"
+
+            def dispatch(self, path, body, headers, client_ip, raw):
+                return 200, {"credited_now": True}
+
+        desk = _Desk()
+        app = SimpleNamespace(
+            DESKS={"goldbach": desk},
+            BOARD_CACHE=BoardCache(),
+            invalidate_desk_cache=lambda d, *, verdicts=False, soft=False: recorded.append((d, verdicts, soft)),
+        )
+
+        handler = self._handler(app, {"gap": "L-goldbach-x"})
+        handler.desk_post(desk, "/api/desk/display-register", "goldbach")
+
+        self.assertEqual(handler.response, (200, {"credited_now": True}))
+        self.assertEqual(recorded, [(desk, False, True)])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -261,7 +261,9 @@ share_card_payload = lambda desk, identity, lang: _share.share_card_payload(BOAR
 research_status = lambda desk=DESK, *, compact=False, board=False, index=False: _board.research_status(
     _APP, desk, compact=compact, board=board, index=index
 )
-invalidate_desk_cache = lambda desk, *, verdicts=False: BOARD_CACHE.invalidate(desk, verdicts=verdicts, desks=DESKS)
+invalidate_desk_cache = lambda desk, *, verdicts=False, soft=False: BOARD_CACHE.invalidate(
+    desk, verdicts=verdicts, desks=DESKS, soft=soft
+)
 desk_claim_counts = lambda desk: _board.desk_claim_counts(BOARD_CACHE, desk)
 board_snapshot_bundle = lambda desk: _board.board_snapshot_bundle(_APP, desk)
 board_snapshot = lambda desk: _board.board_snapshot(_APP, desk)
