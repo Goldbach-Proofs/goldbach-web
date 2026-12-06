@@ -964,18 +964,18 @@ def task_page(primary_desk, desk, data, query):
         source = [
             gap for gap in source
             if any(
-                q in text.lower()
+                isinstance(text, str) and q in text.lower()
                 for text in (
-                    gap["id"],
-                    gap["plain_statement"].get(lang, ""),
-                    gap.get("brief", {}).get(lang, ""),
+                    gap.get("id"),
+                    (gap.get("plain_statement") or {}).get(lang),
+                    (gap.get("brief") or {}).get(lang),
                     *(
                         ()
                         if route
                         else (
-                            gap["statement"],
-                            gap["plain_statement"].get("zh", ""),
-                            gap["plain_statement"].get("en", ""),
+                            gap.get("statement"),
+                            (gap.get("plain_statement") or {}).get("zh"),
+                            (gap.get("plain_statement") or {}).get("en"),
                             program_key(gap),
                         )
                     ),
