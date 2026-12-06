@@ -385,3 +385,9 @@ class PostRoutesMixin:
         if url.path.startswith("/api/v1/"):
             return self.APP.CONTROL_PLANE.handle_request(self, "PATCH")
         return self.reply(404, b"{}")
+
+    def do_DELETE(self):
+        url = urlsplit(self.path)
+        if url.path.startswith("/api/v1/"):
+            return self.APP.CONTROL_PLANE.handle_request(self, "DELETE")
+        return self.reply(404, b"{}")

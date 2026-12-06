@@ -407,6 +407,63 @@ def _upsert_gap_list(gap_list: Any, tid: str, gap: dict[str, Any]) -> None:
     gap_list.append(gap)
 
 
+def _remove_gap_list(gap_list: Any, tid: str) -> None:
+    if not isinstance(gap_list, list):
+        return
+    gap_list[:] = [item for item in gap_list if not (isinstance(item, dict) and item.get("id") == tid)]
+
+
+def invalidate_desk_views(app: Any, desk_slugs: set[str] | list[str]) -> None:
+    if app is None or not desk_slugs:
+        return
+    desks = getattr(app, "DESKS", None) or {}
+    board_cache = getattr(app, "BOARD_CACHE", None)
+    for slug in desk_slugs:
+        desk_obj = desks.get(slug)
+        if desk_obj is None:
+            continue
+        if hasattr(app, "invalidate_desk_cache"):
+            try:
+                app.invalidate_desk_cache(desk_obj, verdicts=True)
+            except Exception:
+                pass
+        if board_cache is not None and hasattr(board_cache, "invalidate_claim_counts"):
+            try:
+                board_cache.invalidate_claim_counts(desk_obj)
+            except Exception:
+                pass
+
+
+def remove_task_from_desk(app: Any, slug: str, tid: str, *, reason: str = "removed", invalidate: bool = True) -> bool:
+    """Remove a deleted, moved, or reserve-pool task from the live frontend desk view."""
+    if app is None:
+        return False
+    desks = getattr(app, "DESKS", None) or {}
+    desk_obj = desks.get(slug)
+    if desk_obj is None:
+        return False
+    existed = tid in desk_obj.gaps
+    desk_obj.gaps.pop(tid, None)
+    desk_obj.statement_hashes.pop(tid, None)
+    gap_desks = getattr(app, "GAP_DESKS", None)
+    if isinstance(gap_desks, dict) and gap_desks.get(tid) == slug:
+        gap_desks.pop(tid, None)
+    task_route = getattr(app, "TASK_ROUTE", None)
+    if isinstance(task_route, dict) and existed:
+        task_route.pop(tid, None)
+    if slug == "goldbach":
+        _remove_gap_list(getattr(app, "GAPS", None), tid)
+    else:
+        problems = getattr(app, "PROBLEMS", None)
+        if isinstance(problems, dict) and slug in problems:
+            _remove_gap_list(problems[slug].get("gaps"), tid)
+    if existed:
+        _release_closed_task_leases(desk_obj, tid, reason)
+        if invalidate:
+            invalidate_desk_views(app, {slug})
+    return existed
+
+
 def _release_closed_task_leases(desk_obj: Any, tid: str, reason: str) -> None:
     """Release unsubmitted active Desk leases and display heartbeats for a closed task."""
     now = int(time.time())
@@ -477,9 +534,10 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
             ).fetchall()
         else:
             rows = store._conn.execute(
-                "SELECT * FROM tasks WHERE origin != 'seed' OR status = 'closed' ORDER BY created_at ASC"
+                "SELECT * FROM tasks WHERE origin != 'seed' OR status = 'closed' OR visibility != 'public' ORDER BY created_at ASC"
             ).fetchall()
 
+    hidden_desks = store.hidden_desk_slugs()
     touched_desks: set[str] = set()
     synced = 0
     gap_desks = getattr(app, "GAP_DESKS", None)
@@ -493,6 +551,12 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
         if desk_obj is None:
             continue
         tid = row["id"]
+        vis = str(row["visibility"] if "visibility" in row.keys() else "public")
+        if vis != "public" or slug in hidden_desks:
+            if remove_task_from_desk(app, slug, tid, reason="reserve_pool", invalidate=False):
+                touched_desks.add(slug)
+                synced += 1
+            continue
         meta = json.loads(row["metadata_json"] or "{}")
         status = str(row["status"] or "open")
         closed_reason = str(row["closed_reason"] or "").strip()

@@ -295,6 +295,7 @@ class PlatformStore:
             self._conn.execute("PRAGMA busy_timeout=30000")
             self._conn.executescript(SCHEMA_SQL)
             self._ensure_archive_columns_locked()
+            self._ensure_governance_columns_locked()
             now = int(time.time())
             with self._tx():
                 for slug, zh, en in DEFAULT_DESKS:
@@ -315,6 +316,31 @@ class PlatformStore:
         for col, ddl in migrations:
             if col not in cols:
                 self._conn.execute(ddl)
+
+    def _ensure_governance_columns_locked(self) -> None:
+        desk_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(desks)").fetchall()}
+        for col, ddl in (
+            ("visibility", "ALTER TABLE desks ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public'"),
+            ("updated_at", "ALTER TABLE desks ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col not in desk_cols:
+                self._conn.execute(ddl)
+
+        route_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(routes)").fetchall()}
+        for col, ddl in (
+            ("status", "ALTER TABLE routes ADD COLUMN status TEXT NOT NULL DEFAULT 'approved'"),
+            ("requested_by", "ALTER TABLE routes ADD COLUMN requested_by TEXT NOT NULL DEFAULT 'system'"),
+            ("reviewed_by", "ALTER TABLE routes ADD COLUMN reviewed_by TEXT NOT NULL DEFAULT ''"),
+            ("reviewed_at", "ALTER TABLE routes ADD COLUMN reviewed_at INTEGER"),
+            ("review_note", "ALTER TABLE routes ADD COLUMN review_note TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col not in route_cols:
+                self._conn.execute(ddl)
+
+        task_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "visibility" not in task_cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public'")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_visibility ON tasks(visibility, desk, status)")
 
     @contextmanager
     def _tx(self) -> Iterator[None]:
@@ -468,37 +494,189 @@ class PlatformStore:
     # Desks, Routes & Task Catalogue
     # ------------------------------------------------------------------
 
-    def list_desks(self) -> list[dict[str, Any]]:
+    def hidden_desk_slugs(self) -> set[str]:
+        """Return desk slugs that must NOT appear on the public frontend (reserve or deleted)."""
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT d.*,
-                       SUM(CASE WHEN t.status = 'open' THEN 1 ELSE 0 END) AS open_tasks,
-                       SUM(CASE WHEN t.status = 'proved' THEN 1 ELSE 0 END) AS proved_tasks,
-                       COUNT(t.id) AS total_tasks
-                FROM desks d
-                LEFT JOIN tasks t ON t.desk = d.slug
-                GROUP BY d.slug
-                ORDER BY d.slug
-                """
-            ).fetchall()
+            rows = self._conn.execute("SELECT slug FROM desks WHERE visibility != 'public'").fetchall()
+            return {r["slug"] for r in rows}
+
+    def list_desks(self, *, include_hidden: bool = False, visibility: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if visibility and visibility != "all":
+                clauses.append("d.visibility = ?")
+                params.append(visibility)
+            elif not include_hidden:
+                clauses.append("d.visibility = 'public'")
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            if include_hidden or (visibility and visibility != "public"):
+                rows = self._conn.execute(
+                    f"""
+                    SELECT d.*,
+                           SUM(CASE WHEN t.status = 'open' AND t.visibility = 'public' THEN 1 ELSE 0 END) AS open_tasks,
+                           SUM(CASE WHEN t.status = 'proved' AND t.visibility = 'public' THEN 1 ELSE 0 END) AS proved_tasks,
+                           SUM(CASE WHEN t.visibility = 'reserve' THEN 1 ELSE 0 END) AS reserve_tasks,
+                           COUNT(t.id) AS total_tasks
+                    FROM desks d
+                    LEFT JOIN tasks t ON t.desk = d.slug
+                    {where}
+                    GROUP BY d.slug
+                    ORDER BY d.slug
+                    """,
+                    params,
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT d.*,
+                           SUM(CASE WHEN t.status = 'open' AND t.visibility = 'public' THEN 1 ELSE 0 END) AS open_tasks,
+                           SUM(CASE WHEN t.status = 'proved' AND t.visibility = 'public' THEN 1 ELSE 0 END) AS proved_tasks,
+                           SUM(CASE WHEN t.visibility = 'public' THEN 1 ELSE 0 END) AS total_tasks
+                    FROM desks d
+                    LEFT JOIN tasks t ON t.desk = d.slug
+                    {where}
+                    GROUP BY d.slug
+                    ORDER BY d.slug
+                    """,
+                    params,
+                ).fetchall()
             return [dict(r) for r in rows]
 
-    def upsert_desk(self, slug: str, title_zh: str, title_en: str, desc_zh: str = "", desc_en: str = "") -> dict[str, Any]:
+    def upsert_desk(
+        self,
+        slug: str,
+        title_zh: str,
+        title_en: str,
+        desc_zh: str = "",
+        desc_en: str = "",
+        *,
+        visibility: str = "public",
+        actor_handle: str = "system",
+    ) -> dict[str, Any]:
         if not policy.DESK_SLUG_RE.fullmatch(slug):
             raise StoreError("invalid_desk", f"invalid desk slug: {slug!r}")
+        if visibility not in ("public", "reserve", "deleted"):
+            raise StoreError("invalid_visibility", "visibility must be public, reserve, or deleted")
         now = int(time.time())
         with self._tx():
             self._conn.execute(
                 """
-                INSERT INTO desks(slug, title_zh, title_en, description_zh, description_en, created_at)
-                VALUES(?,?,?,?,?,?)
+                INSERT INTO desks(slug, title_zh, title_en, description_zh, description_en, visibility, created_at, updated_at)
+                VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(slug) DO UPDATE SET title_zh=excluded.title_zh, title_en=excluded.title_en,
-                    description_zh=excluded.description_zh, description_en=excluded.description_en
+                    description_zh=excluded.description_zh, description_en=excluded.description_en,
+                    visibility=excluded.visibility, updated_at=excluded.updated_at
                 """,
-                (slug, title_zh, title_en, desc_zh, desc_en, now),
+                (slug, title_zh, title_en, desc_zh, desc_en, visibility, now, now),
+            )
+            if actor_handle != "system":
+                self._audit_locked("desk.upsert", actor_handle, slug, {"visibility": visibility, "title_en": title_en})
+            return dict(self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone())
+
+    def set_desk_visibility(
+        self,
+        slug: str,
+        visibility: str,
+        *,
+        actor_handle: str,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        if visibility not in ("public", "reserve", "deleted"):
+            raise StoreError("invalid_visibility", "visibility must be public, reserve, or deleted")
+        if slug == "goldbach" and visibility == "deleted":
+            raise StoreError("protected_desk", "flagship desk 'goldbach' cannot be deleted", status=409)
+        with self._tx():
+            row = self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone()
+            if not row:
+                raise StoreError("unknown_desk", f"unknown desk: {slug!r}", status=404)
+            old_vis = row["visibility"]
+            now = int(time.time())
+            self._conn.execute(
+                "UPDATE desks SET visibility = ?, updated_at = ? WHERE slug = ?",
+                (visibility, now, slug),
+            )
+            self._audit_locked(
+                "desk.visibility",
+                actor_handle,
+                slug,
+                {"old_visibility": old_vis, "visibility": visibility, "reason": reason},
             )
             return dict(self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone())
+
+    def delete_desk(
+        self,
+        slug: str,
+        *,
+        actor_handle: str,
+        reason: str = "",
+        hard: bool = False,
+    ) -> dict[str, Any]:
+        if slug == "goldbach":
+            raise StoreError("protected_desk", "flagship desk 'goldbach' cannot be deleted", status=409)
+        with self._tx():
+            row = self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone()
+            if not row:
+                raise StoreError("unknown_desk", f"unknown desk: {slug!r}", status=404)
+            task_cnt = self._conn.execute("SELECT COUNT(*) FROM tasks WHERE desk = ?", (slug,)).fetchone()[0]
+            route_cnt = self._conn.execute("SELECT COUNT(*) FROM routes WHERE desk = ?", (slug,)).fetchone()[0]
+            if hard and task_cnt == 0 and route_cnt == 0:
+                self._conn.execute("DELETE FROM desks WHERE slug = ?", (slug,))
+                self._audit_locked("desk.delete", actor_handle, slug, {"hard": True, "reason": reason})
+                return {"deleted": True, "hard": True, "slug": slug, "visibility": "deleted"}
+            now = int(time.time())
+            self._conn.execute("UPDATE desks SET visibility = 'deleted', updated_at = ? WHERE slug = ?", (now, slug))
+            self._audit_locked(
+                "desk.delete",
+                actor_handle,
+                slug,
+                {"hard": False, "task_count": task_cnt, "route_count": route_cnt, "reason": reason},
+            )
+            return {
+                "deleted": True,
+                "hard": False,
+                "slug": slug,
+                "visibility": "deleted",
+                "task_count": task_cnt,
+            }
+
+    def list_routes(
+        self,
+        *,
+        desk: str | None = None,
+        status: str = "approved",
+        include_all: bool = False,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if desk:
+                clauses.append("r.desk = ?")
+                params.append(desk)
+            if not include_all:
+                clauses.append("r.status = ?")
+                params.append(status)
+                if status == "approved":
+                    clauses.append("d.visibility = 'public'")
+            elif status and status != "all":
+                clauses.append("r.status = ?")
+                params.append(status)
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            rows = self._conn.execute(
+                f"""
+                SELECT r.* FROM routes r
+                JOIN desks d ON d.slug = r.desk
+                {where}
+                ORDER BY r.desk ASC, r.created_at ASC, r.id ASC
+                """,
+                params,
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["feeds"] = json.loads(d.pop("feeds_json", "[]") or "[]")
+                out.append(d)
+            return out
 
     def upsert_route(
         self,
@@ -511,26 +689,121 @@ class PlatformStore:
         description_en: str = "",
         feeds: list[str] | None = None,
         actor_handle: str = "system",
+        is_admin: bool = True,
     ) -> dict[str, Any]:
         if not policy.ROUTE_ID_RE.fullmatch(route_id):
             raise StoreError("invalid_route", f"invalid route id: {route_id!r}")
         with self._tx():
-            if not self._conn.execute("SELECT 1 FROM desks WHERE slug = ?", (desk,)).fetchone():
+            desk_row = self._conn.execute("SELECT visibility FROM desks WHERE slug = ?", (desk,)).fetchone()
+            if not desk_row:
                 raise StoreError("unknown_desk", f"unknown desk: {desk!r}", status=404)
+            if desk_row["visibility"] == "deleted":
+                raise StoreError("desk_deleted", f"desk {desk!r} has been removed", status=409)
+            existing = self._conn.execute("SELECT * FROM routes WHERE desk=? AND id=?", (desk, route_id)).fetchone()
+            now = int(time.time())
+            if is_admin:
+                self._conn.execute(
+                    """
+                    INSERT INTO routes(
+                        desk, id, title_zh, title_en, description_zh, description_en,
+                        feeds_json, status, requested_by, reviewed_by, reviewed_at, review_note, created_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(desk, id) DO UPDATE SET
+                        title_zh=excluded.title_zh, title_en=excluded.title_en,
+                        description_zh=excluded.description_zh, description_en=excluded.description_en,
+                        feeds_json=excluded.feeds_json, status='approved',
+                        reviewed_by=excluded.reviewed_by, reviewed_at=excluded.reviewed_at
+                    """,
+                    (
+                        desk, route_id, title_zh, title_en, description_zh, description_en,
+                        json.dumps(feeds or []), "approved", actor_handle, actor_handle, now, "", now,
+                    ),
+                )
+                self._audit_locked("route.upsert", actor_handle, f"{desk}/{route_id}", {"title_en": title_en, "status": "approved"})
+            else:
+                if existing and existing["status"] == "approved":
+                    raise StoreError(
+                        "forbidden",
+                        "modifying an existing approved route requires admin scope",
+                        status=403,
+                    )
+                self._conn.execute(
+                    """
+                    INSERT INTO routes(
+                        desk, id, title_zh, title_en, description_zh, description_en,
+                        feeds_json, status, requested_by, reviewed_by, reviewed_at, review_note, created_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(desk, id) DO UPDATE SET
+                        title_zh=excluded.title_zh, title_en=excluded.title_en,
+                        description_zh=excluded.description_zh, description_en=excluded.description_en,
+                        feeds_json=excluded.feeds_json, status='pending',
+                        requested_by=excluded.requested_by, reviewed_by='', reviewed_at=NULL, review_note=''
+                    """,
+                    (
+                        desk, route_id, title_zh, title_en, description_zh, description_en,
+                        json.dumps(feeds or []), "pending", actor_handle, "", None, "", now,
+                    ),
+                )
+                self._audit_locked("route.request", actor_handle, f"{desk}/{route_id}", {"title_en": title_en, "status": "pending"})
+            row = self._conn.execute("SELECT * FROM routes WHERE desk=? AND id=?", (desk, route_id)).fetchone()
+            out = dict(row)
+            out["feeds"] = json.loads(out.pop("feeds_json", "[]") or "[]")
+            return out
+
+    def review_route(
+        self,
+        desk: str,
+        route_id: str,
+        *,
+        approve: bool,
+        actor_handle: str,
+        note: str = "",
+    ) -> dict[str, Any]:
+        with self._tx():
+            row = self._conn.execute("SELECT * FROM routes WHERE desk=? AND id=?", (desk, route_id)).fetchone()
+            if not row:
+                raise StoreError("route_not_found", f"route {desk}/{route_id} not found", status=404)
+            new_status = "approved" if approve else "rejected"
             now = int(time.time())
             self._conn.execute(
-                """
-                INSERT INTO routes(desk, id, title_zh, title_en, description_zh, description_en, feeds_json, created_at)
-                VALUES(?,?,?,?,?,?,?,?)
-                ON CONFLICT(desk, id) DO UPDATE SET
-                    title_zh=excluded.title_zh, title_en=excluded.title_en,
-                    description_zh=excluded.description_zh, description_en=excluded.description_en,
-                    feeds_json=excluded.feeds_json
-                """,
-                (desk, route_id, title_zh, title_en, description_zh, description_en, json.dumps(feeds or []), now),
+                "UPDATE routes SET status=?, reviewed_by=?, reviewed_at=?, review_note=? WHERE desk=? AND id=?",
+                (new_status, actor_handle, now, note, desk, route_id),
             )
-            self._audit_locked("route.upsert", actor_handle, f"{desk}/{route_id}", {"title_en": title_en})
-            return dict(self._conn.execute("SELECT * FROM routes WHERE desk=? AND id=?", (desk, route_id)).fetchone())
+            self._audit_locked(
+                "route.approve" if approve else "route.reject",
+                actor_handle,
+                f"{desk}/{route_id}",
+                {"note": note, "previous_status": row["status"]},
+            )
+            updated = self._conn.execute("SELECT * FROM routes WHERE desk=? AND id=?", (desk, route_id)).fetchone()
+            out = dict(updated)
+            out["feeds"] = json.loads(out.pop("feeds_json", "[]") or "[]")
+            return out
+
+    def delete_route(
+        self,
+        desk: str,
+        route_id: str,
+        *,
+        actor_handle: str,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        with self._tx():
+            row = self._conn.execute("SELECT * FROM routes WHERE desk=? AND id=?", (desk, route_id)).fetchone()
+            if not row:
+                raise StoreError("route_not_found", f"route {desk}/{route_id} not found", status=404)
+            reassigned = self._conn.execute(
+                "UPDATE tasks SET route_id='default', updated_at=? WHERE desk=? AND route_id=?",
+                (int(time.time()), desk, route_id),
+            ).rowcount
+            self._conn.execute("DELETE FROM routes WHERE desk=? AND id=?", (desk, route_id))
+            self._audit_locked(
+                "route.delete",
+                actor_handle,
+                f"{desk}/{route_id}",
+                {"reason": reason, "reassigned_tasks": reassigned},
+            )
+            return {"deleted": True, "desk": desk, "id": route_id, "reassigned_tasks": reassigned}
 
     def _task_points(self, row: sqlite3.Row | dict[str, Any], now: int | None = None) -> int:
         now = now or int(time.time())
@@ -570,6 +843,7 @@ class PlatformStore:
             "parent_id": row["parent_id"],
             "depth": row["depth"],
             "status": row["status"],
+            "visibility": row["visibility"] if "visibility" in row.keys() else "public",
             "closed_reason": row["closed_reason"],
             "points": self._task_points(row, now),
             "opened_at": row["opened_at"],
@@ -597,11 +871,16 @@ class PlatformStore:
         status: str | None = "open",
         ready_only: bool = False,
         query: str | None = None,
+        visibility: str = "public",
+        is_admin: bool = False,
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
         limit = max(1, min(200, int(limit)))
         offset = max(0, int(offset))
+        vis = visibility if is_admin else "public"
+        if vis not in ("public", "reserve", "all"):
+            raise StoreError("invalid_visibility", "visibility must be public, reserve, or all")
         with self._lock:
             proved_ids = {
                 r["id"] for r in self._conn.execute("SELECT id FROM tasks WHERE status = 'proved'").fetchall()
@@ -612,18 +891,23 @@ class PlatformStore:
             clauses: list[str] = []
             params: list[Any] = []
             if desk:
-                clauses.append("desk = ?")
+                clauses.append("t.desk = ?")
                 params.append(desk)
             if status and status != "all":
-                clauses.append("status = ?")
+                clauses.append("t.status = ?")
                 params.append(status)
+            if vis == "public":
+                clauses.append("t.visibility = 'public'")
+                clauses.append("d.visibility = 'public'")
+            elif vis == "reserve":
+                clauses.append("(t.visibility = 'reserve' OR d.visibility = 'reserve')")
             if query:
                 q = f"%{query.strip()}%"
-                clauses.append("(id LIKE ? OR statement LIKE ? OR metadata_json LIKE ?)")
+                clauses.append("(t.id LIKE ? OR t.statement LIKE ? OR t.metadata_json LIKE ?)")
                 params.extend([q, q, q])
             where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
             rows = self._conn.execute(
-                f"SELECT * FROM tasks {where} ORDER BY opened_at ASC, id ASC",
+                f"SELECT t.* FROM tasks t JOIN desks d ON d.slug = t.desk {where} ORDER BY t.opened_at ASC, t.id ASC",
                 params,
             ).fetchall()
             now = int(time.time())
@@ -634,10 +918,15 @@ class PlatformStore:
             total = len(items)
             return {"total": total, "limit": limit, "offset": offset, "tasks": items[offset : offset + limit]}
 
-    def get_task(self, task_id: str) -> dict[str, Any]:
+    def get_task(self, task_id: str, *, is_admin: bool = True) -> dict[str, Any]:
         with self._lock:
-            row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            row = self._conn.execute(
+                "SELECT t.*, d.visibility AS desk_visibility FROM tasks t JOIN desks d ON d.slug = t.desk WHERE t.id = ?",
+                (task_id,),
+            ).fetchone()
             if not row:
+                raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
+            if not is_admin and (row["visibility"] != "public" or row["desk_visibility"] != "public"):
                 raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
             proved_ids = {
                 r["id"] for r in self._conn.execute("SELECT id FROM tasks WHERE status = 'proved'").fetchall()
@@ -687,9 +976,16 @@ class PlatformStore:
         except graphlib.CycleError as exc:
             raise StoreError("cyclic_dependency", f"dependency cycle detected: {exc}")
 
-    def _validate_task_batch_locked(self, desk: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if not self._conn.execute("SELECT 1 FROM desks WHERE slug = ?", (desk,)).fetchone():
+    def _validate_task_batch_locked(
+        self, desk: str, items: list[dict[str, Any]], *, is_admin: bool = False
+    ) -> list[dict[str, Any]]:
+        desk_row = self._conn.execute("SELECT visibility FROM desks WHERE slug = ?", (desk,)).fetchone()
+        if not desk_row:
             raise StoreError("unknown_desk", f"unknown desk: {desk!r}", status=404)
+        if desk_row["visibility"] == "deleted":
+            raise StoreError("desk_deleted", f"desk {desk!r} has been removed", status=409)
+        if desk_row["visibility"] == "reserve" and not is_admin:
+            raise StoreError("forbidden", f"desk {desk!r} is in reserve pool; admin scope required", status=403)
         if not items or len(items) > 64:
             raise StoreError("invalid_batch", "tasks batch must contain 1..64 items")
 
@@ -740,6 +1036,11 @@ class PlatformStore:
                     raise StoreError("unverified_import", f"{tid}: import {m!r} is not in verified-imports.json")
 
             deps = [str(d).strip() for d in (raw.get("depends_on") or []) if str(d).strip()]
+            item_vis = str(raw.get("visibility") or "public").strip().lower()
+            if item_vis not in ("public", "reserve"):
+                raise StoreError("invalid_visibility", f"{tid}: visibility must be 'public' or 'reserve'")
+            if item_vis == "reserve" and not is_admin:
+                raise StoreError("forbidden", f"{tid}: placing tasks in reserve pool requires admin scope", status=403)
             batch_ids.add(tid)
             batch_mods.add(module.casefold())
             batch_stmts.add(stmt_sha)
@@ -748,6 +1049,7 @@ class PlatformStore:
                     "id": tid,
                     "desk": desk,
                     "route_id": str(raw.get("route_id") or raw.get("track") or "default").strip(),
+                    "visibility": item_vis,
                     "module": module,
                     "file": file_path,
                     "statement": stmt,
@@ -779,13 +1081,14 @@ class PlatformStore:
         now = int(time.time())
         created: list[dict[str, Any]] = []
         for item in prepared:
+            vis = str(item.get("visibility") or "public")
             self._conn.execute(
                 """
                 INSERT INTO tasks(
                     id, desk, route_id, module, file, statement, statement_sha256,
-                    origin, status, points_base, opened_at, depends_on_json, imports_json,
+                    origin, status, visibility, points_base, opened_at, depends_on_json, imports_json,
                     metadata_json, author_handle, lean_checked_at, created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     item["id"],
@@ -797,6 +1100,7 @@ class PlatformStore:
                     item["statement_sha256"],
                     origin,
                     "open",
+                    vis,
                     item["points_base"],
                     now,
                     json.dumps(item["depends_on"]),
@@ -808,8 +1112,8 @@ class PlatformStore:
                     now,
                 ),
             )
-            self._audit_locked("task.create", author_handle, item["id"], {"module": item["module"], "origin": origin})
-            created.append({"id": item["id"], "module": item["module"], "file": item["file"]})
+            self._audit_locked("task.create", author_handle, item["id"], {"module": item["module"], "origin": origin, "visibility": vis})
+            created.append({"id": item["id"], "module": item["module"], "file": item["file"], "visibility": vis})
         return created
 
     def create_tasks(
@@ -822,8 +1126,9 @@ class PlatformStore:
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """Validate new tasks; either publish immediately (skip_lean_check) or enqueue check_statement job."""
+        is_admin = "admin" in (actor.get("scopes") or ())
         with self._tx():
-            prepared = self._validate_task_batch_locked(desk, items)
+            prepared = self._validate_task_batch_locked(desk, items, is_admin=is_admin)
             if dry_run:
                 return {"ok": True, "dry_run": True, "validated": len(prepared), "tasks": prepared}
             if skip_lean_check:
@@ -860,20 +1165,63 @@ class PlatformStore:
             )
             return {"status": "checking", "job_id": job_id, "count": len(prepared)}
 
-    def update_task_metadata(self, task_id: str, patch: dict[str, Any], *, actor_handle: str) -> dict[str, Any]:
-        forbidden = {"id", "desk", "module", "file", "statement", "statement_sha256"} & set(patch.keys())
+    def update_task_metadata(
+        self,
+        task_id: str,
+        patch: dict[str, Any],
+        *,
+        actor_handle: str,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        forbidden = {"id", "module", "file", "statement", "statement_sha256"} & set(patch.keys())
         if forbidden:
             raise StoreError("immutable_fields", f"frozen fields cannot be edited: {sorted(forbidden)}")
+        admin_only_fields = {"desk", "route_id", "program", "visibility", "points_base"} & set(patch.keys())
+        if admin_only_fields and not is_admin:
+            raise StoreError(
+                "forbidden",
+                f"moving tasks or changing framework/visibility ({sorted(admin_only_fields)}) requires admin scope",
+                status=403,
+            )
         with self._tx():
             row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if not row:
                 raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
+            if row["origin"] == "seed" and not is_admin:
+                raise StoreError("forbidden", "editing seed tasks requires admin scope", status=403)
+
+            old_desk = row["desk"]
+            new_desk = old_desk
+            if "desk" in patch:
+                cand_desk = str(patch["desk"]).strip()
+                if cand_desk and cand_desk != old_desk:
+                    if row["origin"] == "seed":
+                        raise StoreError("seed_immutable_desk", "seed tasks cannot be moved across desks", status=409)
+                    drow = self._conn.execute("SELECT visibility FROM desks WHERE slug = ?", (cand_desk,)).fetchone()
+                    if not drow:
+                        raise StoreError("unknown_desk", f"unknown target desk: {cand_desk!r}", status=404)
+                    if drow["visibility"] == "deleted":
+                        raise StoreError("desk_deleted", f"target desk {cand_desk!r} has been removed", status=409)
+                    self._check_no_desk_dependents_locked(old_desk, task_id)
+                    new_desk = cand_desk
+
             meta = json.loads(row["metadata_json"] or "{}")
             route_id = row["route_id"]
+            visibility = row["visibility"]
+            points_base = int(row["points_base"] or 1)
             imports = json.loads(row["imports_json"] or "[]")
             deps = json.loads(row["depends_on_json"] or "[]")
+            if new_desk != old_desk and "depends_on" not in patch:
+                deps = []
             if "route_id" in patch:
-                route_id = str(patch["route_id"]).strip()
+                route_id = str(patch["route_id"]).strip() or "default"
+            if "visibility" in patch:
+                vis = str(patch["visibility"]).strip().lower()
+                if vis not in ("public", "reserve"):
+                    raise StoreError("invalid_visibility", "visibility must be 'public' or 'reserve'")
+                visibility = vis
+            if "points_base" in patch:
+                points_base = max(1, int(patch["points_base"]))
             if "plain_statement" in patch:
                 meta["plain_statement"] = patch["plain_statement"]
             if "brief" in patch:
@@ -889,27 +1237,120 @@ class PlatformStore:
                     if m not in verified and not m.startswith("ResearchSupport.") and not m.startswith("Lib."):
                         raise StoreError("unverified_import", f"import {m!r} is not verified")
                 imports = new_imports
-            if "depends_on" in patch:
-                new_deps = [str(d).strip() for d in patch["depends_on"] if str(d).strip()]
-                # Validate existence + DAG acyclicity on PATCH just like on create
-                self._check_desk_dag_locked(row["desk"], {task_id: set(new_deps)})
+            if "depends_on" in patch or new_desk != old_desk:
+                new_deps = [str(d).strip() for d in (patch["depends_on"] if "depends_on" in patch else deps) if str(d).strip()]
+                self._check_desk_dag_locked(new_desk, {task_id: set(new_deps)})
                 deps = new_deps
             now = int(time.time())
             self._conn.execute(
                 """
-                UPDATE tasks SET route_id=?, imports_json=?, depends_on_json=?, metadata_json=?, updated_at=?
+                UPDATE tasks
+                SET desk=?, route_id=?, visibility=?, points_base=?, imports_json=?, depends_on_json=?, metadata_json=?, updated_at=?
                 WHERE id=?
                 """,
-                (route_id, json.dumps(imports), json.dumps(deps), json.dumps(meta, ensure_ascii=False), now, task_id),
+                (new_desk, route_id, visibility, points_base, json.dumps(imports), json.dumps(deps), json.dumps(meta, ensure_ascii=False), now, task_id),
             )
-            self._audit_locked("task.update", actor_handle, task_id, patch)
-        return self.get_task(task_id)
+            action = "task.move" if new_desk != old_desk else "task.update"
+            detail = dict(patch)
+            if new_desk != old_desk:
+                detail["old_desk"] = old_desk
+                detail["new_desk"] = new_desk
+            self._audit_locked(action, actor_handle, task_id, detail)
+        out = self.get_task(task_id, is_admin=True)
+        out["_old_desk"] = old_desk
+        return out
 
-    def set_task_closed(self, task_id: str, *, closed: bool, reason: str, actor_handle: str) -> dict[str, Any]:
+    def _check_no_desk_dependents_locked(self, desk: str, task_id: str) -> None:
+        for r in self._conn.execute("SELECT id, depends_on_json FROM tasks WHERE desk = ? AND id != ?", (desk, task_id)).fetchall():
+            if task_id in json.loads(r["depends_on_json"] or "[]"):
+                raise StoreError(
+                    "task_has_dependents",
+                    f"task {r['id']!r} in desk {desk!r} depends on {task_id!r}; update its depends_on first",
+                    status=409,
+                )
+
+    def move_task(
+        self,
+        task_id: str,
+        *,
+        target_desk: str | None = None,
+        route_id: str | None = None,
+        program: str | None = None,
+        visibility: str | None = None,
+        depends_on: list[str] | None = None,
+        points_base: int | None = None,
+        actor_handle: str = "admin",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Admin-only: move a task across desks, routes/programs, or between public and reserve pool."""
+        patch: dict[str, Any] = {}
+        if target_desk is not None and str(target_desk).strip():
+            patch["desk"] = str(target_desk).strip()
+        if route_id is not None:
+            patch["route_id"] = str(route_id).strip() or "default"
+        if program is not None:
+            patch["program"] = str(program).strip()
+        if visibility is not None and str(visibility).strip():
+            patch["visibility"] = str(visibility).strip().lower()
+        if depends_on is not None:
+            patch["depends_on"] = depends_on
+        if points_base is not None:
+            patch["points_base"] = int(points_base)
+        if not patch:
+            raise StoreError("empty_move", "move requires at least one of desk, route_id, program, visibility, depends_on, points_base")
+        out = self.update_task_metadata(task_id, patch, actor_handle=actor_handle, is_admin=True)
+        if reason:
+            with self._tx():
+                self._audit_locked("task.move.note", actor_handle, task_id, {"reason": reason})
+        return out
+
+    def set_task_visibility(
+        self,
+        task_ids: list[str],
+        visibility: str,
+        *,
+        actor_handle: str,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Admin-only: toggle one or more tasks between public frontend and reserve pool."""
+        vis = str(visibility or "").strip().lower()
+        if vis not in ("public", "reserve"):
+            raise StoreError("invalid_visibility", "visibility must be 'public' or 'reserve'")
+        clean_ids = [str(t).strip() for t in task_ids if str(t).strip()]
+        if not clean_ids or len(clean_ids) > 200:
+            raise StoreError("invalid_batch", "task_ids must contain 1..200 task ids")
+        now = int(time.time())
+        updated: list[dict[str, str]] = []
         with self._tx():
-            row = self._conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            for tid in clean_ids:
+                row = self._conn.execute("SELECT id, desk, visibility FROM tasks WHERE id = ?", (tid,)).fetchone()
+                if not row:
+                    raise StoreError("task_not_found", f"task {tid!r} not found", status=404)
+                self._conn.execute("UPDATE tasks SET visibility = ?, updated_at = ? WHERE id = ?", (vis, now, tid))
+                self._audit_locked(
+                    "task.visibility",
+                    actor_handle,
+                    tid,
+                    {"old_visibility": row["visibility"], "visibility": vis, "desk": row["desk"], "reason": reason},
+                )
+                updated.append({"id": tid, "desk": row["desk"], "visibility": vis})
+        return {"visibility": vis, "count": len(updated), "tasks": updated}
+
+    def set_task_closed(
+        self,
+        task_id: str,
+        *,
+        closed: bool,
+        reason: str,
+        actor_handle: str,
+        is_admin: bool = False,
+    ) -> dict[str, Any]:
+        with self._tx():
+            row = self._conn.execute("SELECT status, origin FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if not row:
                 raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
+            if row["origin"] == "seed" and not is_admin:
+                raise StoreError("forbidden", "closing or reopening seed tasks requires admin scope", status=403)
             if row["status"] in ("proved", "refuted"):
                 raise StoreError("task_resolved", f"cannot change status of resolved task ({row['status']})", status=409)
             new_status = "closed" if closed else "open"
@@ -918,7 +1359,71 @@ class PlatformStore:
                 (new_status, reason if closed else "", int(time.time()), task_id),
             )
             self._audit_locked("task.close" if closed else "task.reopen", actor_handle, task_id, {"reason": reason})
-        return self.get_task(task_id)
+        return self.get_task(task_id, is_admin=True)
+
+    def delete_task(
+        self,
+        task_id: str,
+        *,
+        actor_handle: str,
+        is_admin: bool = False,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Delete an unresolved dynamic task (member or admin), archiving a full snapshot to audit_log."""
+        with self._tx():
+            row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if not row:
+                raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
+            if row["origin"] == "seed":
+                raise StoreError(
+                    "seed_cannot_delete",
+                    "seed tasks belong to the static catalogue; admins may close or move them to reserve instead",
+                    status=409,
+                )
+            if row["status"] in ("proved", "refuted"):
+                raise StoreError("task_resolved", f"cannot delete resolved task ({row['status']})", status=409)
+            self._check_no_desk_dependents_locked(row["desk"], task_id)
+            child = self._conn.execute("SELECT id FROM tasks WHERE parent_id = ? LIMIT 1", (task_id,)).fetchone()
+            if child:
+                raise StoreError("task_has_children", f"task has child task {child['id']!r}", status=409)
+            red = self._conn.execute("SELECT id FROM reductions WHERE parent_id = ? LIMIT 1", (task_id,)).fetchone()
+            if red:
+                raise StoreError("task_has_reductions", f"task has reduction {red['id']!r}", status=409)
+            prem = self._conn.execute("SELECT reduction_id FROM reduction_premises WHERE child_task_id = ? LIMIT 1", (task_id,)).fetchone()
+            if prem:
+                raise StoreError("task_is_premise", f"task is a premise of reduction {prem['reduction_id']!r}", status=409)
+
+            active_sub = self._conn.execute(
+                "SELECT id, state FROM submissions WHERE task_id = ? AND state IN ('queued', 'running', 'accepted') LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if active_sub:
+                raise StoreError(
+                    "task_has_active_submissions",
+                    f"task has {active_sub['state']} submission {active_sub['id']!r}",
+                    status=409,
+                )
+
+            # Remove only terminal non-accepted historical submissions so FK constraint stays clean
+            old_subs = [r["id"] for r in self._conn.execute("SELECT id FROM submissions WHERE task_id = ?", (task_id,)).fetchall()]
+            if old_subs:
+                ph = ",".join("?" for _ in old_subs)
+                self._conn.execute(f"DELETE FROM jobs WHERE target_id IN ({ph})", tuple(old_subs))
+                self._conn.execute("DELETE FROM submissions WHERE task_id = ?", (task_id,))
+
+            snapshot = {
+                "desk": row["desk"],
+                "route_id": row["route_id"],
+                "module": row["module"],
+                "statement": row["statement"],
+                "author_handle": row["author_handle"],
+                "visibility": row["visibility"],
+                "reason": reason,
+                "deleted_by_admin": is_admin,
+            }
+            self._audit_locked("task.delete", actor_handle, task_id, snapshot)
+            self._conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            return {"deleted": True, "id": task_id, "desk": row["desk"]}
 
     # ------------------------------------------------------------------
     # One-Step Submissions (Zero Two-Phase Ticket / Zero Ping-Pong)

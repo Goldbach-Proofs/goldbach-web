@@ -278,7 +278,13 @@ board_overview = lambda desk, data, lang=None, known_tracks=None: _board.board_o
 board_task = lambda desk, data, gap, counts=None: _board.board_task(DESK, desk, data, gap, counts)
 task_page = lambda desk, data, query: _board.task_page(DESK, desk, data, query)
 desk_routes = lambda slug, lang: _board.desk_routes(
-    slug, lang, desks=DESKS, gaps=GAPS, problems=PROBLEMS, goldbach_catalogue=GOLDBACH_CATALOGUE
+    slug,
+    lang,
+    desks=DESKS,
+    gaps=GAPS,
+    problems=PROBLEMS,
+    goldbach_catalogue=GOLDBACH_CATALOGUE,
+    approved_routes=CONTROL_PLANE.store.list_routes(desk=slug, status="approved"),
 )
 queue_pending = lambda raw_body, headers: _board.queue_pending(_APP, raw_body, headers)
 route_refutations = lambda slug, tasks, lang: _pages.route_refutations(_APP, slug, tasks, lang)

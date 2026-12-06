@@ -328,14 +328,43 @@ class ControlPlane:
                     self._send_json(handler, 200, require_auth())
                     return
                 if path == "/api/v1/desks":
-                    self._send_json(handler, 200, {"desks": self.store.list_desks()})
+                    viewer = optional_auth()
+                    is_admin = bool(viewer and "admin" in viewer.get("scopes", ()))
+                    vis = q1("visibility") or None
+                    inc = q1("include_hidden") in ("1", "true", "yes")
+                    if not is_admin:
+                        vis = "public"
+                        inc = False
+                    self._send_json(handler, 200, {"desks": self.store.list_desks(include_hidden=inc, visibility=vis)})
+                    return
+                if path == "/api/v1/routes":
+                    viewer = optional_auth()
+                    scopes = set(viewer.get("scopes", ())) if viewer else set()
+                    is_admin = "admin" in scopes
+                    can_see_pending = is_admin or ("publish" in scopes)
+                    req_status = (q1("status", "approved") or "approved").strip().lower()
+                    if req_status != "approved" and not can_see_pending:
+                        raise StoreError("forbidden", "viewing non-approved routes requires publish or admin scope", status=403)
+                    routes = self.store.list_routes(
+                        desk=q1("desk") or None,
+                        status=req_status,
+                        include_all=can_see_pending and req_status != "approved",
+                    )
+                    self._send_json(handler, 200, {"routes": routes})
                     return
                 if path == "/api/v1/tasks":
+                    viewer = optional_auth()
+                    is_admin = bool(viewer and "admin" in viewer.get("scopes", ()))
+                    req_vis = (q1("visibility", "public") or "public").strip().lower()
+                    if req_vis != "public" and not is_admin:
+                        raise StoreError("forbidden", "viewing reserve-pool tasks requires admin scope", status=403)
                     res = self.store.list_tasks(
                         desk=q1("desk") or None,
                         status=q1("status", "open"),
                         ready_only=q1("ready_only") in ("1", "true", "yes"),
                         query=q1("q") or None,
+                        visibility=req_vis if is_admin else "public",
+                        is_admin=is_admin,
                         limit=int(q1("limit", "50")),
                         offset=int(q1("offset", "0")),
                     )
@@ -343,7 +372,9 @@ class ControlPlane:
                     return
                 m = re.fullmatch(r"/api/v1/tasks/([^/]+)", path)
                 if m:
-                    self._send_json(handler, 200, self.store.get_task(m.group(1)))
+                    viewer = optional_auth()
+                    is_admin = bool(viewer and "admin" in viewer.get("scopes", ()))
+                    self._send_json(handler, 200, self.store.get_task(m.group(1), is_admin=is_admin))
                     return
                 if path == "/api/v1/submissions":
                     subs = self.store.list_submissions(
@@ -459,6 +490,75 @@ class ControlPlane:
                     self._send_json(handler, 201 if res.get("status") == "published" else 202, res)
                     return
 
+                if path == "/api/v1/tasks/batch-visibility":
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    task_ids = body.get("task_ids") if isinstance(body.get("task_ids"), list) else []
+                    res = self.store.set_task_visibility(
+                        task_ids,
+                        str(body.get("visibility", "")),
+                        actor_handle=actor["handle"],
+                        reason=str(body.get("reason", "")),
+                    )
+                    if self.app_view is not None and task_ids:
+                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=[str(t) for t in task_ids])
+                    self._send_json(handler, 200, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/move", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = self.store.move_task(
+                        m.group(1),
+                        target_desk=body.get("desk") or body.get("target_desk"),
+                        route_id=body.get("route_id"),
+                        program=body.get("program"),
+                        visibility=body.get("visibility"),
+                        depends_on=body.get("depends_on"),
+                        points_base=body.get("points_base"),
+                        actor_handle=actor["handle"],
+                        reason=str(body.get("reason", "")),
+                    )
+                    old_desk = res.pop("_old_desk", None)
+                    if self.app_view is not None:
+                        if old_desk and old_desk != res.get("desk"):
+                            bridge.remove_task_from_desk(self.app_view, old_desk, m.group(1), reason="moved")
+                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=[m.group(1)])
+                    self._send_json(handler, 200, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/visibility", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = self.store.set_task_visibility(
+                        [m.group(1)],
+                        str(body.get("visibility", "")),
+                        actor_handle=actor["handle"],
+                        reason=str(body.get("reason", "")),
+                    )
+                    if self.app_view is not None:
+                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=[m.group(1)])
+                    self._send_json(handler, 200, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/delete", path)
+                if m:
+                    actor = require_auth("publish")
+                    body = self._read_json(handler)
+                    is_admin = "admin" in actor["scopes"]
+                    res = self.store.delete_task(
+                        m.group(1),
+                        actor_handle=actor["handle"],
+                        is_admin=is_admin,
+                        reason=str(body.get("reason", "")),
+                    )
+                    if self.app_view is not None:
+                        bridge.remove_task_from_desk(self.app_view, res["desk"], m.group(1), reason="deleted")
+                    self._send_json(handler, 200, res)
+                    return
+
                 m = re.fullmatch(r"/api/v1/tasks/([^/]+)/(close|reopen)", path)
                 if m:
                     actor = require_auth("publish")
@@ -468,6 +568,7 @@ class ControlPlane:
                         closed=(m.group(2) == "close"),
                         reason=str(body.get("reason", "")),
                         actor_handle=actor["handle"],
+                        is_admin=("admin" in actor["scopes"]),
                     )
                     if self.app_view is not None:
                         bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=[m.group(1)])
@@ -477,8 +578,10 @@ class ControlPlane:
                 if path == "/api/v1/routes":
                     actor = require_auth("publish")
                     body = self._read_json(handler)
+                    is_admin = "admin" in actor["scopes"]
+                    desk_slug = str(body.get("desk", "goldbach")).strip()
                     res = self.store.upsert_route(
-                        desk=str(body.get("desk", "goldbach")).strip(),
+                        desk=desk_slug,
                         route_id=str(body.get("id", "")).strip(),
                         title_zh=str(body.get("title_zh", "")),
                         title_en=str(body.get("title_en", "")),
@@ -486,8 +589,74 @@ class ControlPlane:
                         description_en=str(body.get("description_en", "")),
                         feeds=body.get("feeds") or [],
                         actor_handle=actor["handle"],
+                        is_admin=is_admin,
                     )
-                    self._send_json(handler, 201, res)
+                    if is_admin and self.app_view is not None:
+                        bridge.invalidate_desk_views(self.app_view, {desk_slug})
+                    self._send_json(handler, 201 if res.get("status") == "approved" else 202, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/routes/([^/]+)/([^/]+)/(approve|reject)", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = self.store.review_route(
+                        m.group(1),
+                        m.group(2),
+                        approve=(m.group(3) == "approve"),
+                        actor_handle=actor["handle"],
+                        note=str(body.get("note", "")),
+                    )
+                    if self.app_view is not None:
+                        bridge.invalidate_desk_views(self.app_view, {m.group(1)})
+                    self._send_json(handler, 200, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/routes/([^/]+)/([^/]+)/delete", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = self.store.delete_route(
+                        m.group(1),
+                        m.group(2),
+                        actor_handle=actor["handle"],
+                        reason=str(body.get("reason", "")),
+                    )
+                    if self.app_view is not None:
+                        bridge.invalidate_desk_views(self.app_view, {m.group(1)})
+                    self._send_json(handler, 200, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/desks/([^/]+)/visibility", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = self.store.set_desk_visibility(
+                        m.group(1),
+                        str(body.get("visibility", "")).strip().lower(),
+                        actor_handle=actor["handle"],
+                        reason=str(body.get("reason", "")),
+                    )
+                    if self.app_view is not None:
+                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
+                        bridge.invalidate_desk_views(self.app_view, {m.group(1)})
+                    self._send_json(handler, 200, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/desks/([^/]+)/delete", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = self.store.delete_desk(
+                        m.group(1),
+                        actor_handle=actor["handle"],
+                        reason=str(body.get("reason", "")),
+                        hard=bool(body.get("hard")),
+                    )
+                    if self.app_view is not None:
+                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
+                        bridge.invalidate_desk_views(self.app_view, {m.group(1)})
+                    self._send_json(handler, 200, res)
                     return
 
                 if path == "/api/v1/submissions":
@@ -623,12 +792,94 @@ class ControlPlane:
                 if m:
                     actor = require_auth("publish")
                     body = self._read_json(handler)
-                    res = self.store.update_task_metadata(m.group(1), body, actor_handle=actor["handle"])
+                    is_admin = "admin" in actor["scopes"]
+                    res = self.store.update_task_metadata(
+                        m.group(1), body, actor_handle=actor["handle"], is_admin=is_admin
+                    )
+                    old_desk = res.pop("_old_desk", None)
                     if self.app_view is not None:
+                        if old_desk and old_desk != res.get("desk"):
+                            bridge.remove_task_from_desk(self.app_view, old_desk, m.group(1), reason="moved")
                         bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=[m.group(1)])
                     self._send_json(handler, 200, res)
                     return
+                m = re.fullmatch(r"/api/v1/desks/([^/]+)", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    if "visibility" in body:
+                        res = self.store.set_desk_visibility(
+                            m.group(1),
+                            str(body["visibility"]).strip().lower(),
+                            actor_handle=actor["handle"],
+                            reason=str(body.get("reason", "")),
+                        )
+                    else:
+                        existing = [d for d in self.store.list_desks(include_hidden=True) if d["slug"] == m.group(1)]
+                        if not existing:
+                            raise StoreError("unknown_desk", f"unknown desk: {m.group(1)!r}", status=404)
+                        cur = existing[0]
+                        res = self.store.upsert_desk(
+                            m.group(1),
+                            title_zh=str(body.get("title_zh", cur["title_zh"])),
+                            title_en=str(body.get("title_en", cur["title_en"])),
+                            desc_zh=str(body.get("description_zh", cur["description_zh"])),
+                            desc_en=str(body.get("description_en", cur["description_en"])),
+                            visibility=str(cur.get("visibility", "public")),
+                            actor_handle=actor["handle"],
+                        )
+                    if self.app_view is not None:
+                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
+                        bridge.invalidate_desk_views(self.app_view, {m.group(1)})
+                    self._send_json(handler, 200, res)
+                    return
                 raise StoreError("not_found", f"unknown PATCH {path}", status=404)
+
+            if method == "DELETE":
+                m = re.fullmatch(r"/api/v1/tasks/([^/]+)", path)
+                if m:
+                    actor = require_auth("publish")
+                    body = self._read_json(handler)
+                    res = self.store.delete_task(
+                        m.group(1),
+                        actor_handle=actor["handle"],
+                        is_admin=("admin" in actor["scopes"]),
+                        reason=str(body.get("reason", "") or q1("reason", "")),
+                    )
+                    if self.app_view is not None:
+                        bridge.remove_task_from_desk(self.app_view, res["desk"], m.group(1), reason="deleted")
+                    self._send_json(handler, 200, res)
+                    return
+                m = re.fullmatch(r"/api/v1/routes/([^/]+)/([^/]+)", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = self.store.delete_route(
+                        m.group(1),
+                        m.group(2),
+                        actor_handle=actor["handle"],
+                        reason=str(body.get("reason", "") or q1("reason", "")),
+                    )
+                    if self.app_view is not None:
+                        bridge.invalidate_desk_views(self.app_view, {m.group(1)})
+                    self._send_json(handler, 200, res)
+                    return
+                m = re.fullmatch(r"/api/v1/desks/([^/]+)", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = self.store.delete_desk(
+                        m.group(1),
+                        actor_handle=actor["handle"],
+                        reason=str(body.get("reason", "") or q1("reason", "")),
+                        hard=bool(body.get("hard")) or (q1("hard") in ("1", "true", "yes")),
+                    )
+                    if self.app_view is not None:
+                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
+                        bridge.invalidate_desk_views(self.app_view, {m.group(1)})
+                    self._send_json(handler, 200, res)
+                    return
+                raise StoreError("not_found", f"unknown DELETE {path}", status=404)
 
             raise StoreError("method_not_allowed", f"method {method} not allowed", status=405)
 

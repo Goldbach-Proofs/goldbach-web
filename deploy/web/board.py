@@ -225,7 +225,7 @@ def global_graph_snapshot(cache, desks):
     return global_gaps, global_dependents
 
 
-def desk_routes(slug, lang, *, desks, gaps, problems, goldbach_catalogue):
+def desk_routes(slug, lang, *, desks, gaps, problems, goldbach_catalogue, approved_routes=None):
     """Read route membership from the catalogue used by the claim service."""
     if slug != "goldbach":
         routes = [
@@ -247,6 +247,25 @@ def desk_routes(slug, lang, *, desks, gaps, problems, goldbach_catalogue):
             (t["id"], titles[t["id"]], t["description"][lang], groups.get(t["id"], {}), [(key, titles[key]) for key in t["feeds"]])
             for t in tracks
         ]
+    if approved_routes:
+        existing_ids = {rid for rid, _, _, _, _ in routes}
+        title_key = "title_zh" if lang == "zh" else "title_en"
+        desc_key = "description_zh" if lang == "zh" else "description_en"
+        for rt in approved_routes:
+            if rt.get("status", "approved") != "approved":
+                continue
+            rid = str(rt.get("id") or "").strip()
+            if not rid or rid in existing_ids:
+                continue
+            rt_tasks = {
+                gid: g["plain_statement"][lang]
+                for gid, g in desks[slug].gaps.items()
+                if g.get("track") == rid
+            }
+            rt_title = rt.get(title_key) or rt.get("title_en") or rt.get("title_zh") or rid
+            rt_desc = rt.get(desc_key) or rt.get("description_en") or rt.get("description_zh") or ""
+            routes.append((rid, rt_title, rt_desc, rt_tasks, []))
+            existing_ids.add(rid)
     listed = {task for _, _, _, tasks, _ in routes for task in tasks}
     remaining = {key: gap["plain_statement"][lang] for key, gap in desks[slug].gaps.items() if key not in listed}
     if remaining:

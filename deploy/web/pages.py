@@ -329,8 +329,19 @@ def directory_page(app, lang):
         "question": {"zh": "每个大于 2 的偶数都是两个素数之和吗？", "en": "Is every even integer above two a sum of two primes?"},
         "formula": "2n = p + q",
     }
-    cards = "\n".join(problem_card(app, slug, data, lang) for slug, data in {"goldbach": main, **app.PROBLEMS}.items())
-    if TWIN_PRIMES_SLUG not in app.PROBLEMS:
+    hidden_desks = set()
+    cp = getattr(app, "CONTROL_PLANE", None)
+    if cp is not None and getattr(cp, "store", None) is not None and hasattr(cp.store, "hidden_desk_slugs"):
+        try:
+            hidden_desks = cp.store.hidden_desk_slugs()
+        except Exception:
+            hidden_desks = set()
+    cards = "\n".join(
+        problem_card(app, slug, data, lang)
+        for slug, data in {"goldbach": main, **app.PROBLEMS}.items()
+        if slug not in hidden_desks
+    )
+    if TWIN_PRIMES_SLUG not in app.PROBLEMS and TWIN_PRIMES_SLUG not in hidden_desks:
         title, question, status, *_ = TWIN_PRIMES_COPY[lang]
         cards += (
             f'<a class="problem-card" href="{TWIN_PRIMES_SLUG}/?lang={lang}">'
