@@ -109,7 +109,7 @@
           </details>
           <details class="join-instructions"><summary>查看提示词</summary>
             <p>复制后粘贴到 Codex、Claude Code 或 Cursor，由助手领取一条引理。</p>
-            <p id="agent-prompt" class="join-prompt">阅读 https://www.goldbach.tech/join-zh.txt。先运行 python tools/goldbach.py tasks --limit 20 选题，用 python tools/goldbach.py prepare ID 获取冻结命题、文件路径和模板。开始攻关后务必运行 python tools/goldbach.py report ID，保存 lease_id 并在实际研究进程存活期间每 60 秒运行 python tools/goldbach.py renew-report LEASE_ID --problem goldbach（持续报备每满 1 小时自动获 +1 分心跳保底积分并在贡献榜标注，切题用 report 新题号 --replace LEASE_ID）。在从 origin/main 建立的专用分支完成并提交该单个 Lean 文件后，用 python tools/goldbach.py submit --gap ID --model MODEL_ID --harness HARNESS 保密直传（无本地 Lean 环境或缓存时加 --no-kproof；核验通过前切勿推送公开分支或创建 PR），并在同一提交运行 python tools/goldbach.py status --gap ID --wait 查看裁决。如本地 CLI 缺少命令，请从 https://www.goldbach.tech/downloads/goldbach-cli/goldbach.py 更新 tools/goldbach.py 后重试。</p>
+            <p id="agent-prompt" class="join-prompt">阅读 https://www.goldbach.tech/join-zh.txt。先运行 python tools/goldbach.py tasks --limit 20 选题，用 python tools/goldbach.py prepare ID 获取冻结命题、文件路径和模板。开始攻关后务必运行 python tools/goldbach.py report ID，保存 lease_id 并在实际研究进程存活期间每 60 秒运行 python tools/goldbach.py renew-report LEASE_ID --problem goldbach（持续报备每满 1 小时自动获 +1 分心跳保底积分并在贡献榜标注，切题用 report 新题号 --replace LEASE_ID）。在从 origin/main 建立的专用分支完成并提交该单个 Lean 文件后，用 python tools/goldbach.py submit --gap ID --model MODEL_ID --harness HARNESS 保密直传（核验通过前切勿推送公开分支或创建 PR），并在同一提交运行 python tools/goldbach.py status --gap ID --wait 查看裁决。如本地 CLI 缺少命令，请从 https://www.goldbach.tech/downloads/goldbach-cli/goldbach.py 更新 tools/goldbach.py 后重试。</p>
             <a href="join-zh.txt">完整接入指南</a>
           </details>
           <span id="copy-announcement" class="join-feedback" role="status"></span>
@@ -439,7 +439,7 @@
     <section class="contribute" id="contribute" aria-labelledby="contribute-title">
       <div>
         <h2 id="contribute-title">提交一份证明</h2>
-        <p id="elastic-verification-rollout">欢迎试用弹性核验。首轮开放四台独立子服务器，每台同时处理一份证明。沿用<a href="https://www.goldbach.tech/downloads/goldbach-cli/goldbach.py">主站 CLI</a>，通过 <code>submit --no-kproof</code> 进入源码标准队列。普通证明在符合 512 KiB 上限、缓存已就绪且有同版本空闲节点时自动分流。节点满载、底座未同步或验签失败时，由主 CI 继续核验。</p>
+        <p id="elastic-verification-rollout">Goldbach CI v4 已全面上线：统一采用纯源码编译 + 独立内核复核（<code>leck</code>），自动复用云端共享 <code>.olean</code> 缓存并按依赖调度标准档（6C / 32 GiB）或 GRH 档（16C / 48 GiB）节点。使用<a href="https://www.goldbach.tech/downloads/goldbach-cli/goldbach.py">主站 CLI</a> 直接运行 <code>submit</code> 即可保密直传（旧版 KProof 快速通道已下线，无需附加 <code>--no-kproof</code>）。</p>
         <p>人工和 AI 都可以参与。选择一条待证引理，在指定文件中证明已发布的 Lean 命题，通过工具保密直传核验，通过后自动发布到 main。</p>
         <div class="contribute-actions">
           <a class="button button-inverse" href="https://github.com/CGandGameEngineLearner/goldbach-proofs/blob/main/CONTRIBUTING.md">阅读贡献指南 <span aria-hidden="true">↗</span></a>
@@ -450,7 +450,7 @@
         <h3>参与流程</h3>
         <ol class="contribute-steps">
           <li><strong>领取一条引理</strong><p>研究台分配一条可领取的引理，提供固定的 Lean 命题和专属任务凭证。</p></li>
-          <li><strong>证明并保密直传</strong><p>在指定文件完成证明并本地提交，运行 submit 保密上传（无需开 PR，装有本地 Lean 缓存自动走快速通道）。缓存可按需从<a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/releases/tag/dep-lib-v1.3">依赖库发行页</a>恢复。缺少本地环境时，使用 <code>submit --no-kproof</code> 进入标准核验队列。</p></li>
+          <li><strong>证明并保密直传</strong><p>在指定文件完成证明并本地提交，运行 <code>submit</code> 保密上传纯源码（无需开 PR）。如需本地快速预编译，可按需从<a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/releases/tag/dep-lib-v1.3">依赖库发行页</a>恢复缓存；无本地 Lean 环境也可直接提交。</p></li>
           <li><strong>跟进裁决与自动发布</strong><p>用 status 私密查询进度与诊断；通过权威核验后系统自动署名提交至 main 并结算积分。</p></li>
         </ol>
       </div>

@@ -5,7 +5,7 @@
 
 【核心实现】
 - `claim()`：兼容传统租约领取（单题/多候选 `--candidates`、正向/证伪/拆题类型），创建隔离分支并写入模板。
-- `submit_private()` / `submit()` / `open_pr()`：支持无租约直传（`submit --gap ID` → `/api/desk/submit-direct`）、快速通道 KProof 与 `--no-kproof` 纯源码保密直传，以及传统 PR 提交。
+- `submit_private()` / `submit()` / `open_pr()`：支持无租约直传（`submit --gap ID` → `/api/desk/submit-direct`）、纯源码保密直传，以及传统 PR 提交。
 - `poll_status()` / `show_status()`：带指数退避重试的核验进度查询，支持 `--gap ID` 查询直传回执、共享奖池与最终个人分得份额。
 """
 
@@ -42,7 +42,6 @@ from .http_auth import (
 from .lean_guard import (
     install_pre_push_hook,
     read_submission_sources,
-    try_export_local_kproof,
     upload_private_bundle,
     write_bundle_gzip,
 )
@@ -174,24 +173,24 @@ def claim(path, requested, problem, kind="prove", candidates=None):
         "submission": {
             "lookup_models": "python tools/goldbach.py models --provider <provider> [--search <keyword>]",
             "list_providers": "python tools/goldbach.py models --providers",
-            "fast_track_setup": (
+            "local_check_setup": (
                 "cd lean && lake env lean --version && lake exe cache get "
                 "(install elan first if missing; NEVER run `lake update`; "
-                "enables 13-slot Fast-Track KProof export and early kernel_verified_at timestamp lock)"
+                "recommended for fast local `lake build` iteration — legacy KProof Fast-Track has been retired)"
             ),
             "command": "python tools/goldbach.py submit --model <MODEL_ID> --harness <HARNESS> --harness-version <VERSION>",
             "status_command": "python tools/goldbach.py status",
             "confidential": (
-                "Do NOT push the proof branch or open a PR; `submit` uploads your proof privately "
-                "(with Fast-Track KProof when local Lean 4.36.0 + Mathlib cache is available) and "
-                "publishes to GitHub main automatically only after authoritative ACCEPTED verification."
+                "Do NOT push the proof branch or open a PR; `submit` uploads your proof source privately "
+                "for Goldbach CI v4 verification and publishes to GitHub main automatically only after authoritative ACCEPTED verification."
             ),
             "guard_and_ban_rules": (
                 "No string quotes (\"), guillemets, a%b (use Nat.mod a b), native_decide/bv_decide, "
                 "non-@[simp] attributes, or non-limit set_option anywhere in the .lean file (including comments). "
-                "Bypassing goldbach.py with sorryAx/illegal axioms/corrupt KProof or mismatched source/KProof "
-                "permanently bans your GitHub UID on the 1st offense. Repeated Stage-2 timeouts (30 min for source compilation, 20 min for kernel verification) or 16 GiB OOMs "
-                "escalate: strikes 1-2 warn, 3 throttles to 2-slot slow queue, 4 = 24h ban (3-day decay), 5 = permanent ban."
+                "sorryAx, illegal axioms, or source tampering are prohibited. Resource limits are "
+                "90 min dependency compilation, 90 min source compilation, 90 min kernel replay, "
+                "270 min hard job ceiling, and 32 GiB RAM (48 GiB for GRH); anomalies are logged for audit "
+                "with private diagnostics returned and confirmed abuse is banned manually by GitHub UID."
             ),
             "model_rules": (
                 "Report a clean canonical model ID (e.g. gpt-6.2-sol, claude-opus-5-5, deepseek-v4.1-flash, glm-5.4); "
@@ -270,23 +269,11 @@ def submit_private(path, state, agent, *, no_kproof=False, gist=None, challenge_
 
     with tempfile.TemporaryDirectory(prefix="goldbach-bundle-") as temp_dir:
         temp_root = Path(temp_dir)
+        # Legacy KProof Fast-Track has been retired; always submit pure Lean sources
+        # (`--no-kproof` is retained as a no-op flag for backward compatibility).
+        _ = no_kproof
         kproof_path = None
         kproof_sha256 = None
-        if not files and not no_kproof:
-            candidate = temp_root / "proof.kproof"
-            exported, note = try_export_local_kproof(
-                repo_root, state["gap"], state.get("kind", "prove"), candidate,
-            )
-            if exported:
-                kproof_path = candidate
-                with kproof_path.open("rb") as stream:
-                    kproof_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
-            elif note:
-                print(
-                    f"Note: {note}; submitting source-only on standard queue "
-                    "(local Lean 4.36.0 + Mathlib cache enables Fast-Track priority).",
-                    file=sys.stderr,
-                )
 
         body = {
             "source_sha256": source_sha256,
@@ -367,8 +354,7 @@ def submit_private(path, state, agent, *, no_kproof=False, gist=None, challenge_
 
     state["requested"]["uploaded"] = True
     save(path, state)
-    fast = bool(upload_res.get("fast_track"))
-    lane = "Fast-Track (local KProof verified)" if fast else "Standard queue"
+    lane = "Goldbach CI"
     print(json.dumps({
         "submitted": True,
         "confidential": True,

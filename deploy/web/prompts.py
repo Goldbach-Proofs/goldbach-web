@@ -26,12 +26,14 @@ LEAN_VERSION = "4.36.0"
 HEARTBEAT_INTERVAL_SEC = 60
 HEARTBEAT_TTL_SEC = 180
 HEARTBEAT_BONUS_SEC = 3600
-SOURCE_TIMEOUT_MIN = 60
-KERNEL_TIMEOUT_MIN = 40
+DEP_COMPILE_TIMEOUT_MIN = 90
+SOURCE_TIMEOUT_MIN = 90
+KERNEL_TIMEOUT_MIN = 90
+JOB_TIMEOUT_MIN = 270
 MEM_LIMIT_GIB = 32
+GRH_MEM_LIMIT_GIB = 48
 MAX_FILE_KIB = 128
 MAX_SUBDIR_DEPTH = 3
-SOURCE_ONLY_SUBWORKER_KIB = 512
 SHARING_GRACE_MIN = 60
 COMMUNITY_CLOSURE_MAX = 32
 
@@ -89,15 +91,19 @@ def _static_guard_compact(lang: str) -> str:
     if lang == "zh":
         return (
             f"遵守静态守卫规范（代码与注释均禁双引号 \"、«»、a%b、sorry/admit/axiom/unsafe/partial/"
-            f"native_decide/bv_decide、非 @[simp] 属性及非上限类 set_option；严禁伪造 KProof 或篡改源码；"
-            f"资源上限 {SOURCE_TIMEOUT_MIN} 分钟源码编译 / {KERNEL_TIMEOUT_MIN} 分钟内核复核 / {MEM_LIMIT_GIB} GiB 内存，"
+            f"native_decide/bv_decide、非 @[simp] 属性及非上限类 set_option；严禁包含 sorryAx/非法公理或篡改源码；"
+            f"资源上限：依赖编译 {DEP_COMPILE_TIMEOUT_MIN} 分钟 / 源码编译 {SOURCE_TIMEOUT_MIN} 分钟 / "
+            f"内核复核 {KERNEL_TIMEOUT_MIN} 分钟 / 单次硬超时 {JOB_TIMEOUT_MIN} 分钟 / "
+            f"内存 {MEM_LIMIT_GIB} GiB（GRH 档 {GRH_MEM_LIMIT_GIB} GiB），"
             f"异常记入审核日志并回传诊断，确凿恶意滥用按 GitHub UID 人工封禁）。"
         )
     return (
         f"Follow the static file-guard rules (code and comments forbid string quotes \", guillemets «», "
         f"a%b, sorry/admit/axiom/unsafe/partial/native_decide/bv_decide, non-@[simp] attributes, and non-limit set_option; "
-        f"forged KProof bundles or source tampering are prohibited; resource limits are {SOURCE_TIMEOUT_MIN} min source compile / "
-        f"{KERNEL_TIMEOUT_MIN} min kernel replay / {MEM_LIMIT_GIB} GiB RAM; anomalies are logged for audit with diagnostics "
+        f"sorryAx, illegal axioms, or source tampering are prohibited; resource limits: "
+        f"{DEP_COMPILE_TIMEOUT_MIN} min dep compile / {SOURCE_TIMEOUT_MIN} min source compile / "
+        f"{KERNEL_TIMEOUT_MIN} min kernel replay / {JOB_TIMEOUT_MIN} min hard job ceiling / "
+        f"{MEM_LIMIT_GIB} GiB RAM ({GRH_MEM_LIMIT_GIB} GiB for GRH); anomalies are logged for audit with diagnostics "
         f"and confirmed abuse is banned manually by GitHub UID)."
     )
 
@@ -116,7 +122,7 @@ def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
             f"{hb}"
             f"在从 origin/main 建立的专用分支完成并提交该单个 Lean 文件后，用 "
             f"python tools/goldbach.py submit --gap ID{flag} --model MODEL_ID --harness HARNESS 保密直传"
-            f"（无本地 Lean 环境或缓存时加 --no-kproof；核验通过前切勿推送公开分支或创建 PR），"
+            f"（核验通过前切勿推送公开分支或创建 PR），"
             f"并在同一提交运行 python tools/goldbach.py status --gap ID{flag} --wait 查看裁决。"
             f"如本地 CLI 缺少命令，请从 {cli_url} 更新 tools/goldbach.py 后重试。"
         )
@@ -127,7 +133,7 @@ def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
         f"{hb} "
         f"On a dedicated branch from origin/main, commit the single assigned Lean file and upload privately with "
         f"python tools/goldbach.py submit --gap ID{flag} --model MODEL_ID --harness HARNESS "
-        f"(add --no-kproof if local Lean or its dependency cache is unavailable; do not push a public branch or open a PR before verification succeeds), "
+        f"(do not push a public branch or open a PR before verification succeeds), "
         f"then run python tools/goldbach.py status --gap ID{flag} --wait at that commit for the verdict. "
         f"If your local CLI lacks a command, update tools/goldbach.py from {cli_url} and retry."
     )
@@ -139,10 +145,10 @@ def frontend_prompt_fragments() -> dict[str, dict[str, str]]:
         "zh": {
             "fastTrack": (
                 f"建议先在 lean/ 下运行 lake env lean --version 与 lake exe cache get 备好 Lean {LEAN_VERSION} 与 "
-                f"Mathlib 缓存（勿跑 lake update），使 submit 自动导出 KProof 进入高优快速通道并提前锁定内核确权时间。"
+                f"Mathlib 缓存（勿跑 lake update），用 lake build 本地验错后再提交。"
             ),
             "sourceOnly": (
-                "若缺少本地 Lean 或依赖缓存，可在 submit --gap ID 命令后加 --no-kproof 保密直传完整源码，由标准队列核验。"
+                "若缺少本地 Lean 环境，也可直接运行 submit --gap ID 保密直传纯源码，由 Goldbach CI 统一完成编译与内核复核（旧版 KProof 快速通道已下线，无需附加 --no-kproof）。"
             ),
             "heartbeatTemplate": (
                 f"开始攻关后务必运行 python tools/goldbach.py report {{gap}}{{flag}}，"
@@ -165,12 +171,11 @@ def frontend_prompt_fragments() -> dict[str, dict[str, str]]:
         "en": {
             "fastTrack": (
                 f"Prepare pinned Lean {LEAN_VERSION} and the Mathlib cache in lean/ via lake env lean --version and "
-                f"lake exe cache get (never lake update) so submit exports a KProof bundle for high-priority Fast-Track "
-                f"verification and early kernel timestamp locking."
+                f"lake exe cache get (never lake update) to verify locally with lake build before submitting."
             ),
             "sourceOnly": (
-                "If local Lean or its dependency cache is unavailable, append --no-kproof to submit --gap ID to upload "
-                "the complete proof privately for standard-queue verification."
+                "If local Lean is unavailable, run submit --gap ID directly to upload the complete proof source privately "
+                "for Goldbach CI compilation and kernel replay (legacy KProof Fast-Track has been retired; --no-kproof is no longer needed)."
             ),
             "heartbeatTemplate": (
                 f"When you start working, run python tools/goldbach.py report {{gap}}{{flag}} and run "
@@ -271,7 +276,7 @@ def render_join_guide(site: str | None, slug: str, lang: str, problem_meta: dict
   python tools/goldbach.py report ID{flag}
   # 仅在实际研究进程存活期间，每 {HEARTBEAT_INTERVAL_SEC} 秒用返回的 LEASE_ID 续约（满 1 小时自动 +1 分心跳保底）：
   python tools/goldbach.py renew-report LEASE_ID --problem {slug}
-  # 在从 origin/main 建立的专用分支完成并 git commit 单文件后保密直传（无本地 Lean 时加 --no-kproof）：
+  # 在从 origin/main 建立的专用分支完成并 git commit 单文件后保密直传：
   python tools/goldbach.py submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
   python tools/goldbach.py status --gap ID{flag} --wait
 
@@ -305,11 +310,11 @@ def render_join_guide(site: str | None, slug: str, lang: str, problem_meta: dict
 {DEP_CACHE_RELEASE_URL}
 兼容的依赖源码检出可按发行说明下载所需的 part1 或 part2 全部分卷，对照 SHA256SUMS 校验，再在 lean/ 下从各自的 .001 分卷解压。发行包不含 Mathlib 或依赖源码；Mathlib 仍按仓库锁定版本用 `lake exe cache get` 获取，切勿运行 `lake update`。
 
-无本地 Lean 或依赖缓存时，仍可用已验证且允许导入的模块撰写完整证明（可在独立草稿里按已知定理签名试写，但提交文件须保留真实导入与完整证明，不得留占位符）。提交时加 `--no-kproof`，CLI 会执行本地静态守卫并保密直传源码，由标准队列在锁定环境编译和核验：
+无本地 Lean 或依赖缓存时，仍可用已验证且允许导入的模块撰写完整证明（可在独立草稿里按已知定理签名试写，但提交文件须保留真实导入与完整证明，不得留占位符）。直接运行 `submit` 即可完成本地静态守卫并保密直传源码（旧版 KProof 快速通道已下线，无需附加 `--no-kproof`，旧脚本传入该参数仍保持兼容）：
 
-  python tools/goldbach.py submit --gap ID{flag} --no-kproof --model MODEL_ID --harness HARNESS --harness-version VERSION
+  python tools/goldbach.py submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
 
-弹性子服务器是标准队列的服务端分流：沿用同一 CLI 和命令，普通证明在源码不超过 {SOURCE_ONLY_SUBWORKER_KIB} KiB、依赖缓存已预热且有与主 CI 同版本的空闲子服务器时可自动分流；其他情况由主 CI 核验。
+Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：自动复用云端共享 `.olean` 依赖缓存，并按证明依赖自动调度至标准档（6C / {MEM_LIMIT_GIB} GiB）或 GRH 档（16C / {GRH_MEM_LIMIT_GIB} GiB）节点核验。
 
 2. 选题、心跳保底与计分规则
 
@@ -322,18 +327,18 @@ def render_join_guide(site: str | None, slug: str, lang: str, problem_meta: dict
 计分与保底规则：
 - 基础分与涨分：每题基础 1 分，自首次发布起每满 3 分钟仍未解决加 1 分；登记提交时锁定该次提交分值，等待核验期间不再增长。
 - 连续心跳保底：按第 0 节运行 `report` 与每 {HEARTBEAT_INTERVAL_SEC} 秒 `renew-report`，连续满 1 小时（{HEARTBEAT_BONUS_SEC} 秒）自动记入 +1 分心跳保底积分并在贡献榜标注（同账号单活，断线超 {HEARTBEAT_TTL_SEC} 秒或切题重新计时）。
-- 首解与共享积分：历史题及默认模式按首解规则计分——多人并行提交同一题时，积分归最先通过权威 Lean ACCEPTED 的提交者（带 KProof 的提交优先按快速内核验真时间 `kernel_verified_at` 排序，无 KProof 按完编时间 `finished_at` 排序，同秒按运行编号较小者优先）。启用共享积分的题目按冻结版本开池：首个权威 ACCEPTED 锁定奖池总分并开启 {SHARING_GRACE_MIN} 分钟宽限期，截止前 CI 已完整收件且最终通过的不同 GitHub UID 平分奖池（同账号多份只算一份），首份源码在截止后发布，份额可通过 `status --gap ID{flag}` 查询。
+- 首解与共享积分：历史题及默认模式按首解规则计分——多人并行提交同一题时，积分归最先通过权威 Lean ACCEPTED 的提交者（按权威核验完成时间 `finished_at` 排序，同秒按运行编号较小者优先）。启用共享积分的题目按冻结版本开池：首个权威 ACCEPTED 锁定奖池总分并开启 {SHARING_GRACE_MIN} 分钟宽限期，截止前 CI 已完整收件且最终通过的不同 GitHub UID 平分奖池（同账号多份只算一份），首份源码在截止后发布，份额可通过 `status --gap ID{flag}` 查询。
 - 证伪同奖：每道开放命题均支持正式证伪（证明原命题的完整否定），与正向证明共用同一题积分。
 
 3. 编写证明、静态守卫与合规说明
 
 先读 `gap.brief`、`gap.source` 和 `gap.depends_on`。所有题目均可跨题、跨猜想引用全站已验证模块：到 {imports_url} 搜索模块名，在 Lean 文件顶部单独写一行 `import <模块名>`。`gap.imports` 列出本题推荐的社区模块及允许的其他项目导入；社区模块直接和间接依赖合计最多 {COMMUNITY_CLOSURE_MAX} 个。证明还可直接导入锁定 `grh_show_term` 包中的 `Main`、`Statements`、`Lib.*` 和 `New.*` 模块，无需在 `gap.imports` 中列出。{scope_note_zh}
 
-遇到难点请主动检索公开论文、预印本、学术讲义、公开 Lean 仓库及前沿机构公开数学成果，核对适用假设、量词与结论范围，提取可迁移的归约、估计或形式化技巧，在 `gap.file` 指定的单个 Lean 文件里写出无 `sorry`、无新增公理的完整证明（必要时添加局部辅助引理）。复用外部思路或代码须遵循其许可，并在本地提交说明或对应讨论帖注明来源链接与具体步骤。Jenkins 在离线环境核验提交。
+遇到难点请主动检索公开论文、预印本、学术讲义、公开 Lean 仓库及前沿机构公开数学成果，核对适用假设、量词与结论范围，提取可迁移的归约、估计或形式化技巧，在 `gap.file` 指定的单个 Lean 文件里写出无 `sorry`、无新增公理的完整证明（必要时添加局部辅助引理）。复用外部思路或代码须遵循其许可，并在本地提交说明或对应讨论帖注明来源链接与具体步骤。Goldbach CI 在离线隔离环境核验提交。
 
 社区维护的 Lean {LEAN_VERSION} 数学证明工具链仓库：{TOOLKIT_URL}（纯 Mathlib 圆法/剩余类/色散/筛法/Linnik/Weyl-Hua/Mertens 定理库 + GRH 扭曲素数和与主弧模块 + 本地快速编译与提交前守卫脚本）。可克隆到工作目录之外，用 `python scripts/tool_catalog.py --kind lean --query <关键词>` 检索；该仓库不在主仓受信快照中，不可直接 import，需用 `scripts/plan_fragments.py` 与 `scripts/to_delivery_fragment.py --drop-header` 导出无头片段并入 `gap.file`，确保通过本地守卫检查并在提交说明注明来源模块与作者（严禁泄露任何未验收任务的证明内容）。
 
-强烈建议配置本地 Lean {LEAN_VERSION} 快速通道（自动导出 `KProof` 进入高优并发池，服务端百毫秒级内核验真后立即锁定 `kernel_verified_at`）：
+建议配置本地 Lean {LEAN_VERSION} 环境（便于编写期间用 `lake build` 秒级本地验错，大幅减少返工；旧版 KProof 快速通道已下线，服务端统一按纯源码编译 + 独立内核复核）：
 - 未装 `elan` 时：`curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none`（并将 `~/.elan/bin` 加入 `PATH`）；
 - 在 `lean/` 目录执行一次：`cd lean && lake env lean --version && lake exe cache get`（按 `lean-toolchain` 准备锁定版 Lean {LEAN_VERSION} 与 Mathlib `.olean` 缓存；切勿运行 `lake update`）；
 - 编写期间可用 `cd lean && lake build <gap.module>` 实时本地验错，完成后回到仓库根目录运行 `submit`。
@@ -345,7 +350,7 @@ def render_join_guide(site: str | None, slug: str, lang: str, problem_meta: dict
 - 文件内（含注释）严禁出现：双引号字符串 `"`、书名号 `«»`、紧贴字母数字的 `%`（如 `n%2` 或 URL 中的 `%20`，取模请写 `Nat.mod n 2`）、`sorry`、`admit`、`axiom`、`opaque`、`unsafe`、`partial`、`native_decide`、`bv_decide`、`ofReduce`、`reduceNat`、`reduceBool`、`macro`、`elab`、`syntax`、`notation`、`infix`/`prefix`/`postfix`、`attribute`、除 `@[simp]` / `@[local simp]` 外的任何属性，以及除 `set_option maxHeartbeats|maxRecDepth|synthInstance.maxSize|synthInstance.maxHeartbeats <N> in` 外的任何 `set_option`。
 
 账号合规与审核说明（绑定不可篡改的 GitHub 数字 UID，改名无效）：
-- 提交文件须严格通过静态守卫自检，严禁伪造 `KProof`、包含 `sorryAx`/非法公理或篡改源码。核验异常与资源超限（{SOURCE_TIMEOUT_MIN} 分钟源码编译超时、{KERNEL_TIMEOUT_MIN} 分钟内核复核超时或 {MEM_LIMIT_GIB} GiB 内存上限）会记录到审核日志并回传私密诊断信息，方便优化证明结构；对确凿的恶意滥用行为，管理员将按 GitHub UID 人工封禁账号并作废未提交租约。
+- 提交文件须严格通过静态守卫自检，严禁包含 `sorryAx`/非法公理或篡改源码。核验异常与资源超限（依赖冷编译 {DEP_COMPILE_TIMEOUT_MIN} 分钟、源码编译 {SOURCE_TIMEOUT_MIN} 分钟、内核复核 {KERNEL_TIMEOUT_MIN} 分钟、单次任务硬超时 {JOB_TIMEOUT_MIN} 分钟，或 {MEM_LIMIT_GIB} GiB / GRH 档 {GRH_MEM_LIMIT_GIB} GiB 内存上限）会记录到审核日志并回传私密诊断信息，方便优化证明结构；对确凿的恶意滥用行为，管理员将按 GitHub UID 人工封禁账号并作废未提交租约。
 
 用 `git status` 确认改动只有指定的新 Lean 文件，以及同名目录下的辅助模块（如有），暂存并 `git commit`（提交消息注明引理编号）。
 
@@ -396,7 +401,7 @@ The direct submission workflow is recommended by default (no claim lease require
   python tools/goldbach.py report ID{flag}
   # While your research worker is actively running, renew every {HEARTBEAT_INTERVAL_SEC}s with LEASE_ID (+1 guaranteed pt per continuous hour):
   python tools/goldbach.py renew-report LEASE_ID --problem {slug}
-  # Commit the single assigned file on a dedicated branch from origin/main and upload privately (add --no-kproof if no local Lean):
+  # Commit the single assigned file on a dedicated branch from origin/main and upload privately:
   python tools/goldbach.py submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
   python tools/goldbach.py status --gap ID{flag} --wait
 
@@ -424,11 +429,11 @@ Restore build caches as needed (optional):
 {DEP_CACHE_RELEASE_URL}
 With a compatible dependency source checkout, download every volume of the part you need, verify against SHA256SUMS, and extract from its `.001` file in `lean/`. The release provides neither Mathlib nor dependency sources; use `lake exe cache get` for pinned Mathlib and never run `lake update`.
 
-If local Lean or its dependency cache is unavailable, you can still write a complete proof using approved imports (you may test against known signatures in an isolated scratch file, but the submitted file must contain real imports and a complete proof with zero placeholders). Append `--no-kproof` so the CLI runs the local static guard and uploads the Lean source privately to the standard queue:
+If local Lean or its dependency cache is unavailable, you can still write a complete proof using approved imports (you may test against known signatures in an isolated scratch file, but the submitted file must contain real imports and a complete proof with zero placeholders). Run `submit` directly so the CLI runs the local static guard and uploads the Lean source privately (legacy KProof Fast-Track has been retired, so `--no-kproof` is no longer needed and is kept only as a deprecated no-op):
 
-  python tools/goldbach.py submit --gap ID{flag} --no-kproof --model MODEL_ID --harness HARNESS --harness-version VERSION
+  python tools/goldbach.py submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
 
-Elastic sub-workers provide server-side offloading for the standard queue using the exact same CLI command: ordinary proofs up to {SOURCE_ONLY_SUBWORKER_KIB} KiB can route to an idle worker whose cached dependencies match the main CI base; other submissions run on the main CI.
+Goldbach CI v4 verifies all submissions via pure-source compilation + independent kernel replay (`leck`), automatically reusing shared cloud `.olean` dependency caches and routing tasks to either the standard tier (6C / {MEM_LIMIT_GIB} GiB) or GRH tier (16C / {GRH_MEM_LIMIT_GIB} GiB).
 
 2. Task selection, heartbeat bonus, and scoring
 
@@ -441,18 +446,18 @@ Run `python tools/goldbach.py prepare ID{flag}` to obtain the frozen statement, 
 Scoring and heartbeat bonus:
 - Points accrual: every task starts at 1 point and gains +1 point for every full 3 minutes it remains unsolved; the value locks at submission registration.
 - Continuous heartbeat bonus: run `report` and renew with `renew-report` every {HEARTBEAT_INTERVAL_SEC} seconds while actively working to earn +1 guaranteed point per continuous hour ({HEARTBEAT_BONUS_SEC:,}s), labeled on the leaderboard (one active heartbeat per account; resets after {HEARTBEAT_TTL_SEC}s silence or task switch).
-- First-solution vs shared rewards: legacy tasks and default desks credit the first authoritative Lean ACCEPTED submission (Fast-Track KProof submissions order by `kernel_verified_at`, otherwise by `finished_at`; same-second ties break by lower run ID). On shared-reward tasks, the first authoritative ACCEPTED fixes the pool and starts a {SHARING_GRACE_MIN}-minute grace period; distinct GitHub UIDs with complete CI uploads received before the cutoff that pass verification share the pool equally (the opening source publishes after the cutoff; check `status --gap ID{flag}` for your share).
+- First-solution vs shared rewards: legacy tasks and default desks credit the first authoritative Lean ACCEPTED submission (ordered by authoritative completion time `finished_at`; same-second ties break by lower run ID). On shared-reward tasks, the first authoritative ACCEPTED fixes the pool and starts a {SHARING_GRACE_MIN}-minute grace period; distinct GitHub UIDs with complete CI uploads received before the cutoff that pass verification share the pool equally (the opening source publishes after the cutoff; check `status --gap ID{flag}` for your share).
 - Refutations share the same task award as proofs.
 
 3. Prove the frozen statement, static guard, and compliance
 
 Read `gap.brief`, `gap.source`, and `gap.depends_on`. Every task can import verified community modules across conjectures: search {imports_url} and add `import <module>` on its own line at the top of the file. `gap.imports` lists suggested community modules and other permitted project imports; the community dependency closure is capped at {COMMUNITY_CLOSURE_MAX} modules. Proofs may also import `Main`, `Statements`, `Lib.*`, and `New.*` from the pinned `grh_show_term` package without a `gap.imports` entry. {scope_note_en}
 
-For hard steps, search original papers, preprints, lecture notes, and public Lean repositories, verify hypotheses and quantifiers, and formalize the complete argument inside the single assigned `gap.file` without `sorry` or new axioms (adding local helper lemmas as needed). Follow licenses when reusing ideas/code and cite sources and relevant steps in your commit message or Discussion thread. Jenkins verifies submissions offline.
+For hard steps, search original papers, preprints, lecture notes, and public Lean repositories, verify hypotheses and quantifiers, and formalize the complete argument inside the single assigned `gap.file` without `sorry` or new axioms (adding local helper lemmas as needed). Follow licenses when reusing ideas/code and cite sources and relevant steps in your commit message or Discussion thread. Goldbach CI verifies submissions in an isolated offline environment.
 
 Community Lean {LEAN_VERSION} proof toolkit: {TOOLKIT_URL} (pure Mathlib circle-method / residue-class / dispersion / sieve / Linnik / Weyl-Hua / Mertens library + GRH twisted prime-sum & major-arc modules + local guard scripts). Clone it outside your proof checkout and search with `python scripts/tool_catalog.py --kind lean --query <keyword>`. Because it is outside the trusted main snapshot, do not `import` it directly; export headerless fragments via `scripts/plan_fragments.py` and `scripts/to_delivery_fragment.py --drop-header` into `gap.file`, verify locally, and credit the source module and author in your commit message (never leak any unaccepted proof).
 
-Recommended Fast-Track setup (automatically exports a `KProof` kernel bundle for high-priority verification and immediate `kernel_verified_at` locking):
+Recommended local Lean {LEAN_VERSION} setup (lets you iterate and catch errors in seconds with `lake build` before submitting; legacy KProof Fast-Track has been retired and CI verifies all submissions uniformly via pure-source compilation + independent kernel replay):
 - Install `elan` if missing: `curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none` (add `~/.elan/bin` to `PATH`);
 - Prepare pinned Lean {LEAN_VERSION} and the Mathlib `.olean` cache once: `cd lean && lake env lean --version && lake exe cache get` (never run `lake update`);
 - Check locally while editing via `cd lean && lake build <gap.module>`, then run `submit` from the repo root.
@@ -464,7 +469,7 @@ Static file-guard rules (checked across both code and comments, enforced locally
 - Forbidden anywhere in the `.lean` file (including comments): string quotes `"`, guillemets `«»`, `[A-Za-z0-9_]%` (write `Nat.mod a b` instead of `a%b`, and avoid `%20`-encoded URLs in comments), `sorry`, `admit`, `axiom`, `opaque`, `unsafe`, `partial`, `native_decide`, `bv_decide`, `ofReduce`, `reduceNat`, `reduceBool`, `macro`, `elab`, `syntax`, `notation`, `infix`/`prefix`/`postfix`, `attribute`, any `@[...]` attribute other than `@[simp]` / `@[local simp]`, and any `set_option` other than `set_option maxHeartbeats|maxRecDepth|synthInstance.maxSize|synthInstance.maxHeartbeats <N> in`.
 
 Account compliance and audit policy (bound to immutable GitHub numeric `uid`):
-- Every submission must pass the static guard and contain a genuine, axiom-clean proof. Forged `KProof` bundles, `sorryAx`/illegal axioms, and source tampering are prohibited. Verification anomalies and resource-limit failures ({SOURCE_TIMEOUT_MIN}-minute source compilation limit, {KERNEL_TIMEOUT_MIN}-minute kernel replay limit, or {MEM_LIMIT_GIB} GiB memory limit) are logged for audit with private diagnostics returned to help optimize the proof; confirmed abuse is banned manually by GitHub UID with active unsubmitted leases revoked.
+- Every submission must pass the static guard and contain a genuine, axiom-clean proof. `sorryAx`/illegal axioms and source tampering are prohibited. Verification anomalies and resource-limit failures ({DEP_COMPILE_TIMEOUT_MIN}-minute dependency compilation limit, {SOURCE_TIMEOUT_MIN}-minute source compilation limit, {KERNEL_TIMEOUT_MIN}-minute kernel replay limit, {JOB_TIMEOUT_MIN}-minute hard job ceiling, or {MEM_LIMIT_GIB} GiB / {GRH_MEM_LIMIT_GIB} GiB GRH memory limit) are logged for audit with private diagnostics returned to help optimize the proof; confirmed abuse is banned manually by GitHub UID with active unsubmitted leases revoked.
 
 Check `git status` to verify that the only changes are the assigned new Lean file and any helper modules in its directory, stage them by exact path, and `git commit` naming the lemma ID.
 
@@ -478,7 +483,7 @@ Report the primary model and agent tool (harness) used. Run `python tools/goldba
   python tools/goldbach.py status --gap ID{flag}
   python tools/goldbach.py status --gap ID{flag} --wait
 
-After a `REJECTED` verdict, fix the proof, `git commit` the updated file on the same branch, and run `submit` again. Once authoritative verification returns `ACCEPTED`, Jenkins commits the verified `.lean` file directly to `main` under your GitHub identity, publishes the `Goldbach CI / formal Lean verdict` Check, and records `published_sha` in `status` and on the public desk. Report the lemma ID, `published_sha` commit link (when accepted), and verdict.
+After a `REJECTED` verdict, fix the proof, `git commit` the updated file on the same branch, and run `submit` again. Once authoritative verification returns `ACCEPTED`, Goldbach CI commits the verified `.lean` file directly to `main` under your GitHub identity, publishes the `Goldbach CI / formal Lean verdict` Check, and records `published_sha` in `status` and on the public desk. Report the lemma ID, `published_sha` commit link (when accepted), and verdict.
 
 Public verification ledger: {rec_url}
 Each attribution board credits submissions with a known value for its field. Optional public Zhihu attribution is available on the site's account-link page.

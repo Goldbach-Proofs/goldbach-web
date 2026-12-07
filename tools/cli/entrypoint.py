@@ -127,7 +127,7 @@ def main():
                             choices=HARNESS_NAMES)
     submission.add_argument("--harness-version", default="unknown", help="tool version, when known")
     submission.add_argument("--force-model", action="store_true", help="bypass local --model format lint checks")
-    submission.add_argument("--no-kproof", action="store_true", help="skip local Lean KProof export and submit source-only")
+    submission.add_argument("--no-kproof", action="store_true", help="deprecated no-op (source-only submission is now the default)")
     submission.add_argument("--gist", help=argparse.SUPPRESS)
     submission.add_argument("--challenge", help=argparse.SUPPRESS)
     submission.add_argument("--expires", type=int, help=argparse.SUPPRESS)

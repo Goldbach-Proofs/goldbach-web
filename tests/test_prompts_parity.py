@@ -23,7 +23,7 @@ class PromptsParityTestCase(unittest.TestCase):
                 self.assertIn(f"renew-report LEASE_ID --problem {slug}", text)
                 self.assertIn("+1", text)
                 self.assertIn(f"submit --gap ID{flag}", text)
-                self.assertIn("--no-kproof", text)
+                self.assertNotIn("--no-kproof", text)
                 self.assertIn(f"status --gap ID{flag} --wait", text)
                 self.assertNotIn("DESK_SLUG", text)
                 self.assertNotIn("movan.tech", text)
@@ -43,17 +43,31 @@ class PromptsParityTestCase(unittest.TestCase):
                 self.assertIn(f"report ID{flag}", guide)
                 self.assertIn(f"renew-report LEASE_ID --problem {slug}", guide)
                 self.assertIn(f"submit --gap ID{flag} --model MODEL_ID --harness HARNESS", guide)
-                self.assertIn(f"submit --gap ID{flag} --no-kproof", guide)
+                self.assertNotIn(f"submit --gap ID{flag} --no-kproof", guide)
                 self.assertIn(f"status --gap ID{flag} --wait", guide)
                 self.assertIn(f"\npython tools/goldbach.py claim{flag}\n", guide)
                 self.assertIn("https://staging.goldbach.tech/downloads/goldbach-cli/goldbach.py", guide)
                 self.assertIn("https://staging.goldbach.tech/verified-imports.json", guide)
                 self.assertIn("32 GiB", guide)
+                self.assertIn("48 GiB", guide)
+                self.assertIn("90", guide)
+                self.assertIn("270", guide)
                 self.assertIn("discussion.search_url", guide)
                 self.assertIn("goldbach-grh-circle-toolkit", guide)
                 if meta:
                     self.assertIn("https://example.org/paper", guide)
-                for forbidden in ("DESK_SLUG", "www.movan.tech", "13 槽", "13-slot", "审记日志", "30 分钟"):
+                for forbidden in (
+                    "DESK_SLUG",
+                    "www.movan.tech",
+                    "13 槽",
+                    "13-slot",
+                    "审记日志",
+                    "30 分钟",
+                    "40 分钟",
+                    "40-minute",
+                    "60-minute source",
+                    "Jenkins",
+                ):
                     self.assertNotIn(forbidden, guide, f"{forbidden!r} leaked into {slug}/{lang}")
 
     def test_static_files_and_bundle_match_single_source(self):
@@ -61,7 +75,8 @@ class PromptsParityTestCase(unittest.TestCase):
         self.assertIn("_EMBEDDED_PROMPT_FRAGMENTS", site_js)
         self.assertIn("renew-report LEASE_ID --problem", site_js)
         self.assertIn("+1", site_js)
-        for forbidden in ("www.movan.tech", "13 槽", "13-slot", "审记日志"):
+        self.assertIn("270", site_js)
+        for forbidden in ("www.movan.tech", "13 槽", "13-slot", "审记日志", "40 分钟", "40 min kernel"):
             self.assertNotIn(forbidden, site_js)
 
         for lang, rel_html in (("zh", "deploy/zh.html"), ("en", "deploy/en.html")):
