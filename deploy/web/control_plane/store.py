@@ -1512,7 +1512,7 @@ class PlatformStore:
                     module = row["module"]
                     entry_file = row["file"]
                 elif kind == "refute":
-                    if target_module and target_file and policy.MODULE_RE.fullmatch(target_module):
+                    if target_module and target_file and policy.PROOF_MODULE_RE.fullmatch(target_module):
                         module, entry_file = target_module, target_file
                     else:
                         module, entry_file = policy.refute_module_for(desk, task_id)

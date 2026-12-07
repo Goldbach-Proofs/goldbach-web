@@ -443,6 +443,72 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertEqual(gb_desk.gaps["L-sieve-parity-base"]["track"], "sieve-migrated")
         self.assertEqual(gb_desk.gaps["L-sieve-parity-step"]["depends_on"], ["L-sieve-parity-base"])
 
+    def test_refute_submission_with_target_module_and_route_refutations_closed_task(self):
+        from deploy.web import board as web_board, pages as web_pages
+
+        # 1. Regression for PUT /api/v1/desk-upload refute submissions (policy.MODULE_RE AttributeError)
+        self._create_admin_task("L-goldbach-refute-target", "∀ n : Nat, n = n")
+        actor_row = self.store.ensure_actor("alice")
+        actor = {"actor_id": actor_row["id"], "handle": actor_row["handle"], "scopes": ["submit"]}
+        target_mod = "Conjectures.Cuts.Refute0123456789abcdef01234567"
+        target_file = "lean/Conjectures/Cuts/Refute0123456789abcdef01234567.lean"
+        sub = self.store.create_submission(
+            task_id="L-goldbach-refute-target",
+            kind="refute",
+            files={target_file: b"import Mathlib\ntheorem refute_seed : False := by trivial\n"},
+            actor=actor,
+            target_module=target_mod,
+            target_file=target_file,
+        )
+        self.assertEqual(sub["module"], target_mod)
+        self.assertEqual(sub["entry_file"], target_file)
+
+        # 2. Regression for KeyError in pages.route_refutations when a static task is closed/removed
+        sp_desk = SimpleNamespace(
+            gaps={
+                "L-square-packing-keep": {
+                    "id": "L-square-packing-keep",
+                    "plain_statement": {"zh": "保留题", "en": "Keep"},
+                    "refutation": {"status": "verified", "pr": 42},
+                }
+            }
+        )
+        problems = {
+            "square-packing": {
+                "roadmap": [
+                    {
+                        "route_id": "seventeen-square-frontier",
+                        "zh": ("十七正方形前沿", "说明"),
+                        "en": ("17-square frontier", "desc"),
+                        "tasks": [
+                            {"id": "L-square-packing-keep", "zh": "保留题", "en": "Keep"},
+                            {"id": "L-square-packing-seventeen-lower-4661", "zh": "已关闭题", "en": "Closed"},
+                        ],
+                    }
+                ]
+            }
+        }
+        routes = web_board.desk_routes(
+            "square-packing",
+            "zh",
+            desks={"square-packing": sp_desk},
+            gaps=[],
+            problems=problems,
+            goldbach_catalogue={},
+        )
+        self.assertEqual(len(routes), 1)
+        self.assertEqual(list(routes[0][3].keys()), ["L-square-packing-keep"])
+
+        fake_app = SimpleNamespace(DESKS={"square-packing": sp_desk})
+        rendered = web_pages.route_refutations(
+            fake_app,
+            "square-packing",
+            ["L-square-packing-keep", "L-square-packing-seventeen-lower-4661"],
+            "zh",
+        )
+        self.assertIn("已证伪", rendered)
+        self.assertIn("#42", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

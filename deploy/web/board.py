@@ -227,12 +227,13 @@ def global_graph_snapshot(cache, desks):
 
 def desk_routes(slug, lang, *, desks, gaps, problems, goldbach_catalogue, approved_routes=None):
     """Read route membership from the catalogue used by the claim service."""
+    live_gaps = desks[slug].gaps
     if slug != "goldbach":
         routes = [
             (
                 stage.get("route_id") or stage.get("route_source") or f"stage-{i+1}",
                 *stage[lang],
-                {task["id"]: task[lang] for task in stage["tasks"]},
+                {task["id"]: task[lang] for task in stage["tasks"] if task["id"] in live_gaps},
                 [],
             )
             for i, stage in enumerate(problems[slug]["roadmap"])
@@ -240,6 +241,8 @@ def desk_routes(slug, lang, *, desks, gaps, problems, goldbach_catalogue, approv
     else:
         groups = {}
         for gap in gaps:
+            if gap["id"] not in live_gaps:
+                continue
             groups.setdefault(gap.get("track"), {})[gap["id"]] = gap["plain_statement"][lang]
         tracks = goldbach_catalogue.get("tracks", [])
         titles = {t["id"]: t["title"][lang] for t in tracks}

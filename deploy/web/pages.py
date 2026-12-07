@@ -47,8 +47,10 @@ TWIN_PRIMES_COPY = {
 def route_refutations(app, slug, tasks, lang):
     labels = {"pending": ("反证待核验", "Refutation under review"), "verified": ("已证伪", "Refuted")}
     notes = []
+    desk_gaps = app.DESKS[slug].gaps
     for task in tasks:
-        ref = app.DESKS[slug].gaps[task].get("refutation")
+        gap = desk_gaps.get(task)
+        ref = gap.get("refutation") if gap else None
         if ref:
             badge = f' · #{int(ref["pr"])}' if ref.get("pr") else (f' · {ref["head"][:7]}' if ref.get("head") else "")
             notes.append(f'{labels[ref["status"]][lang != "zh"]}{badge}')

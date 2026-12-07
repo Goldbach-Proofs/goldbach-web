@@ -27,6 +27,7 @@ TASK_ID_RE = re.compile(r"^L-[a-z0-9]+(?:-[a-z0-9]+)*$")
 DESK_SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 ROUTE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 PROOF_MODULE_RE = re.compile(r"^Conjectures(?:\.[A-Z][A-Za-z0-9_]*){2,6}$")
+MODULE_RE = PROOF_MODULE_RE
 HELPER_RELPATH_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*(?:/[A-Z][A-Za-z0-9_]*)*\.lean$")
 IMPORT_LINE_RE = re.compile(r"^\s*import\s+([A-Za-z0-9_.]+)\s*$")
 THEOREM_DECL_RE = re.compile(r"(?m)^\s*(?:private\s+|protected\s+)?theorem\s+([A-Za-z0-9_.']+)")
