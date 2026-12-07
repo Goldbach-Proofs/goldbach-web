@@ -1,22 +1,18 @@
-"""Lean 证明本地静态守卫、KProof 导出、保密包上传与防泄露钩子。
+"""Lean 证明本地静态守卫、保密包上传与防泄露钩子。
 
 【设计意图】
 在证明上传到核验服务器前先于本地拦截 `sorry`、禁用公理、双引号、非法导入与控制字符，避免贡献者误触封号红线，并将打包上传和 Git 防误推逻辑独立隔离。
 
 【核心实现】
 - `local_check_proof()`：执行与服务端一致的静态规则预检，提前暴露违规语法与超限体积。
-- `try_export_local_kproof()`：在具备本地 Lean/Mathlib 缓存时编译并导出快速通道 `KProof`。
-- `write_bundle_gzip()`、`upload_private_bundle()`、`install_pre_push_hook()`：打包加密上传保密证明，并安装 pre-push 钩子防止未过审分支被意外推到公开仓。
+- `write_bundle_gzip()`、`upload_private_bundle()`、`install_pre_push_hook()`：打包上传保密证明，并安装 pre-push 钩子防止未过审分支被意外推到公开仓。
 """
 
 import gzip
 import json
 import re
-import shutil
 import struct
 import subprocess
-import sys
-import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -219,84 +215,7 @@ def read_submission_sources(repo_root, base, head, gap, kind):
     return sources
 
 
-def try_export_local_kproof(repo_root, gap, kind, out_path):
-    lean_dir = repo_root / "lean"
-    if shutil.which("lake") is None or not (lean_dir / "lean-toolchain").is_file():
-        return False, "Lean/lake is not installed locally"
-    try:
-        version = subprocess.check_output(
-            ["lake", "env", "lean", "--version"],
-            cwd=lean_dir, encoding="utf-8", stderr=subprocess.PIPE, timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False, "local Lean toolchain is not initialized"
-    if "4.36.0" not in version:
-        return False, f"local Lean version differs from pinned 4.36.0 ({version.splitlines()[0] if version else 'unknown'})"
-    mathlib_oleans = (
-        lean_dir / ".lake" / "packages" / "mathlib" / ".lake" / "build" / "lib" / "lean" / "Mathlib.olean",
-        lean_dir / ".lake" / "build" / "lib" / "lean" / "Mathlib.olean",
-    )
-    if not any(candidate.is_file() for candidate in mathlib_oleans):
-        return False, "local Mathlib .olean cache not found (run `cd lean && lake exe cache get`)"
-
-    checklemma_name = "checklemma.exe" if sys.platform == "win32" else "checklemma"
-    checklemma_bin = lean_dir / ".lake" / "build" / "bin" / checklemma_name
-    checklemma_src = lean_dir / "CheckLemma.lean"
-    if not checklemma_bin.is_file() or (
-        checklemma_src.is_file() and checklemma_bin.stat().st_mtime < checklemma_src.stat().st_mtime
-    ):
-        print("Building local CheckLemma kernel verifier...", file=sys.stderr)
-        built = subprocess.run(
-            ["lake", "build", "checklemma"],
-            cwd=lean_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-        )
-        if built.returncode != 0:
-            return False, "local checklemma binary lacks KProof support or failed to build"
-
-    module = gap["module"]
-    # The helper target is not the user's proof: if it is missing or broken, fall back to a
-    # source-only submission instead of blaming the file for a toolchain failure.
-    defs_res = subprocess.run(
-        ["lake", "build", "ResearchSupport.Defs"],
-        cwd=lean_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-    )
-    if defs_res.returncode != 0:
-        return False, "the local ResearchSupport.Defs target did not build"
-    print(f"Compiling {module} locally for Fast-Track kernel verification...", file=sys.stderr)
-    compile_res = subprocess.run(
-        ["lake", "build", module],
-        cwd=lean_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-    )
-    if compile_res.returncode != 0:
-        sys.stderr.write(compile_res.stdout or "")
-        raise SystemExit("Local Lean compilation failed; fix the errors above before submitting.")
-
-    mode = {"prove": "check", "cut": "reduce", "refute": "refute"}[kind]
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".stmt", delete=False) as stmt_tmp:
-        stmt_tmp.write(gap["statement"])
-        stmt_path = Path(stmt_tmp.name)
-    try:
-        verify_res = subprocess.run(
-            ["lake", "env", str(checklemma_bin), module, str(stmt_path), mode],
-            cwd=lean_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-        )
-        if verify_res.returncode != 0:
-            sys.stderr.write(verify_res.stdout or "")
-            raise SystemExit("Local kernel statement/axiom check failed; fix the proof before submitting.")
-    finally:
-        stmt_path.unlink(missing_ok=True)
-
-    export_res = subprocess.run(
-        ["lake", "env", str(checklemma_bin), "--export-kproof", module, str(out_path)],
-        cwd=lean_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-    )
-    if export_res.returncode != 0 or not out_path.is_file():
-        return False, "checklemma --export-kproof unavailable"
-    return True, None
-
-
-def write_bundle_gzip(dest_gz, lean_bytes, kproof_path=None, *, files=(), sources=None):
-    kproof_len = kproof_path.stat().st_size if kproof_path is not None else 0
+def write_bundle_gzip(dest_gz, lean_bytes, *, files=(), sources=None):
     with dest_gz.open("wb") as raw_out:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, compresslevel=6, mtime=0) as gz:
             if files:
@@ -310,14 +229,7 @@ def write_bundle_gzip(dest_gz, lean_bytes, kproof_path=None, *, files=(), source
             gz.write(BUNDLE_MAGIC)
             gz.write(struct.pack("<I", len(lean_bytes)))
             gz.write(lean_bytes)
-            gz.write(struct.pack("<I", kproof_len))
-            if kproof_path is not None:
-                with kproof_path.open("rb") as kp_in:
-                    while True:
-                        chunk = kp_in.read(65536)
-                        if not chunk:
-                            break
-                        gz.write(chunk)
+            gz.write(struct.pack("<I", 0))
 
 
 def upload_private_bundle(upload_url, upload_ticket, bundle_gz_path):

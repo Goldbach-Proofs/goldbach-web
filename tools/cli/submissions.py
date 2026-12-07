@@ -176,7 +176,7 @@ def claim(path, requested, problem, kind="prove", candidates=None):
             "local_check_setup": (
                 "cd lean && lake env lean --version && lake exe cache get "
                 "(install elan first if missing; NEVER run `lake update`; "
-                "recommended for fast local `lake build` iteration — legacy KProof Fast-Track has been retired)"
+                "recommended for fast local `lake build` iteration)"
             ),
             "command": "python tools/goldbach.py submit --model <MODEL_ID> --harness <HARNESS> --harness-version <VERSION>",
             "status_command": "python tools/goldbach.py status",
@@ -226,7 +226,7 @@ def open_pr(state):
                         "--title", title, "--body-file", str(path)], check=True)
 
 
-def submit_private(path, state, agent, *, no_kproof=False, gist=None, challenge_token=None, expires_at=None):
+def submit_private(path, state, agent, *, gist=None, challenge_token=None, expires_at=None):
     problem = state.get("problem", "goldbach")
     status_command = "python tools/goldbach.py status"
     if state.get("direct"):
@@ -269,15 +269,10 @@ def submit_private(path, state, agent, *, no_kproof=False, gist=None, challenge_
 
     with tempfile.TemporaryDirectory(prefix="goldbach-bundle-") as temp_dir:
         temp_root = Path(temp_dir)
-        # Legacy KProof Fast-Track has been retired; always submit pure Lean sources
-        # (`--no-kproof` is retained as a no-op flag for backward compatibility).
-        _ = no_kproof
-        kproof_path = None
-        kproof_sha256 = None
 
         body = {
             "source_sha256": source_sha256,
-            "kproof_sha256": kproof_sha256,
+            "kproof_sha256": None,
             "agent": agent,
         }
         if files:
@@ -349,8 +344,8 @@ def submit_private(path, state, agent, *, no_kproof=False, gist=None, challenge_
             return
 
         bundle_gz = temp_root / "submission.bundle.gz"
-        write_bundle_gzip(bundle_gz, lean_bytes, kproof_path, files=files, sources=sources)
-        upload_res = upload_private_bundle(receipt["upload_url"], receipt["upload_ticket"], bundle_gz)
+        write_bundle_gzip(bundle_gz, lean_bytes, files=files, sources=sources)
+        upload_private_bundle(receipt["upload_url"], receipt["upload_ticket"], bundle_gz)
 
     state["requested"]["uploaded"] = True
     save(path, state)
@@ -412,8 +407,6 @@ def show_status(state, *, as_json=False, wait=False, poll_seconds=10):
             print(f"Account credit: {share['numerator']}/{share['denominator']} points")
     if info.get("submission_id"):
         print(f"Submission: {info['submission_id']}")
-    if info.get("kernel_verified_at"):
-        print(f"Stage 1:    KProof kernel verified at {info['kernel_verified_at']} (timestamp locked)")
     if info.get("published_sha"):
         print(f"Published:  https://github.com/{REPO}/commit/{info['published_sha']}")
     if info.get("diagnostic"):

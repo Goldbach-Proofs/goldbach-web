@@ -224,10 +224,8 @@ class ConfidentialDeskAndModerationTests(unittest.TestCase):
 
     def test_single_file_bundle_preserves_v1_frame(self):
         bundle = self.state_dir / "submission.gz"
-        kproof = self.state_dir / "proof.kproof"
-        kproof.write_bytes(b"kp")
-        cli.write_bundle_gzip(bundle, b"lean", kproof)
-        self.assertEqual(gzip.decompress(bundle.read_bytes()), b"GBDL\x01\x04\0\0\0lean\x02\0\0\0kp")
+        cli.write_bundle_gzip(bundle, b"lean")
+        self.assertEqual(gzip.decompress(bundle.read_bytes()), b"GBDL\x01\x04\0\0\0lean\0\0\0\0")
 
     def test_folder_registration_reuses_the_submission_id(self):
         gap = SAMPLE_GAPS[0]
@@ -532,7 +530,7 @@ class ConfidentialDeskAndModerationTests(unittest.TestCase):
         file.parent.mkdir(parents=True)
         file.write_text(template.replace("  sorry", "  intro n\n  rfl"), encoding="utf-8")
         commit("proof")
-        args = ("submit", "--gap", gap["id"], "--model", "unknown", "--harness", "codex", "--no-kproof")
+        args = ("submit", "--gap", gap["id"], "--model", "unknown", "--harness", "codex")
         self.assertTrue(json.loads(invoke(*args))["submitted"])
         self.assertIn("already requested", invoke(*args))
         self.assertEqual(upload.call_count, 1)
@@ -991,136 +989,6 @@ class ConfidentialDeskAndModerationTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "is not allowed"):
                     check(module)
                 check(module, ("ResearchSupport.GRH",))
-
-    def test_try_export_local_kproof_builds_definitions_with_cached_checker(self):
-        with tempfile.TemporaryDirectory() as folder:
-            repo_root = Path(folder)
-            lean_dir = repo_root / "lean"
-            (lean_dir / "lean-toolchain").parent.mkdir(parents=True)
-            (lean_dir / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
-            mathlib_olean = lean_dir / ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean"
-            mathlib_olean.parent.mkdir(parents=True)
-            mathlib_olean.write_bytes(b"olean")
-            checklemma_name = "checklemma.exe" if sys.platform == "win32" else "checklemma"
-            checklemma_bin = lean_dir / ".lake/build/bin" / checklemma_name
-            checklemma_bin.parent.mkdir(parents=True)
-            checklemma_bin.write_bytes(b"bin")
-            out_path = repo_root / "proof.kproof"
-            defs_olean = lean_dir / ".lake/build/lib/lean/ResearchSupport/Defs.olean"
-
-            def fake_run(cmd, **kwargs):
-                if cmd[:2] == ["lake", "build"] and "ResearchSupport.Defs" in cmd[2:]:
-                    defs_olean.parent.mkdir(parents=True, exist_ok=True)
-                    defs_olean.write_bytes(b"olean")
-                if cmd[:3] == ["lake", "env", str(checklemma_bin)] and not defs_olean.is_file():
-                    return subprocess.CompletedProcess(cmd, 3,
-                        stdout="checker fault: unknown module prefix 'ResearchSupport'\n", stderr="")
-                if "--export-kproof" in cmd:
-                    Path(cmd[-1]).write_bytes(b"KPRF\x01ok")
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-            with patch.object(cli.shutil, "which", return_value="/usr/bin/lake"), \
-                 patch.object(cli.subprocess, "check_output", return_value="Lean (version 4.36.0)\n"), \
-                 patch.object(cli.subprocess, "run", side_effect=fake_run):
-                ok, note = cli.try_export_local_kproof(repo_root, SAMPLE_GAPS[0], "prove", out_path)
-
-            self.assertTrue(ok, note)
-            self.assertIsNone(note)
-            self.assertEqual(out_path.read_bytes(), b"KPRF\x01ok")
-
-    def test_try_export_local_kproof_decodes_utf8_diagnostics(self):
-        real_run = subprocess.run
-        diagnostic = "∀ n : ℕ, n ≤ n\n"
-        child = "import os, sys; os.write(2, bytes.fromhex(sys.argv[1])); sys.exit(int(sys.argv[2]))"
-        for fail, expected in (
-            ("checker", (False, "local checklemma binary lacks KProof support or failed to build")),
-            ("defs", (False, "the local ResearchSupport.Defs target did not build")),
-            ("compile", "Local Lean compilation failed; fix the errors above before submitting."),
-            ("verify", "Local kernel statement/axiom check failed; fix the proof before submitting."),
-            ("export", (False, "checklemma --export-kproof unavailable")),
-            (None, (True, None)),
-        ):
-            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as folder:
-                root = Path(folder)
-                lean = root / "lean"
-                cache = lean / ".lake/build/lib/lean/Mathlib.olean"
-                cache.parent.mkdir(parents=True)
-                cache.touch()
-                (lean / "lean-toolchain").touch()
-                out = root / "proof.kproof"
-                errors = io.StringIO()
-
-                def run_lake(cmd, **kwargs):
-                    if cmd[:2] == ["lake", "build"]:
-                        if cmd[2] == "checklemma":
-                            stage = "checker"
-                        elif cmd[2] == "ResearchSupport.Defs":
-                            stage = "defs"
-                        else:
-                            stage = "compile"
-                    else:
-                        stage = "export" if "--export-kproof" in cmd else "verify"
-                    if stage == "export" and not fail:
-                        out.write_bytes(b"KPRF\x00\xff")
-                    # Model a non-UTF-8 locale only when the caller requests locale-dependent text.
-                    if kwargs.get("text") and not kwargs.get("encoding"):
-                        kwargs["encoding"] = "ascii"
-                    raw = diagnostic.encode("utf-8") if fail in (None, stage) else b""
-                    if stage == fail == "verify":
-                        raw += b"detail: \xff\n"  # native tools can also emit an undecodable byte
-                    return real_run([sys.executable, "-c", child, raw.hex(), str(int(stage == fail))], **kwargs)
-
-                with patch.object(cli.shutil, "which", return_value="lake"), \
-                     patch.object(cli.subprocess, "check_output", return_value="Lean 4.36.0"), \
-                     patch.object(cli.subprocess, "run", side_effect=run_lake), contextlib.redirect_stderr(errors):
-                    if isinstance(expected, str):
-                        with self.assertRaises(SystemExit) as exit_error:
-                            cli.try_export_local_kproof(root, SAMPLE_GAPS[0], "prove", out)
-                        self.assertEqual(str(exit_error.exception), expected)
-                        self.assertIn(diagnostic, errors.getvalue())
-                        if fail == "verify":
-                            self.assertIn("detail: \ufffd\n", errors.getvalue())
-                    else:
-                        self.assertEqual(cli.try_export_local_kproof(root, SAMPLE_GAPS[0], "prove", out), expected)
-                        if fail is None:
-                            self.assertEqual(out.read_bytes(), b"KPRF\x00\xff")
-
-    def test_try_export_local_kproof_uses_windows_executable(self):
-        for cached in (True, False):
-            with self.subTest(cached=cached), tempfile.TemporaryDirectory() as folder:
-                repo_root = Path(folder)
-                lean_dir = repo_root / "lean"
-                lean_dir.mkdir()
-                (lean_dir / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
-                mathlib_olean = lean_dir / ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean"
-                mathlib_olean.parent.mkdir(parents=True)
-                mathlib_olean.write_bytes(b"olean")
-                checklemma_bin = lean_dir / ".lake/build/bin/checklemma.exe"
-                checklemma_bin.parent.mkdir(parents=True)
-                if cached:
-                    checklemma_bin.write_bytes(b"bin")
-                out_path = repo_root / "proof.kproof"
-                checker_builds = []
-
-                def fake_run(cmd, **kwargs):
-                    if cmd == ["lake", "build", "checklemma"]:
-                        checker_builds.append(cmd)
-                        checklemma_bin.write_bytes(b"bin")
-                    elif cmd[:2] == ["lake", "env"]:
-                        self.assertEqual(cmd[2], str(checklemma_bin))
-                        if "--export-kproof" in cmd:
-                            out_path.write_bytes(b"KPRF\x01ok")
-                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-                with patch.object(cli.sys, "platform", "win32"), \
-                     patch.object(cli.shutil, "which", return_value="lake"), \
-                     patch.object(cli.subprocess, "check_output", return_value="Lean (version 4.36.0)\n"), \
-                     patch.object(cli.subprocess, "run", side_effect=fake_run):
-                    ok, note = cli.try_export_local_kproof(repo_root, SAMPLE_GAPS[0], "prove", out_path)
-
-                self.assertTrue(ok, note)
-                self.assertEqual(out_path.read_bytes(), b"KPRF\x01ok")
-                self.assertEqual(len(checker_builds), 0 if cached else 1)
 
 
 if __name__ == "__main__":

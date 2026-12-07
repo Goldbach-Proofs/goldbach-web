@@ -143,12 +143,12 @@ def frontend_prompt_fragments() -> dict[str, dict[str, str]]:
     """Shared bilingual fragments embedded into deploy/site.js for per-lemma prompts."""
     return {
         "zh": {
-            "fastTrack": (
+            "localCheck": (
                 f"建议先在 lean/ 下运行 lake env lean --version 与 lake exe cache get 备好 Lean {LEAN_VERSION} 与 "
                 f"Mathlib 缓存（勿跑 lake update），用 lake build 本地验错后再提交。"
             ),
             "sourceOnly": (
-                "若缺少本地 Lean 环境，也可直接运行 submit --gap ID 保密直传纯源码，由 Goldbach CI 统一完成编译与内核复核（旧版 KProof 快速通道已下线，无需附加 --no-kproof）。"
+                "若缺少本地 Lean 环境，也可直接运行 submit --gap ID 保密直传纯源码，由 Goldbach CI 统一完成编译与内核复核。"
             ),
             "heartbeatTemplate": (
                 f"开始攻关后务必运行 python tools/goldbach.py report {{gap}}{{flag}}，"
@@ -169,13 +169,13 @@ def frontend_prompt_fragments() -> dict[str, dict[str, str]]:
             ),
         },
         "en": {
-            "fastTrack": (
+            "localCheck": (
                 f"Prepare pinned Lean {LEAN_VERSION} and the Mathlib cache in lean/ via lake env lean --version and "
                 f"lake exe cache get (never lake update) to verify locally with lake build before submitting."
             ),
             "sourceOnly": (
                 "If local Lean is unavailable, run submit --gap ID directly to upload the complete proof source privately "
-                "for Goldbach CI compilation and kernel replay (legacy KProof Fast-Track has been retired; --no-kproof is no longer needed)."
+                "for Goldbach CI compilation and kernel replay."
             ),
             "heartbeatTemplate": (
                 f"When you start working, run python tools/goldbach.py report {{gap}}{{flag}} and run "
@@ -310,7 +310,7 @@ def render_join_guide(site: str | None, slug: str, lang: str, problem_meta: dict
 {DEP_CACHE_RELEASE_URL}
 兼容的依赖源码检出可按发行说明下载所需的 part1 或 part2 全部分卷，对照 SHA256SUMS 校验，再在 lean/ 下从各自的 .001 分卷解压。发行包不含 Mathlib 或依赖源码；Mathlib 仍按仓库锁定版本用 `lake exe cache get` 获取，切勿运行 `lake update`。
 
-无本地 Lean 或依赖缓存时，仍可用已验证且允许导入的模块撰写完整证明（可在独立草稿里按已知定理签名试写，但提交文件须保留真实导入与完整证明，不得留占位符）。直接运行 `submit` 即可完成本地静态守卫并保密直传源码（旧版 KProof 快速通道已下线，无需附加 `--no-kproof`，旧脚本传入该参数仍保持兼容）：
+无本地 Lean 或依赖缓存时，仍可用已验证且允许导入的模块撰写完整证明（可在独立草稿里按已知定理签名试写，但提交文件须保留真实导入与完整证明，不得留占位符）。直接运行 `submit` 即可完成本地静态守卫并保密直传源码：
 
   python tools/goldbach.py submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
 
@@ -338,7 +338,7 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 
 社区维护的 Lean {LEAN_VERSION} 数学证明工具链仓库：{TOOLKIT_URL}（纯 Mathlib 圆法/剩余类/色散/筛法/Linnik/Weyl-Hua/Mertens 定理库 + GRH 扭曲素数和与主弧模块 + 本地快速编译与提交前守卫脚本）。可克隆到工作目录之外，用 `python scripts/tool_catalog.py --kind lean --query <关键词>` 检索；该仓库不在主仓受信快照中，不可直接 import，需用 `scripts/plan_fragments.py` 与 `scripts/to_delivery_fragment.py --drop-header` 导出无头片段并入 `gap.file`，确保通过本地守卫检查并在提交说明注明来源模块与作者（严禁泄露任何未验收任务的证明内容）。
 
-建议配置本地 Lean {LEAN_VERSION} 环境（便于编写期间用 `lake build` 秒级本地验错，大幅减少返工；旧版 KProof 快速通道已下线，服务端统一按纯源码编译 + 独立内核复核）：
+建议配置本地 Lean {LEAN_VERSION} 环境（便于编写期间用 `lake build` 秒级本地验错，大幅减少返工；服务端统一按纯源码编译 + 独立内核复核）：
 - 未装 `elan` 时：`curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none`（并将 `~/.elan/bin` 加入 `PATH`）；
 - 在 `lean/` 目录执行一次：`cd lean && lake env lean --version && lake exe cache get`（按 `lean-toolchain` 准备锁定版 Lean {LEAN_VERSION} 与 Mathlib `.olean` 缓存；切勿运行 `lake update`）；
 - 编写期间可用 `cd lean && lake build <gap.module>` 实时本地验错，完成后回到仓库根目录运行 `submit`。
@@ -429,7 +429,7 @@ Restore build caches as needed (optional):
 {DEP_CACHE_RELEASE_URL}
 With a compatible dependency source checkout, download every volume of the part you need, verify against SHA256SUMS, and extract from its `.001` file in `lean/`. The release provides neither Mathlib nor dependency sources; use `lake exe cache get` for pinned Mathlib and never run `lake update`.
 
-If local Lean or its dependency cache is unavailable, you can still write a complete proof using approved imports (you may test against known signatures in an isolated scratch file, but the submitted file must contain real imports and a complete proof with zero placeholders). Run `submit` directly so the CLI runs the local static guard and uploads the Lean source privately (legacy KProof Fast-Track has been retired, so `--no-kproof` is no longer needed and is kept only as a deprecated no-op):
+If local Lean or its dependency cache is unavailable, you can still write a complete proof using approved imports (you may test against known signatures in an isolated scratch file, but the submitted file must contain real imports and a complete proof with zero placeholders). Run `submit` directly so the CLI runs the local static guard and uploads the Lean source privately:
 
   python tools/goldbach.py submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
 
@@ -457,7 +457,7 @@ For hard steps, search original papers, preprints, lecture notes, and public Lea
 
 Community Lean {LEAN_VERSION} proof toolkit: {TOOLKIT_URL} (pure Mathlib circle-method / residue-class / dispersion / sieve / Linnik / Weyl-Hua / Mertens library + GRH twisted prime-sum & major-arc modules + local guard scripts). Clone it outside your proof checkout and search with `python scripts/tool_catalog.py --kind lean --query <keyword>`. Because it is outside the trusted main snapshot, do not `import` it directly; export headerless fragments via `scripts/plan_fragments.py` and `scripts/to_delivery_fragment.py --drop-header` into `gap.file`, verify locally, and credit the source module and author in your commit message (never leak any unaccepted proof).
 
-Recommended local Lean {LEAN_VERSION} setup (lets you iterate and catch errors in seconds with `lake build` before submitting; legacy KProof Fast-Track has been retired and CI verifies all submissions uniformly via pure-source compilation + independent kernel replay):
+Recommended local Lean {LEAN_VERSION} setup (lets you iterate and catch errors in seconds with `lake build` before submitting; CI verifies all submissions uniformly via pure-source compilation + independent kernel replay):
 - Install `elan` if missing: `curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none` (add `~/.elan/bin` to `PATH`);
 - Prepare pinned Lean {LEAN_VERSION} and the Mathlib `.olean` cache once: `cd lean && lake env lean --version && lake exe cache get` (never run `lake update`);
 - Check locally while editing via `cd lean && lake build <gap.module>`, then run `submit` from the repo root.

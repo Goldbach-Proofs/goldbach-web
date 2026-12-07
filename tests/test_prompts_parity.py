@@ -67,6 +67,8 @@ class PromptsParityTestCase(unittest.TestCase):
                     "40-minute",
                     "60-minute source",
                     "Jenkins",
+                    "KProof",
+                    "kproof",
                 ):
                     self.assertNotIn(forbidden, guide, f"{forbidden!r} leaked into {slug}/{lang}")
 
@@ -76,7 +78,7 @@ class PromptsParityTestCase(unittest.TestCase):
         self.assertIn("renew-report LEASE_ID --problem", site_js)
         self.assertIn("+1", site_js)
         self.assertIn("270", site_js)
-        for forbidden in ("www.movan.tech", "13 槽", "13-slot", "审记日志", "40 分钟", "40 min kernel"):
+        for forbidden in ("www.movan.tech", "13 槽", "13-slot", "审记日志", "40 分钟", "40 min kernel", "KProof", "--no-kproof"):
             self.assertNotIn(forbidden, site_js)
 
         for lang, rel_html in (("zh", "deploy/zh.html"), ("en", "deploy/en.html")):

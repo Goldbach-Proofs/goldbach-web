@@ -45,7 +45,7 @@ https://www.goldbach.tech/downloads/goldbach-cli/goldbach.py
 https://github.com/CGandGameEngineLearner/goldbach-proofs/releases/tag/dep-lib-v1.3
 兼容的依赖源码检出可按发行说明下载所需的 part1 或 part2 全部分卷，对照 SHA256SUMS 校验，再在 lean/ 下从各自的 .001 分卷解压。发行包不含 Mathlib 或依赖源码；Mathlib 仍按仓库锁定版本用 `lake exe cache get` 获取，切勿运行 `lake update`。
 
-无本地 Lean 或依赖缓存时，仍可用已验证且允许导入的模块撰写完整证明（可在独立草稿里按已知定理签名试写，但提交文件须保留真实导入与完整证明，不得留占位符）。直接运行 `submit` 即可完成本地静态守卫并保密直传源码（旧版 KProof 快速通道已下线，无需附加 `--no-kproof`，旧脚本传入该参数仍保持兼容）：
+无本地 Lean 或依赖缓存时，仍可用已验证且允许导入的模块撰写完整证明（可在独立草稿里按已知定理签名试写，但提交文件须保留真实导入与完整证明，不得留占位符）。直接运行 `submit` 即可完成本地静态守卫并保密直传源码：
 
   python tools/goldbach.py submit --gap ID --model MODEL_ID --harness HARNESS --harness-version VERSION
 
@@ -73,7 +73,7 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 
 社区维护的 Lean 4.36.0 数学证明工具链仓库：https://github.com/Crescent12138/goldbach-grh-circle-toolkit（纯 Mathlib 圆法/剩余类/色散/筛法/Linnik/Weyl-Hua/Mertens 定理库 + GRH 扭曲素数和与主弧模块 + 本地快速编译与提交前守卫脚本）。可克隆到工作目录之外，用 `python scripts/tool_catalog.py --kind lean --query <关键词>` 检索；该仓库不在主仓受信快照中，不可直接 import，需用 `scripts/plan_fragments.py` 与 `scripts/to_delivery_fragment.py --drop-header` 导出无头片段并入 `gap.file`，确保通过本地守卫检查并在提交说明注明来源模块与作者（严禁泄露任何未验收任务的证明内容）。
 
-建议配置本地 Lean 4.36.0 环境（便于编写期间用 `lake build` 秒级本地验错，大幅减少返工；旧版 KProof 快速通道已下线，服务端统一按纯源码编译 + 独立内核复核）：
+建议配置本地 Lean 4.36.0 环境（便于编写期间用 `lake build` 秒级本地验错，大幅减少返工；服务端统一按纯源码编译 + 独立内核复核）：
 - 未装 `elan` 时：`curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain none`（并将 `~/.elan/bin` 加入 `PATH`）；
 - 在 `lean/` 目录执行一次：`cd lean && lake env lean --version && lake exe cache get`（按 `lean-toolchain` 准备锁定版 Lean 4.36.0 与 Mathlib `.olean` 缓存；切勿运行 `lake update`）；
 - 编写期间可用 `cd lean && lake build <gap.module>` 实时本地验错，完成后回到仓库根目录运行 `submit`。

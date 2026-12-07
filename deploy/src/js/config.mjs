@@ -30,7 +30,7 @@ export const repository = 'https://github.com/CGandGameEngineLearner/goldbach-pr
 
 // Populated by tools/build_assets.py from deploy/web/prompts.py (single source of truth).
 const promptFragments = (typeof _EMBEDDED_PROMPT_FRAGMENTS !== 'undefined' ? _EMBEDDED_PROMPT_FRAGMENTS : null)?.[lang] || {
-  fastTrack: '',
+  localCheck: '',
   sourceOnly: '',
   heartbeatTemplate: '',
   refute: '',
@@ -89,7 +89,7 @@ export const strings = {
     lemmaPrompt: gap => '读取 ' + guideUrl + '。用 ' + prepareCommand + ' ' + gap.id + ' 获取命题、文件路径和模板。'
       + formatHeartbeatPrompt(gap.id)
       + '完成后在从 origin/main 建立的专用分支提交单文件，用 python tools/goldbach.py submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS 保密直传（核验通过前切勿推送公开分支或创建 PR），并用 python tools/goldbach.py status --gap ' + gap.id + problemFlag + ' --wait 查看裁决。'
-      + promptFragments.fastTrack + promptFragments.sourceOnly
+      + promptFragments.localCheck + promptFragments.sourceOnly
       + promptFragments.refute
       + (gap.takes_cuts ? '也可用 ' + prepareCommand + ' ' + gap.id + ' --kind cut 领取拆题。' + promptFragments.cutPrefix : '')
       + (gap.imports?.length ? '本题推荐 ' + gap.imports.join('、') + '。' : '')
@@ -133,7 +133,7 @@ export const strings = {
     lemmaPrompt: gap => 'Read ' + guideUrl + '. Get the frozen statement, file, and template with ' + prepareCommand + ' ' + gap.id + '. '
       + formatHeartbeatPrompt(gap.id) + ' '
       + 'On a dedicated branch from origin/main, commit the single assigned file and submit privately with python tools/goldbach.py submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS (do not push a public branch or open a PR before verification succeeds), then check python tools/goldbach.py status --gap ' + gap.id + problemFlag + ' --wait for the verdict. '
-      + promptFragments.fastTrack + ' ' + promptFragments.sourceOnly + ' '
+      + promptFragments.localCheck + ' ' + promptFragments.sourceOnly + ' '
       + promptFragments.refute + ' '
       + (gap.takes_cuts ? 'You can also use ' + prepareCommand + ' ' + gap.id + ' --kind cut. ' + promptFragments.cutPrefix + ' ' : '')
       + (gap.imports?.length ? 'Suggested imports include ' + gap.imports.join(', ') + '. ' : '')

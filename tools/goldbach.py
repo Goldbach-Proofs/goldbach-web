@@ -10,7 +10,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import struct
 import subprocess
 import sys
@@ -863,84 +862,7 @@ def read_submission_sources(repo_root, base, head, gap, kind):
     return sources
 
 
-def try_export_local_kproof(repo_root, gap, kind, out_path):
-    lean_dir = repo_root / "lean"
-    if shutil.which("lake") is None or not (lean_dir / "lean-toolchain").is_file():
-        return False, "Lean/lake is not installed locally"
-    try:
-        version = subprocess.check_output(
-            ["lake", "env", "lean", "--version"],
-            cwd=lean_dir, encoding="utf-8", stderr=subprocess.PIPE, timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False, "local Lean toolchain is not initialized"
-    if "4.36.0" not in version:
-        return False, f"local Lean version differs from pinned 4.36.0 ({version.splitlines()[0] if version else 'unknown'})"
-    mathlib_oleans = (
-        lean_dir / ".lake" / "packages" / "mathlib" / ".lake" / "build" / "lib" / "lean" / "Mathlib.olean",
-        lean_dir / ".lake" / "build" / "lib" / "lean" / "Mathlib.olean",
-    )
-    if not any(candidate.is_file() for candidate in mathlib_oleans):
-        return False, "local Mathlib .olean cache not found (run `cd lean && lake exe cache get`)"
-
-    checklemma_name = "checklemma.exe" if sys.platform == "win32" else "checklemma"
-    checklemma_bin = lean_dir / ".lake" / "build" / "bin" / checklemma_name
-    checklemma_src = lean_dir / "CheckLemma.lean"
-    if not checklemma_bin.is_file() or (
-        checklemma_src.is_file() and checklemma_bin.stat().st_mtime < checklemma_src.stat().st_mtime
-    ):
-        print("Building local CheckLemma kernel verifier...", file=sys.stderr)
-        built = subprocess.run(
-            ["lake", "build", "checklemma"],
-            cwd=lean_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-        )
-        if built.returncode != 0:
-            return False, "local checklemma binary lacks KProof support or failed to build"
-
-    module = gap["module"]
-    # The helper target is not the user's proof: if it is missing or broken, fall back to a
-    # source-only submission instead of blaming the file for a toolchain failure.
-    defs_res = subprocess.run(
-        ["lake", "build", "ResearchSupport.Defs"],
-        cwd=lean_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-    )
-    if defs_res.returncode != 0:
-        return False, "the local ResearchSupport.Defs target did not build"
-    print(f"Compiling {module} locally for Fast-Track kernel verification...", file=sys.stderr)
-    compile_res = subprocess.run(
-        ["lake", "build", module],
-        cwd=lean_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-    )
-    if compile_res.returncode != 0:
-        sys.stderr.write(compile_res.stdout or "")
-        raise SystemExit("Local Lean compilation failed; fix the errors above before submitting.")
-
-    mode = {"prove": "check", "cut": "reduce", "refute": "refute"}[kind]
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".stmt", delete=False) as stmt_tmp:
-        stmt_tmp.write(gap["statement"])
-        stmt_path = Path(stmt_tmp.name)
-    try:
-        verify_res = subprocess.run(
-            ["lake", "env", str(checklemma_bin), module, str(stmt_path), mode],
-            cwd=lean_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-        )
-        if verify_res.returncode != 0:
-            sys.stderr.write(verify_res.stdout or "")
-            raise SystemExit("Local kernel statement/axiom check failed; fix the proof before submitting.")
-    finally:
-        stmt_path.unlink(missing_ok=True)
-
-    export_res = subprocess.run(
-        ["lake", "env", str(checklemma_bin), "--export-kproof", module, str(out_path)],
-        cwd=lean_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-    )
-    if export_res.returncode != 0 or not out_path.is_file():
-        return False, "checklemma --export-kproof unavailable"
-    return True, None
-
-
-def write_bundle_gzip(dest_gz, lean_bytes, kproof_path=None, *, files=(), sources=None):
-    kproof_len = kproof_path.stat().st_size if kproof_path is not None else 0
+def write_bundle_gzip(dest_gz, lean_bytes, *, files=(), sources=None):
     with dest_gz.open("wb") as raw_out:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, compresslevel=6, mtime=0) as gz:
             if files:
@@ -954,14 +876,7 @@ def write_bundle_gzip(dest_gz, lean_bytes, kproof_path=None, *, files=(), source
             gz.write(BUNDLE_MAGIC)
             gz.write(struct.pack("<I", len(lean_bytes)))
             gz.write(lean_bytes)
-            gz.write(struct.pack("<I", kproof_len))
-            if kproof_path is not None:
-                with kproof_path.open("rb") as kp_in:
-                    while True:
-                        chunk = kp_in.read(65536)
-                        if not chunk:
-                            break
-                        gz.write(chunk)
+            gz.write(struct.pack("<I", 0))
 
 
 def upload_private_bundle(upload_url, upload_ticket, bundle_gz_path):
@@ -1570,7 +1485,7 @@ def claim(path, requested, problem, kind="prove", candidates=None):
             "local_check_setup": (
                 "cd lean && lake env lean --version && lake exe cache get "
                 "(install elan first if missing; NEVER run `lake update`; "
-                "recommended for fast local `lake build` iteration — legacy KProof Fast-Track has been retired)"
+                "recommended for fast local `lake build` iteration)"
             ),
             "command": "python tools/goldbach.py submit --model <MODEL_ID> --harness <HARNESS> --harness-version <VERSION>",
             "status_command": "python tools/goldbach.py status",
@@ -1620,7 +1535,7 @@ def open_pr(state):
                         "--title", title, "--body-file", str(path)], check=True)
 
 
-def submit_private(path, state, agent, *, no_kproof=False, gist=None, challenge_token=None, expires_at=None):
+def submit_private(path, state, agent, *, gist=None, challenge_token=None, expires_at=None):
     problem = state.get("problem", "goldbach")
     status_command = "python tools/goldbach.py status"
     if state.get("direct"):
@@ -1663,15 +1578,10 @@ def submit_private(path, state, agent, *, no_kproof=False, gist=None, challenge_
 
     with tempfile.TemporaryDirectory(prefix="goldbach-bundle-") as temp_dir:
         temp_root = Path(temp_dir)
-        # Legacy KProof Fast-Track has been retired; always submit pure Lean sources
-        # (`--no-kproof` is retained as a no-op flag for backward compatibility).
-        _ = no_kproof
-        kproof_path = None
-        kproof_sha256 = None
 
         body = {
             "source_sha256": source_sha256,
-            "kproof_sha256": kproof_sha256,
+            "kproof_sha256": None,
             "agent": agent,
         }
         if files:
@@ -1743,8 +1653,8 @@ def submit_private(path, state, agent, *, no_kproof=False, gist=None, challenge_
             return
 
         bundle_gz = temp_root / "submission.bundle.gz"
-        write_bundle_gzip(bundle_gz, lean_bytes, kproof_path, files=files, sources=sources)
-        upload_res = upload_private_bundle(receipt["upload_url"], receipt["upload_ticket"], bundle_gz)
+        write_bundle_gzip(bundle_gz, lean_bytes, files=files, sources=sources)
+        upload_private_bundle(receipt["upload_url"], receipt["upload_ticket"], bundle_gz)
 
     state["requested"]["uploaded"] = True
     save(path, state)
@@ -1806,8 +1716,6 @@ def show_status(state, *, as_json=False, wait=False, poll_seconds=10):
             print(f"Account credit: {share['numerator']}/{share['denominator']} points")
     if info.get("submission_id"):
         print(f"Submission: {info['submission_id']}")
-    if info.get("kernel_verified_at"):
-        print(f"Stage 1:    KProof kernel verified at {info['kernel_verified_at']} (timestamp locked)")
     if info.get("published_sha"):
         print(f"Published:  https://github.com/{REPO}/commit/{info['published_sha']}")
     if info.get("diagnostic"):
@@ -2172,7 +2080,6 @@ def main():
                             choices=HARNESS_NAMES)
     submission.add_argument("--harness-version", default="unknown", help="tool version, when known")
     submission.add_argument("--force-model", action="store_true", help="bypass local --model format lint checks")
-    submission.add_argument("--no-kproof", action="store_true", help="deprecated no-op (source-only submission is now the default)")
     submission.add_argument("--gist", help=argparse.SUPPRESS)
     submission.add_argument("--challenge", help=argparse.SUPPRESS)
     submission.add_argument("--expires", type=int, help=argparse.SUPPRESS)
@@ -2362,7 +2269,6 @@ def main():
         if args.pr is None:
             submit_private(
                 path, state, agent,
-                no_kproof=args.no_kproof,
                 gist=args.gist,
                 challenge_token=args.challenge,
                 expires_at=args.expires,
