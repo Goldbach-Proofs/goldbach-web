@@ -538,7 +538,7 @@ def _release_closed_task_leases(desk_obj: Any, tid: str, reason: str) -> None:
                       AND verdict IS NULL
                       AND released_at IS NULL
                       AND finished_at IS NULL
-                      AND run_id IS NULL
+                      AND +run_id IS NULL
                       AND reward_pool_id IS NULL
                     """,
                     (now, diag[:4000], tid),

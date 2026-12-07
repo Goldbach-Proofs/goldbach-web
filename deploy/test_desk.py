@@ -1466,6 +1466,46 @@ class DeskTests(unittest.TestCase):
         code2_res, _ = self.request("claim", {"handle": "bob", "gap": "L-goldbach-xaux-pool", "token": tok2})
         self.assertEqual(code2_res, 201)
 
+    def test_settle_avoids_unique_run_id_null_index_scan(self):
+        # Regression: SQLite assumes UNIQUE(run_id) has cardinality 1 even for `run_id IS NULL`,
+        # causing settle()'s executemany across thousands of historical inactive cut tasks to scan
+        # tens of thousands of unsubmitted leases per task (50-90s write-lock stalls).
+        with self.desk.transaction(write=False) as conn:
+            plan_rows = conn.execute(
+                """EXPLAIN QUERY PLAN
+                   UPDATE goldbach_leases SET released_at = ?, release_reason = 'superseded'
+                   WHERE gap = ? AND released_at IS NULL AND finished_at IS NULL
+                     AND +run_id IS NULL AND expires_at > ? AND reward_pool_id IS NULL""",
+                (START, "L-goldbach-a", START),
+            ).fetchall()
+            plan_text = " ".join(str(r[-1]) for r in plan_rows)
+            self.assertNotIn("sqlite_autoindex_goldbach_leases_2", plan_text)
+            self.assertIn("goldbach_leases_gap", plan_text)
+
+            active_plan = conn.execute(
+                """EXPLAIN QUERY PLAN
+                   SELECT DISTINCT gap FROM goldbach_leases
+                   WHERE released_at IS NULL AND finished_at IS NULL
+                     AND +run_id IS NULL AND expires_at > ? AND reward_pool_id IS NULL""",
+                (START,),
+            ).fetchall()
+            active_text = " ".join(str(r[-1]) for r in active_plan)
+            self.assertNotIn("sqlite_autoindex_goldbach_leases_2", active_text)
+
+        # Functional check: settle() still supersedes open unsubmitted leases on the settled gap.
+        gap_id = next(iter(self.desk.gaps))
+        code, rec = self.request("claim", {"handle": "alice", "gap": gap_id})
+        self.assertEqual(code, 201)
+        tok_hash = self.desk.token_hash(rec["lease"]["token"])
+        with self.desk.transaction(write=True) as conn:
+            self.desk.settle(conn, gap_id, "prove", START + 10)
+            row = conn.execute(
+                "SELECT released_at, release_reason FROM goldbach_leases WHERE token_hash = ?",
+                (tok_hash,),
+            ).fetchone()
+            self.assertEqual(row["released_at"], START + 10)
+            self.assertEqual(row["release_reason"], "superseded")
+
 
 if __name__ == "__main__":
     unittest.main()

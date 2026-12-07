@@ -117,18 +117,32 @@ class VerdictsMixin:
         )
         settled.extend((key,) for key in reductions.inactive_tasks(conn, self.gaps))
         settled.extend((key,) for key in self.superseded_static_gaps(self.all_resolved_gaps(conn) | settled_ids))
-        conn.executemany(
-            """UPDATE goldbach_leases SET released_at = ?, release_reason = 'superseded'
-               WHERE gap = ? AND released_at IS NULL AND finished_at IS NULL
-                 AND run_id IS NULL AND expires_at > ? AND reward_pool_id IS NULL""",
-            [(now, key, now) for key, in settled],
-        )
+        # Use +run_id IS NULL so SQLite does not pick the UNIQUE(run_id) index for NULL scans
+        # across tens of thousands of unsubmitted leases; prefilter to gaps that actually have
+        # an active open lease so thousands of inactive historical cut tasks skip redundant updates.
+        active_gaps = {
+            row[0]
+            for row in conn.execute(
+                """SELECT DISTINCT gap FROM goldbach_leases
+                   WHERE released_at IS NULL AND finished_at IS NULL
+                     AND +run_id IS NULL AND expires_at > ? AND reward_pool_id IS NULL""",
+                (now,),
+            )
+        }
+        to_release = [(now, key, now) for key, in settled if key in active_gaps]
+        if to_release:
+            conn.executemany(
+                """UPDATE goldbach_leases SET released_at = ?, release_reason = 'superseded'
+                   WHERE gap = ? AND released_at IS NULL AND finished_at IS NULL
+                     AND +run_id IS NULL AND expires_at > ? AND reward_pool_id IS NULL""",
+                to_release,
+            )
 
     def pending(self, now, limit=QUEUE_BATCH):
         with self.transaction(write=False) as conn:
             has_pending = conn.execute("""
                 SELECT 1 FROM goldbach_leases
-                WHERE pr > 0 AND run_id IS NULL AND released_at IS NULL AND expires_at > ?
+                WHERE pr > 0 AND +run_id IS NULL AND released_at IS NULL AND expires_at > ?
                   AND (last_polled_at IS NULL OR last_polled_at <= ?)
                 LIMIT 1
             """, (now, now - QUEUE_RETRY_SECONDS)).fetchone()
@@ -137,7 +151,7 @@ class VerdictsMixin:
         with self.transaction(write=True) as conn:
             rows = conn.execute("""
                 SELECT token_hash, pr, head, handle, gap FROM goldbach_leases
-                WHERE pr > 0 AND run_id IS NULL AND released_at IS NULL AND expires_at > ?
+                WHERE pr > 0 AND +run_id IS NULL AND released_at IS NULL AND expires_at > ?
                   AND (last_polled_at IS NULL OR last_polled_at <= ?)
                 ORDER BY last_polled_at IS NOT NULL, last_polled_at, submitted_at, rowid LIMIT ?
             """, (now, now - QUEUE_RETRY_SECONDS, limit)).fetchall()
@@ -373,7 +387,7 @@ class VerdictsMixin:
                         private_diagnostic = COALESCE(private_diagnostic, ?)
                     WHERE {target_clause}
                       AND verdict IS NULL AND released_at IS NULL AND finished_at IS NULL
-                      AND run_id IS NULL AND reward_pool_id IS NULL""",
+                      AND +run_id IS NULL AND reward_pool_id IS NULL""",
                 (now, handle, superseded_head, text, *target_params),
             ).rowcount
         return 200, {"stored": True, "released": released, "protected": protected}

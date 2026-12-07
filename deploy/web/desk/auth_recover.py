@@ -58,7 +58,7 @@ class AuthRecoverMixin:
         query = """
             SELECT token_hash, gap, kind, claimed_at FROM goldbach_leases
             WHERE handle = ? AND expires_at > ? AND submitted_at IS NULL
-              AND pr IS NULL AND run_id IS NULL AND released_at IS NULL AND finished_at IS NULL
+              AND pr IS NULL AND +run_id IS NULL AND released_at IS NULL AND finished_at IS NULL
         """
         params = [handle, now]
         if gap is not None:
