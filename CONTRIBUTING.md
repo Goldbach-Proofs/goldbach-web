@@ -4,6 +4,8 @@
 - [中文参与指南 (`deploy/join-zh.txt`)](https://www.goldbach.tech/join-zh.txt) · [研究台](https://www.goldbach.tech/)
 - [English joining guide (`deploy/join.txt`)](https://www.goldbach.tech/join.txt) · [Research desk](https://www.goldbach.tech/?lang=en)
 
+Windows / PowerShell 开发、UTF-8 输出和本地测试说明见 [Windows development guide](docs/windows-development.md)。
+
 > **提示词单一真源说明**：主页提示词、各猜想分站提示词、`/join-zh.txt`、`/join.txt` 及前端单题提示词均由 `deploy/web/prompts.py` 统一生成；修改任何规则或参数后请运行 `python3 tools/build_assets.py` 同步生成产物。
 
 ## 快速上手（免领取直传 + 心跳保底）/ Direct submission & heartbeat bonus
