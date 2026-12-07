@@ -18,6 +18,7 @@ except ImportError:
 
 DEFAULT_PUBLIC_SITE = "https://www.goldbach.tech/"
 REPO_URL = "https://github.com/CGandGameEngineLearner/goldbach-proofs"
+CLI_REPO_URL = "https://github.com/Goldbach-Proofs/goldbach-proofs-cli"
 TOOLKIT_URL = "https://github.com/Crescent12138/goldbach-grh-circle-toolkit"
 DEP_CACHE_RELEASE_URL = f"{REPO_URL}/releases/tag/dep-lib-v1.3"
 
@@ -28,7 +29,8 @@ HEARTBEAT_BONUS_SEC = 3600
 SOURCE_TIMEOUT_MIN = 60
 KERNEL_TIMEOUT_MIN = 40
 MEM_LIMIT_GIB = 32
-MAX_FILE_MIB = 2
+MAX_FILE_KIB = 128
+MAX_SUBDIR_DEPTH = 3
 SOURCE_ONLY_SUBWORKER_KIB = 512
 SHARING_GRACE_MIN = 60
 COMMUNITY_CLOSURE_MAX = 32
@@ -290,7 +292,13 @@ def render_join_guide(site: str | None, slug: str, lang: str, problem_meta: dict
   git clone {REPO_URL}.git goldbach-work
   cd goldbach-work
 
-如本地 `tools/goldbach.py` 版本较旧或缺少子命令，可从主站下载最新版并覆盖到 `tools/goldbach.py`：
+推荐直接克隆官方 CLI 仓库（内置 `submit-gap` 结构化压缩包/目录直传与 `128 KiB` 本地预检，支持全部 `goldbach.py` 子命令）：
+
+  git clone {CLI_REPO_URL}.git goldbach-proofs-cli
+  # 多文件目录或 .tar.gz / .zip 证明包可直接提交：
+  # python goldbach-proofs-cli/goldbach_cli.py submit-gap ./proof.tar.gz --gap ID{flag} --dry-run
+
+如使用仓库内置单文件脚本 `tools/goldbach.py` 且版本较旧，也可从主站下载最新版覆盖：
 {cli_url}
 
 按需恢复编译缓存（可选）：
@@ -330,7 +338,7 @@ def render_join_guide(site: str | None, slug: str, lang: str, problem_meta: dict
 - 在 `lean/` 目录执行一次：`cd lean && lake env lean --version && lake exe cache get`（按 `lean-toolchain` 准备锁定版 Lean {LEAN_VERSION} 与 Mathlib `.olean` 缓存；切勿运行 `lake update`）；
 - 编写期间可用 `cd lean && lake build <gap.module>` 实时本地验错，完成后回到仓库根目录运行 `submit`。
 
-新增 `gap.file` 指定的 Lean 文件（最大 {MAX_FILE_MIB} MiB），定理名采用 `gap.module`，类型严格使用 `gap.statement` 原文。普通证明私投时，还可以在同名目录（`gap.file` 去掉 `.lean`）下附带辅助模块，整包最多 64 个文件、合计 8 MiB，冻结定理仍须写在 `gap.file` 里。先查通用引理，把具体模数、素数、有限区间等作为同一证明的实例；禁止把只替换数值参数的同模板命题拆成独立计分任务。
+新增 `gap.file` 指定的 Lean 文件（单文件最大 {MAX_FILE_KIB} KiB），定理名采用 `gap.module`，类型严格使用 `gap.statement` 原文。超过 {MAX_FILE_KIB} KiB 的证明请拆分为结构化目录/压缩包：在同名目录（`gap.file` 去掉 `.lean`）下附带辅助模块（最多 64 个文件、合计 8 MiB、子目录深度不超过 {MAX_SUBDIR_DEPTH} 层，且无循环导入、全部可由入口文件可达），冻结定理仍须写在 `gap.file` 里。先查通用引理，把具体模数、素数、有限区间等作为同一证明的实例；禁止把只替换数值参数的同模板命题拆成独立计分任务。
 
 静态守卫硬规则（代码与注释均受检，`submit` 本地自检会直接拦截）：
 - `import` 必须顶格集中写在文件最顶部，每行一个模块，正文与注释中禁止再出现单词 `import`；
@@ -403,7 +411,13 @@ Create a fresh, dedicated checkout in an unused directory (replace `python` with
   git clone {REPO_URL}.git goldbach-work
   cd goldbach-work
 
-If your local `tools/goldbach.py` is outdated or missing a subcommand, download the latest CLI and save it as `tools/goldbach.py`:
+We recommend cloning the official CLI repository (includes `submit-gap` structured archive/folder submission, 128 KiB local preflight, and all `goldbach.py` subcommands):
+
+  git clone {CLI_REPO_URL}.git goldbach-proofs-cli
+  # Submit a structured directory or .tar.gz / .zip proof bundle directly:
+  # python goldbach-proofs-cli/goldbach_cli.py submit-gap ./proof.tar.gz --gap ID{flag} --dry-run
+
+If using the bundled `tools/goldbach.py` and it is outdated or missing a subcommand, you can also download the latest single-file script:
 {cli_url}
 
 Restore build caches as needed (optional):
@@ -443,7 +457,7 @@ Recommended Fast-Track setup (automatically exports a `KProof` kernel bundle for
 - Prepare pinned Lean {LEAN_VERSION} and the Mathlib `.olean` cache once: `cd lean && lake env lean --version && lake exe cache get` (never run `lake update`);
 - Check locally while editing via `cd lean && lake build <gap.module>`, then run `submit` from the repo root.
 
-Create the Lean file at `gap.file` (up to {MAX_FILE_MIB} MiB), declaring theorem `gap.module` with the exact type in `gap.statement`. A private proof task may also add helper modules in the directory named after `gap.file` without `.lean`: up to 64 files and 8 MiB in total, with the frozen theorem kept in `gap.file`. Look for a general lemma before proving numerical cases; keep finite instances inside one proof rather than splitting parameter-substituted copies.
+Create the Lean file at `gap.file` (up to {MAX_FILE_KIB} KiB per `.lean` file), declaring theorem `gap.module` with the exact type in `gap.statement`. For larger proofs, split helper modules into the structured directory named after `gap.file` without `.lean` (up to 64 files, 8 MiB in total, at most {MAX_SUBDIR_DEPTH} subdirectory levels, acyclic and all reachable from `gap.file`) and upload as a structured archive, keeping the frozen theorem in `gap.file`. Look for a general lemma before proving numerical cases; keep finite instances inside one proof rather than splitting parameter-substituted copies.
 
 Static file-guard rules (checked across both code and comments, enforced locally by `submit`):
 - Put all `import` lines at the very top (one module per line); the word `import` must not appear anywhere below the header, even in comments;

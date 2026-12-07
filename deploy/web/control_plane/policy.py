@@ -10,12 +10,13 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-POLICY_VERSION = "v3.1"
+POLICY_VERSION = "v3.2"
 LEAN_TOOLCHAIN = "leanprover/lean4:v4.36.0"
 
-MAX_FILE_BYTES = 2 * 1024 * 1024       # 2 MiB per Lean file
-MAX_BUNDLE_BYTES = 8 * 1024 * 1024     # 8 MiB total for folder submissions
+MAX_FILE_BYTES = 128 * 1024            # 128 KiB per Lean file (split larger proofs into structured bundles)
+MAX_BUNDLE_BYTES = 8 * 1024 * 1024     # 8 MiB total for folder/archive submissions
 MAX_BUNDLE_FILES = 64                  # Up to 64 .lean files per submission
+MAX_SUBDIR_DEPTH = 3                   # Up to 3 subdirectory levels under entry[:-5]/
 MAX_OUTSIDE_CLOSURE = 32               # Aligned with PR #8181
 MAX_STATEMENT_CHARS = 8000
 MAX_CUT_PREMISES = 4
@@ -293,7 +294,10 @@ def static_guard_files(
         if size == 0:
             errors.append(f"{relpath}: file is empty")
         if size > MAX_FILE_BYTES:
-            errors.append(f"{relpath}: exceeds {MAX_FILE_BYTES} bytes ({size})")
+            errors.append(
+                f"{relpath}: exceeds {MAX_FILE_BYTES} bytes (128 KiB) ({size} bytes); "
+                f"split into helper modules under {entry_prefix or '<entry>/'} and upload as a structured archive"
+            )
         if relpath != entry_file:
             if not entry_prefix or not relpath.startswith(entry_prefix) or not relpath.endswith(".lean"):
                 errors.append(f"{relpath}: helper file must live under {entry_prefix}*.lean")
@@ -301,6 +305,8 @@ def static_guard_files(
                 sub = relpath[len(entry_prefix):]
                 if not HELPER_RELPATH_RE.fullmatch(sub):
                     errors.append(f"{relpath}: invalid helper module path")
+                elif sub.count("/") > MAX_SUBDIR_DEPTH:
+                    errors.append(f"{relpath}: helper subdirectory depth exceeds {MAX_SUBDIR_DEPTH}")
         try:
             bundle_modules.add(relpath_to_module(relpath))
         except ValueError as exc:
@@ -311,6 +317,7 @@ def static_guard_files(
 
     allowed_task_imports = set(task_imports)
     all_external_imports: set[str] = set()
+    bundle_imports: dict[str, list[str]] = {}
     uses_grh = False
 
     for relpath, raw in sorted(files.items()):
@@ -324,6 +331,12 @@ def static_guard_files(
         imports, imp_errors = extract_imports(text)
         for e in imp_errors:
             errors.append(f"{relpath}: {e}")
+        try:
+            cur_mod = relpath_to_module(relpath)
+        except ValueError:
+            cur_mod = ""
+        if cur_mod:
+            bundle_imports[cur_mod] = [m for m in imports if m in bundle_modules]
         for mod in imports:
             if not is_import_allowed(
                 mod,
@@ -344,6 +357,33 @@ def static_guard_files(
 
         if relpath == entry_file and not THEOREM_DECL_RE.search(text):
             errors.append(f"{relpath}: entry file must declare at least one theorem")
+
+    # Structured bundle DAG checks: reject internal import cycles and unreachable helper islands.
+    if len(bundle_modules) > 1 and entry_file in files:
+        try:
+            entry_mod = relpath_to_module(entry_file)
+        except ValueError:
+            entry_mod = ""
+        if entry_mod and entry_mod in bundle_modules:
+            visiting: set[str] = set()
+            done: set[str] = set()
+
+            def _visit_local(node: str) -> None:
+                if node in visiting:
+                    errors.append(f"import cycle involving {node}")
+                    return
+                if node in done:
+                    return
+                visiting.add(node)
+                for dep in bundle_imports.get(node, ()):
+                    _visit_local(dep)
+                visiting.remove(node)
+                done.add(node)
+
+            _visit_local(entry_mod)
+            unreachable = sorted(bundle_modules - done)
+            if unreachable:
+                errors.append(f"unreachable helper modules not imported from {entry_mod}: {unreachable}")
 
     community_imports = [m for m in sorted(all_external_imports) if m.startswith("Conjectures.")]
     if len(community_imports) > MAX_OUTSIDE_CLOSURE:
@@ -368,6 +408,7 @@ def export_policy_document(verified_imports_sha256: str) -> dict[str, Any]:
         "max_file_bytes": MAX_FILE_BYTES,
         "max_bundle_bytes": MAX_BUNDLE_BYTES,
         "max_bundle_files": MAX_BUNDLE_FILES,
+        "max_subdir_depth": MAX_SUBDIR_DEPTH,
         "max_outside_closure": MAX_OUTSIDE_CLOSURE,
         "max_statement_chars": MAX_STATEMENT_CHARS,
         "min_cut_premises": MIN_CUT_PREMISES,

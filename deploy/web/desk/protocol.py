@@ -82,6 +82,11 @@ def submission_files_digest(files):
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+MAX_PROOF_FILE_BYTES = 128 * 1024
+MAX_BUNDLE_BYTES = 8 * 1024 * 1024
+MAX_SUBDIR_DEPTH = 3
+
+
 def valid_folder_submission(body, kind, entry):
     files = body["files"]
     if (kind != "prove" or body.get("kind", kind) != "prove" or body.get("pr") not in (None, 0)
@@ -97,13 +102,13 @@ def valid_folder_submission(body, kind, entry):
         path = item["path"]
         if (not isinstance(path, str) or path <= previous
                 or not re.fullmatch(r"lean/(?:[A-Z][A-Za-z0-9]*/)*[A-Z][A-Za-z0-9]*\.lean", path)
-                or (path != entry and not path.startswith(prefix))
-                or not positive_id(item["bytes"], 2 * 1024 * 1024)
+                or (path != entry and (not path.startswith(prefix) or path[len(prefix):].count("/") > MAX_SUBDIR_DEPTH))
+                or not positive_id(item["bytes"], MAX_PROOF_FILE_BYTES)
                 or not isinstance(item["sha256"], str) or not SHA256_HEX.fullmatch(item["sha256"])):
             return False
         previous = path
         total += item["bytes"]
-    return (files[0]["path"] == entry and total <= 8 * 1024 * 1024
+    return (files[0]["path"] == entry and total <= MAX_BUNDLE_BYTES
             and submission_files_digest(files) == body.get("source_sha256"))
 
 

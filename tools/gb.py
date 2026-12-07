@@ -247,9 +247,10 @@ def local_preflight(
 ) -> list[str]:
     """Client-side preflight driven dynamically by GET /api/v1/policy."""
     errors: list[str] = []
-    max_file = int(policy_doc.get("max_file_bytes", 2 * 1024 * 1024))
+    max_file = int(policy_doc.get("max_file_bytes", 128 * 1024))
     max_bundle = int(policy_doc.get("max_bundle_bytes", 8 * 1024 * 1024))
     max_files = int(policy_doc.get("max_bundle_files", 64))
+    max_subdir_depth = int(policy_doc.get("max_subdir_depth", 3))
     max_closure = int(policy_doc.get("max_outside_closure", 32))
     prefixes = tuple(policy_doc.get("always_allowed_import_prefixes") or ("Mathlib", "Main", "Statements", "Lib.", "New.", "ResearchSupport.Defs"))
     forb_re = re.compile("|".join(policy_doc.get("forbidden_patterns") or [])) if policy_doc.get("forbidden_patterns") else None
@@ -265,6 +266,7 @@ def local_preflight(
     if total > max_bundle:
         errors.append(f"total size {total} exceeds {max_bundle}")
 
+    entry_prefix = entry_file[:-len(".lean")] + "/" if entry_file.endswith(".lean") else ""
     bundle_mods = {
         ".".join(Path(p).with_suffix("").parts[1:])
         for p in files
@@ -272,13 +274,23 @@ def local_preflight(
     }
     task_imp_set = set(task_imports)
     ext_community: set[str] = set()
+    local_imports: dict[str, list[str]] = {}
 
     for relpath, raw in sorted(files.items()):
         if not raw:
             errors.append(f"{relpath}: empty file")
             continue
         if len(raw) > max_file:
-            errors.append(f"{relpath}: exceeds {max_file} bytes")
+            errors.append(
+                f"{relpath}: exceeds {max_file} bytes (128 KiB); split into helper modules under {entry_prefix or '<entry>/'}"
+            )
+        if relpath != entry_file and entry_prefix and relpath.startswith(entry_prefix):
+            sub = relpath[len(entry_prefix):]
+            if sub.count("/") > max_subdir_depth:
+                errors.append(f"{relpath}: helper subdirectory depth exceeds {max_subdir_depth}")
+        cur_mod = ".".join(Path(relpath).with_suffix("").parts[1:]) if Path(relpath).parts[:1] == ("lean",) and relpath.endswith(".lean") else ""
+        if cur_mod:
+            local_imports[cur_mod] = []
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -318,6 +330,8 @@ def local_preflight(
                     )
                     if not allowed:
                         errors.append(f"{relpath}:{lineno}: import {mod!r} is not allowed")
+                    if cur_mod and mod in bundle_mods:
+                        local_imports[cur_mod].append(mod)
                     if mod.startswith("Conjectures.") and mod not in bundle_mods:
                         ext_community.add(mod)
             else:
@@ -330,6 +344,28 @@ def local_preflight(
                 errors.append(f"{relpath}: forbidden token {hit.group(0)!r}")
         if relpath == entry_file and not THEOREM_DECL_RE.search(text):
             errors.append(f"{relpath}: missing theorem declaration")
+
+    if len(bundle_mods) > 1 and entry_file in files and Path(entry_file).parts[:1] == ("lean",):
+        entry_mod = ".".join(Path(entry_file).with_suffix("").parts[1:])
+        visiting: set[str] = set()
+        done: set[str] = set()
+
+        def _visit(node: str) -> None:
+            if node in visiting:
+                errors.append(f"import cycle involving {node}")
+                return
+            if node in done:
+                return
+            visiting.add(node)
+            for dep in local_imports.get(node, ()):
+                _visit(dep)
+            visiting.remove(node)
+            done.add(node)
+
+        _visit(entry_mod)
+        unreachable = sorted(bundle_mods - done)
+        if unreachable:
+            errors.append(f"unreachable helper modules not imported from {entry_mod}: {unreachable}")
 
     if len(ext_community) > max_closure:
         errors.append(f"community imports ({len(ext_community)}) exceed cap {max_closure}")

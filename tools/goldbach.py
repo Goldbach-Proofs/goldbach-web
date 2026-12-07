@@ -716,14 +716,18 @@ _COMMUNITY_MODULE = re.compile(r"Conjectures(?:\.[A-Z][A-Za-z0-9]*){2,}")
 BUNDLE_MAGIC = b"GBDL\x01"
 
 
-MAX_PROOF_BYTES = 2 * 1024 * 1024
+MAX_PROOF_BYTES = 128 * 1024
+MAX_SUBDIR_DEPTH = 3
 
 
 def local_check_proof(lean_bytes, gap, repo_root, *, bundle_modules=(), require_theorem=True):
     if not lean_bytes:
         raise SystemExit("REFUSED: the proof file is empty.")
     if len(lean_bytes) > MAX_PROOF_BYTES:
-        raise SystemExit(f"REFUSED: the proof file exceeds {MAX_PROOF_BYTES} bytes (2 MiB).")
+        raise SystemExit(
+            f"REFUSED: the proof file exceeds {MAX_PROOF_BYTES} bytes (128 KiB). "
+            "Split larger proofs into helper modules under <entry>/ and upload as a structured archive."
+        )
     try:
         text = lean_bytes.decode("utf-8")
     except UnicodeDecodeError:
@@ -807,19 +811,55 @@ def read_submission_sources(repo_root, base, head, gap, kind):
         if (mode != "100644" or status != "A" or (path != entry and not path.startswith(prefix))
                 or not re.fullmatch(r"lean/(?:[A-Z][A-Za-z0-9]*/)*[A-Z][A-Za-z0-9]*\.lean", path)):
             raise SystemExit(f"Unexpected change in proof folder submission: {path!r}")
+        if path != entry and path[len(prefix):].count("/") > MAX_SUBDIR_DEPTH:
+            raise SystemExit(f"Helper subdirectory depth exceeds {MAX_SUBDIR_DEPTH}: {path!r}")
 
     modules = {path.removeprefix("lean/").removesuffix(".lean").replace("/", ".") for path in changes}
     sources = {}
+    imports_map = {}
     total = 0
     for path in sorted(changes):
         blob = changes[path][3]
         size = int(subprocess.check_output(["git", "cat-file", "-s", blob], cwd=repo_root))
         total += size
         if not 1 <= size <= MAX_PROOF_BYTES or total > 8 * 1024 * 1024:
-            raise SystemExit(f"Proof folder exceeds source size limits or contains an empty file: {path}")
+            raise SystemExit(
+                f"Proof folder exceeds source size limits (128 KiB/file, 8 MiB total) or contains an empty file: {path}"
+            )
         source = subprocess.check_output(["git", "cat-file", "blob", blob], cwd=repo_root)
         local_check_proof(source, gap, repo_root, bundle_modules=modules, require_theorem=path == entry)
+        mod = path.removeprefix("lean/").removesuffix(".lean").replace("/", ".")
+        local_imps = []
+        for raw_line in source.decode("utf-8").splitlines():
+            if raw_line.strip() == "":
+                continue
+            m = _GUARD_IMPORT_LINE.match(raw_line)
+            if not m:
+                break
+            if m.group(1) in modules:
+                local_imps.append(m.group(1))
+        imports_map[mod] = local_imps
         sources[path] = source
+
+    entry_mod = entry.removeprefix("lean/").removesuffix(".lean").replace("/", ".")
+    visiting = set()
+    done = set()
+
+    def _visit(mod):
+        if mod in visiting:
+            raise SystemExit(f"REFUSED: import cycle involving {mod} in structured proof bundle.")
+        if mod in done:
+            return
+        visiting.add(mod)
+        for dep in imports_map.get(mod, ()):
+            _visit(dep)
+        visiting.remove(mod)
+        done.add(mod)
+
+    _visit(entry_mod)
+    unreachable = sorted(modules - done)
+    if unreachable:
+        raise SystemExit(f"REFUSED: unreachable helper modules not imported from {entry_mod}: {unreachable}")
     return sources
 
 

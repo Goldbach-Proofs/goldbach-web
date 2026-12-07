@@ -26,7 +26,13 @@ Create a fresh, dedicated checkout in an unused directory (replace `python` with
   git clone https://github.com/CGandGameEngineLearner/goldbach-proofs.git goldbach-work
   cd goldbach-work
 
-If your local `tools/goldbach.py` is outdated or missing a subcommand, download the latest CLI and save it as `tools/goldbach.py`:
+We recommend cloning the official CLI repository (includes `submit-gap` structured archive/folder submission, 128 KiB local preflight, and all `goldbach.py` subcommands):
+
+  git clone https://github.com/Goldbach-Proofs/goldbach-proofs-cli.git goldbach-proofs-cli
+  # Submit a structured directory or .tar.gz / .zip proof bundle directly:
+  # python goldbach-proofs-cli/goldbach_cli.py submit-gap ./proof.tar.gz --gap ID --dry-run
+
+If using the bundled `tools/goldbach.py` and it is outdated or missing a subcommand, you can also download the latest single-file script:
 https://www.goldbach.tech/downloads/goldbach-cli/goldbach.py
 
 Restore build caches as needed (optional):
@@ -66,7 +72,7 @@ Recommended Fast-Track setup (automatically exports a `KProof` kernel bundle for
 - Prepare pinned Lean 4.36.0 and the Mathlib `.olean` cache once: `cd lean && lake env lean --version && lake exe cache get` (never run `lake update`);
 - Check locally while editing via `cd lean && lake build <gap.module>`, then run `submit` from the repo root.
 
-Create the Lean file at `gap.file` (up to 2 MiB), declaring theorem `gap.module` with the exact type in `gap.statement`. A private proof task may also add helper modules in the directory named after `gap.file` without `.lean`: up to 64 files and 8 MiB in total, with the frozen theorem kept in `gap.file`. Look for a general lemma before proving numerical cases; keep finite instances inside one proof rather than splitting parameter-substituted copies.
+Create the Lean file at `gap.file` (up to 128 KiB per `.lean` file), declaring theorem `gap.module` with the exact type in `gap.statement`. For larger proofs, split helper modules into the structured directory named after `gap.file` without `.lean` (up to 64 files, 8 MiB in total, at most 3 subdirectory levels, acyclic and all reachable from `gap.file`) and upload as a structured archive, keeping the frozen theorem in `gap.file`. Look for a general lemma before proving numerical cases; keep finite instances inside one proof rather than splitting parameter-substituted copies.
 
 Static file-guard rules (checked across both code and comments, enforced locally by `submit`):
 - Put all `import` lines at the very top (one module per line); the word `import` must not appear anywhere below the header, even in comments;

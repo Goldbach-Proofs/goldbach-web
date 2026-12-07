@@ -142,7 +142,7 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         self.assertEqual(h["site_revision"], "b" * 40)
         self.assertEqual(h["catalogue_revision"], "a" * 40)
         self.assertIn("control_plane", h)
-        self.assertEqual(h["control_plane"]["policy_version"], "v3.1")
+        self.assertEqual(h["control_plane"]["policy_version"], "v3.2")
 
         # All critical legacy routes remain 200 OK
         for legacy_path in (
