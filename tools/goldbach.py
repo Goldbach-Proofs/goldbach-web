@@ -1804,15 +1804,25 @@ def show_status(state, *, as_json=False, wait=False, poll_seconds=10):
         return
     print(f"Task:       {info['gap']} ({info['kind']})")
     print(f"State:      {info['state']}" + (f" ({info['verdict']})" if info.get("verdict") else ""))
+    if release_reason := info.get("release_reason"):
+        superseded_by = info.get("superseded_by") if release_reason == "superseded" else None
+        released_by = f" by @{superseded_by}" if superseded_by else ""
+        print(f"Released:   {release_reason}{released_by}")
+        if superseded_by and (run_id := info.get("superseded_run_id")):
+            print(f"Superseded: @{superseded_by} (run {run_id})")
+            if superseded_by.casefold() != (info.get("handle") or "").casefold():
+                print("Hint:       Keep this proof locally and do not resubmit it here.")
     if info.get("points") is not None:
-        label = "Quoted points" if info.get("reward_pool") else "Points"
-        print(f"{label}: {info['points']}")
+        print(f"Quoted points: {info['points']}")
+    if info.get("received_at") is not None:
+        received_at = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(info["received_at"]))
+        print(f"CI received: {received_at}")
     if pool := info.get("reward_pool"):
         if pool.get("closes_at"):
             print(
                 "Shared pool:",
                 pool["points"],
-                "points; upload cutoff",
+                "points, pool closes",
                 time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(pool["closes_at"])),
             )
         if share := info.get("account_share"):
