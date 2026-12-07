@@ -419,6 +419,86 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertEqual(h_asm.status, 200)
             self.assertEqual(self.store.get_task("L-goldbach-dual-a")["status"], "proved")
 
+    def test_v4_archive_marks_helpers_and_unlocks_external_imports(self) -> None:
+        with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+            # 1. Submit and accept a 2-file bundle (entry + helper) on task A
+            sub_a = self.store.create_submission(
+                task_id="L-goldbach-dual-a",
+                kind="prove",
+                files={
+                    "lean/Conjectures/Goldbach/DualA.lean": (
+                        b"import Mathlib\nimport Conjectures.Goldbach.DualA.Helper\n"
+                        b"theorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := helper_one_plus_one\n"
+                    ),
+                    "lean/Conjectures/Goldbach/DualA/Helper.lean": (
+                        b"import Mathlib\nlemma helper_one_plus_one : 1 + 1 = 2 := rfl\n"
+                    ),
+                },
+                actor=self.alice,
+            )
+            h_acc = self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {"event_id": "evt-bundle-acc", "event_type": "completed", "job_id": sub_a["job_id"], "verdict": "accepted"},
+            )
+            self.assertEqual(h_acc.status, 200)
+
+            # 2. Before /archived lands, importing DualA or DualA.Helper is STILL blocked under v4
+            with self.assertRaises(StoreError) as cm:
+                self.store.create_submission(
+                    task_id="L-goldbach-dual-b",
+                    kind="prove",
+                    files={
+                        "lean/Conjectures/Goldbach/DualB.lean": (
+                            b"import Mathlib\nimport Conjectures.Goldbach.DualA\n"
+                            b"theorem Conjectures.Goldbach.DualB : 2 + 2 = 4 := rfl\n"
+                        )
+                    },
+                    actor=self.alice,
+                )
+            self.assertEqual(cm.exception.code, "static_guard_failed")
+
+            # 3. Once /archived lands for entry module DualA, BOTH DualA and DualA.Helper get archived metadata
+            h_arch = self._post_v4_webhook(
+                "/api/v1/ci-v4/archived",
+                {
+                    "event_id": "evt-bundle-arch",
+                    "job_id": sub_a["job_id"],
+                    "module": "Conjectures.Goldbach.DualA",
+                    "archive_status": "archived",
+                    "commit_sha": "deadbeef" * 5,
+                    "pr_url": "https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/9999",
+                },
+            )
+            self.assertEqual(h_arch.status, 200)
+            rows = {
+                r["module"]: dict(r)
+                for r in self.store._conn.execute(
+                    "SELECT module, archived_commit_sha, archived_pr_url FROM verified_proofs "
+                    "WHERE module LIKE 'Conjectures.Goldbach.DualA%'"
+                ).fetchall()
+            }
+            self.assertEqual(rows["Conjectures.Goldbach.DualA"]["archived_commit_sha"], "deadbeef" * 5)
+            self.assertEqual(rows["Conjectures.Goldbach.DualA.Helper"]["archived_commit_sha"], "deadbeef" * 5)
+            self.assertEqual(
+                rows["Conjectures.Goldbach.DualA.Helper"]["archived_pr_url"],
+                "https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/9999",
+            )
+
+            # 4. Now task B can immediately import BOTH DualA and DualA.Helper without server restart!
+            sub_b = self.store.create_submission(
+                task_id="L-goldbach-dual-b",
+                kind="prove",
+                files={
+                    "lean/Conjectures/Goldbach/DualB.lean": (
+                        b"import Mathlib\nimport Conjectures.Goldbach.DualA\n"
+                        b"import Conjectures.Goldbach.DualA.Helper\n"
+                        b"theorem Conjectures.Goldbach.DualB : 2 + 2 = 4 := rfl\n"
+                    )
+                },
+                actor=self.alice,
+            )
+            self.assertEqual(sub_b["ci_backend"], "v4")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1639,8 +1639,11 @@ class PlatformStore:
                     norm_files = dict(files)
 
                 if ci_backend == "v4":
-                    # Main repository is the single source of truth for external dependencies on CI v4
-                    verified_mods = set(self._baseline_verified_imports.keys())
+                    # Main repository (baseline snapshot + proofs already archived to main) is the source of truth on CI v4
+                    verified_mods = (
+                        set(self._baseline_verified_imports.keys())
+                        | set(self._archived_verified_imports_from_db_locked().keys())
+                    )
                 else:
                     verified_mods = set(self._baseline_verified_imports.keys()) | set(self._verified_imports_map_from_db_locked().keys())
                 guard = policy.static_guard_files(
@@ -2554,6 +2557,13 @@ class PlatformStore:
         ).fetchall()
         return {r["module"]: r["entry_sha256"] for r in rows}
 
+    def _archived_verified_imports_from_db_locked(self) -> dict[str, str]:
+        rows = self._conn.execute(
+            "SELECT module, entry_sha256 FROM verified_proofs "
+            "WHERE COALESCE(archived_commit_sha, '') != '' ORDER BY module ASC"
+        ).fetchall()
+        return {r["module"]: r["entry_sha256"] for r in rows}
+
     def _rebuild_verified_index_locked(self) -> None:
         mapping = self._verified_imports_map_from_db_locked()
         data = (json.dumps(mapping, indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -3024,9 +3034,17 @@ class PlatformStore:
 
         commit_sha = str(payload.get("commit_sha") or "").strip().lower()
         pr_url = str(payload.get("pr_url") or "").strip()
-        entry = {"module": module, "commit_sha": commit_sha, "pr_url": pr_url}
-        out = self.mark_proofs_archived([entry], actor_handle="ci-v4")
-        return {"ok": True, "archive_status": "archived", "module": module, "entries": [entry], **out}
+        with self._lock:
+            helper_rows = self._conn.execute(
+                "SELECT module FROM verified_proofs WHERE (module = ? OR module LIKE ?) ORDER BY module ASC",
+                (module, module + ".%"),
+            ).fetchall()
+        modules_to_mark = [r["module"] for r in helper_rows] or [module]
+        if module not in modules_to_mark:
+            modules_to_mark.insert(0, module)
+        entries = [{"module": m, "commit_sha": commit_sha, "pr_url": pr_url} for m in modules_to_mark]
+        out = self.mark_proofs_archived(entries, actor_handle="ci-v4")
+        return {"ok": True, "archive_status": "archived", "module": module, "entries": entries, **out}
 
     # ------------------------------------------------------------------
     # Rankings, Workers & Overview
