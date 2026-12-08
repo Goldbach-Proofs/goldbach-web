@@ -933,8 +933,8 @@ class TestCiV4DualDispatch(unittest.TestCase):
             _wait_cancelled(sub_a2["job_id"], "cancelled_by_user")
             self.assertEqual(self.store.get_submission(sub_a2["submission_id"], viewer=self.alice)["state"], "cancelled")
 
-            # 4. Rule 2: Alice (a3, running) and Charlie (c1, queued) compete with Bob (b1, running).
-            # When Bob's b1 is ACCEPTED, BOTH a3 and c1 are auto-superseded and cancelled on CI v4!
+            # 4. Competing submitters (Alice a3 running, Charlie c1 queued) MUST NOT be cancelled
+            # when Bob's b1 is ACCEPTED (1-hour shared reward pool window lets them finish!).
             sub_a3 = _submit_http(self.submitter_tok["token"])
             sub_c1 = _submit_http(charlie_tok["token"])
             self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 2)
@@ -949,10 +949,10 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertEqual(h_acc.status, 200)
             self.assertNotIn("_cancelled_v4_job_ids", h_acc.json())
             self.assertEqual(self.store.get_task("L-goldbach-dual-a")["status"], "proved")
-            _wait_cancelled(sub_a3["job_id"], "task_already_resolved")
-            _wait_cancelled(sub_c1["job_id"], "task_already_resolved")
-            self.assertEqual(self.store.get_submission(sub_a3["submission_id"], viewer=self.alice)["state"], "superseded")
-            self.assertEqual(self.store.get_submission(sub_c1["submission_id"], viewer=self.alice)["state"], "superseded")
+            time.sleep(0.05)
+            self.assertFalse(any(reason == "task_already_resolved" for _, reason in self.fake_client.cancelled))
+            self.assertEqual(self.store.get_submission(sub_a3["submission_id"], viewer=self.alice)["state"], "running")
+            self.assertEqual(self.store.get_submission(sub_c1["submission_id"], viewer=self.alice)["state"], "queued")
 
 
 if __name__ == "__main__":

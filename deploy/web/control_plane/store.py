@@ -2370,9 +2370,9 @@ class PlatformStore:
                     )
                     if sup_cur.rowcount > 0:
                         outcome["affected_parents"] = [task["id"]]
-                    cancelled_v4 = self._cancel_competing_submissions_locked(task["id"], sub_id, "proved", now)
-                    if cancelled_v4:
-                        outcome["_cancelled_v4_job_ids"] = cancelled_v4
+                    # NOTE: Do NOT cancel competing submitters' queued/running submissions on prove/refute!
+                    # Goldbach Desk runs a 1-hour shared reward pool window; concurrent submitters
+                    # must be allowed to finish verification and share points if uploaded in window.
                     post_commit_writes.extend(writes)
                     rebuild_index = True
                     self._check_ready_assemblies_locked(task["id"], now)
@@ -2415,9 +2415,6 @@ class PlatformStore:
                     )
                     if affected_parents:
                         outcome["affected_parents"] = affected_parents
-                    cancelled_v4 = self._cancel_competing_submissions_locked(task["id"], sub_id, "refuted", now)
-                    if cancelled_v4:
-                        outcome["_cancelled_v4_job_ids"] = cancelled_v4
                     post_commit_writes.extend(writes)
                     rebuild_index = True
 
@@ -2491,9 +2488,6 @@ class PlatformStore:
                     )
                     outcome["parent_id"] = red["parent_id"]
                     outcome["affected_parents"] = [red["parent_id"]]
-                    cancelled_v4 = self._cancel_competing_submissions_locked(red["parent_id"], f"asm:{red_id}", "proved", now)
-                    if cancelled_v4:
-                        outcome["_cancelled_v4_job_ids"] = cancelled_v4
                     post_commit_writes.append((asm_dest, asm_src))
                     rebuild_index = True
                     self._check_ready_assemblies_locked(red["parent_id"], now)

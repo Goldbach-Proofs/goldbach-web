@@ -576,7 +576,7 @@ def _job_timestamp(job: dict[str, Any]) -> int | None:
 
 def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_result: dict[str, Any]) -> bool:
     """Bridge an accepted pull-worker proof/refutation/assembly verdict into the original Desk DB."""
-    if not app or job_result.get("verdict") != "accepted" or job_result.get("submission_state") == "superseded":
+    if not app or job_result.get("verdict") != "accepted":
         return False
 
     job = store.get_job(job_id, viewer={"actor_id": 0, "scopes": ["admin"]})
@@ -584,6 +584,12 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
         return False
 
     payload = job.get("payload") or {}
+    desk_sub_id = str(payload.get("desk_submission_id") or "").strip()
+    is_concurrent_accepted = job_result.get("submission_state") == "superseded"
+    # Concurrent ACCEPTED proofs with a Desk lease MUST still sync into goldbach_leases +
+    # record_verdict so the 1-hour shared reward pool can split points across all qualifiers.
+    if is_concurrent_accepted and not desk_sub_id:
+        return False
     task_id = str(payload.get("task_id") or payload.get("parent_id") or "")
     if not task_id:
         return False
@@ -638,7 +644,6 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
         from web.desk.schema import ensure_verdicts_table  # type: ignore[no-redef]
 
     sub_handle = "v3-worker"
-    desk_sub_id = str(payload.get("desk_submission_id") or "").strip()
     if kind == "refute" and not desk_sub_id and job.get("target_id"):
         with store._lock:
             srow = store._conn.execute(
@@ -659,6 +664,29 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
                 "INSERT OR IGNORE INTO verdicts VALUES (?, ?, ?)",
                 (run_id, 1, raw_body),
             )
+            if desk_sub_id:
+                now = int(time.time())
+                diag_msg = (
+                    "ACCEPTED: authoritative Leck/Lean verification succeeded (eligible for 1h shared reward pool if uploaded within window)."
+                    if is_concurrent_accepted
+                    else "ACCEPTED: authoritative Leck/Lean verification succeeded; queued for proof merge train."
+                )
+                conn.execute(
+                    """
+                    UPDATE goldbach_leases
+                    SET run_id = COALESCE(run_id, ?),
+                        verdict = 'ACCEPTED',
+                        finished_at = COALESCE(finished_at, ?),
+                        private_diagnostic = ?
+                    WHERE pr = 0 AND head = ?
+                    """,
+                    (
+                        run_id,
+                        now,
+                        diag_msg,
+                        desk_sub_id,
+                    ),
+                )
             if inserted.rowcount == 1:
                 if kind == "refute" and not desk_sub_id and conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goldbach_leases'"
@@ -690,24 +718,6 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
                     desk_obj.record_verdict(record, conn, external_state=external_state)
                 else:
                     desk_obj.record_verdict(record, conn)
-            if desk_sub_id:
-                now = int(time.time())
-                conn.execute(
-                    """
-                    UPDATE goldbach_leases
-                    SET run_id = COALESCE(run_id, ?),
-                        verdict = 'ACCEPTED',
-                        finished_at = COALESCE(finished_at, ?),
-                        private_diagnostic = ?
-                    WHERE pr = 0 AND head = ?
-                    """,
-                    (
-                        run_id,
-                        now,
-                        "ACCEPTED: authoritative Leck/Lean verification succeeded; queued for proof merge train.",
-                        desk_sub_id,
-                    ),
-                )
         extra_touched = _apply_control_plane_proof_imports(app, store) if inserted.rowcount == 1 else set()
         if inserted.rowcount == 1 and hasattr(app, "invalidate_desk_cache"):
             app.invalidate_desk_cache(desk_obj, verdicts=True)
