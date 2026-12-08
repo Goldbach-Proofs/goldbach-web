@@ -499,6 +499,222 @@ class TestCiV4DualDispatch(unittest.TestCase):
             )
             self.assertEqual(sub_b["ci_backend"], "v4")
 
+    def test_v4_legacy_cut_tasks_seed_upload_atomicity_and_verdict_bridge(self) -> None:
+        import gzip
+        import hashlib
+        import struct
+        import types
+
+        import desk as desk_mod
+        from web.control_plane import bridge
+        from web.desk.protocol import sign_upload_ticket
+
+        cut_id = "L-goldbach-cut-0ad539d62a93ecfbfe274a9d"
+        cut_mod = "Conjectures.Cuts.Task0ad539d62a93ecfbfe274a9d"
+        cut_file = "lean/Conjectures/Cuts/Task0ad539d62a93ecfbfe274a9d.lean"
+        cut_stmt = "1 + 1 = 2"
+        lazy_cut_id = "L-goldbach-cut-10797a62cd6af1a82d2f6e56"
+        lazy_cut_mod = "Conjectures.Cuts.Task10797a62cd6af1a82d2f6e56"
+        lazy_cut_file = "lean/Conjectures/Cuts/Task10797a62cd6af1a82d2f6e56.lean"
+
+        static_gaps = [
+            {
+                "id": "L-goldbach-dual-a",
+                "module": "Conjectures.Goldbach.DualA",
+                "file": "lean/Conjectures/Goldbach/DualA.lean",
+                "statement": "1 + 1 = 2",
+                "imports": [],
+                "depends_on": [],
+                "parallel": True,
+            }
+        ]
+        desk_db = Path(self._tmp.name) / "desk_goldbach.sqlite3"
+        desk_secret = b"desk-test-secret-0123456789abcdef"
+        desk_obj = desk_mod.Desk(desk_db, static_gaps, desk_secret, slug="goldbach")
+        now = int(time.time())
+
+        cut_desc = json.dumps(
+            {
+                "id": cut_id,
+                "module": cut_mod,
+                "file": cut_file,
+                "statement": cut_stmt,
+                "plain_statement": {"zh": "拆题前提", "en": "Cut premise"},
+                "brief": {"zh": "遗留拆题", "en": "Legacy cut"},
+                "track": "representations",
+                "depth": 4,
+                "imports": [],
+                "depends_on": [],
+            }
+        )
+        orphan_head = "a" * 40
+        with desk_obj.transaction(write=True) as dconn:
+            dconn.execute(
+                "INSERT INTO reductions(run, parent, module, state, reason) VALUES (?, ?, ?, 'live', NULL)",
+                (9001, "L-goldbach-dual-a", "Conjectures.Cuts.Cut9001"),
+            )
+            dconn.execute("INSERT INTO cut_premises(run, position, child) VALUES (?, ?, ?)", (9001, 0, cut_id))
+            dconn.execute("INSERT INTO cut_tasks(id, descriptor) VALUES (?, ?)", (cut_id, cut_desc))
+            # Simulate an already-stuck lease left behind by the old 404 bug (received_at + checking_at set, run_id NULL)
+            dconn.execute(
+                """
+                INSERT INTO goldbach_leases (
+                    token_hash, gap, statement_sha256, handle, ip_key,
+                    claimed_at, expires_at, absolute_expires_at,
+                    pr, head, kind, target_module, submitted_at, received_at, checking_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'prove', ?, ?, ?, ?)
+                """,
+                (
+                    "orphan-tok",
+                    cut_id,
+                    hashlib.sha256(cut_stmt.encode()).hexdigest(),
+                    "alice",
+                    "127.0.0.1",
+                    now - 60,
+                    now + 3600,
+                    now + 7200,
+                    orphan_head,
+                    cut_mod,
+                    now - 50,
+                    now - 45,
+                    now - 45,
+                ),
+            )
+
+        app_view = types.SimpleNamespace(
+            SECRET=desk_secret,
+            DESKS={"goldbach": desk_obj},
+            GAP_DESKS={"L-goldbach-dual-a": "goldbach"},
+            TASK_ROUTE={},
+            GAPS=list(static_gaps),
+            PROBLEMS={},
+            BOARD_CACHE=None,
+            invalidate_desk_cache=lambda *_a, **_kw: None,
+        )
+        self.cp.app_view = app_view
+
+        # 1. Startup seed imports legacy cut_tasks AND heals orphaned stuck leases
+        bridge.seed_tasks_from_desks(self.store, app_view.DESKS)
+        seeded_task = self.store.get_task(cut_id)
+        self.assertEqual(seeded_task["status"], "open")
+        self.assertEqual(seeded_task["module"], cut_mod)
+        with desk_obj.transaction(write=False) as dconn:
+            row = dconn.execute(
+                "SELECT received_at, checking_at FROM goldbach_leases WHERE token_hash = 'orphan-tok'"
+            ).fetchone()
+        self.assertIsNone(row["received_at"])
+        self.assertIsNone(row["checking_at"])
+
+        # sync_dynamic_tasks_to_desks must not duplicate legacy cut_tasks into static desk.gaps
+        bridge.sync_dynamic_tasks_to_desks(app_view, self.store)
+        self.assertNotIn(cut_id, desk_obj.gaps)
+
+        def make_v1_bundle(src: bytes) -> bytes:
+            raw = b"GBDL\x01" + struct.pack("<I", len(src)) + src + struct.pack("<I", 0)
+            return gzip.compress(raw)
+
+        def post_desk_upload(gap_id: str, mod: str, fpath: str, sub_head: str, src: bytes) -> _FakeHandler:
+            ticket = sign_upload_ticket(
+                desk_secret,
+                {
+                    "v": 2,
+                    "problem": "goldbach",
+                    "submission_id": sub_head,
+                    "gap": gap_id,
+                    "kind": "prove",
+                    "module": mod,
+                    "file": fpath,
+                    "handle": "alice",
+                    "source_sha256": hashlib.sha256(src).hexdigest(),
+                    "kproof_sha256": None,
+                    "expires_at": now + 600,
+                },
+            )
+            h = _FakeHandler(
+                "PUT",
+                "/api/v1/desk-upload",
+                body=make_v1_bundle(src),
+                headers={"X-Goldbach-Upload-Ticket": ticket},
+            )
+            self.cp.handle_request(h, "PUT")
+            return h
+
+        with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+            # 2. Failed upload (422 static_guard_failed) must NOT mark goldbach_leases received_at / checking_at!
+            bad_src = f"import Mathlib\ntheorem {cut_mod} : 1 + 1 = 2 := by sorry\n".encode()
+            h_bad = post_desk_upload(cut_id, cut_mod, cut_file, orphan_head, bad_src)
+            self.assertEqual(h_bad.status, 422)
+            with desk_obj.transaction(write=False) as dconn:
+                row = dconn.execute(
+                    "SELECT received_at, checking_at FROM goldbach_leases WHERE token_hash = 'orphan-tok'"
+                ).fetchone()
+            self.assertIsNone(row["received_at"])
+            self.assertIsNone(row["checking_at"])
+
+            # 3. Valid upload on the healed lease succeeds, sets received_at/checking_at, and queues CI v4 job
+            good_src = f"import Mathlib\ntheorem {cut_mod} : 1 + 1 = 2 := rfl\n".encode()
+            h_ok = post_desk_upload(cut_id, cut_mod, cut_file, orphan_head, good_src)
+            self.assertEqual(h_ok.status, 200, h_ok.resp_body)
+            ok_payload = h_ok.json()
+            self.assertEqual(ok_payload["ci_backend"], "v4")
+            with desk_obj.transaction(write=False) as dconn:
+                row = dconn.execute(
+                    "SELECT received_at, checking_at FROM goldbach_leases WHERE token_hash = 'orphan-tok'"
+                ).fetchone()
+            self.assertIsNotNone(row["received_at"])
+            self.assertIsNotNone(row["checking_at"])
+
+            # Duplicate upload returns already_received without creating a second job
+            h_dup = post_desk_upload(cut_id, cut_mod, cut_file, orphan_head, good_src)
+            self.assertEqual(h_dup.status, 200)
+            self.assertTrue(h_dup.json().get("already_received"))
+
+            # 4. Accepted CI v4 webhook bridges back to Desk even though cut_id is not in static desk_obj.gaps
+            h_acc = self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {
+                    "event_id": "evt-legacy-cut-acc",
+                    "event_type": "completed",
+                    "job_id": ok_payload["job_id"],
+                    "verdict": "accepted",
+                },
+            )
+            self.assertEqual(h_acc.status, 200)
+            with desk_obj.transaction(write=False) as dconn:
+                lrow = dconn.execute(
+                    "SELECT verdict, run_id, finished_at FROM goldbach_leases WHERE token_hash = 'orphan-tok'"
+                ).fetchone()
+                vrow = dconn.execute(
+                    "SELECT 1 FROM verdicts WHERE json_extract(CAST(body AS TEXT), '$.lemma_id') = ?",
+                    (cut_id,),
+                ).fetchone()
+            self.assertEqual(lrow["verdict"], "ACCEPTED")
+            self.assertIsNotNone(lrow["run_id"])
+            self.assertIsNotNone(lrow["finished_at"])
+            self.assertIsNotNone(vrow)
+
+            # 5. A legacy cut_tasks row added after startup is lazy-seeded transparently on /api/v1/desk-upload
+            lazy_desc = json.dumps(
+                {
+                    "id": lazy_cut_id,
+                    "module": lazy_cut_mod,
+                    "file": lazy_cut_file,
+                    "statement": "2 + 2 = 4",
+                    "track": "representations",
+                    "depth": 2,
+                    "imports": [],
+                    "depends_on": [],
+                }
+            )
+            with desk_obj.transaction(write=True) as dconn:
+                dconn.execute("INSERT INTO cut_premises(run, position, child) VALUES (?, ?, ?)", (9001, 1, lazy_cut_id))
+                dconn.execute("INSERT INTO cut_tasks(id, descriptor) VALUES (?, ?)", (lazy_cut_id, lazy_desc))
+            self.assertFalse(self.store.task_exists(lazy_cut_id))
+            lazy_src = f"import Mathlib\ntheorem {lazy_cut_mod} : 2 + 2 = 4 := rfl\n".encode()
+            h_lazy = post_desk_upload(lazy_cut_id, lazy_cut_mod, lazy_cut_file, "b" * 40, lazy_src)
+            self.assertEqual(h_lazy.status, 200, h_lazy.resp_body)
+            self.assertTrue(self.store.task_exists(lazy_cut_id))
+
 
 if __name__ == "__main__":
     unittest.main()

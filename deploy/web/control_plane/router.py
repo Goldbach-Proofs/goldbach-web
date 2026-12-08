@@ -1088,17 +1088,25 @@ class ControlPlane:
 
         desk_slug = str(ticket.get("problem") or "goldbach")
         desk_sub_id = str(ticket.get("submission_id") or "").strip()
+        task_id = str(ticket["gap"])
         desks = getattr(self.app_view, "DESKS", None) or {}
         desk_obj = desks.get(desk_slug)
         model, harness, harness_version = "", "goldbach.py", ""
+        has_desk_lease = False
         if desk_obj is not None and desk_sub_id:
-            with desk_obj.transaction(write=True) as dconn:
+            with desk_obj.transaction(write=False) as dconn:
                 lrow = dconn.execute(
-                    "SELECT model, harness, harness_version, received_at FROM goldbach_leases WHERE pr = 0 AND head = ?",
+                    "SELECT model, harness, harness_version, received_at, run_id, verdict "
+                    "FROM goldbach_leases WHERE pr = 0 AND head = ?",
                     (desk_sub_id,),
                 ).fetchone()
                 if lrow is not None:
-                    if lrow["received_at"] is not None:
+                    has_desk_lease = True
+                    if lrow["received_at"] is not None and (
+                        lrow["run_id"] is not None
+                        or lrow["verdict"] is not None
+                        or self.store.has_desk_submission(desk_sub_id)
+                    ):
                         self._send_json(
                             handler,
                             200,
@@ -1108,15 +1116,14 @@ class ControlPlane:
                     model = str(lrow["model"] or "")
                     harness = str(lrow["harness"] or "goldbach.py")
                     harness_version = str(lrow["harness_version"] or "")
-                    dconn.execute(
-                        "UPDATE goldbach_leases SET received_at = ?, checking_at = ? WHERE pr = 0 AND head = ?",
-                        (now, now, desk_sub_id),
-                    )
+
+        if desk_obj is not None and not self.store.task_exists(task_id):
+            bridge.ensure_legacy_cut_task_seeded(self.store, desk_slug, desk_obj, task_id)
 
         actor_row = self.store.ensure_actor(str(ticket.get("handle") or "contributor"))
         actor = {"actor_id": actor_row["id"], "handle": actor_row["handle"], "scopes": ["submit"]}
         sub = self.store.create_submission(
-            task_id=str(ticket["gap"]),
+            task_id=task_id,
             kind=str(ticket.get("kind") or "prove"),
             files=files,
             actor=actor,
@@ -1127,6 +1134,13 @@ class ControlPlane:
             target_file=entry_file or None,
             desk_submission_id=desk_sub_id,
         )
+        if desk_obj is not None and desk_sub_id and has_desk_lease:
+            with desk_obj.transaction(write=True) as dconn:
+                dconn.execute(
+                    "UPDATE goldbach_leases SET received_at = COALESCE(received_at, ?), "
+                    "checking_at = COALESCE(checking_at, ?) WHERE pr = 0 AND head = ?",
+                    (now, now, desk_sub_id),
+                )
         for old_v4_id in sub.pop("_cancelled_v4_job_ids", ()):
             self.ci_v4_dispatcher.cancel_remote_async(old_v4_id, reason="superseded_by_new_submission")
         if sub.get("ci_backend") == "v4":

@@ -22,7 +22,173 @@ from . import policy
 from .store import PlatformStore
 from ..dep_overlay import apply_runtime_proof_imports
 
+try:
+    if __package__ and __package__.startswith("deploy."):
+        from ... import reductions as _reductions
+    else:
+        import reductions as _reductions  # type: ignore[no-redef]
+except ImportError:
+    _reductions = None
+
 _VALID_ROLES = frozenset({"lemma", "target", "conditional", "endpoint"})
+
+
+def _parse_cut_descriptor(raw_json: str) -> dict[str, Any] | None:
+    try:
+        if _reductions is not None:
+            gap = _reductions.cut_descriptor(raw_json)
+        else:
+            gap = {**json.loads(raw_json), "parallel": True}
+        return gap if isinstance(gap, dict) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _desk_cut_descriptors(conn: sqlite3.Connection, static_gaps: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Load legacy Desk SQLite `cut_tasks` rows, marking inactive cuts as claims_closed."""
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cut_tasks'").fetchone():
+            return {}
+        rows = conn.execute("SELECT id, descriptor FROM cut_tasks").fetchall()
+    except sqlite3.Error:
+        return {}
+    if not rows:
+        return {}
+    inactive: set[str] = set()
+    if _reductions is not None:
+        try:
+            inactive = set(_reductions.inactive_tasks(conn, static_gaps))
+        except (sqlite3.Error, ValueError, KeyError):
+            inactive = set()
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        tid = str(row[0] or "").strip()
+        if not tid or tid in static_gaps:
+            continue
+        gap = _parse_cut_descriptor(row[1])
+        if gap is None:
+            continue
+        if tid in inactive:
+            gap = {**gap, "claims_closed": True}
+        out[tid] = gap
+    return out
+
+
+def _desk_has_task(desk_obj: Any, task_id: str) -> bool:
+    if desk_obj is None or not task_id:
+        return False
+    if task_id in (getattr(desk_obj, "gaps", None) or {}):
+        return True
+    try:
+        with desk_obj.transaction() as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cut_tasks'").fetchone():
+                return False
+            return conn.execute("SELECT 1 FROM cut_tasks WHERE id = ? LIMIT 1", (task_id,)).fetchone() is not None
+    except (sqlite3.Error, AttributeError):
+        return False
+
+
+def ensure_legacy_cut_task_seeded(
+    store: PlatformStore,
+    slug: str,
+    desk_obj: Any,
+    task_id: str,
+    *,
+    verified_imports_map: dict[str, str] | None = None,
+) -> bool:
+    """Lazy-seed a single legacy Desk `cut_tasks` row into PlatformStore if missing."""
+    if desk_obj is None or not task_id or store.task_exists(task_id):
+        return False
+    static_gaps = getattr(desk_obj, "gaps", None) or {}
+    vmap = verified_imports_map if verified_imports_map is not None else getattr(store, "_baseline_verified_imports", {}) or {}
+    try:
+        with desk_obj.transaction() as dconn:
+            if not dconn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cut_tasks'").fetchone():
+                return False
+            row = dconn.execute("SELECT descriptor FROM cut_tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                return False
+            gap = _parse_cut_descriptor(row[0])
+            if gap is None:
+                return False
+            proved_in_desk = set(desk_obj.proved_gaps(dconn))
+            refuted_in_desk = _desk_refuted_gaps(dconn)
+            if _reductions is not None:
+                try:
+                    if task_id in _reductions.inactive_tasks(dconn, static_gaps):
+                        gap = {**gap, "claims_closed": True}
+                except (sqlite3.Error, ValueError, KeyError):
+                    pass
+    except (sqlite3.Error, AttributeError):
+        return False
+
+    tid = str(gap.get("id", "")).strip()
+    mod = str(gap.get("module", "")).strip()
+    fpath = str(gap.get("file", "")).strip()
+    stmt = policy.normalize_statement(str(gap.get("statement", "")))
+    if not (tid and mod and fpath and stmt):
+        return False
+    if not fpath.startswith("lean/Conjectures/") or not fpath.endswith(".lean"):
+        return False
+    try:
+        policy.safe_join(store.proofs_dir, fpath)
+    except ValueError:
+        return False
+
+    ref = gap.get("refutation") if isinstance(gap, dict) else None
+    if tid in refuted_in_desk or (isinstance(ref, dict) and ref.get("status") == "verified"):
+        status = "refuted"
+    elif tid in proved_in_desk or mod in vmap:
+        status = "proved"
+    elif gap.get("claims_closed"):
+        status = "closed"
+    else:
+        status = "open"
+    resolution = (mod, vmap.get(mod), "seed") if status == "proved" else (None, None, None)
+    closed_reason = (
+        "seed_claims_closed" if status == "closed"
+        else "seed_refuted" if status == "refuted"
+        else ""
+    )
+    meta = {
+        "plain_statement": gap.get("plain_statement") or {},
+        "brief": gap.get("brief") or {},
+        "source": gap.get("source") or "",
+        "program": gap.get("program") or "",
+        "role": gap.get("role") if gap.get("role") in _VALID_ROLES else "lemma",
+        "legacy_cut_task": True,
+    }
+    static_deps = [d for d in (gap.get("depends_on") or []) if isinstance(d, str)]
+    now = int(time.time())
+    with store._tx():
+        store._conn.execute(
+            "INSERT OR IGNORE INTO desks(slug, title_zh, title_en, created_at) VALUES(?,?,?,?)",
+            (slug, slug, slug, now),
+        )
+        cur = store._conn.execute(
+            """
+            INSERT OR IGNORE INTO tasks(
+                id, desk, route_id, module, file, statement, statement_sha256,
+                origin, depth, status, closed_reason, points_base, opened_at,
+                depends_on_json, imports_json, metadata_json, author_handle,
+                lean_checked_at, resolved_module, resolved_sha256,
+                canonical_submission_id, created_at, updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                tid, slug, str(gap.get("track") or gap.get("route") or "default"),
+                mod, fpath, stmt, policy.sha256_text(stmt),
+                "seed", int(gap.get("depth") or 0), status, closed_reason,
+                1, now,
+                json.dumps(static_deps),
+                json.dumps(gap.get("imports") or []),
+                json.dumps(meta, ensure_ascii=False),
+                "seed-import", now,
+                *resolution,
+                now, now,
+            ),
+        )
+        return cur.rowcount > 0
 
 
 def _desk_refuted_gaps(conn: sqlite3.Connection) -> set[str]:
@@ -197,14 +363,31 @@ def seed_tasks_from_desks(
         desk = desks.get(task["desk"])
         proved: set[str] = set()
         refuted: set[str] = set()
+        static_gaps = getattr(desk, "gaps", None) or {}
+        gap: dict[str, Any] = static_gaps.get(task["id"], {})
         if desk is not None:
             try:
                 with desk.transaction() as conn:
                     proved = set(desk.proved_gaps(conn))
                     refuted = _desk_refuted_gaps(conn)
+                    if not gap and conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cut_tasks'"
+                    ).fetchone():
+                        crow = conn.execute(
+                            "SELECT descriptor FROM cut_tasks WHERE id = ?", (task["id"],)
+                        ).fetchone()
+                        if crow is not None:
+                            parsed = _parse_cut_descriptor(crow[0])
+                            if parsed is not None:
+                                gap = parsed
+                                if _reductions is not None:
+                                    try:
+                                        if task["id"] in _reductions.inactive_tasks(conn, static_gaps):
+                                            gap = {**gap, "claims_closed": True}
+                                    except (sqlite3.Error, ValueError, KeyError):
+                                        pass
             except sqlite3.Error:
                 pass
-        gap = (getattr(desk, "gaps", None) or {}).get(task["id"], {})
         status = desk_status(task["id"], task["module"], gap, proved, refuted)
         if status != "open":
             close_if_open(task["id"], task["desk"], task["module"], status)
@@ -245,16 +428,23 @@ def seed_tasks_from_desks(
 
             proved_in_desk: set[str] = set()
             refuted_in_desk: set[str] = set()
+            gaps_map = getattr(desk_obj, "gaps", {}) or {}
+            legacy_cut_map: dict[str, dict[str, Any]] = {}
             try:
                 with desk_obj.transaction() as dconn:
                     proved_in_desk = set(desk_obj.proved_gaps(dconn))
                     refuted_in_desk = _desk_refuted_gaps(dconn)
+                    legacy_cut_map = _desk_cut_descriptors(dconn, gaps_map)
             except Exception:
                 proved_in_desk = set()
                 refuted_in_desk = set()
+                legacy_cut_map = {}
 
-            gaps_map = getattr(desk_obj, "gaps", {}) or {}
-            for gap in gaps_map.values():
+            seed_entries = [
+                *((gap, False) for gap in gaps_map.values()),
+                *((gap, True) for gap in legacy_cut_map.values()),
+            ]
+            for gap, is_legacy_cut in seed_entries:
                 if not isinstance(gap, dict):
                     continue
                 tid = str(gap.get("id", "")).strip()
@@ -283,21 +473,23 @@ def seed_tasks_from_desks(
                     "program": gap.get("program") or "",
                     "role": gap.get("role") if gap.get("role") in _VALID_ROLES else "lemma",
                 }
+                if is_legacy_cut:
+                    meta["legacy_cut_task"] = True
                 static_deps = [d for d in (gap.get("depends_on") or []) if isinstance(d, str)]
                 cur = store._conn.execute(
                     """
                     INSERT OR IGNORE INTO tasks(
                         id, desk, route_id, module, file, statement, statement_sha256,
-                        origin, status, closed_reason, points_base, opened_at,
+                        origin, depth, status, closed_reason, points_base, opened_at,
                         depends_on_json, imports_json, metadata_json, author_handle,
                         lean_checked_at, resolved_module, resolved_sha256,
                         canonical_submission_id, created_at, updated_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         tid, slug, str(gap.get("track") or gap.get("route") or "default"),
                         mod, fpath, stmt, policy.sha256_text(stmt),
-                        "seed", status, closed_reason,
+                        "seed", int(gap.get("depth") or 0), status, closed_reason,
                         1, now,
                         json.dumps(static_deps),
                         json.dumps(gap.get("imports") or []),
@@ -333,6 +525,36 @@ def seed_tasks_from_desks(
                                     "UPDATE tasks SET depends_on_json=?, updated_at=? WHERE id=?",
                                     (json.dumps(static_deps), now, tid),
                                 )
+            try:
+                to_reset: list[tuple[str]] = []
+                with desk_obj.transaction(write=False) as dconn:
+                    if dconn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goldbach_leases'"
+                    ).fetchone():
+                        orphans = dconn.execute(
+                            """
+                            SELECT token_hash, head FROM goldbach_leases
+                            WHERE pr = 0 AND received_at IS NOT NULL AND checking_at IS NOT NULL
+                              AND run_id IS NULL AND verdict IS NULL
+                              AND released_at IS NULL AND finished_at IS NULL
+                            """
+                        ).fetchall()
+                        to_reset = [
+                            (r[0],)
+                            for r in orphans
+                            if r[1] and not store._conn.execute(
+                                "SELECT 1 FROM jobs WHERE json_extract(payload_json, '$.desk_submission_id') = ? LIMIT 1",
+                                (r[1],),
+                            ).fetchone()
+                        ]
+                if to_reset:
+                    with desk_obj.transaction(write=True) as dconn:
+                        dconn.executemany(
+                            "UPDATE goldbach_leases SET received_at = NULL, checking_at = NULL WHERE token_hash = ?",
+                            to_reset,
+                        )
+            except sqlite3.Error:
+                pass
     return imported
 
 
@@ -372,7 +594,7 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
 
     desks = getattr(app, "DESKS", None) or {}
     desk_obj = desks.get(task["desk"])
-    if desk_obj is None or task_id not in getattr(desk_obj, "gaps", {}):
+    if desk_obj is None or not _desk_has_task(desk_obj, task_id):
         return False
 
     kind = "prove" if job["kind"] == "assembly" else str(payload.get("kind") or "prove")
@@ -871,6 +1093,10 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
         closed_reason = str(row["closed_reason"] or "").strip()
 
         if row["origin"] == "seed":
+            if meta.get("legacy_cut_task"):
+                # Legacy Desk cut_tasks live in Desk SQLite and are merged dynamically by
+                # reductions.catalogue(); never duplicate them into static desk_obj.gaps.
+                continue
             existing = desk_obj.gaps.get(tid)
             moved_from = None
             if existing is None:

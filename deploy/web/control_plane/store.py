@@ -1764,6 +1764,23 @@ class PlatformStore:
                 p.unlink(missing_ok=True)
             raise
 
+    def task_exists(self, task_id: str) -> bool:
+        if not task_id:
+            return False
+        with self._lock:
+            return self._conn.execute("SELECT 1 FROM tasks WHERE id = ? LIMIT 1", (task_id,)).fetchone() is not None
+
+    def has_desk_submission(self, desk_submission_id: str) -> bool:
+        """Return True if a control-plane job already exists for this Desk submission head."""
+        if not desk_submission_id:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM jobs WHERE json_extract(payload_json, '$.desk_submission_id') = ? LIMIT 1",
+                (desk_submission_id,),
+            ).fetchone()
+            return row is not None
+
     def get_submission(self, submission_id: str, *, viewer: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             row = self._conn.execute("SELECT * FROM submissions WHERE id = ?", (submission_id,)).fetchone()
