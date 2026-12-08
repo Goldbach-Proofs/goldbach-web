@@ -83,7 +83,8 @@ def submission_files_digest(files):
 
 
 MAX_PROOF_FILE_BYTES = 128 * 1024
-MAX_BUNDLE_BYTES = 8 * 1024 * 1024
+MAX_BUNDLE_BYTES = 12 * 1024 * 1024
+MAX_BUNDLE_FILES = 96
 MAX_SUBDIR_DEPTH = 3
 
 
@@ -91,7 +92,7 @@ def valid_folder_submission(body, kind, entry):
     files = body["files"]
     if (kind not in ("prove", "refute") or body.get("kind", kind) != kind or body.get("pr") not in (None, 0)
             or "kproof_sha256" not in body or body["kproof_sha256"] is not None
-            or not isinstance(files, list) or not 2 <= len(files) <= 64):
+            or not isinstance(files, list) or not 2 <= len(files) <= MAX_BUNDLE_FILES):
         return False
     previous = ""
     total = 0

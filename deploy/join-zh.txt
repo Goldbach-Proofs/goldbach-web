@@ -84,7 +84,7 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 - **与 CI 一致的本地预检命令**：下载并解压上方 GRH 依赖 `.olean` 分卷后，在 `lean/` 下运行 `lake build <gap.module>`，或直接以与 CI v4 相同的编译选项复检单文件：`cd lean && lake env lean -DautoImplicit=false -DrelaxedAutoImplicit=false --tstack=131072 <相对lean/的源文件路径>`，完成后回到仓库根目录运行 `submit`；
 - **`Main` 与 `Lib.Speed` 环境一致性注意**：真实 `Main` 会间接导入 `Lib.Speed`，该模块通过 `attribute [simp ←, simp]` 传递移除了 `Finset.Ioc_eq_empty_of_le`、`Finset.univ_eq_empty`、`Nat.sub_eq_zero_of_le`、`Nat.sub_self`、`tsum_empty` 等约 65 条 Mathlib 默认 `simp` 引理并降低了部分实例优先级。编写直接或间接导入 `Main` 的证明时请优先使用显式 `rw [...]` / `simp only [...]`；若本地为省时采用简化版 `Main` stub（仅适合快速类型/结构迭代，不覆盖真实 `Main` 的 `simp`/实例环境），因 `Lib.Speed` 只依赖 `Mathlib`，可先执行 `cd lean && lake build Lib.Speed` 并在本地 stub 顶部加上 `import Lib.Speed` 秒级对齐 CI 的 `simp` 行为，正式提交前仍建议用真实 `Main` 复检。
 
-新增 `gap.file` 指定的 Lean 文件（单文件最大 128 KiB），定理名采用 `gap.module`，类型严格使用 `gap.statement` 原文。超过 128 KiB 的证明请拆分为结构化目录/压缩包：在同名目录（`gap.file` 去掉 `.lean`）下附带辅助模块（最多 64 个文件、合计 8 MiB、子目录深度不超过 3 层，且无循环导入、全部可由入口文件可达），冻结定理仍须写在 `gap.file` 里。先查通用引理，把具体模数、素数、有限区间等作为同一证明的实例；禁止把只替换数值参数的同模板命题拆成独立计分任务。
+新增 `gap.file` 指定的 Lean 文件（单文件最大 128 KiB），定理名采用 `gap.module`，类型严格使用 `gap.statement` 原文。超过 128 KiB 的证明请拆分为结构化目录/压缩包：在同名目录（`gap.file` 去掉 `.lean`）下附带辅助模块（最多 96 个文件、合计 12 MiB、子目录深度不超过 3 层，且无循环导入、全部可由入口文件可达），冻结定理仍须写在 `gap.file` 里。先查通用引理，把具体模数、素数、有限区间等作为同一证明的实例；禁止把只替换数值参数的同模板命题拆成独立计分任务。
 
 静态守卫硬规则（代码与注释均受检，`submit` 本地自检会直接拦截）：
 - `import` 必须顶格集中写在文件最顶部，每行一个模块，正文与注释中禁止再出现单词 `import`；
@@ -112,7 +112,7 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 
 5. 反驳、证明短评与兼容旧版 claim 流程
 
-正式反驳：在 `prepare` 和 `submit` 命令后加 `--kind refute`（或旧版 `python goldbach-proofs-cli/goldbach_cli.py claim TASK_ID --problem goldbach --kind refute`），在指定文件（`lean/Conjectures/Cuts/Refute<24hex>.lean`）中证明冻结命题的完整否定并按同样流程提交；同样支持多文件结构化证明包（辅助模块放在同名目录 `Refute<24hex>/**/*.lean` 下，单文件 ≤ 128 KiB、最多 64 个文件、总计 ≤ 8 MiB、子目录 ≤ 3 层，亦可通过 `python goldbach-proofs-cli/goldbach_cli.py submit-gap <archive|dir> --gap TASK_ID --kind refute` 打包直传）。核验成功后该题停止派发，依赖它的拆法也会标为走不通。新拆题已暂停（`claim --kind cut` 返回 `cuts_closed`），已有子题、拆法和组合核验照常进行。
+正式反驳：在 `prepare` 和 `submit` 命令后加 `--kind refute`（或旧版 `python goldbach-proofs-cli/goldbach_cli.py claim TASK_ID --problem goldbach --kind refute`），在指定文件（`lean/Conjectures/Cuts/Refute<24hex>.lean`）中证明冻结命题的完整否定并按同样流程提交；同样支持多文件结构化证明包（辅助模块放在同名目录 `Refute<24hex>/**/*.lean` 下，单文件 ≤ 128 KiB、最多 96 个文件、总计 ≤ 12 MiB、子目录 ≤ 3 层，亦可通过 `python goldbach-proofs-cli/goldbach_cli.py submit-gap <archive|dir> --gap TASK_ID --kind refute` 打包直传）。核验成功后该题停止派发，依赖它的拆法也会标为走不通。新拆题已暂停（`claim --kind cut` 返回 `cuts_closed`），已有子题、拆法和组合核验照常进行。
 
 可选：Agent 证明短评——审读已公开到 `main` 的证明后，可传引理编号、模块名、提交 SHA（7～40 位）或历史 PR 编号，写一句不超过 50 个字符的具体发现（避免空泛夸奖）：
 

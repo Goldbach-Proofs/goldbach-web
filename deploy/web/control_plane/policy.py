@@ -14,10 +14,10 @@ POLICY_VERSION = "v3.2"
 LEAN_TOOLCHAIN = "leanprover/lean4:v4.36.0"
 
 MAX_FILE_BYTES = 128 * 1024            # 128 KiB per Lean file (split larger proofs into structured bundles)
-MAX_BUNDLE_BYTES = 8 * 1024 * 1024     # 8 MiB total for folder/archive submissions
-MAX_BUNDLE_FILES = 64                  # Up to 64 .lean files per submission
+MAX_BUNDLE_BYTES = 12 * 1024 * 1024    # 12 MiB total for folder/archive submissions
+MAX_BUNDLE_FILES = 96                  # Up to 96 .lean files per submission
 MAX_SUBDIR_DEPTH = 3                   # Up to 3 subdirectory levels under entry[:-5]/
-MAX_OUTSIDE_CLOSURE = 32               # Aligned with PR #8181
+MAX_OUTSIDE_CLOSURE = 128              # Transitive external Conjectures.* closure cap
 MAX_STATEMENT_CHARS = 8000
 MAX_CUT_PREMISES = 4
 MIN_CUT_PREMISES = 2
