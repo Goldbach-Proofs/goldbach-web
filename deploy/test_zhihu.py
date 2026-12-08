@@ -739,6 +739,67 @@ class ZhihuLinkTests(unittest.TestCase):
         self.assertIn(f'href="{sponsors.DESK}?lang=zh"', sponsors.upload_error("zh")[2].decode())
         self.assertIn(f'href="{sponsors.DESK}?lang=zh"', sponsors.upload_notice(403, "zh", "x", "other")[2].decode())
 
+    def test_shusheng_duanyan_sponsor_fallback_link(self):
+        from html import escape
+        import importlib.util
+        import sponsors
+
+        spec = importlib.util.spec_from_file_location(
+            "sync_public_logos",
+            Path(__file__).resolve().parents[1] / "ops/snapshots/sync_public_logos.py",
+        )
+        sync_public_logos = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sync_public_logos)
+
+        expected_url = (
+            "https://discovery-home.intern-ai.org.cn/home/"
+            "?utm_campaign=%E7%AB%AF%E7%A0%9A%E5%AE%98%E7%BD%91%E9%A6%96%E9%A1%B5"
+            "&utm_source=%E5%93%A5%E5%BE%B7%E5%B7%B4%E8%B5%AB%E7%8C%9C%E6%83%B3%E6%B4%BB%E5%8A%A8%E9%A1%B5%E9%9D%A2%E5%BC%95%E6%B5%81%EF%BC%88%E7%9F%A5%E4%B9%8E%EF%BC%89"
+            "&utm_medium=banner"
+            "&_channel_track_key=aL515xhl"
+        )
+        self.assertEqual(sponsors.SHUSHENG_DUANYAN_URL, expected_url)
+        self.assertEqual(sponsors.website_url(expected_url), expected_url)
+        self.assertEqual(sponsors.sponsor_website("sponsor", "书生端砚", ""), expected_url)
+
+        self.enterContext(patch.dict("os.environ", {"GOLDBACH_INITIAL_ADMIN_UID": "123"}))
+        admin, _ = self.login()
+        with closing(sqlite3.connect(self.app.db)) as db:
+            db.execute(
+                "INSERT INTO sponsor_logos(id, owner, name, png, state, submitted, website, kind, revision) VALUES "
+                "(247, 'u-sponsor', '书生·端砚', X'89504E47', 'approved', 1, '', 'sponsor', 1),"
+                "(248, 'u-custom', '书生·端砚', X'89504E47', 'approved', 2, 'https://custom.example.org/', 'sponsor', 1),"
+                "(249, 'u-part', '书生·端砚', X'89504E47', 'approved', 3, '', 'participant', 1)"
+            )
+            db.commit()
+
+        escaped_url = escape(expected_url)
+        for lang in ("zh", "en"):
+            wall = sponsors.wall(self.app.db, lang, "")
+            participating, sponsoring = wall.split('id="sponsor-orgs"')
+            self.assertIn(
+                f'<a href="{escaped_url}" target="_blank" rel="noopener noreferrer ugc nofollow">'
+                f'<img loading="lazy" decoding="async" src="sponsors/logo/247-1.png" alt="书生·端砚"></a>',
+                sponsoring,
+            )
+            self.assertIn(
+                '<a href="https://custom.example.org/" target="_blank" rel="noopener noreferrer ugc nofollow">'
+                '<img loading="lazy" decoding="async" src="sponsors/logo/248-1.png" alt="书生·端砚"></a>',
+                sponsoring,
+            )
+            self.assertIn(
+                '<figure><img loading="lazy" decoding="async" src="sponsors/logo/249-1.png" alt=""><figcaption>书生·端砚</figcaption></figure>',
+                participating,
+            )
+            self.assertNotIn(escaped_url, participating)
+            parsed = {item["id"]: item for item in sync_public_logos.parse_public_wall(wall)}
+            self.assertEqual(parsed[247]["website"], expected_url)
+            self.assertEqual(parsed[248]["website"], "https://custom.example.org/")
+            self.assertEqual(parsed[249]["website"], "")
+
+        desk_page = self.request("GET", sponsors.DESK, {"view": "approved", "kind": "sponsor"}, admin)[2].decode()
+        self.assertIn(f'href="{escaped_url}"', desk_page)
+
     def test_explicit_language_parameter_wins_over_session_language(self):
         import sponsors
         user, _ = self.login()

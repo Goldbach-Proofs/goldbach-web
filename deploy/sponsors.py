@@ -258,6 +258,25 @@ INITIATOR_AVATAR_FALLBACK = "https://avatars.githubusercontent.com/u/103875245?v
 ZHIHU_SCIENCE_URL = "https://www.zhihu.com/org/zhi-hu-ke-xue"
 AI_WORKS_URL = "https://www.zhihu.com/project/detail/210995"
 ZHIHU_DISCUSS_URL = "https://www.zhihu.com/question/2108591052059665116"
+SHUSHENG_DUANYAN_URL = (
+    "https://discovery-home.intern-ai.org.cn/home/"
+    "?utm_campaign=%E7%AB%AF%E7%A0%9A%E5%AE%98%E7%BD%91%E9%A6%96%E9%A1%B5"
+    "&utm_source=%E5%93%A5%E5%BE%B7%E5%B7%B4%E8%B5%AB%E7%8C%9C%E6%83%B3%E6%B4%BB%E5%8A%A8%E9%A1%B5%E9%9D%A2%E5%BC%95%E6%B5%81%EF%BC%88%E7%9F%A5%E4%B9%8E%EF%BC%89"
+    "&utm_medium=banner"
+    "&_channel_track_key=aL515xhl"
+)
+DEFAULT_SPONSOR_WEBSITES = {
+    "书生·端砚": SHUSHENG_DUANYAN_URL,
+    "书生端砚": SHUSHENG_DUANYAN_URL,
+}
+
+
+def sponsor_website(kind, name, website):
+    if website:
+        return website
+    if kind == "sponsor":
+        return DEFAULT_SPONSOR_WEBSITES.get(name, "")
+    return ""
 
 
 def coinitiator_lockup(path, lang, prefix):
@@ -348,6 +367,7 @@ def wall(path, lang, prefix):
         for ident, name, website, row_kind, revision, owner, published in rows:
             if (row_kind or "participant") != kind:
                 continue
+            website = sponsor_website(kind, name, website)
             alt = escape(name) if website else ""
             src = logo_publication.display_url(ident, revision, prefix, published, owner)
             image = (f'<img loading="lazy" decoding="async" '
@@ -738,7 +758,8 @@ def handle(method, path, params, headers, db, row, lang, redirect):
                          f'<button type="button" data-move="1" aria-label="{tr("下移","Move down")} {escape(name)}">↓</button></div>')
         if state in ("pending","approved"):
             queue.append(f'<div class="preview"><img loading="lazy" decoding="async" width="80" height="53" src="{DESK}/preview/{i}?v={revision}" alt=""></div>')
-        link = f'<p class="hint">{website_link(website, escape(website))}</p>' if website else ""
+        effective_website = sponsor_website(item_kind, name, website)
+        link = f'<p class="hint">{website_link(effective_website, escape(effective_website))}</p>' if effective_website else ""
         submitter = (submitter_line(owner, owner_name, owner_url, owner_avatar, tr, profiles.get(owner, ("", "", "")))
                      if admin else "")
         queue.append(f'<div class="submission-info"><strong>{escape(name)}</strong>'
