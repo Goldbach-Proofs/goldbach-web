@@ -30,7 +30,7 @@ from .store import PlatformStore, StoreError
 LOG = logging.getLogger("goldbach.control_plane")
 
 MAX_REQUEST_BODY_BYTES = 24 * 1024 * 1024  # 24 MiB
-MAX_DECOMPRESSED_BYTES = policy.MAX_BUNDLE_BYTES + 2 * 1024 * 1024  # 14 MiB anti-zip-bomb cap
+MAX_DECOMPRESSED_BYTES = policy.MAX_BUNDLE_BYTES + 2 * 1024 * 1024  # 18 MiB anti-zip-bomb cap
 
 # SHA-256 of the one-time staging bootstrap secret (only active when WEB_ENV == "staging" and 0 tokens exist).
 STAGING_BOOTSTRAP_SHA256 = "f81f0809c9502b67d6b67fdd98a53be8a67f7031c8e4d0d27a49e207509d7dbb"
