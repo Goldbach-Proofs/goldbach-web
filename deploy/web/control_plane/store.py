@@ -2305,6 +2305,7 @@ class PlatformStore:
                 (sub_state, json.dumps(manifest, ensure_ascii=False), final_diag, points_awarded, elapsed_ms, now, sub_id),
             )
             outcome["verdict"] = final_verdict
+            outcome["diagnostic"] = final_diag
             outcome["submission_state"] = sub_state
             outcome["submission_id"] = sub_id
             outcome["points_awarded"] = points_awarded
@@ -2370,6 +2371,7 @@ class PlatformStore:
                 (job_state, final_verdict, json.dumps(final_body, ensure_ascii=False), now, job_id),
             )
             outcome["verdict"] = final_verdict
+            outcome["diagnostic"] = final_diag
 
         return outcome, post_commit_writes, rebuild_index
 

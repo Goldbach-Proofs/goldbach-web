@@ -715,6 +715,54 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertEqual(h_lazy.status, 200, h_lazy.resp_body)
             self.assertTrue(self.store.task_exists(lazy_cut_id))
 
+            # 6. Rejected CI v4 job forwards real diagnostic (not generic fallback) to Desk goldbach_leases
+            rej_head = "c" * 40
+            with desk_obj.transaction(write=True) as dconn:
+                dconn.execute(
+                    """
+                    INSERT INTO goldbach_leases (
+                        token_hash, gap, statement_sha256, handle, ip_key,
+                        claimed_at, expires_at, absolute_expires_at,
+                        pr, head, kind, target_module, submitted_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'prove', ?, ?)
+                    """,
+                    (
+                        "rej-tok",
+                        lazy_cut_id,
+                        hashlib.sha256(b"2 + 2 = 4").hexdigest(),
+                        "alice",
+                        "127.0.0.1",
+                        now - 10,
+                        now + 3600,
+                        now + 7200,
+                        rej_head,
+                        lazy_cut_mod,
+                        now - 5,
+                    ),
+                )
+            h_up_rej = post_desk_upload(lazy_cut_id, lazy_cut_mod, lazy_cut_file, rej_head, lazy_src)
+            self.assertEqual(h_up_rej.status, 200)
+            rej_job_id = h_up_rej.json()["job_id"]
+            real_diag = "Stack overflow detected. Aborting. (exit 134)"
+            h_rej = self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {
+                    "event_id": "evt-legacy-cut-rej",
+                    "event_type": "completed",
+                    "job_id": rej_job_id,
+                    "verdict": "rejected",
+                    "diagnostic": real_diag,
+                },
+            )
+            self.assertEqual(h_rej.status, 200)
+            self.assertEqual(h_rej.json().get("diagnostic"), real_diag)
+            with desk_obj.transaction(write=False) as dconn:
+                rrow = dconn.execute(
+                    "SELECT verdict, private_diagnostic FROM goldbach_leases WHERE token_hash = 'rej-tok'"
+                ).fetchone()
+            self.assertEqual(rrow["verdict"], "REJECTED")
+            self.assertIn("Stack overflow detected", rrow["private_diagnostic"])
+
 
 if __name__ == "__main__":
     unittest.main()
