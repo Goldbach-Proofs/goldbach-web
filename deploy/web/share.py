@@ -158,20 +158,13 @@ def share_site(index, lang):
 
 
 def share_recent_lemmas(desk, handle, lang, limit=3):
-    """The contributor's most recent first acceptances and re-verified proofs, with published briefs."""
+    """The contributor's most recent credited acceptances and re-verified proofs, with published briefs."""
     now = int(time.time())
     with desk.transaction() as conn:
-        rows = conn.execute("""
-            WITH accepted AS (
-                SELECT gap, handle, finished_at, COALESCE(points, 1) AS points,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY COALESCE(target, goldbach_leases.gap)
-                           ORDER BY COALESCE(kernel_verified_at, finished_at), finished_at, run_id
-                       ) AS position
-                FROM goldbach_leases LEFT JOIN goldbach_resolution_targets USING (gap)
-                WHERE reward_pool_id IS NULL AND kind != 'cut' AND verdict = 'ACCEPTED' AND run_id IS NOT NULL AND finished_at <= ?
-            ), combined AS (
-                SELECT gap, finished_at, points FROM accepted WHERE position = 1 AND lower(handle)=lower(?)
+        rows = conn.execute(f"""
+            {desk._QUALIFIED_ACCEPTANCES_CTE},
+            combined AS (
+                SELECT gap, finished_at, points FROM qualified WHERE actor_pos = 1 AND lower(handle)=lower(?)
                 UNION ALL
                 SELECT gap, credited_at, credit FROM posted_reward_shares WHERE credited_at<=? AND lower(handle)=lower(?)
                 UNION ALL

@@ -38,27 +38,63 @@ class ScoringMixin:
             self.openings[target] = opened_at
         return 1 + max(0, now - opened_at) // 180
 
-    @classmethod
-    def agent_rankings(cls, conn, now):
-        historical_harnesses = cls._DESK_MOD.HISTORICAL_HARNESSES
-        # One first acceptance per proof target, plus separate credit for adopted cuts.
-        winners = conn.execute(f"""
-            WITH accepted AS (
-                SELECT model, harness, pr, head, finished_at, COALESCE(points, 1) AS points,
+    _QUALIFIED_ACCEPTANCES_CTE = """
+            WITH accepted_raw AS (
+                SELECT COALESCE(target, goldbach_leases.gap) AS target_key,
+                       gap, handle, github_uid, model, harness, pr, head,
+                       submitted_at, received_at, finished_at,
+                       COALESCE(kernel_verified_at, finished_at) AS approved_at,
                        ROW_NUMBER() OVER (
                            PARTITION BY COALESCE(target, goldbach_leases.gap)
                            ORDER BY COALESCE(kernel_verified_at, finished_at), finished_at, run_id
-                       ) AS position
+                       ) AS position,
+                       FIRST_VALUE(COALESCE(kernel_verified_at, finished_at)) OVER (
+                           PARTITION BY COALESCE(target, goldbach_leases.gap)
+                           ORDER BY COALESCE(kernel_verified_at, finished_at), finished_at, run_id
+                       ) AS first_approved_at,
+                       FIRST_VALUE(COALESCE(points, 1)) OVER (
+                           PARTITION BY COALESCE(target, goldbach_leases.gap)
+                           ORDER BY COALESCE(kernel_verified_at, finished_at), finished_at, run_id
+                       ) AS locked_points
                 FROM goldbach_leases LEFT JOIN goldbach_resolution_targets USING (gap)
-                WHERE reward_pool_id IS NULL AND kind != 'cut' AND verdict = 'ACCEPTED' AND run_id IS NOT NULL AND finished_at <= ?
+                WHERE reward_pool_id IS NULL AND kind != 'cut' AND verdict = 'ACCEPTED'
+                  AND run_id IS NOT NULL AND finished_at <= ?
+            ),
+            qualified AS (
+                SELECT target_key, gap, handle, model, harness, pr, head, finished_at,
+                       CASE WHEN position = 1 THEN locked_points
+                            ELSE MAX(1, CAST(locked_points AS INTEGER) / 2) END AS points,
+                       position,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY target_key,
+                                        CASE WHEN github_uid IS NOT NULL AND github_uid > 0
+                                             THEN 'u:' || CAST(github_uid AS TEXT)
+                                             ELSE 'h:' || lower(handle) END
+                           ORDER BY approved_at, finished_at, position
+                       ) AS actor_pos
+                FROM accepted_raw
+                WHERE position = 1
+                   OR (
+                       COALESCE(submitted_at, received_at) IS NOT NULL
+                       AND COALESCE(submitted_at, received_at) <= first_approved_at
+                   )
             )
+    """
+
+    @classmethod
+    def agent_rankings(cls, conn, now):
+        historical_harnesses = cls._DESK_MOD.HISTORICAL_HARNESSES
+        # First acceptance earns 100% of the locked score; any other distinct contributor who
+        # submitted before the first approval earns a flat 50% (floor 1), plus adopted cuts.
+        winners = conn.execute(f"""
+            {cls._QUALIFIED_ACCEPTANCES_CTE}
             , contributions AS (
-                SELECT model, harness, points, pr, head, 1 AS accepted, 0 AS cut, NULL AS pool
-                FROM accepted WHERE position = 1
+                SELECT model, harness, points, pr, head, 1 AS accepted, 0 AS cut, NULL AS pool, target_key
+                FROM qualified WHERE actor_pos = 1
                 UNION ALL
-                SELECT model, harness, credit, pr, head, 1, 0, reward_pool_id FROM posted_reward_shares WHERE credited_at<=?
+                SELECT model, harness, credit, pr, head, 1, 0, reward_pool_id, NULL FROM posted_reward_shares WHERE credited_at<=?
                 UNION ALL
-                SELECT l.model, l.harness, {reductions.CREDIT_POINTS}, l.pr, l.head, 0, 1, NULL
+                SELECT l.model, l.harness, {reductions.CREDIT_POINTS}, l.pr, l.head, 0, 1, NULL, NULL
                 {reductions.AWARDED_CUTS} AND l.finished_at <= ?
             )
             SELECT * FROM contributions WHERE model != 'unknown' OR harness != 'unknown'
@@ -113,7 +149,7 @@ class ScoringMixin:
             h_icon = harness_brand_icon(harness["name"])
             if h_icon is not None:
                 harness["icon"] = h_icon
-        proofs = sum(row["accepted"] for row in winners if row["pool"] is None)
+        proofs = len({row["target_key"] for row in winners if row["pool"] is None and row["accepted"]})
         proofs += len({row["pool"] for row in winners if row["pool"] is not None})
         return {
             "models": models,
@@ -305,18 +341,10 @@ class ScoringMixin:
             ]
             first_acceptances = [
                 dict(row) for row in conn.execute(f"""
-                    WITH accepted AS (
-                        SELECT gap, handle, finished_at, COALESCE(points, 1) AS points,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY COALESCE(target, goldbach_leases.gap)
-                                   ORDER BY COALESCE(kernel_verified_at, finished_at), finished_at, run_id
-                               ) AS position
-                        FROM goldbach_leases LEFT JOIN goldbach_resolution_targets USING (gap)
-                        WHERE reward_pool_id IS NULL AND kind != 'cut' AND verdict = 'ACCEPTED' AND run_id IS NOT NULL AND finished_at <= ?
-                    )
+                    {self._QUALIFIED_ACCEPTANCES_CTE}
                     , contributions AS (
                         SELECT handle, finished_at, points, 1 AS proof, 0 AS cut
-                        FROM accepted WHERE position = 1
+                        FROM qualified WHERE actor_pos = 1
                         UNION ALL
                         SELECT handle, credited_at, credit, 1, 0 FROM posted_reward_shares WHERE credited_at<=?
                         UNION ALL
@@ -343,11 +371,18 @@ class ScoringMixin:
                     ORDER BY points DESC, accepted DESC, latest_accepted_at DESC, handle
                 """, (now, now, now, now, now, now, now - 3600))
             ]
+            concurrent_extra = conn.execute(
+                f"""
+                {self._QUALIFIED_ACCEPTANCES_CTE}
+                SELECT COUNT(*) - COUNT(DISTINCT target_key) FROM qualified WHERE actor_pos = 1
+                """,
+                (now,),
+            ).fetchone()[0]
             shared_extra = conn.execute(
                 """SELECT count(*)-count(DISTINCT reward_pool_id)
                    FROM posted_reward_shares WHERE credited_at<=?""",
                 (now,),
-            ).fetchone()[0]
+            ).fetchone()[0] + concurrent_extra
             agent_rankings = self.agent_rankings(conn, now)
         from .rewards import merge_heartbeat_rankings
 

@@ -481,12 +481,50 @@ class DeskTests(unittest.TestCase):
             self.assertEqual(dict(conn.execute("SELECT token_hash, points FROM goldbach_leases")), stored)
         with patch("deploy.desk.time.time", return_value=START + 1000):
             status = reopened.public_status()
+        # Under concurrent half-credit scoring, bob wins first (7 pts) and alice submitted at START+359 <= START+399,
+        # so alice earns half of the locked score: max(1, 7 // 2) = 3 (plus each player's separate 1-pt task).
         self.assertEqual([(row["handle"], row["accepted"], row["points"]) for row in status["rankings"]["all_time"]],
-                         [("bob", 2, 8), ("alice", 1, 1)])
+                         [("bob", 2, 8), ("alice", 2, 4)])
         self.assertEqual(status["agent_rankings"]["models"], [
-            {"name": "model-b", "accepted": 2, "points": 8}, {"name": "model-a", "accepted": 1, "points": 1}])
+            {"name": "model-b", "accepted": 2, "points": 8}, {"name": "model-a", "accepted": 2, "points": 4}])
         with Desk(db, catalogue, SECRET, {original: START}).transaction() as conn:
             self.assertEqual(dict(conn.execute("SELECT token_hash, points FROM goldbach_leases")), stored)
+
+    def test_concurrent_pre_approval_half_credit_and_post_approval_exclusion(self):
+        gap = GAPS[0]["id"]
+        db = self.db.with_name("concurrent-credit.sqlite3")
+        desk = Desk(db, GAPS, SECRET, {gap: START - 900})
+        with desk.transaction(write=True) as conn:
+            conn.executemany(
+                """INSERT INTO goldbach_leases
+                (token_hash, gap, statement_sha256, handle, github_uid, ip_key, claimed_at, expires_at,
+                 absolute_expires_at, submitted_at, run_id, finished_at, verdict, points, model, harness)
+                VALUES (?, ?, '', ?, ?, '', 0, 0, 0, ?, ?, ?, 'ACCEPTED', ?, ?, ?)""",
+                [
+                    # 1. alice is first approved at START+200 -> locks score at 101 (100% = 101)
+                    ("alice-1", gap, "alice", 101, START + 100, 10, START + 200, 101, "model-a", "codex"),
+                    # 2. alice submits a second accepted proof before START+200 -> deduplicated (no double credit)
+                    ("alice-2", gap, "alice", 101, START + 120, 11, START + 260, 105, "model-a", "codex"),
+                    # 3. bob submitted at START+150 <= START+200 -> earns flat half: 101 // 2 = 50
+                    ("bob-1", gap, "bob", 102, START + 150, 12, START + 400, 112, "model-b", "claude-code"),
+                    # 4. dave submitted at START+190 <= START+200 -> also earns flat half: 50 (not 25)
+                    ("dave-1", gap, "dave", 104, START + 190, 14, START + 450, 118, "model-d", "codex"),
+                    # 5. carol submitted at START+201 > START+200 (after first approval) -> excluded (0 points)
+                    ("carol-1", gap, "carol", 103, START + 201, 13, START + 300, 115, "model-c", "antigravity"),
+                ],
+            )
+        with patch("deploy.desk.time.time", return_value=START + 1000):
+            status = desk.public_status()
+        self.assertEqual(
+            [(r["handle"], r["accepted"], r["points"]) for r in status["rankings"]["all_time"]],
+            [("alice", 1, 101), ("dave", 1, 50), ("bob", 1, 50)],
+        )
+        self.assertEqual(status["rankings"]["proofs"], 1)
+        self.assertEqual(
+            [(m["name"], m["accepted"], m["points"]) for m in status["agent_rankings"]["models"]],
+            [("model-a", 1, 101), ("model-b", 1, 50), ("model-d", 1, 50)],
+        )
+        self.assertEqual(status["agent_rankings"]["proofs"], 1)
 
     def test_network_limit_groups_ipv6_neighbors_without_leaking_addresses(self):
         for i in range(1, 4):

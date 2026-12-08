@@ -688,11 +688,16 @@ class ConfidentialDeskAndModerationTests(unittest.TestCase):
                 with patch("deploy.desk.time.time", return_value=fin):
                     self.desk.record_verdict(rec, conn)
 
-        # Alice wins points despite later finished_at because kernel_verified_at = now + 25 < now + 80!
+        # Alice locks the score via kernel_verified_at = now + 25 < now + 80; Bob submitted before now + 25,
+        # so Alice earns 100% of the locked score and Bob earns flat 50% (floor 1), while distinct proofs stays 1.
         with patch("deploy.desk.time.time", return_value=now + 130):
             pub = self.desk.public_status()
+        by_handle = {r["handle"]: r for r in pub["rankings"]["all_time"]}
         self.assertEqual(pub["rankings"]["all_time"][0]["handle"], "alice")
-        self.assertEqual(pub["agent_rankings"]["models"][0]["name"], "gpt-6.2-sol")
+        self.assertEqual(set(by_handle), {"alice", "bob"})
+        self.assertEqual(by_handle["bob"]["points"], max(1, by_handle["alice"]["points"] // 2))
+        self.assertEqual({m["name"] for m in pub["agent_rankings"]["models"]}, {"gpt-6.2-sol", "claude-opus-5-5"})
+        self.assertEqual(pub["rankings"]["proofs"], 1)
 
         # Publish Alice's commit to main and verify backfill
         main_commit = "9" * 40
