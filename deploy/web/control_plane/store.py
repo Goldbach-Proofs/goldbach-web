@@ -3065,9 +3065,33 @@ class PlatformStore:
                 (event_id, raw_job_id, event_type, now),
             )
 
-            # Terminal state monotonicity: never regress completed/failed/cancelled jobs
+            # Terminal state monotonicity: never regress completed/failed/cancelled jobs,
+            # EXCEPT when an operator re-queues a job previously cancelled by the legacy
+            # `task_already_resolved` rule (so concurrent proofs in the 1h reward pool can finish).
             if job["state"] in ("completed", "failed", "cancelled"):
-                return {"ok": True, "ignored": True, "reason": "already_terminal", "job_id": parent_job_id}
+                allow_requeued_recovery = False
+                if job["state"] == "cancelled" and job["stage"] == "superseded" and event_type in ("running", "phase", "completed"):
+                    sub_row = (
+                        self._conn.execute("SELECT state, diagnostic FROM submissions WHERE id = ?", (job["target_id"],)).fetchone()
+                        if job["kind"] == "verify"
+                        else None
+                    )
+                    sub_diag = str((sub_row["diagnostic"] if sub_row else "") or "")
+                    if sub_row and sub_row["state"] == "superseded" and (
+                        "task_already_resolved" in sub_diag or "task already " in sub_diag
+                    ):
+                        allow_requeued_recovery = True
+                        self._conn.execute(
+                            "UPDATE jobs SET state='running', finished_at=NULL WHERE id=? AND state='cancelled'",
+                            (parent_job_id,),
+                        )
+                        self._conn.execute(
+                            "UPDATE submissions SET state='running', finished_at=NULL WHERE id=? AND state='superseded'",
+                            (job["target_id"],),
+                        )
+                        job = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (parent_job_id,)).fetchone()
+                if not allow_requeued_recovery:
+                    return {"ok": True, "ignored": True, "reason": "already_terminal", "job_id": parent_job_id}
 
             phase = str(payload.get("phase") or event_type).strip()[:64]
             worker_id = str(payload.get("worker_id") or "").strip() or None
