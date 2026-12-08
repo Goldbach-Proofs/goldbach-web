@@ -862,6 +862,98 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertEqual(h_resilient.status, 200)
             self.assertNotIn("ci_log", h_resilient.json())
 
+    def test_v4_cancel_running_supersede_manual_and_resolved_task(self) -> None:
+        with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+            bob_tok = self.store.issue_token(handle="bob", scopes=["submit"], label="bob-test")
+            charlie_tok = self.store.issue_token(handle="charlie", scopes=["submit"], label="charlie-test")
+            proof_code = "import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := rfl\n"
+
+            def _submit_http(tok: str) -> dict:
+                payload = json.dumps(
+                    {
+                        "task_id": "L-goldbach-dual-a",
+                        "kind": "prove",
+                        "files": [{"path": "lean/Conjectures/Goldbach/DualA.lean", "content": proof_code}],
+                    }
+                ).encode("utf-8")
+                h = _FakeHandler(
+                    "POST",
+                    "/api/v1/submissions",
+                    body=payload,
+                    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                )
+                self.cp.handle_request(h, "POST")
+                self.assertEqual(h.status, 201, h.resp_body)
+                return h.json()
+
+            def _wait_cancelled(expected_job_id: str, expected_reason: str) -> None:
+                deadline = time.time() + 2.0
+                while time.time() < deadline:
+                    if (expected_job_id, expected_reason) in self.fake_client.cancelled:
+                        return
+                    time.sleep(0.01)
+                self.fail(f"expected {(expected_job_id, expected_reason)} in {self.fake_client.cancelled}")
+
+            # 1. Alice (a1) and Bob (b1) both submit and start running on the same task.
+            sub_a1 = _submit_http(self.submitter_tok["token"])
+            sub_b1 = _submit_http(bob_tok["token"])
+            self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 2)
+            self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {"event_id": "evt-run-a1", "event_type": "running", "job_id": sub_a1["job_id"], "phase": "compiling", "worker_id": "std-1"},
+            )
+            self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {"event_id": "evt-run-b1", "event_type": "running", "job_id": sub_b1["job_id"], "phase": "compiling", "worker_id": "std-2"},
+            )
+
+            # 2. Rule 1: Alice resubmits (a2) -> Alice's RUNNING a1 is superseded & cancelled on CI v4; Bob's b1 is untouched!
+            sub_a2 = _submit_http(self.submitter_tok["token"])
+            self.assertIn(sub_a1["submission_id"], sub_a2["superseded"])
+            self.assertNotIn("_cancelled_v4_job_ids", sub_a2)
+            _wait_cancelled(sub_a1["job_id"], "superseded_by_new_submission")
+            self.assertEqual(self.store.get_submission(sub_a1["submission_id"], viewer=self.alice)["state"], "superseded")
+            self.assertEqual(self.store.get_submission(sub_b1["submission_id"], viewer=self.alice)["state"], "running")
+
+            # 3. Rule 3: Alice manually cancels her RUNNING a2 submission!
+            self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 1)
+            self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {"event_id": "evt-run-a2", "event_type": "running", "job_id": sub_a2["job_id"], "phase": "replaying", "worker_id": "std-1"},
+            )
+            h_cancel = _FakeHandler(
+                "POST",
+                f"/api/v1/submissions/{sub_a2['submission_id']}/cancel",
+                headers={"Authorization": f"Bearer {self.submitter_tok['token']}"},
+            )
+            self.cp.handle_request(h_cancel, "POST")
+            self.assertEqual(h_cancel.status, 200, h_cancel.resp_body)
+            self.assertEqual(h_cancel.json()["state"], "cancelled")
+            self.assertNotIn("_cancelled_v4_job_ids", h_cancel.json())
+            _wait_cancelled(sub_a2["job_id"], "cancelled_by_user")
+            self.assertEqual(self.store.get_submission(sub_a2["submission_id"], viewer=self.alice)["state"], "cancelled")
+
+            # 4. Rule 2: Alice (a3, running) and Charlie (c1, queued) compete with Bob (b1, running).
+            # When Bob's b1 is ACCEPTED, BOTH a3 and c1 are auto-superseded and cancelled on CI v4!
+            sub_a3 = _submit_http(self.submitter_tok["token"])
+            sub_c1 = _submit_http(charlie_tok["token"])
+            self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 2)
+            self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {"event_id": "evt-run-a3", "event_type": "running", "job_id": sub_a3["job_id"], "phase": "compiling", "worker_id": "std-1"},
+            )
+            h_acc = self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {"event_id": "evt-acc-b1", "event_type": "completed", "job_id": sub_b1["job_id"], "verdict": "accepted"},
+            )
+            self.assertEqual(h_acc.status, 200)
+            self.assertNotIn("_cancelled_v4_job_ids", h_acc.json())
+            self.assertEqual(self.store.get_task("L-goldbach-dual-a")["status"], "proved")
+            _wait_cancelled(sub_a3["job_id"], "task_already_resolved")
+            _wait_cancelled(sub_c1["job_id"], "task_already_resolved")
+            self.assertEqual(self.store.get_submission(sub_a3["submission_id"], viewer=self.alice)["state"], "superseded")
+            self.assertEqual(self.store.get_submission(sub_c1["submission_id"], viewer=self.alice)["state"], "superseded")
+
 
 if __name__ == "__main__":
     unittest.main()

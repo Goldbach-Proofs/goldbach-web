@@ -1713,15 +1713,20 @@ class PlatformStore:
                     atomic_write_bytes(dest, raw)
                     written_files.append(dest)
 
-                old_queued = self._conn.execute(
-                    "SELECT id FROM submissions WHERE actor_id=? AND task_id=? AND kind=? AND state='queued'",
+                old_active = self._conn.execute(
+                    "SELECT id FROM submissions WHERE actor_id=? AND task_id=? AND kind=? AND state IN ('queued', 'running')",
                     (actor["actor_id"], task_id, kind),
                 ).fetchall()
                 superseded_ids: list[str] = []
                 cancelled_v4_job_ids: list[str] = []
-                for old in old_queued:
+                for old in old_active:
                     old_v4 = self._conn.execute(
-                        "SELECT id FROM jobs WHERE target_id=? AND state='queued' AND ci_backend='v4' AND ci_v4_dispatched_at IS NOT NULL",
+                        """
+                        SELECT id FROM jobs
+                        WHERE target_id=? AND state IN ('queued', 'running')
+                          AND ci_backend='v4'
+                          AND (ci_v4_dispatched_at IS NOT NULL OR state='running')
+                        """,
                         (old["id"],),
                     ).fetchall()
                     cancelled_v4_job_ids.extend(r["id"] for r in old_v4)
@@ -1730,7 +1735,11 @@ class PlatformStore:
                         (now, old["id"]),
                     )
                     self._conn.execute(
-                        "UPDATE jobs SET state='cancelled', finished_at=? WHERE target_id=? AND state='queued'",
+                        """
+                        UPDATE jobs
+                        SET state='cancelled', stage='superseded', finished_at=?, lease_token=NULL, lease_expires_at=NULL
+                        WHERE target_id=? AND state IN ('queued', 'running')
+                        """,
                         (now, old["id"]),
                     )
                     superseded_ids.append(old["id"])
@@ -1959,18 +1968,30 @@ class PlatformStore:
                 raise StoreError("submission_not_found", "submission not found", status=404)
             if row["actor_id"] != actor["actor_id"] and "admin" not in actor["scopes"]:
                 raise StoreError("forbidden", "cannot cancel another actor's submission", status=403)
-            if row["state"] != "queued":
+            if row["state"] not in ("queued", "running"):
                 raise StoreError("not_cancellable", f"cannot cancel submission in state {row['state']!r}", status=409)
             now = int(time.time())
             v4_jobs = [
                 r["id"]
                 for r in self._conn.execute(
-                    "SELECT id FROM jobs WHERE target_id=? AND state='queued' AND ci_backend='v4' AND ci_v4_dispatched_at IS NOT NULL",
+                    """
+                    SELECT id FROM jobs
+                    WHERE target_id=? AND state IN ('queued', 'running')
+                      AND ci_backend='v4'
+                      AND (ci_v4_dispatched_at IS NOT NULL OR state='running')
+                    """,
                     (submission_id,),
                 ).fetchall()
             ]
             self._conn.execute("UPDATE submissions SET state='cancelled', finished_at=? WHERE id=?", (now, submission_id))
-            self._conn.execute("UPDATE jobs SET state='cancelled', finished_at=? WHERE target_id=? AND state='queued'", (now, submission_id))
+            self._conn.execute(
+                """
+                UPDATE jobs
+                SET state='cancelled', stage='cancelled', finished_at=?, lease_token=NULL, lease_expires_at=NULL
+                WHERE target_id=? AND state IN ('queued', 'running')
+                """,
+                (now, submission_id),
+            )
             return {
                 "submission_id": submission_id,
                 "state": "cancelled",
@@ -2349,6 +2370,9 @@ class PlatformStore:
                     )
                     if sup_cur.rowcount > 0:
                         outcome["affected_parents"] = [task["id"]]
+                    cancelled_v4 = self._cancel_competing_submissions_locked(task["id"], sub_id, "proved", now)
+                    if cancelled_v4:
+                        outcome["_cancelled_v4_job_ids"] = cancelled_v4
                     post_commit_writes.extend(writes)
                     rebuild_index = True
                     self._check_ready_assemblies_locked(task["id"], now)
@@ -2391,6 +2415,9 @@ class PlatformStore:
                     )
                     if affected_parents:
                         outcome["affected_parents"] = affected_parents
+                    cancelled_v4 = self._cancel_competing_submissions_locked(task["id"], sub_id, "refuted", now)
+                    if cancelled_v4:
+                        outcome["_cancelled_v4_job_ids"] = cancelled_v4
                     post_commit_writes.extend(writes)
                     rebuild_index = True
 
@@ -2464,6 +2491,9 @@ class PlatformStore:
                     )
                     outcome["parent_id"] = red["parent_id"]
                     outcome["affected_parents"] = [red["parent_id"]]
+                    cancelled_v4 = self._cancel_competing_submissions_locked(red["parent_id"], f"asm:{red_id}", "proved", now)
+                    if cancelled_v4:
+                        outcome["_cancelled_v4_job_ids"] = cancelled_v4
                     post_commit_writes.append((asm_dest, asm_src))
                     rebuild_index = True
                     self._check_ready_assemblies_locked(red["parent_id"], now)
@@ -2478,6 +2508,44 @@ class PlatformStore:
             outcome["diagnostic"] = final_diag
 
         return outcome, post_commit_writes, rebuild_index
+
+    def _cancel_competing_submissions_locked(
+        self, task_id: str, winner_sub_id: str, resolved_status: str, now: int
+    ) -> list[str]:
+        """Supersede and cancel all remaining queued/running submissions on a newly resolved task."""
+        competing = self._conn.execute(
+            "SELECT id FROM submissions WHERE task_id=? AND id!=? AND state IN ('queued', 'running')",
+            (task_id, winner_sub_id),
+        ).fetchall()
+        if not competing:
+            return []
+        diag = f"superseded: task already {resolved_status} by another submission"
+        cancelled_v4_job_ids: list[str] = []
+        for row in competing:
+            sid = row["id"]
+            v4_rows = self._conn.execute(
+                """
+                SELECT id FROM jobs
+                WHERE target_id=? AND state IN ('queued', 'running')
+                  AND ci_backend='v4'
+                  AND (ci_v4_dispatched_at IS NOT NULL OR state='running')
+                """,
+                (sid,),
+            ).fetchall()
+            cancelled_v4_job_ids.extend(r["id"] for r in v4_rows)
+            self._conn.execute(
+                "UPDATE submissions SET state='superseded', finished_at=?, diagnostic=? WHERE id=? AND state IN ('queued', 'running')",
+                (now, diag, sid),
+            )
+            self._conn.execute(
+                """
+                UPDATE jobs
+                SET state='cancelled', stage='superseded', finished_at=?, lease_token=NULL, lease_expires_at=NULL
+                WHERE target_id=? AND state IN ('queued', 'running')
+                """,
+                (now, sid),
+            )
+        return cancelled_v4_job_ids
 
     def _prepare_and_record_proof_locked(
         self, sub: sqlite3.Row, manifest: dict[str, Any], now: int, *, ci_backend: str = "v3"
@@ -3031,14 +3099,23 @@ class PlatformStore:
                 return {"ok": True, "job_id": parent_job_id, "event_type": event_type, "stage": phase}
 
             if event_type == "cancelled":
+                diag = str(payload.get("diagnostic") or "").strip()[:4000]
+                is_superseded = ("superseded" in diag) or ("task_already_resolved" in diag)
+                target_stage = "superseded" if is_superseded else "cancelled"
+                target_sub_state = "superseded" if is_superseded else "cancelled"
                 self._conn.execute(
-                    "UPDATE jobs SET state='cancelled', stage='cancelled', finished_at=? WHERE id=? AND state IN ('queued', 'running')",
-                    (now, parent_job_id),
+                    "UPDATE jobs SET state='cancelled', stage=?, finished_at=? WHERE id=? AND state IN ('queued', 'running')",
+                    (target_stage, now, parent_job_id),
                 )
                 if job["kind"] == "verify":
                     self._conn.execute(
-                        "UPDATE submissions SET state='cancelled', finished_at=? WHERE id=? AND state IN ('queued', 'running')",
-                        (now, job["target_id"]),
+                        """
+                        UPDATE submissions
+                        SET state=?, finished_at=?,
+                            diagnostic=CASE WHEN ? != '' THEN ? ELSE diagnostic END
+                        WHERE id=? AND state IN ('queued', 'running')
+                        """,
+                        (target_sub_state, now, diag, diag, job["target_id"]),
                     )
                 return {"ok": True, "job_id": parent_job_id, "event_type": "cancelled"}
 

@@ -815,6 +815,8 @@ class ControlPlane:
                     if not isinstance(body, dict):
                         raise StoreError("invalid_json", "JSON body must be an object")
                     res = self.store.apply_ci_v4_event(body)
+                    for old_v4_id in res.pop("_cancelled_v4_job_ids", ()):
+                        self.ci_v4_dispatcher.cancel_remote_async(old_v4_id, reason="task_already_resolved")
                     if not res.get("duplicate") and not res.get("ignored") and not res.get("partial"):
                         if res.get("verdict") in ("accepted", "rejected", "error"):
                             self._sync_completed_job_outcome(str(res.get("job_id") or body.get("job_id") or ""), res)
@@ -892,6 +894,8 @@ class ControlPlane:
                         lease_token=str(body.get("lease_token", "")),
                         body=body,
                     )
+                    for old_v4_id in res.pop("_cancelled_v4_job_ids", ()):
+                        self.ci_v4_dispatcher.cancel_remote_async(old_v4_id, reason="task_already_resolved")
                     self._sync_completed_job_outcome(m.group(1), res)
                     self._send_json(handler, 200, res)
                     return
