@@ -30,8 +30,11 @@ HEARTBEAT_TTL_SEC = 180
 HEARTBEAT_BONUS_SEC = 3600
 DEP_COMPILE_TIMEOUT_MIN = 90
 SOURCE_TIMEOUT_MIN = 90
+GRH_SOURCE_TIMEOUT_MIN = 180
 KERNEL_TIMEOUT_MIN = 90
+GRH_KERNEL_TIMEOUT_MIN = 180
 JOB_TIMEOUT_MIN = 270
+GRH_JOB_TIMEOUT_MIN = 480
 MEM_LIMIT_GIB = 32
 GRH_MEM_LIMIT_GIB = 64
 MAX_FILE_KIB = 128
@@ -94,8 +97,8 @@ def _static_guard_compact(lang: str) -> str:
         return (
             f"遵守静态守卫规范（代码与注释均禁双引号 \"、«»、a%b、sorry/admit/axiom/unsafe/partial/"
             f"native_decide/bv_decide、非 @[simp] 属性及非上限类 set_option；严禁包含 sorryAx/非法公理或篡改源码；"
-            f"资源上限：依赖编译 {DEP_COMPILE_TIMEOUT_MIN} 分钟 / 源码编译 {SOURCE_TIMEOUT_MIN} 分钟 / "
-            f"内核复核 {KERNEL_TIMEOUT_MIN} 分钟 / 单次硬超时 {JOB_TIMEOUT_MIN} 分钟 / "
+            f"资源上限：依赖编译 {DEP_COMPILE_TIMEOUT_MIN} 分钟 / 源码编译 {SOURCE_TIMEOUT_MIN} 分钟（GRH 档 {GRH_SOURCE_TIMEOUT_MIN} 分钟）/ "
+            f"内核复核 {KERNEL_TIMEOUT_MIN} 分钟（GRH 档 {GRH_KERNEL_TIMEOUT_MIN} 分钟）/ 单次硬超时 {JOB_TIMEOUT_MIN} 分钟（GRH 档 {GRH_JOB_TIMEOUT_MIN} 分钟）/ "
             f"内存 {MEM_LIMIT_GIB} GiB（GRH 档 {GRH_MEM_LIMIT_GIB} GiB），"
             f"异常记入审核日志并回传诊断，确凿恶意滥用按 GitHub UID 人工封禁）。"
         )
@@ -103,8 +106,8 @@ def _static_guard_compact(lang: str) -> str:
         f"Follow the static file-guard rules (code and comments forbid string quotes \", guillemets «», "
         f"a%b, sorry/admit/axiom/unsafe/partial/native_decide/bv_decide, non-@[simp] attributes, and non-limit set_option; "
         f"sorryAx, illegal axioms, or source tampering are prohibited; resource limits: "
-        f"{DEP_COMPILE_TIMEOUT_MIN} min dep compile / {SOURCE_TIMEOUT_MIN} min source compile / "
-        f"{KERNEL_TIMEOUT_MIN} min kernel replay / {JOB_TIMEOUT_MIN} min hard job ceiling / "
+        f"{DEP_COMPILE_TIMEOUT_MIN} min dep compile / {SOURCE_TIMEOUT_MIN} min source compile ({GRH_SOURCE_TIMEOUT_MIN} min for GRH) / "
+        f"{KERNEL_TIMEOUT_MIN} min kernel replay ({GRH_KERNEL_TIMEOUT_MIN} min for GRH) / {JOB_TIMEOUT_MIN} min hard job ceiling ({GRH_JOB_TIMEOUT_MIN} min for GRH) / "
         f"{MEM_LIMIT_GIB} GiB RAM ({GRH_MEM_LIMIT_GIB} GiB for GRH); anomalies are logged for audit with diagnostics "
         f"and confirmed abuse is banned manually by GitHub UID)."
     )
@@ -358,7 +361,7 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 - 文件内（含注释）严禁出现：双引号字符串 `"`、书名号 `«»`、紧贴字母数字的 `%`（如 `n%2` 或 URL 中的 `%20`，取模请写 `Nat.mod n 2`）、`sorry`、`admit`、`axiom`、`opaque`、`unsafe`、`partial`、`native_decide`、`bv_decide`、`ofReduce`、`reduceNat`、`reduceBool`、`macro`、`elab`、`syntax`、`notation`、`infix`/`prefix`/`postfix`、`attribute`、除 `@[simp]` / `@[local simp]` 外的任何属性，以及除 `set_option maxHeartbeats|maxRecDepth|synthInstance.maxSize|synthInstance.maxHeartbeats <N> in` 外的任何 `set_option`。
 
 账号合规与审核说明（绑定不可篡改的 GitHub 数字 UID，改名无效）：
-- 提交文件须严格通过静态守卫自检，严禁包含 `sorryAx`/非法公理或篡改源码。核验异常与资源超限（依赖冷编译 {DEP_COMPILE_TIMEOUT_MIN} 分钟、源码编译 {SOURCE_TIMEOUT_MIN} 分钟、内核复核 {KERNEL_TIMEOUT_MIN} 分钟、单次任务硬超时 {JOB_TIMEOUT_MIN} 分钟，或 {MEM_LIMIT_GIB} GiB / GRH 档 {GRH_MEM_LIMIT_GIB} GiB 内存上限）会记录到审核日志并回传私密诊断信息，方便优化证明结构；对确凿的恶意滥用行为，管理员将按 GitHub UID 人工封禁账号并作废未提交租约。
+- 提交文件须严格通过静态守卫自检，严禁包含 `sorryAx`/非法公理或篡改源码。核验异常与资源超限（依赖冷编译 {DEP_COMPILE_TIMEOUT_MIN} 分钟、源码编译 {SOURCE_TIMEOUT_MIN} 分钟 / GRH 档 {GRH_SOURCE_TIMEOUT_MIN} 分钟、内核复核 {KERNEL_TIMEOUT_MIN} 分钟 / GRH 档 {GRH_KERNEL_TIMEOUT_MIN} 分钟、单次任务硬超时 {JOB_TIMEOUT_MIN} 分钟 / GRH 档 {GRH_JOB_TIMEOUT_MIN} 分钟，或 {MEM_LIMIT_GIB} GiB / GRH 档 {GRH_MEM_LIMIT_GIB} GiB 内存上限）会记录到审核日志并回传私密诊断信息，方便优化证明结构；对确凿的恶意滥用行为，管理员将按 GitHub UID 人工封禁账号并作废未提交租约。
 
 用 `git status` 确认改动只有指定的新 Lean 文件，以及同名目录下的辅助模块（如有），暂存并 `git commit`（提交消息注明引理编号）。
 
@@ -483,7 +486,7 @@ Static file-guard rules (checked across both code and comments, enforced locally
 - Forbidden anywhere in the `.lean` file (including comments): string quotes `"`, guillemets `«»`, `[A-Za-z0-9_]%` (write `Nat.mod a b` instead of `a%b`, and avoid `%20`-encoded URLs in comments), `sorry`, `admit`, `axiom`, `opaque`, `unsafe`, `partial`, `native_decide`, `bv_decide`, `ofReduce`, `reduceNat`, `reduceBool`, `macro`, `elab`, `syntax`, `notation`, `infix`/`prefix`/`postfix`, `attribute`, any `@[...]` attribute other than `@[simp]` / `@[local simp]`, and any `set_option` other than `set_option maxHeartbeats|maxRecDepth|synthInstance.maxSize|synthInstance.maxHeartbeats <N> in`.
 
 Account compliance and audit policy (bound to immutable GitHub numeric `uid`):
-- Every submission must pass the static guard and contain a genuine, axiom-clean proof. `sorryAx`/illegal axioms and source tampering are prohibited. Verification anomalies and resource-limit failures ({DEP_COMPILE_TIMEOUT_MIN}-minute dependency compilation limit, {SOURCE_TIMEOUT_MIN}-minute source compilation limit, {KERNEL_TIMEOUT_MIN}-minute kernel replay limit, {JOB_TIMEOUT_MIN}-minute hard job ceiling, or {MEM_LIMIT_GIB} GiB / {GRH_MEM_LIMIT_GIB} GiB GRH memory limit) are logged for audit with private diagnostics returned to help optimize the proof; confirmed abuse is banned manually by GitHub UID with active unsubmitted leases revoked.
+- Every submission must pass the static guard and contain a genuine, axiom-clean proof. `sorryAx`/illegal axioms and source tampering are prohibited. Verification anomalies and resource-limit failures ({DEP_COMPILE_TIMEOUT_MIN}-minute dependency compilation limit, {SOURCE_TIMEOUT_MIN}-minute / {GRH_SOURCE_TIMEOUT_MIN}-minute GRH source compilation limit, {KERNEL_TIMEOUT_MIN}-minute / {GRH_KERNEL_TIMEOUT_MIN}-minute GRH kernel replay limit, {JOB_TIMEOUT_MIN}-minute / {GRH_JOB_TIMEOUT_MIN}-minute GRH hard job ceiling, or {MEM_LIMIT_GIB} GiB / {GRH_MEM_LIMIT_GIB} GiB GRH memory limit) are logged for audit with private diagnostics returned to help optimize the proof; confirmed abuse is banned manually by GitHub UID with active unsubmitted leases revoked.
 
 Check `git status` to verify that the only changes are the assigned new Lean file and any helper modules in its directory, stage them by exact path, and `git commit` naming the lemma ID.
 
