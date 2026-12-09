@@ -53,7 +53,10 @@ class PromptsParityTestCase(unittest.TestCase):
                 self.assertIn("32 GiB", guide)
                 self.assertIn("64 GiB", guide)
                 self.assertIn("90", guide)
-                self.assertIn("270", guide)
+                self.assertIn("120", guide)
+                self.assertIn("180", guide)
+                self.assertIn("360", guide)
+                self.assertIn("480", guide)
                 self.assertIn("discussion.search_url", guide)
                 self.assertIn("goldbach-grh-circle-toolkit", guide)
                 self.assertIn("Lib.Speed", guide)
@@ -81,7 +84,8 @@ class PromptsParityTestCase(unittest.TestCase):
         self.assertIn("_EMBEDDED_PROMPT_FRAGMENTS", site_js)
         self.assertIn("renew-report LEASE_ID --problem", site_js)
         self.assertIn("+1", site_js)
-        self.assertIn("270", site_js)
+        self.assertIn("360", site_js)
+        self.assertIn("480", site_js)
         for forbidden in ("www.movan.tech", "13 槽", "13-slot", "审记日志", "40 分钟", "40 min kernel", "KProof", "--no-kproof"):
             self.assertNotIn(forbidden, site_js)
 
