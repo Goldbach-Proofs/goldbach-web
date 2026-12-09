@@ -84,7 +84,7 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 - **与 CI 一致的本地预检命令**：下载并解压上方 GRH 依赖 `.olean` 分卷后，在 `lean/` 下运行 `lake build <gap.module>`，或直接以与 CI v4 相同的编译选项复检单文件：`cd lean && lake env lean -DautoImplicit=false -DrelaxedAutoImplicit=false --tstack=131072 <相对lean/的源文件路径>`，完成后回到仓库根目录运行 `submit`；
 - **`Main` 与 `Lib.Speed` 环境一致性注意**：真实 `Main` 会间接导入 `Lib.Speed`，该模块通过 `attribute [simp ←, simp]` 传递移除了 `Finset.Ioc_eq_empty_of_le`、`Finset.univ_eq_empty`、`Nat.sub_eq_zero_of_le`、`Nat.sub_self`、`tsum_empty` 等约 65 条 Mathlib 默认 `simp` 引理并降低了部分实例优先级。编写直接或间接导入 `Main` 的证明时请优先使用显式 `rw [...]` / `simp only [...]`；若本地为省时采用简化版 `Main` stub（仅适合快速类型/结构迭代，不覆盖真实 `Main` 的 `simp`/实例环境），因 `Lib.Speed` 只依赖 `Mathlib`，可先执行 `cd lean && lake build Lib.Speed` 并在本地 stub 顶部加上 `import Lib.Speed` 秒级对齐 CI 的 `simp` 行为，正式提交前仍建议用真实 `Main` 复检。
 
-新增 `gap.file` 指定的 Lean 文件（单文件最大 128 KiB），定理名采用 `gap.module`，类型严格使用 `gap.statement` 原文。超过 128 KiB 的证明请拆分为结构化目录/压缩包：在同名目录（`gap.file` 去掉 `.lean`）下附带辅助模块（最多 128 个文件、合计 16 MiB、子目录深度不超过 3 层，且无循环导入、全部可由入口文件可达），冻结定理仍须写在 `gap.file` 里。先查通用引理，把具体模数、素数、有限区间等作为同一证明的实例；禁止把只替换数值参数的同模板命题拆成独立计分任务。
+新增 `gap.file` 指定的 Lean 文件（单文件最大 128 KiB），定理名采用 `gap.module`，类型严格使用 `gap.statement` 原文。超过 128 KiB 的证明请拆分为结构化目录/压缩包：在同名目录（`gap.file` 去掉 `.lean`）下附带辅助模块（最多 128 个文件、合计 16 MiB、子目录深度不超过 3 层，且无循环导入、全部可由入口文件可达），冻结定理仍须写在 `gap.file` 里。拆分时请让依赖图尽量宽而浅：辅助模块只 import 自己真正需要的下游，不要把整个证明串成一条长链——长链会把 CI 的编译并行度压到个位数，最重的那个模块也会变成整单的关键路径；同时控制单模块的峰值内存，为 64 GiB 的整单上限留出余量。先查通用引理，把具体模数、素数、有限区间等作为同一证明的实例；禁止把只替换数值参数的同模板命题拆成独立计分任务。
 
 静态守卫硬规则（代码与注释均受检，`submit` 本地自检会直接拦截）：
 - `import` 必须顶格集中写在文件最顶部，每行一个模块，正文与注释中禁止再出现单词 `import`；
