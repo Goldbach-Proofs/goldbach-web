@@ -207,7 +207,7 @@ class TestCiV4DualDispatch(unittest.TestCase):
             meta, archive = self.fake_client.submitted[0]
             self.assertEqual(meta["job_id"], sub_b["job_id"])
             self.assertEqual(meta["kind"], "verify_proof")
-            self.assertEqual(meta["tier"], "standard")
+            self.assertEqual(meta["tier"], "grh")
             self.assertEqual(meta["callback_url"], "https://staging.goldbach.tech/api/v1/ci-v4")
             assert archive is not None
             with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tf:

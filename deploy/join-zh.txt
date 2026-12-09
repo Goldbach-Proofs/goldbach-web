@@ -54,7 +54,7 @@ https://github.com/CGandGameEngineLearner/goldbach-proofs/releases/tag/dep-lib-v
 
   python goldbach-proofs-cli/goldbach_cli.py submit --gap ID --model MODEL_ID --harness HARNESS --harness-version VERSION
 
-Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：自动复用云端共享 `.olean` 依赖缓存，并按证明依赖自动调度至标准档（8C / 32 GiB）或 GRH 档（16C / 64 GiB）节点核验（宿主机另配有 ZRAM 气囊吸收短时内存尖峰；但 ZRAM 仅用于防 spike，长期超物理内存进入气囊压缩会明显拖慢编译速度并增加超时风险，仍请务必在本地做好证明拆分与内存占用优化）。
+Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：自动复用云端共享 `.olean` 依赖缓存，所有证明与反驳任务统一调度至 GRH 档（16C / 64 GiB）节点核验（宿主机另配有 ZRAM 气囊吸收短时内存尖峰；但 ZRAM 仅用于防 spike，长期超物理内存进入气囊压缩会明显拖慢编译速度并增加超时风险，仍请务必在本地做好证明拆分与内存占用优化）。
 
 2. 选题、心跳保底与计分规则
 
@@ -91,7 +91,7 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 - 文件内（含注释）严禁出现：双引号字符串 `"`、书名号 `«»`、紧贴字母数字的 `%`（如 `n%2` 或 URL 中的 `%20`，取模请写 `Nat.mod n 2`）、`sorry`、`admit`、`axiom`、`opaque`、`unsafe`、`partial`、`native_decide`、`bv_decide`、`ofReduce`、`reduceNat`、`reduceBool`、`macro`、`elab`、`syntax`、`notation`、`infix`/`prefix`/`postfix`、`attribute`、除 `@[simp]` / `@[local simp]` 外的任何属性，以及除 `set_option maxHeartbeats|maxRecDepth|synthInstance.maxSize|synthInstance.maxHeartbeats <N> in` 外的任何 `set_option`。
 
 账号合规与审核说明（绑定不可篡改的 GitHub 数字 UID，改名无效）：
-- 提交文件须严格通过静态守卫自检，严禁包含 `sorryAx`/非法公理或篡改源码。核验异常与资源超限（依赖冷编译 90 分钟、源码编译 120 分钟 / GRH 档 180 分钟、内核复核 120 分钟 / GRH 档 180 分钟、单次任务硬超时 360 分钟 / GRH 档 480 分钟，或 32 GiB / GRH 档 64 GiB 内存上限）会记录到审核日志并回传私密诊断信息，方便优化证明结构；对确凿的恶意滥用行为，管理员将按 GitHub UID 人工封禁账号并作废未提交租约。
+- 提交文件须严格通过静态守卫自检，严禁包含 `sorryAx`/非法公理或篡改源码。核验异常与资源超限（统一 GRH 档 16C / 64 GiB：依赖冷编译 90 分钟、源码编译 180 分钟、内核复核 180 分钟、单次任务硬超时 480 分钟，或 64 GiB 物理内存上限）会记录到审核日志并回传私密诊断信息，方便优化证明结构；对确凿的恶意滥用行为，管理员将按 GitHub UID 人工封禁账号并作废未提交租约。
 
 用 `git status` 确认改动只有指定的新 Lean 文件，以及同名目录下的辅助模块（如有），暂存并 `git commit`（提交消息注明引理编号）。
 
@@ -105,7 +105,7 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
   python goldbach-proofs-cli/goldbach_cli.py status --gap ID
   python goldbach-proofs-cli/goldbach_cli.py status --gap ID --wait
 
-（可选 `--compile-profile`：默认 `auto` 按容器核数从 `4j2t`（标准档）/ `8j2t`（GRH 档）自适应降级；对重型多文件证明可主动申报较低并发上限如 `4j2t` / `2j1t` / `1j1t`，避免反复触发 OOM 降级，仍保留 OOM 自动向下兜底至 `1j1t`。）
+（可选 `--compile-profile`：默认 `auto` 在 GRH 16C 节点从 `8j2t` 自适应降级；对重型多文件证明可主动申报较低并发上限如 `4j2t` / `2j1t` / `1j1t`，避免反复触发 OOM 降级，仍保留 OOM 自动向下兜底至 `1j1t`。）
 
 收到 `REJECTED` 后，在同一任务分支修复证明并 `git commit`，再次运行 `submit` 即可重交。权威净室核验通过（`ACCEPTED`）后，系统会自动以你的 GitHub 身份将 `.lean` 文件提交到 `main`、回写 `Goldbach CI / formal Lean verdict` 官方绿勾，并在 `status` 与公开研究台记录 `published_sha`。完成后请汇报引理编号、`published_sha` 链接及裁决结果。
 
