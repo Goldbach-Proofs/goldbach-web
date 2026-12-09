@@ -134,7 +134,7 @@ TEXT = {
 
 
 def enabled():
-    return os.getenv("GOLDBACH_DONATIONS", "1") != "0"
+    return os.getenv("GOLDBACH_DONATIONS", "0") == "1"
 
 
 def setup(db):

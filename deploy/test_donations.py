@@ -164,7 +164,9 @@ class DonationTests(unittest.TestCase):
                 {"user": {"user_id": "b" * 32, "name": "王小明"}},
                 {"user": {"user_id": "c" * 32, "name": "一只素数"}},
             ])
-        html = donations.board(self.path, "zh", now=self.now)
+        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "1"}):
+            html = donations.board(self.path, "zh", now=self.now)
+            html_en = donations.board(self.path, "en", now=self.now)
         self.assertIn("社区捐赠公开", html)
         self.assertNotIn("donations-figures", html)
         self.assertNotIn("累计捐赠", html)
@@ -186,7 +188,7 @@ class DonationTests(unittest.TestCase):
         self.assertIn("&lt;script&gt;", html)
         self.assertIn('class="msg"', html)
         self.assertIn(donations.AFDIAN_URL, html)
-        self.assertIn("Community donations", donations.board(self.path, "en", now=self.now))
+        self.assertIn("Community donations", html_en)
 
     def test_hidden_amount_directive_is_honoured(self):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -198,18 +200,22 @@ class DonationTests(unittest.TestCase):
                 {"user": {"user_id": "a" * 32, "name": "隐姓"}},
                 {"user": {"user_id": "c" * 32, "name": "埋名"}},
             ])
-        html = donations.board(self.path, "zh", now=self.now)
+        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "1"}):
+            html = donations.board(self.path, "zh", now=self.now)
         self.assertIn("隐姓", html)
         self.assertNotIn("¥5", html)
         self.assertIn("¥7", html)
 
     def test_board_empty_state_and_switch(self):
-        html = donations.board(self.path, "zh", now=self.now)
+        # Hidden by default when GOLDBACH_DONATIONS is unset or "0".
+        self.assertEqual(donations.board(self.path, "zh", now=self.now), "")
+        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "0"}):
+            self.assertEqual(donations.board(self.path, "zh", now=self.now), "")
+        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "1"}):
+            html = donations.board(self.path, "zh", now=self.now)
         self.assertIn("今天还没有捐赠", html)
         self.assertIn("共 0 位支持者", html)
         self.assertNotIn("donations-figures", html)
-        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "0"}):
-            self.assertEqual(donations.board(self.path, "zh", now=self.now), "")
 
     def test_panel_pages_without_shipping_the_whole_ledger(self):
         orders = [order(self.day + f"12{i:02d}00{i:06d}", f"{i:032x}", "10.00") for i in range(25)]
@@ -267,15 +273,19 @@ class DonationTests(unittest.TestCase):
                 return self.response
 
         handler = Handler()
-        handler._get_api_donations(urlsplit("/api/donations?tab=all&page=1&lang=zh"))
-        self.assertEqual(handler.response[0], 200)
-        self.assertEqual(handler.response[1]["count_label"], "共 1 位支持者")
-        self.assertIn("Alice", handler.response[1]["html"])
-        for broken in ("/api/donations?tab=all&page=0", "/api/donations?tab=all&evil=1",
-                       "/api/donations?tab=nope", "/api/donations?tab=all&q=" + "x" * 41,
-                       "/api/donations?tab=all&page=1&page=2"):
-            handler._get_api_donations(urlsplit(broken))
-            self.assertEqual(handler.response[0], 400, broken)
+        # Disabled by default -> 404.
+        handler._get_api_donations(urlsplit("/api/donations?tab=all"))
+        self.assertEqual(handler.response[0], 404)
+        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "1"}):
+            handler._get_api_donations(urlsplit("/api/donations?tab=all&page=1&lang=zh"))
+            self.assertEqual(handler.response[0], 200)
+            self.assertEqual(handler.response[1]["count_label"], "共 1 位支持者")
+            self.assertIn("Alice", handler.response[1]["html"])
+            for broken in ("/api/donations?tab=all&page=0", "/api/donations?tab=all&evil=1",
+                           "/api/donations?tab=nope", "/api/donations?tab=all&q=" + "x" * 41,
+                           "/api/donations?tab=all&page=1&page=2"):
+                handler._get_api_donations(urlsplit(broken))
+                self.assertEqual(handler.response[0], 400, broken)
         with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "0"}):
             handler._get_api_donations(urlsplit("/api/donations?tab=all"))
             self.assertEqual(handler.response[0], 404)
@@ -284,8 +294,9 @@ class DonationTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as db, db:
             donations.store_orders(db, [order(self.day + "0900001111111", "a" * 32, "5.00")],
                                    source="api", confirmed=True, now=self.now)
-        main_site = donations.board(self.path, "zh", now=self.now)
-        sub_site = donations.board(self.path, "zh", now=self.now, prefix="../../")
+        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "1"}):
+            main_site = donations.board(self.path, "zh", now=self.now)
+            sub_site = donations.board(self.path, "zh", now=self.now, prefix="../../")
         self.assertIn('data-donations-api="api/donations"', main_site)
         self.assertIn('data-donations-api="../../api/donations"', sub_site)
         self.assertIn('id="donations"', sub_site)
@@ -297,10 +308,11 @@ class DonationTests(unittest.TestCase):
             donations.store_orders(db, [order(self.day + "0900001111111", "a" * 32, "5.00")],
                                    source="api", confirmed=True, now=self.now)
         app = SimpleNamespace(ZHIHU=SimpleNamespace(db=self.path))
-        for prefix in ("", "../../"):
-            html = disclosure(app, "zh", prefix)
-            self.assertIn("社区捐赠公开", html)
-            self.assertIn(f'data-donations-api="{prefix}api/donations"', html)
+        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "1"}):
+            for prefix in ("", "../../"):
+                html = disclosure(app, "zh", prefix)
+                self.assertIn("社区捐赠公开", html)
+                self.assertIn(f'data-donations-api="{prefix}api/donations"', html)
 
     def test_sync_confirms_pending_and_purges_test_orders(self):
         pending = order(self.day + "1200006666666", "f" * 32, "50.00")
