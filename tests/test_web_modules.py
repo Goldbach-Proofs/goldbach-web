@@ -5,12 +5,15 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import parse_qsl, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "deploy"))
 
-from web.board import BoardCache, accepts_gzip, verdict_summary
+from deploy import _legacy_cli_fixture as legacy_cli
+from web.board import BoardCache, accepts_gzip, catalogue_status, verdict_summary
 from web.graph import build_fact_graph_db, query_graph_summary, query_subgraph
 from web.handler_auth import AuthAndSponsorMixin
 from web.handler_get import GetRoutesMixin
@@ -21,6 +24,47 @@ from web.share import RANKINGS_PAGE_SIZE, SHARE_SITES
 
 
 class WebModulesTests(unittest.TestCase):
+    def test_catalogue_status_preserves_closures_with_cached_manifest(self):
+        snapshot = {
+            "catalogue_revision": "test-revision",
+            "desk": {"assignments": {}},
+            "gaps": [
+                {"id": "open", "statement": "True", "proved": False, "resolved": False},
+                {"id": "proved", "statement": "True", "proved": True, "resolved": True},
+                {"id": "contrary", "statement": "False", "proved": False, "resolved": True},
+                {"id": "inactive", "statement": "True", "proved": False, "resolved": False, "claims_closed": True},
+                {"id": "cut", "statement": "False", "proved": False, "resolved": False,
+                 "refutation": {"status": "pending"}},
+            ],
+        }
+        desk = SimpleNamespace(gaps={g["id"]: g for g in snapshot["gaps"][:-1]})
+
+        start = catalogue_status(desk, snapshot, {"view": "compact"})
+        self.assertEqual(start["proved"], [1])
+        self.assertEqual(start["resolved"], [1, 2])
+        self.assertEqual(start["refuted"], [])
+        self.assertEqual(start["claims_closed"], [3])
+
+        def load_response(_opener, url):
+            return catalogue_status(desk, snapshot, dict(parse_qsl(urlsplit(url).query)))
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(legacy_cli, "load_public_json", load_response):
+            cache = Path(folder)
+            self.assertEqual(legacy_cli.catalogue_status("goldbach", cache), catalogue_status(desk, snapshot, {}))
+
+            snapshot["gaps"][-1].update(resolved=True, refutation={"status": "verified"}, claims_closed=True)
+            warm = catalogue_status(desk, snapshot, {"view": "compact", "known_manifest": start["manifest_sha256"]})
+            self.assertNotIn("manifest", warm)
+            self.assertEqual(warm["resolved"], [1, 2, 4])
+            self.assertEqual(warm["refuted"], [4])
+            self.assertEqual(warm["claims_closed"], [3, 4])
+            full = catalogue_status(desk, snapshot, {})
+            self.assertEqual(
+                {field: full["gaps"][-1][field] for field in ("proved", "resolved", "refuted", "claims_closed", "generated")},
+                {"proved": False, "resolved": True, "refuted": True, "claims_closed": True, "generated": True},
+            )
+            self.assertEqual(legacy_cli.catalogue_status("goldbach", cache), full)
+
     def test_fact_graph_build_summary_and_subgraph_with_live_overlay(self):
         gaps_doc = {
             "gaps": [

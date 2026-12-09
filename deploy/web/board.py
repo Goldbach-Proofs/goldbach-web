@@ -1140,6 +1140,9 @@ def catalogue_status(desk, data, query):
         {
             "id": g["id"],
             "proved": g["proved"],
+            "resolved": g["resolved"],
+            "refuted": isinstance(g.get("refutation"), dict) and g["refutation"].get("status") == "verified",
+            "claims_closed": bool(g.get("claims_closed")),
             "generated": g["id"] not in desk.gaps,
             "statement_sha256": reductions.digest(g["statement"]),
         }
@@ -1150,7 +1153,9 @@ def catalogue_status(desk, data, query):
     # Index positions are valid only for this exact ordered manifest, including generated cuts.
     manifest = [[g["id"], g["generated"], g["statement_sha256"]] for g in gaps]
     token = hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).hexdigest()
-    progress.update(manifest_sha256=token, proved=[i for i, gap in enumerate(gaps) if gap["proved"]])
+    progress["manifest_sha256"] = token
+    for field in ("proved", "resolved", "refuted", "claims_closed"):
+        progress[field] = [i for i, gap in enumerate(gaps) if gap[field]]
     if query.get("known_manifest") != token:
         progress["manifest"] = manifest
     return progress

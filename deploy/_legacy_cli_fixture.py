@@ -972,8 +972,14 @@ def catalogue_status(problem, cache_dir):
         except OSError:
             pass  # A read-only cache still permits a complete response.
     proved = set(data["proved"])
+    status_indexes = {
+        field: set(data[field])
+        for field in ("resolved", "refuted", "claims_closed")
+        if field in data
+    }
     return {"catalogue_revision": data["catalogue_revision"], "desk": data["desk"],
-            "gaps": [{"id": ident, "generated": generated, "statement_sha256": digest, "proved": i in proved}
+            "gaps": [{"id": ident, "generated": generated, "statement_sha256": digest, "proved": i in proved,
+                      **{field: i in indexes for field, indexes in status_indexes.items()}}
                      for i, (ident, generated, digest) in enumerate(manifest)]}
 
 
