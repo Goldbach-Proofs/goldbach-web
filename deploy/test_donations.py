@@ -221,9 +221,10 @@ class DonationTests(unittest.TestCase):
         orders = [order(self.day + f"12{i:02d}00{i:06d}", f"{i:032x}", "10.00") for i in range(25)]
         with closing(sqlite3.connect(self.path)) as db, db:
             donations.store_orders(db, orders, source="api", confirmed=True, now=self.now)
-        first = donations.panel(self.path, "zh", "today", 1, "", now=self.now)
-        third = donations.panel(self.path, "zh", "today", 3, "", now=self.now)
-        beyond = donations.panel(self.path, "zh", "today", 9, "", now=self.now)
+        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "1"}):
+            first = donations.panel(self.path, "zh", "today", 1, "", now=self.now)
+            third = donations.panel(self.path, "zh", "today", 3, "", now=self.now)
+            beyond = donations.panel(self.path, "zh", "today", 9, "", now=self.now)
         self.assertEqual((first["total"], first["pages"], first["page"]), (25, 3, 1))
         self.assertEqual(first["html"].count("<li"), 10)
         self.assertEqual((third["page"], third["html"].count("<li")), (3, 5))
@@ -240,9 +241,10 @@ class DonationTests(unittest.TestCase):
             donations.store_sponsors(db, [
                 {"user": {"user_id": f"{i + 1:032x}", "name": name}} for i, name in enumerate(("Alice", "Bob", "Carol"))
             ])
-        all_page = donations.panel(self.path, "zh", "all", 1, "", now=self.now)
-        found = donations.panel(self.path, "zh", "all", 1, "bo", now=self.now)
-        hidden = donations.panel(self.path, "zh", "all", 1, "zzz", now=self.now)
+        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "1"}):
+            all_page = donations.panel(self.path, "zh", "all", 1, "", now=self.now)
+            found = donations.panel(self.path, "zh", "all", 1, "bo", now=self.now)
+            hidden = donations.panel(self.path, "zh", "all", 1, "zzz", now=self.now)
         self.assertEqual(all_page["count_label"], "共 5 位支持者")
         self.assertEqual(all_page["html"].count("<li"), 4)
         self.assertIn('data-anon="1"', all_page["html"].split("<li")[-1])

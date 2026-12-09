@@ -405,7 +405,7 @@ class ZhihuLinkTests(unittest.TestCase):
         self.assertIn('<span class="partition">参与单位</span>', page)
         self.assertIn('<span class="partition">赞助单位</span>', page)
         self.assertIn('name="kind" value="participant"', page)
-        self.assertIn("赞助时请备注好单位名称", page)
+        self.assertNotIn("赞助时请备注好单位名称", page)
         self.assertEqual(self.request("GET", desk + "/preview/1", {}, user)[0], 200)
         self.assertEqual(self.request("GET", desk + "/preview/2", {}, user)[0], 200)
         sponsor_entry = self.request("GET", desk, {"kind": "sponsor"}, user)[2].decode()
