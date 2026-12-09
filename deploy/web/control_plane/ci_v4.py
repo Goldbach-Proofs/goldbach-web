@@ -471,6 +471,7 @@ class CiV4Dispatcher:
                     "model": str(item.get("model") or ""),
                     "harness": str(item.get("harness") or ""),
                     "harness_version": str(item.get("harness_version") or ""),
+                    **({"compile_profile": str(payload["compile_profile"])} if payload.get("compile_profile") else {}),
                     **({"callback_url": callback_base} if callback_base else {}),
                 }
                 self.client.submit_job(meta, archive_bytes)

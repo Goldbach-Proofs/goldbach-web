@@ -126,6 +126,7 @@ def _parse_submission_payload(content_type: str, raw_body: bytes, qs: dict[str, 
             "model": (qs.get("model") or [""])[0],
             "harness": (qs.get("harness") or [""])[0],
             "harness_version": (qs.get("harness_version") or [""])[0],
+            "compile_profile": (qs.get("compile_profile") or [""])[0],
         }
         files = {}
         total = 0
@@ -780,6 +781,7 @@ class ControlPlane:
                         model=str(meta.get("model", "")),
                         harness=str(meta.get("harness", "")),
                         harness_version=str(meta.get("harness_version", "")),
+                        compile_profile=str(meta.get("compile_profile", "")),
                     )
                     for old_v4_id in res.pop("_cancelled_v4_job_ids", ()):
                         self.ci_v4_dispatcher.cancel_remote_async(old_v4_id, reason="superseded_by_new_submission")
@@ -1165,6 +1167,7 @@ class ControlPlane:
             target_module=str(ticket.get("module") or "") or None,
             target_file=entry_file or None,
             desk_submission_id=desk_sub_id,
+            compile_profile=str(ticket.get("compile_profile") or ""),
         )
         if desk_obj is not None and desk_sub_id and has_desk_lease:
             with desk_obj.transaction(write=True) as dconn:

@@ -127,7 +127,7 @@ class SubmissionsMixin:
             return reductions.target(gap_desc, lease["target_module"])
         return gap_desc
 
-    def _build_upload_ticket(self, gap_desc, lease, github_uid, submission_id, body, sinfo, now):
+    def _build_upload_ticket(self, gap_desc, lease, github_uid, submission_id, body, sinfo, now, *, compile_profile=""):
         return sign_upload_ticket(self.secret, {
             "v": 2 if "files" in body else 1,
             "problem": self.slug,
@@ -142,6 +142,7 @@ class SubmissionsMixin:
             "github_uid": github_uid,
             "submission_id": submission_id,
             **({"shared_rewards": True} if lease["reward_pool_id"] else {}),
+            **({"compile_profile": compile_profile} if compile_profile else {}),
             "source_sha256": body["source_sha256"],
             "kproof_sha256": body.get("kproof_sha256"),
             "throttled": bool(sinfo["throttled"]),
@@ -209,6 +210,11 @@ class SubmissionsMixin:
             agent = agent_metadata(body.get("agent"))
         except ValueError as exc:
             return error(400, str(exc))
+        from ..control_plane.policy import normalize_compile_profile
+        try:
+            compile_profile = normalize_compile_profile(body.get("compile_profile"))
+        except ValueError:
+            return error(400, "invalid_compile_profile")
         sinfo = self.strike_info(github_uid, handle, now)
         if lease["pr"] is not None:
             if (
@@ -220,7 +226,8 @@ class SubmissionsMixin:
                 if any(agent[key] != lease[key] for key in agent):
                     return error(409, "submission_metadata_frozen")
                 ticket = self._build_upload_ticket(
-                    gap, lease, github_uid, lease["head"], body, sinfo, now
+                    gap, lease, github_uid, lease["head"], body, sinfo, now,
+                    compile_profile=compile_profile,
                 )
                 return 200, {
                     "submitted": True,
@@ -263,7 +270,8 @@ class SubmissionsMixin:
             digest,
         ))
         ticket = self._build_upload_ticket(
-            gap, lease, github_uid, submission_id, body, sinfo, now
+            gap, lease, github_uid, submission_id, body, sinfo, now,
+            compile_profile=compile_profile,
         )
         return 200, {
             "submitted": True,

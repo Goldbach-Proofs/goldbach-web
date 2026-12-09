@@ -24,6 +24,31 @@ MIN_CUT_PREMISES = 2
 MAX_CUT_DEPTH = 8
 MAX_LIVE_CUTS_PER_PARENT = 3
 
+COMPILE_PROFILES = (
+    "8j4t",
+    "8j2t",
+    "8j1t",
+    "4j4t",
+    "4j2t",
+    "4j1t",
+    "2j2t",
+    "2j1t",
+    "1j1t",
+)
+
+
+def normalize_compile_profile(raw: Any) -> str:
+    """Validate optional user compile_profile ceiling; returns '' for None/''/'auto'."""
+    if raw is None:
+        return ""
+    val = str(raw).strip().lower()
+    if not val or val == "auto":
+        return ""
+    if val not in COMPILE_PROFILES:
+        allowed = ", ".join(["auto", *COMPILE_PROFILES])
+        raise ValueError(f"invalid compile_profile {raw!r}; allowed: {allowed}")
+    return val
+
 TASK_ID_RE = re.compile(r"^L-[a-z0-9]+(?:-[a-z0-9]+)*$")
 DESK_SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 ROUTE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
@@ -420,5 +445,6 @@ def export_policy_document(verified_imports_sha256: str) -> dict[str, Any]:
         "invisible_char_pattern": INVISIBLE_CHAR_RE.pattern,
         "forbidden_patterns": list(FORBIDDEN_PATTERNS),
         "harnesses": list(HARNESS_NAMES),
+        "compile_profiles": ["auto", *COMPILE_PROFILES],
         "verified_imports_sha256": verified_imports_sha256,
     }

@@ -1618,9 +1618,14 @@ class PlatformStore:
         target_module: str | None = None,
         target_file: str | None = None,
         desk_submission_id: str = "",
+        compile_profile: str = "",
     ) -> dict[str, Any]:
         if kind not in ("prove", "refute", "cut"):
             raise StoreError("invalid_kind", "kind must be prove, refute, or cut")
+        try:
+            norm_compile_profile = policy.normalize_compile_profile(compile_profile)
+        except ValueError as exc:
+            raise StoreError("invalid_compile_profile", str(exc), status=422)
 
         sub_id = "sub_" + secrets.token_hex(16)
         job_id = "job_" + secrets.token_hex(12)
@@ -1773,6 +1778,7 @@ class PlatformStore:
                     "files": file_records,
                     "uses_grh": guard["uses_grh"],
                     **({"desk_submission_id": desk_submission_id} if desk_submission_id else {}),
+                    **({"compile_profile": norm_compile_profile} if norm_compile_profile else {}),
                 }
                 self._conn.execute(
                     """

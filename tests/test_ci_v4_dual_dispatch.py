@@ -954,6 +954,30 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertEqual(self.store.get_submission(sub_a3["submission_id"], viewer=self.alice)["state"], "running")
             self.assertEqual(self.store.get_submission(sub_c1["submission_id"], viewer=self.alice)["state"], "queued")
 
+    def test_compile_profile_forwarded_to_ci_v4_and_validated(self) -> None:
+        with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+            with self.assertRaises(StoreError) as cm:
+                self.store.create_submission(
+                    task_id="L-goldbach-dual-a",
+                    kind="prove",
+                    files={"lean/Conjectures/Goldbach/DualA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := rfl\n"},
+                    actor=self.alice,
+                    compile_profile="99j9t",
+                )
+            self.assertEqual(cm.exception.code, "invalid_compile_profile")
+
+            sub = self.store.create_submission(
+                task_id="L-goldbach-dual-a",
+                kind="prove",
+                files={"lean/Conjectures/Goldbach/DualA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := rfl\n"},
+                actor=self.alice,
+                compile_profile="2j1t",
+            )
+            self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 1)
+            pushed_meta, _ = self.fake_client.submitted[-1]
+            self.assertEqual(pushed_meta["job_id"], sub["job_id"])
+            self.assertEqual(pushed_meta["compile_profile"], "2j1t")
+
 
 if __name__ == "__main__":
     unittest.main()
