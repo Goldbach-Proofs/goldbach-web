@@ -977,6 +977,92 @@ def enqueue_ready_legacy_assemblies(
     return queued
 
 
+def legacy_assembly_locked_tasks(
+    app: Any,
+    desk_slug: str,
+    parent_ids: set[str],
+) -> dict[str, str]:
+    """Return {locked_task_id: assembling_parent_id} across legacy Desk reductions.
+
+    A legacy cut_task is locked while `parent_ids` are assembling iff every live
+    path to it from live static roots passes through `parent_ids` (i.e., it will
+    become inactive the moment those assemblies complete).
+    """
+    locked: dict[str, str] = {pid: pid for pid in parent_ids if pid}
+    if not app or not locked:
+        return locked
+    desks = getattr(app, "DESKS", None) or {}
+    desk_obj = desks.get(desk_slug)
+    if desk_obj is None:
+        return locked
+    try:
+        with desk_obj.transaction(write=False) as conn:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reductions'"
+            ).fetchone():
+                return locked
+            cut_ids = {str(r[0]) for r in conn.execute("SELECT id FROM cut_tasks").fetchall()}
+            if not cut_ids:
+                return locked
+            live_edges: dict[str, list[str]] = {}
+            for parent, child in conn.execute(
+                """
+                SELECT r.parent, p.child
+                FROM reductions r JOIN cut_premises p ON p.run = r.run
+                WHERE r.state = 'live'
+                """
+            ):
+                live_edges.setdefault(str(parent), []).append(str(child))
+    except (sqlite3.Error, ValueError, AttributeError):
+        return locked
+
+    if not live_edges:
+        return locked
+
+    static_ids = set(getattr(desk_obj, "gaps", {}) or ())
+    if static_ids:
+        roots_now = [p for p in live_edges if p not in cut_ids and p in static_ids]
+    else:
+        roots_now = [p for p in live_edges if p not in cut_ids]
+
+    reachable_now: set[str] = set()
+    stack = list(roots_now)
+    while stack:
+        node = stack.pop()
+        if node in reachable_now:
+            continue
+        reachable_now.add(node)
+        stack.extend(live_edges.get(node, ()))
+
+    reachable_after: set[str] = set()
+    stack = [p for p in roots_now if p not in parent_ids]
+    while stack:
+        node = stack.pop()
+        if node in reachable_after:
+            continue
+        reachable_after.add(node)
+        if node in parent_ids:
+            continue
+        stack.extend(live_edges.get(node, ()))
+
+    newly_inactive = (cut_ids & reachable_now) - reachable_after
+    if not newly_inactive:
+        return locked
+
+    for pid in sorted(parent_ids):
+        seen: set[str] = set()
+        q = list(live_edges.get(pid, ()))
+        while q:
+            node = q.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            if node in newly_inactive and node not in locked:
+                locked[node] = pid
+            q.extend(live_edges.get(node, ()))
+    return locked
+
+
 def sync_archived_to_desk(app: Any, store: PlatformStore, entries: list[dict[str, Any]]) -> int:
     """Propagate merge-train commit SHA into legacy goldbach_leases.published_sha."""
     if not app or not entries:

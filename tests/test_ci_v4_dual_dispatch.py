@@ -1276,6 +1276,136 @@ class TestCiV4DualDispatch(unittest.TestCase):
                 self.assertEqual(red_row["state"], "completed")
                 self.assertIn("L-goldbach-dual-a", desk_obj.resolved_gaps(conn))
 
+    def test_assembly_lock_blocks_parent_and_exclusive_subtasks_until_done(self) -> None:
+        import desk as desk_mod
+        import reductions as red_mod
+        from web.control_plane import bridge as cp_bridge
+
+        desk_db = Path(self._tmp.name) / "verdicts-lock.sqlite3"
+        static_gaps = [
+            {
+                "id": "L-goldbach-dual-a",
+                "title": "Dual A",
+                "status": "open",
+                "module": "Conjectures.Goldbach.DualA",
+                "file": "lean/Conjectures/Goldbach/DualA.lean",
+                "statement": "1 + 1 = 2",
+                "imports": ["Mathlib"],
+                "points": 5000,
+                "role": "lemma",
+                "difficulty": "high",
+            },
+            {
+                "id": "L-goldbach-dual-b",
+                "title": "Dual B",
+                "status": "open",
+                "module": "Conjectures.Goldbach.DualB",
+                "file": "lean/Conjectures/Goldbach/DualB.lean",
+                "statement": "2 + 2 = 4",
+                "imports": ["Mathlib"],
+                "points": 100,
+                "role": "lemma",
+                "difficulty": "low",
+            },
+        ]
+        desk_obj = desk_mod.Desk(desk_db, static_gaps, b"secret-lock", slug="goldbach")
+        child_exclusive = "L-goldbach-cut-333333333333333333333333"
+        child_shared = "L-goldbach-cut-444444444444444444444444"
+        with desk_obj.transaction(write=True) as conn:
+            for cid, cmod in (
+                (child_exclusive, "Conjectures.Cuts.Task333333333333333333333333"),
+                (child_shared, "Conjectures.Cuts.Task444444444444444444444444"),
+            ):
+                desc = {
+                    "id": cid,
+                    "title": cid,
+                    "status": "open",
+                    "module": cmod,
+                    "file": f"lean/{cmod.replace('.', '/')}.lean",
+                    "statement": "1 = 1",
+                    "imports": ["Mathlib"],
+                    "points": 4800,
+                    "role": "lemma",
+                }
+                conn.execute("INSERT INTO cut_tasks(id, descriptor) VALUES(?, ?)", (cid, json.dumps(desc)))
+            # Reduction 1 under Dual A has exclusive child + shared child
+            conn.execute(
+                "INSERT INTO reductions(run, parent, module, state, reason) VALUES(1001, 'L-goldbach-dual-a', 'Conjectures.Cuts.Cutaaaa', 'live', NULL)"
+            )
+            conn.execute("INSERT INTO cut_premises(run, child, position) VALUES(1001, ?, 0)", (child_exclusive,))
+            conn.execute("INSERT INTO cut_premises(run, child, position) VALUES(1001, ?, 1)", (child_shared,))
+            # Reduction 2 under Dual B (not assembling) also uses child_shared
+            conn.execute(
+                "INSERT INTO reductions(run, parent, module, state, reason) VALUES(1002, 'L-goldbach-dual-b', 'Conjectures.Cuts.Cutbbbb', 'live', NULL)"
+            )
+            conn.execute("INSERT INTO cut_premises(run, child, position) VALUES(1002, ?, 0)", (child_shared,))
+
+        class _FakeAppView:
+            def __init__(self, d: Any) -> None:
+                self.DESKS = {"goldbach": d}
+
+        app_view = _FakeAppView(desk_obj)
+        self.cp.app_view = app_view
+        cp_bridge.ensure_legacy_cut_task_seeded(self.store, "goldbach", desk_obj, child_exclusive)
+        cp_bridge.ensure_legacy_cut_task_seeded(self.store, "goldbach", desk_obj, child_shared)
+
+        with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+            asm_job_id = self.store.enqueue_legacy_assembly_job(
+                desk="goldbach",
+                parent_id="L-goldbach-dual-a",
+                legacy_run=1001,
+                plan_hash="e" * 64,
+                module="Conjectures.Cuts.Assembly" + "e" * 24,
+                entry_file="lean/Conjectures/Cuts/Assembly" + "e" * 24 + ".lean",
+                statement="1 + 1 = 2",
+                statement_sha256=red_mod.digest("1 + 1 = 2"),
+                cut_module="Conjectures.Cuts.Cutaaaa",
+                premises=[],
+                imports=["Conjectures.Cuts.Cutaaaa"],
+                source="import Mathlib\n",
+            )
+            self.assertIsNotNone(asm_job_id)
+
+            # 1. Parent Dual A and its exclusive subtask are locked; Dual B and shared subtask remain open!
+            lock_parent = self.cp.assembly_lock_info("goldbach", "L-goldbach-dual-a")
+            self.assertIsNotNone(lock_parent)
+            self.assertEqual(lock_parent["assembling_parent"], "L-goldbach-dual-a")
+
+            lock_excl = self.cp.assembly_lock_info("goldbach", child_exclusive)
+            self.assertIsNotNone(lock_excl)
+            self.assertEqual(lock_excl["assembling_parent"], "L-goldbach-dual-a")
+
+            self.assertIsNone(self.cp.assembly_lock_info("goldbach", "L-goldbach-dual-b"))
+            self.assertIsNone(self.cp.assembly_lock_info("goldbach", child_shared))
+
+            # 2. HTTP POST /api/v1/submissions rejects both parent and exclusive subtask with 409 task_assembling
+            for tid, path_f, mod_name in (
+                ("L-goldbach-dual-a", "lean/Conjectures/Goldbach/DualA.lean", "Conjectures.Goldbach.DualA"),
+                (child_exclusive, "lean/Conjectures/Cuts/Task333333333333333333333333.lean", "Conjectures.Cuts.Task333333333333333333333333"),
+            ):
+                payload = json.dumps(
+                    {
+                        "task_id": tid,
+                        "kind": "prove",
+                        "files": [{"path": path_f, "content": f"import Mathlib\ntheorem {mod_name} : 1 = 1 := rfl\n"}],
+                    }
+                ).encode("utf-8")
+                h = _FakeHandler(
+                    "POST",
+                    "/api/v1/submissions",
+                    body=payload,
+                    headers={"Authorization": f"Bearer {self.submitter_tok['token']}", "Content-Type": "application/json"},
+                )
+                self.cp.handle_request(h, "POST")
+                self.assertEqual(h.status, 409, h.resp_body)
+                self.assertEqual(h.json().get("error"), "task_assembling")
+
+            # 3. Once the assembly job terminates (e.g. failed/rejected), the lock releases automatically
+            with self.store._tx():
+                self.store._conn.execute("UPDATE jobs SET state = 'failed' WHERE id = ?", (asm_job_id,))
+            self.assertIsNone(self.cp.assembly_lock_info("goldbach", "L-goldbach-dual-a"))
+            self.assertIsNone(self.cp.assembly_lock_info("goldbach", child_exclusive))
+
 
 if __name__ == "__main__":
     unittest.main()

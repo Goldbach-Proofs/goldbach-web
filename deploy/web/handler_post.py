@@ -145,6 +145,13 @@ class PostRoutesMixin:
                     gap = body.get("gap")
                     if isinstance(gap, str):
                         desk = app.gap_desk(gap) or app.DESK
+                if path in {"/api/desk/claim", "/api/desk/submit", "/api/desk/submit-direct"}:
+                    cp = getattr(app, "CONTROL_PLANE", None)
+                    req_gap = body.get("gap")
+                    if cp is not None and isinstance(req_gap, str) and hasattr(cp, "assembly_lock_info"):
+                        lock_info = cp.assembly_lock_info(slug, req_gap)
+                        if lock_info:
+                            return self.reply(409, json.dumps(lock_info, ensure_ascii=False).encode())
                 status, result = desk.dispatch(path, body, self.headers, str(self.client_ip()), raw)
                 if path == "/api/desk/published" and status == 200:
                     app.invalidate_desk_cache(desk, verdicts=True)
@@ -217,6 +224,10 @@ class PostRoutesMixin:
                     ticket_info = verify_upload_ticket(app.SECRET, result["upload_ticket"], int(time.time()))
                     gap_id = ticket_info.get("gap") if isinstance(ticket_info, dict) else None
                     cp = getattr(app, "CONTROL_PLANE", None)
+                    if cp is not None and isinstance(gap_id, str) and hasattr(cp, "assembly_lock_info"):
+                        lock_info = cp.assembly_lock_info(slug, gap_id)
+                        if lock_info:
+                            return self.reply(409, json.dumps(lock_info, ensure_ascii=False).encode())
                     route_to_cp = (cp is not None and cp.dispatch_mode() == "v4") or (
                         isinstance(gap_id, str) and bool((desk.gaps.get(gap_id) or {}).get("dynamic"))
                     )

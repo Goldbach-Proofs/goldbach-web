@@ -1649,6 +1649,24 @@ class PlatformStore:
                     raise StoreError("task_not_open", f"task {task_id!r} is already {row['status']}", status=409)
 
                 desk = row["desk"]
+                active_asm_parents = {
+                    pid for _jid, _dk, pid in self._active_assembly_jobs_locked(desk) if pid
+                }
+                if active_asm_parents:
+                    native_locked = self._native_assembly_locked_tasks_locked(desk, active_asm_parents)
+                    if task_id in native_locked:
+                        asm_parent = native_locked[task_id]
+                        msg = (
+                            f"task {task_id!r} is currently being auto-assembled; new submissions are locked until assembly finishes"
+                            if asm_parent == task_id
+                            else f"task {task_id!r} is locked while ancestor {asm_parent!r} is being auto-assembled"
+                        )
+                        raise StoreError(
+                            "task_assembling",
+                            msg,
+                            status=409,
+                            details={"assembling_parent": asm_parent},
+                        )
                 task_imports = json.loads(row["imports_json"] or "[]")
                 if kind == "prove":
                     module = row["module"]
@@ -2887,6 +2905,105 @@ class PlatformStore:
                 ),
             )
             return job_id
+
+    def get_task_desk(self, task_id: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute("SELECT desk FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return str(row["desk"]) if row else None
+
+    def _active_assembly_jobs_locked(self, desk: str | None = None) -> list[tuple[str, str, str]]:
+        if desk:
+            rows = self._conn.execute(
+                "SELECT id, desk, payload_json FROM jobs "
+                "WHERE kind = 'assembly' AND desk = ? AND state IN ('queued', 'running') ORDER BY id ASC",
+                (desk,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT id, desk, payload_json FROM jobs "
+                "WHERE kind = 'assembly' AND state IN ('queued', 'running') ORDER BY id ASC"
+            ).fetchall()
+        out: list[tuple[str, str, str]] = []
+        for r in rows:
+            try:
+                payload = json.loads(r["payload_json"] or "{}")
+            except Exception:
+                payload = {}
+            parent_id = str(payload.get("parent_id") or payload.get("task_id") or "").strip()
+            out.append((str(r["id"]), str(r["desk"] or ""), parent_id))
+        return out
+
+    def active_assembly_jobs(self, desk: str | None = None) -> list[tuple[str, str, str]]:
+        with self._lock:
+            return self._active_assembly_jobs_locked(desk)
+
+    def _native_assembly_locked_tasks_locked(self, desk: str, parent_ids: set[str]) -> dict[str, str]:
+        """Return {locked_task_id: assembling_parent_id} for native control-plane reductions."""
+        locked: dict[str, str] = {pid: pid for pid in parent_ids if pid}
+        if not locked:
+            return {}
+        dyn_ids = {
+            str(r["id"])
+            for r in self._conn.execute(
+                "SELECT id FROM tasks WHERE desk = ? AND depth > 0", (desk,)
+            ).fetchall()
+        }
+        if not dyn_ids:
+            return locked
+        live_edges: dict[str, list[str]] = {}
+        for r in self._conn.execute(
+            """
+            SELECT r.parent_id, rp.premise_task_id
+            FROM reductions r
+            JOIN reduction_premises rp ON rp.reduction_id = r.id
+            WHERE r.desk = ? AND r.state = 'live'
+            """,
+            (desk,),
+        ).fetchall():
+            live_edges.setdefault(str(r["parent_id"]), []).append(str(r["premise_task_id"]))
+        if not live_edges:
+            return locked
+
+        reachable_now: set[str] = set()
+        stack = [p for p in live_edges if p not in dyn_ids]
+        while stack:
+            node = stack.pop()
+            if node in reachable_now:
+                continue
+            reachable_now.add(node)
+            stack.extend(live_edges.get(node, ()))
+
+        reachable_after: set[str] = set()
+        stack = [p for p in live_edges if p not in dyn_ids and p not in parent_ids]
+        while stack:
+            node = stack.pop()
+            if node in reachable_after:
+                continue
+            reachable_after.add(node)
+            if node in parent_ids:
+                continue
+            stack.extend(live_edges.get(node, ()))
+
+        newly_inactive = (dyn_ids & reachable_now) - reachable_after
+        if not newly_inactive:
+            return locked
+
+        for pid in sorted(parent_ids):
+            seen: set[str] = set()
+            q = list(live_edges.get(pid, ()))
+            while q:
+                node = q.pop()
+                if node in seen:
+                    continue
+                seen.add(node)
+                if node in newly_inactive and node not in locked:
+                    locked[node] = pid
+                q.extend(live_edges.get(node, ()))
+        return locked
+
+    def native_assembly_locked_tasks(self, desk: str, parent_ids: set[str]) -> dict[str, str]:
+        with self._lock:
+            return self._native_assembly_locked_tasks_locked(desk, parent_ids)
 
     # ------------------------------------------------------------------
     # Proof Vault & Authoritative verified-imports.json

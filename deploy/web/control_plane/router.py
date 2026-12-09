@@ -230,6 +230,7 @@ class ControlPlane:
         self.cli_path = cli_path or (Path(__file__).resolve().parents[3] / "tools" / "gb.py")
         self.app_view = app_view
         self.started_at = int(time.time())
+        self._asm_lock_cache: dict[str, tuple[tuple[str, ...], dict[str, str]]] = {}
         self.ci_v4_dispatcher = ci_v4.CiV4Dispatcher(
             self.store,
             public_origin=self.public_origin,
@@ -244,6 +245,49 @@ class ControlPlane:
 
     def ci_v4_configured(self) -> bool:
         return bool(self.ci_v4_dispatcher.client.token)
+
+    def assembly_lock_info(self, desk: str, task_id: str) -> dict[str, str] | None:
+        """Return lock details if `task_id` or a covering ancestor has an active assembly job."""
+        if not desk or not task_id:
+            return None
+        active = self.store.active_assembly_jobs(desk)
+        if not active:
+            self._asm_lock_cache.pop(desk, None)
+            return None
+        cache_key = tuple(jid for jid, _dk, _pid in active)
+        cached = self._asm_lock_cache.get(desk)
+        if cached is not None and cached[0] == cache_key:
+            locked_map = cached[1]
+        else:
+            parent_ids = {pid for _jid, _dk, pid in active if pid}
+            locked_map = self.store.native_assembly_locked_tasks(desk, parent_ids)
+            if self.app_view is not None and parent_ids:
+                for tid, pid in bridge.legacy_assembly_locked_tasks(self.app_view, desk, parent_ids).items():
+                    locked_map.setdefault(tid, pid)
+            self._asm_lock_cache[desk] = (cache_key, locked_map)
+        asm_parent = locked_map.get(task_id)
+        if not asm_parent:
+            return None
+        msg = (
+            f"task {task_id!r} is currently being auto-assembled; new submissions are locked until assembly finishes"
+            if asm_parent == task_id
+            else f"task {task_id!r} is locked while ancestor {asm_parent!r} is being auto-assembled"
+        )
+        return {
+            "error": "task_assembling",
+            "assembling_parent": asm_parent,
+            "message": msg,
+        }
+
+    def _enforce_assembly_lock(self, desk: str, task_id: str) -> None:
+        lock = self.assembly_lock_info(desk, task_id)
+        if lock:
+            raise StoreError(
+                "task_assembling",
+                lock["message"],
+                status=409,
+                details={"assembling_parent": lock["assembling_parent"]},
+            )
 
     def cancel_desk_submission(self, desk_submission_id: str, *, reason: str = "cancelled_by_user") -> list[str]:
         """Cancel active control-plane & CI v4 jobs tied to a Desk submission receipt/head ID."""
@@ -780,8 +824,12 @@ class ControlPlane:
                     actor = require_auth("submit")
                     raw_body = self._read_body(handler)
                     meta, files = _parse_submission_payload(handler.headers.get("Content-Type", ""), raw_body, qs)
+                    sub_task_id = str(meta.get("task_id", "")).strip()
+                    sub_desk = self.store.get_task_desk(sub_task_id)
+                    if sub_desk:
+                        self._enforce_assembly_lock(sub_desk, sub_task_id)
                     res = self.store.create_submission(
-                        task_id=str(meta.get("task_id", "")).strip(),
+                        task_id=sub_task_id,
                         kind=str(meta.get("kind", "prove")).strip().lower(),
                         files=files,
                         actor=actor,
@@ -1187,6 +1235,8 @@ class ControlPlane:
 
         if desk_obj is not None and not self.store.task_exists(task_id):
             bridge.ensure_legacy_cut_task_seeded(self.store, desk_slug, desk_obj, task_id)
+
+        self._enforce_assembly_lock(desk_slug, task_id)
 
         actor_row = self.store.ensure_actor(str(ticket.get("handle") or "contributor"))
         actor = {"actor_id": actor_row["id"], "handle": actor_row["handle"], "scopes": ["submit"]}
