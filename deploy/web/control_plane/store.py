@@ -2953,14 +2953,14 @@ class PlatformStore:
         live_edges: dict[str, list[str]] = {}
         for r in self._conn.execute(
             """
-            SELECT r.parent_id, rp.premise_task_id
+            SELECT r.parent_id, rp.child_task_id
             FROM reductions r
             JOIN reduction_premises rp ON rp.reduction_id = r.id
             WHERE r.desk = ? AND r.state = 'live'
             """,
             (desk,),
         ).fetchall():
-            live_edges.setdefault(str(r["parent_id"]), []).append(str(r["premise_task_id"]))
+            live_edges.setdefault(str(r["parent_id"]), []).append(str(r["child_task_id"]))
         if not live_edges:
             return locked
 

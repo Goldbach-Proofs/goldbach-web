@@ -1348,6 +1348,17 @@ class TestCiV4DualDispatch(unittest.TestCase):
         self.cp.app_view = app_view
         cp_bridge.ensure_legacy_cut_task_seeded(self.store, "goldbach", desk_obj, child_exclusive)
         cp_bridge.ensure_legacy_cut_task_seeded(self.store, "goldbach", desk_obj, child_shared)
+        # Ensure depth > 0 exists in platform.sqlite3 so native_assembly_locked_tasks SQL is also exercised
+        with self.store._tx():
+            self.store._conn.execute("UPDATE tasks SET depth = 1 WHERE id IN (?, ?)", (child_exclusive, child_shared))
+            self.store._conn.execute(
+                "INSERT INTO reductions(id, desk, parent_id, submission_id, module, file, decl_name, state, created_at) "
+                "VALUES('red_native_1', 'goldbach', 'L-goldbach-dual-a', 'sub_seed', 'Conjectures.Cuts.Cutnative1', 'lean/Conjectures/Cuts/Cutnative1.lean', 'Conjectures.Cuts.Cutnative1', 'live', 1)"
+            )
+            self.store._conn.execute(
+                "INSERT INTO reduction_premises(reduction_id, position, child_task_id) VALUES('red_native_1', 0, ?)",
+                (child_exclusive,),
+            )
 
         with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
             asm_job_id = self.store.enqueue_legacy_assembly_job(
