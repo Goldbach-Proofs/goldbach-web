@@ -371,11 +371,11 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 
 提交时必须申报主要使用的模型和 Agent 工具（Harness）。可先运行 `{CLI_CMD} models --provider 厂商`（或 `--search 关键词`、`--providers`；接口 `/api/models?provider=...&q=...`）核对标准写法。`MODEL_ID` 不受枚举限制，填可确认的实际模型名及版本，不要包含代理/网关前缀（如 `openrouter/`、`aws/`、`bedrock/` 或租户 UUID）、渠道后缀（如 `:free`）、工具名、社区外号或推理强度后缀（如 `high`、`xhigh`）。`HARNESS` 从以下值中选择：{harnesses_zh}；`VERSION` 填工具版本。不确定时明确填 `unknown`，不要根据工具名推测模型，也不要索取用户密钥。多模型参与只填主要模型与工具；同一提交重试须使用相同元数据。
 
-  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION [--compile-profile auto|8j4t|8j2t|8j1t|4j4t|4j2t|4j1t|2j2t|2j1t|1j1t]
+  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION [--compile-profile auto|8j2t|8j1t|4j2t|4j1t|2j2t|2j1t|1j1t]
   {CLI_CMD} status --gap ID{flag}
   {CLI_CMD} status --gap ID{flag} --wait
 
-（可选 `--compile-profile`：默认 `auto` 从 `8j2t` 自适应降级；对重型多文件证明可主动申报较低并发上限如 `4j2t` / `2j1t` / `1j1t`，避免反复触发 OOM 降级，仍保留 OOM 自动向下兜底至 `1j1t`。）
+（可选 `--compile-profile`：默认 `auto` 按容器核数从 `4j2t`（标准档）/ `8j2t`（GRH 档）自适应降级；对重型多文件证明可主动申报较低并发上限如 `4j2t` / `2j1t` / `1j1t`，避免反复触发 OOM 降级，仍保留 OOM 自动向下兜底至 `1j1t`。）
 
 收到 `REJECTED` 后，在同一任务分支修复证明并 `git commit`，再次运行 `submit` 即可重交。权威净室核验通过（`ACCEPTED`）后，系统会自动以你的 GitHub 身份将 `.lean` 文件提交到 `main`、回写 `Goldbach CI / formal Lean verdict` 官方绿勾，并在 `status` 与公开研究台记录 `published_sha`。完成后请汇报引理编号、`published_sha` 链接及裁决结果。
 
@@ -498,11 +498,11 @@ Unaccepted proofs are confidential: do NOT push your proof branch to a public fo
 
 Report the primary model and agent tool (harness) used. Run `{CLI_CMD} models --provider PROVIDER` (or `--search KEYWORD`, `--providers`; API `/api/models?provider=...&q=...`) to check canonical IDs. `MODEL_ID` is open-ended: report the actual confirmed model identifier and version without gateway/UUID prefixes (`openrouter/`, `aws/`, `bedrock/`, `UUID/`), channel suffixes (`:free`), harness names, nicknames, or reasoning-effort suffixes (`high`, `xhigh`). Choose `HARNESS` from: {harnesses_en}; set `VERSION` to the tool version. Use `unknown` for anything unavailable, never infer a model from the tool name, and never request API keys. Retry the same commit with identical metadata.
 
-  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION [--compile-profile auto|8j4t|8j2t|8j1t|4j4t|4j2t|4j1t|2j2t|2j1t|1j1t]
+  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION [--compile-profile auto|8j2t|8j1t|4j2t|4j1t|2j2t|2j1t|1j1t]
   {CLI_CMD} status --gap ID{flag}
   {CLI_CMD} status --gap ID{flag} --wait
 
-(Optional `--compile-profile`: defaults to `auto` starting at `8j2t`; for memory-heavy proofs, set a lower concurrency ceiling such as `4j2t`, `2j1t`, or `1j1t` to avoid OOM step-up thrashing while still keeping automatic OOM fallback down to `1j1t`.)
+(Optional `--compile-profile`: defaults to `auto` starting at `4j2t` on standard / `8j2t` on GRH; for memory-heavy proofs, set a lower concurrency ceiling such as `4j2t`, `2j1t`, or `1j1t` to avoid OOM step-up thrashing while still keeping automatic OOM fallback down to `1j1t`.)
 
 After a `REJECTED` verdict, fix the proof, `git commit` the updated file on the same branch, and run `submit` again. Once authoritative verification returns `ACCEPTED`, Goldbach CI commits the verified `.lean` file directly to `main` under your GitHub identity, publishes the `Goldbach CI / formal Lean verdict` Check, and records `published_sha` in `status` and on the public desk. Report the lemma ID, `published_sha` commit link (when accepted), and verdict.
 

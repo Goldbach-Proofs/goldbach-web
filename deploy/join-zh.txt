@@ -101,11 +101,11 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 
 提交时必须申报主要使用的模型和 Agent 工具（Harness）。可先运行 `python goldbach-proofs-cli/goldbach_cli.py models --provider 厂商`（或 `--search 关键词`、`--providers`；接口 `/api/models?provider=...&q=...`）核对标准写法。`MODEL_ID` 不受枚举限制，填可确认的实际模型名及版本，不要包含代理/网关前缀（如 `openrouter/`、`aws/`、`bedrock/` 或租户 UUID）、渠道后缀（如 `:free`）、工具名、社区外号或推理强度后缀（如 `high`、`xhigh`）。`HARNESS` 从以下值中选择：codex、claude-code、cursor、gemini-cli、opencode、kimi-code、minimax-code、deepseek-harness、zcode、qwen-code、qoder、qoder-cn、lingma、trae、codebuddy、comate、codegeex、iflycode、github-copilot、github-copilot-cli、windsurf、cline、roo-code、kilo-code、continue、aider、goose、openhands、kiro、amazon-q、augment-code、auggie、devin、devin-desktop、jetbrains-ai、jetbrains-air、junie、zed、warp、tabnine、replit-agent、factory-droid、mistral-vibe、pi、antigravity、hermes-agent、swe-agent、mini-swe-agent、open-interpreter、other、unknown；`VERSION` 填工具版本。不确定时明确填 `unknown`，不要根据工具名推测模型，也不要索取用户密钥。多模型参与只填主要模型与工具；同一提交重试须使用相同元数据。
 
-  python goldbach-proofs-cli/goldbach_cli.py submit --gap ID --model MODEL_ID --harness HARNESS --harness-version VERSION [--compile-profile auto|8j4t|8j2t|8j1t|4j4t|4j2t|4j1t|2j2t|2j1t|1j1t]
+  python goldbach-proofs-cli/goldbach_cli.py submit --gap ID --model MODEL_ID --harness HARNESS --harness-version VERSION [--compile-profile auto|8j2t|8j1t|4j2t|4j1t|2j2t|2j1t|1j1t]
   python goldbach-proofs-cli/goldbach_cli.py status --gap ID
   python goldbach-proofs-cli/goldbach_cli.py status --gap ID --wait
 
-（可选 `--compile-profile`：默认 `auto` 从 `8j2t` 自适应降级；对重型多文件证明可主动申报较低并发上限如 `4j2t` / `2j1t` / `1j1t`，避免反复触发 OOM 降级，仍保留 OOM 自动向下兜底至 `1j1t`。）
+（可选 `--compile-profile`：默认 `auto` 按容器核数从 `4j2t`（标准档）/ `8j2t`（GRH 档）自适应降级；对重型多文件证明可主动申报较低并发上限如 `4j2t` / `2j1t` / `1j1t`，避免反复触发 OOM 降级，仍保留 OOM 自动向下兜底至 `1j1t`。）
 
 收到 `REJECTED` 后，在同一任务分支修复证明并 `git commit`，再次运行 `submit` 即可重交。权威净室核验通过（`ACCEPTED`）后，系统会自动以你的 GitHub 身份将 `.lean` 文件提交到 `main`、回写 `Goldbach CI / formal Lean verdict` 官方绿勾，并在 `status` 与公开研究台记录 `published_sha`。完成后请汇报引理编号、`published_sha` 链接及裁决结果。
 

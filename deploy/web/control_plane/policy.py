@@ -25,10 +25,8 @@ MAX_CUT_DEPTH = 8
 MAX_LIVE_CUTS_PER_PARENT = 3
 
 COMPILE_PROFILES = (
-    "8j4t",
     "8j2t",
     "8j1t",
-    "4j4t",
     "4j2t",
     "4j1t",
     "2j2t",
