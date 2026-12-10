@@ -286,6 +286,30 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertEqual(h_arch.status, 200)
             self.assertEqual(h_arch.json()["archived"], 1)
 
+    def test_v4_retries_completion_after_proof_write_failure(self) -> None:
+        module = "Conjectures.Goldbach.DualA"
+        path = "lean/Conjectures/Goldbach/DualA.lean"
+        proof = b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := rfl\n"
+        with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+            sub = self.store.create_submission(
+                task_id="L-goldbach-dual-a", kind="prove", files={path: proof}, actor=self.alice
+            )
+        event = {
+            "event_id": "proof-completed",
+            "event_type": "completed",
+            "job_id": sub["job_id"],
+            "verdict": "accepted",
+            "manifest": {"module": module},
+        }
+        with patch("web.control_plane.store.atomic_write_bytes", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.store.apply_ci_v4_event(event)
+        self.assertEqual(self.store.get_submission(sub["submission_id"], viewer=self.alice)["state"], "queued")
+
+        retry = self._post_v4_webhook("/api/v1/ci-v4/events", event)
+        self.assertEqual(retry.json()["submission_state"], "accepted")
+        self.assertEqual(self.store.read_verified_proof_file(module), (path, proof))
+
     def test_v4_disables_user_cuts_and_enforces_main_only_imports(self) -> None:
         # Complete DualA on v3 so it exists in local verified_proofs but NOT in baseline (main)
         with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v3"}):

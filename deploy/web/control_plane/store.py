@@ -2324,18 +2324,15 @@ class PlatformStore:
         body: dict[str, Any],
     ) -> dict[str, Any]:
         now = int(time.time())
-        post_commit_writes: list[tuple[Path, bytes]] = []
-        rebuild_index = False
         with self._tx():
             job = self._assert_active_worker_lease_locked(job_id, actor=actor, lease_token=lease_token, now=now)
-            outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
+            outcome, proof_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
+            for dest, data in proof_writes:
+                atomic_write_bytes(dest, data)
 
-        if post_commit_writes or rebuild_index:
+        if rebuild_index:
             with self._lock:
-                for dest, data in post_commit_writes:
-                    atomic_write_bytes(dest, data)
-                if rebuild_index:
-                    self._rebuild_verified_index_locked()
+                self._rebuild_verified_index_locked()
         return outcome
 
     def _complete_job_locked(
@@ -2354,7 +2351,7 @@ class PlatformStore:
         job_id = str(job["id"])
         job_ci_backend = str(job["ci_backend"] if "ci_backend" in job.keys() and job["ci_backend"] else "v3")
 
-        post_commit_writes: list[tuple[Path, bytes]] = []
+        proof_writes: list[tuple[Path, bytes]] = []
         rebuild_index = False
 
         payload = json.loads(job["payload_json"])
@@ -2436,7 +2433,7 @@ class PlatformStore:
                             sub, manifest, now, ci_backend=job_ci_backend
                         )
                         created_children = self._register_cut_locked(sub, task, norm_children, child_descs, decl_name, now)
-                        post_commit_writes.extend(writes)
+                        proof_writes.extend(writes)
                         rebuild_index = True
                         points_awarded = 1
                         outcome["children"] = created_children
@@ -2464,7 +2461,7 @@ class PlatformStore:
                     # NOTE: Do NOT cancel competing submitters' queued/running submissions on prove/refute!
                     # Goldbach Desk runs a 1-hour shared reward pool window; concurrent submitters
                     # must be allowed to finish verification and share points if uploaded in window.
-                    post_commit_writes.extend(writes)
+                    proof_writes.extend(writes)
                     rebuild_index = True
                     self._check_ready_assemblies_locked(task["id"], now)
                 elif sub["kind"] == "refute":
@@ -2506,7 +2503,7 @@ class PlatformStore:
                     )
                     if affected_parents:
                         outcome["affected_parents"] = affected_parents
-                    post_commit_writes.extend(writes)
+                    proof_writes.extend(writes)
                     rebuild_index = True
 
             final_body = {**body, "verdict": final_verdict, "diagnostic": final_diag}
@@ -2592,7 +2589,7 @@ class PlatformStore:
                     outcome["affected_parents"] = [parent_id]
                     if is_legacy_asm:
                         outcome["legacy_assembly"] = True
-                    post_commit_writes.append((asm_dest, asm_src))
+                    proof_writes.append((asm_dest, asm_src))
                     rebuild_index = True
                     self._check_ready_assemblies_locked(parent_id, now)
 
@@ -2605,7 +2602,7 @@ class PlatformStore:
             outcome["verdict"] = final_verdict
             outcome["diagnostic"] = final_diag
 
-        return outcome, post_commit_writes, rebuild_index
+        return outcome, proof_writes, rebuild_index
 
     def _cancel_competing_submissions_locked(
         self, task_id: str, winner_sub_id: str, resolved_status: str, now: int
@@ -3289,20 +3286,18 @@ class PlatformStore:
 
     def reject_ci_v4_dispatch(self, job_id: str, diagnostic: str) -> dict[str, Any] | None:
         now = int(time.time())
-        post_commit_writes: list[tuple[Path, bytes]] = []
-        rebuild_index = False
         with self._tx():
             job = self._conn.execute("SELECT * FROM jobs WHERE id = ? AND ci_backend = 'v4'", (job_id,)).fetchone()
             if not job or job["state"] not in ("queued", "running"):
                 return None
             body = {"verdict": "rejected", "diagnostic": diagnostic, "manifest": {}, "elapsed_ms": 0}
-            outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
-        if post_commit_writes or rebuild_index:
+            outcome, proof_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
+            for dest, data in proof_writes:
+                atomic_write_bytes(dest, data)
+
+        if rebuild_index:
             with self._lock:
-                for dest, data in post_commit_writes:
-                    atomic_write_bytes(dest, data)
-                if rebuild_index:
-                    self._rebuild_verified_index_locked()
+                self._rebuild_verified_index_locked()
         return outcome
 
     def apply_ci_v4_event(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -3321,8 +3316,6 @@ class PlatformStore:
             sub_idx = int(m_sub.group(2))
 
         now = int(time.time())
-        post_commit_writes: list[tuple[Path, bytes]] = []
-        rebuild_index = False
 
         with self._tx():
             dup = self._conn.execute("SELECT 1 FROM ci_v4_events WHERE event_id = ?", (event_id,)).fetchone()
@@ -3483,14 +3476,13 @@ class PlatformStore:
                     "error_code": error_code or None,
                 }
 
-            outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
+            outcome, proof_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
+            for dest, data in proof_writes:
+                atomic_write_bytes(dest, data)
 
-        if post_commit_writes or rebuild_index:
+        if rebuild_index:
             with self._lock:
-                for dest, data in post_commit_writes:
-                    atomic_write_bytes(dest, data)
-                if rebuild_index:
-                    self._rebuild_verified_index_locked()
+                self._rebuild_verified_index_locked()
 
         return {"ok": True, **outcome}
 
