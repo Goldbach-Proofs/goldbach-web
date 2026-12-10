@@ -941,8 +941,7 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
                         (red_id, idx, cid),
                     )
                     cids.append(cid)
-            bridge.sync_dynamic_tasks_to_desks(self.rt.current_app, cp.store, task_ids=cids)
-            bridge.sync_v3_reductions_to_desks(self.rt.current_app, cp.store)
+            cp.hydrate_dynamic_tasks()
             return cids
 
         def accept_v4_job(job_id: str):
