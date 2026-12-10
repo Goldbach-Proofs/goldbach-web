@@ -80,6 +80,8 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+        self._ci_v4_token = "test-ci-v4-secret-token"
+        self._v4_evt_seq = 0
         self._saved_env = dict(os.environ)
         os.environ.update({
             "DATA_ROOT": str(self.data_root),
@@ -91,6 +93,7 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             "PUBLIC_ORIGIN": "https://staging.goldbach.tech",
             "GOLDBACH_STATIC_CDN": "0",
             "GOLDBACH_IMAGE_CDN": "0",
+            "GOLDBACH_CI_V4_TOKEN": self._ci_v4_token,
         })
 
         self.rt = _load_runtime_module()
@@ -123,6 +126,25 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             return resp.status, dict(resp.getheaders()), raw
         finally:
             conn.close()
+
+    def _post_v4_webhook(self, path: str, payload: dict):
+        from deploy.web.control_plane import ci_v4
+
+        if "event_id" not in payload:
+            self._v4_evt_seq += 1
+            payload = {"event_id": f"evt-int-{self._v4_evt_seq}", **payload}
+        raw = json.dumps(payload).encode("utf-8")
+        ts_hdr, sig_hdr = ci_v4.sign_ci_v4_webhook(self._ci_v4_token, raw)
+        return self._req(
+            "POST",
+            path,
+            headers={
+                "Content-Type": "application/json",
+                "X-Goldbach-CI-Timestamp": ts_hdr,
+                "X-Goldbach-CI-Signature": sig_hdr,
+            },
+            body=raw,
+        )
 
     def test_community_showcase_from_both_site_mounts(self) -> None:
         projects = (
@@ -250,103 +272,50 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         self.assertEqual(st, 201, raw.decode("utf-8", "replace"))
         sub = json.loads(raw)
 
-        # Exercise the /api/v1/worker/* HTTP protocol directly (worker lives in elastic-ci)
+        # Legacy /api/v1/worker/* pull-worker endpoints are retired (404)
         worker_headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {worker_tok['token']}",
         }
-        st, _, raw = self._req(
-            "POST",
-            "/api/v1/worker/heartbeat",
-            headers=worker_headers,
-            body=json.dumps({
-                "worker_id": "test-worker-1",
-                "capabilities": ["standard", "statement"],
-                "slots_total": 1,
-                "slots_busy": 0,
-                "cpu_count": 2,
-                "mem_free_mb": 4096,
-                "base_revision": "test-base",
-            }).encode("utf-8"),
-        )
-        self.assertEqual(st, 200, raw.decode("utf-8", "replace"))
-
-        st, _, raw = self._req(
+        st, _, _ = self._req(
             "POST",
             "/api/v1/worker/lease",
             headers=worker_headers,
-            body=json.dumps({
-                "worker_id": "test-worker-1",
-                "capabilities": ["standard", "statement"],
-                "lease_seconds": 180,
-            }).encode("utf-8"),
+            body=json.dumps({"worker_id": "test-worker-1", "capabilities": ["standard"]}).encode("utf-8"),
         )
-        self.assertEqual(st, 200, raw.decode("utf-8", "replace"))
-        job = json.loads(raw)["job"]
-        self.assertIsNotNone(job)
-        job_id = job["job_id"]
-        lease_token = job["lease_token"]
-        self.assertEqual(job["kind"], "verify")
+        self.assertEqual(st, 404)
 
-        st, _, raw = self._req(
-            "GET",
-            f"/api/v1/worker/jobs/{job_id}/payload",
-            headers={
-                "Authorization": f"Bearer {worker_tok['token']}",
-                "X-Goldbach-Lease": lease_token,
+        job_id = sub["job_id"]
+        st, _, raw = self._post_v4_webhook(
+            "/api/v1/ci-v4/events",
+            {
+                "event_type": "running",
+                "job_id": job_id,
+                "phase": "compiling",
+                "worker_id": "std-1",
             },
         )
         self.assertEqual(st, 200, raw.decode("utf-8", "replace"))
-        bundle_files = json.loads(raw)["files"]
-        self.assertEqual(bundle_files.get(task["file"]), proof_src)
 
-        st, _, raw = self._req(
-            "POST",
-            f"/api/v1/worker/jobs/{job_id}/renew",
-            headers=worker_headers,
-            body=json.dumps({"lease_token": lease_token, "stage": "verify", "lease_seconds": 180}).encode("utf-8"),
-        )
-        self.assertEqual(st, 200, raw.decode("utf-8", "replace"))
-
-        st, _, raw = self._req(
-            "POST",
-            f"/api/v1/worker/jobs/{job_id}/result",
-            headers=worker_headers,
-            body=json.dumps({
-                "lease_token": lease_token,
+        st, _, raw = self._post_v4_webhook(
+            "/api/v1/ci-v4/events",
+            {
+                "event_type": "completed",
+                "job_id": job_id,
                 "verdict": "accepted",
+                "worker_id": "std-1",
                 "manifest": {
                     "engine": "elastic-ci-test",
                     "module": task["module"],
                     "kind": "prove",
                 },
                 "diagnostic": "",
-                "elapsed_ms": 15,
-            }).encode("utf-8"),
+                "metrics": {"total_ms": 15},
+            },
         )
         self.assertEqual(st, 200, raw.decode("utf-8", "replace"))
 
-        # Verify worker proof sync endpoints expose the newly accepted proof
-        st, _, raw = self._req(
-            "GET",
-            "/api/v1/worker/proofs/sync",
-            headers={"Authorization": f"Bearer {worker_tok['token']}"},
-        )
-        self.assertEqual(st, 200, raw.decode("utf-8", "replace"))
-        sync_data = json.loads(raw)
-        self.assertEqual(
-            sync_data["modules"].get(task["module"]),
-            hashlib.sha256(proof_src.encode("utf-8")).hexdigest(),
-        )
-        st, _, raw = self._req(
-            "GET",
-            f"/api/v1/worker/proofs/file?module={task['module']}",
-            headers={"Authorization": f"Bearer {worker_tok['token']}"},
-        )
-        self.assertEqual(st, 200)
-        self.assertEqual(raw.decode("utf-8"), proof_src)
-
-        # 1) v3 task status is proved
+        # 1) task status is proved
         st, _, raw = self._req("GET", f"/api/v1/tasks/{task_id}")
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw)["status"], "proved")
@@ -365,41 +334,20 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             proved = desk_obj.proved_gaps(dconn)
         self.assertIn(task_id, proved)
 
-        # 4) Automated merge train archive queue exposes the proof, then clears cleanly on ack
-        st, _, raw = self._req(
-            "GET",
-            "/api/v1/worker/archive/pending?limit=10",
-            headers={"Authorization": f"Bearer {worker_tok['token']}"},
-        )
-        self.assertEqual(st, 200, raw.decode("utf-8", "replace"))
-        pending = json.loads(raw)["proofs"]
-        self.assertEqual(len(pending), 1)
-        self.assertEqual(pending[0]["module"], task["module"])
-        self.assertEqual(pending[0]["files"].get(task["file"]), proof_src)
-        self.assertEqual(pending[0]["author_handle"], "alice")
-
-        st, _, raw = self._req(
-            "POST",
-            "/api/v1/worker/archive/ack",
-            headers=worker_headers,
-            body=json.dumps({
-                "archived": [{
-                    "module": task["module"],
-                    "commit_sha": "a" * 40,
-                    "pr_url": "https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/99999",
-                }]
-            }).encode("utf-8"),
+        # 4) CI v4 archive webhook marks the proof archived
+        st, _, raw = self._post_v4_webhook(
+            "/api/v1/ci-v4/archived",
+            {
+                "job_id": job_id,
+                "task_id": task_id,
+                "module": task["module"],
+                "archive_status": "archived",
+                "commit_sha": "a" * 40,
+                "pr_url": "https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/99999",
+            },
         )
         self.assertEqual(st, 200, raw.decode("utf-8", "replace"))
         self.assertEqual(json.loads(raw)["archived"], 1)
-
-        st, _, raw = self._req(
-            "GET",
-            "/api/v1/worker/archive/pending?limit=10",
-            headers={"Authorization": f"Bearer {worker_tok['token']}"},
-        )
-        self.assertEqual(st, 200)
-        self.assertEqual(json.loads(raw)["proofs"], [])
 
     def test_04_gzip_bomb_and_tar_traversal_rejected_on_v1(self) -> None:
         cp = self.rt.current_app.CONTROL_PLANE
@@ -477,7 +425,6 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
     def test_06_cut_job_creates_child_tasks_and_bridges_to_original_frontend(self) -> None:
         cp = self.rt.current_app.CONTROL_PLANE
         submitter = cp.store.issue_token("cutter", ["submit"], label="test-cutter")
-        worker_tok = cp.store.issue_token("ci-worker-cut", ["worker"], label="test-worker-cut")
 
         st, _, raw = self._req("GET", "/api/v1/tasks?desk=goldbach&status=open&limit=1")
         self.assertEqual(st, 200)
@@ -496,6 +443,7 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         cut_mod = prep["target_module"]
         cut_src = f"theorem {cut_mod} (h1 : True) (h2 : 1 = 1) : ({task['statement']}) := by sorry_free_cut\n"
 
+        # User cut submissions are disabled on CI v4 (403 cut_disabled)
         st, _, raw = self._req(
             "POST",
             "/api/v1/submissions",
@@ -507,41 +455,8 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
                 "source": cut_src,
             }).encode("utf-8"),
         )
-        self.assertEqual(st, 201, raw.decode("utf-8", "replace"))
-
-        w_hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {worker_tok['token']}"}
-        st, _, raw = self._req(
-            "POST",
-            "/api/v1/worker/lease",
-            headers=w_hdrs,
-            body=json.dumps({"worker_id": "w-cut", "capabilities": ["standard"], "lease_seconds": 120}).encode("utf-8"),
-        )
-        self.assertEqual(st, 200)
-        job = json.loads(raw)["job"]
-        self.assertIsNotNone(job)
-
-        st, _, raw = self._req(
-            "POST",
-            f"/api/v1/worker/jobs/{job['job_id']}/result",
-            headers=w_hdrs,
-            body=json.dumps({
-                "lease_token": job["lease_token"],
-                "verdict": "accepted",
-                "manifest": {"engine": "leck", "module": cut_mod, "kind": "reduce"},
-                "children": ["∀ n : Nat, n = n", "∀ m : Nat, m + 0 = m"],
-                "diagnostic": "",
-                "elapsed_ms": 20,
-            }).encode("utf-8"),
-        )
-        self.assertEqual(st, 200, raw.decode("utf-8", "replace"))
-        out = json.loads(raw)
-        self.assertEqual(len(out.get("children") or []), 2)
-
-        # Each newly created cut child MUST immediately appear on the untouched original frontend API!
-        for child in out["children"]:
-            cid = child["id"] if isinstance(child, dict) else child
-            st_c, _, raw_c = self._req("GET", f"/api/task?lemma={cid}")
-            self.assertEqual(st_c, 200, f"cut child {cid} missing from original /api/task: {raw_c[:200]!r}")
+        self.assertEqual(st, 403, raw.decode("utf-8", "replace"))
+        self.assertEqual(json.loads(raw).get("error"), "cut_disabled")
 
     def test_reimport_marks_open_task_proved(self) -> None:
         from web.control_plane.bridge import seed_tasks_from_desks
@@ -562,12 +477,10 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         store = app.CONTROL_PLANE.store
         task = store.list_tasks(desk="goldbach", status="open", limit=1)["tasks"][0]
         submitter = store.issue_token("alice", ["submit"])
-        worker = store.issue_token("ci-worker", ["worker"])
         sub = store.create_submission(
             task_id=task["id"], kind="prove", actor=submitter,
             files={task["file"]: f"theorem solved_demo : {task['statement']} := by sorry_free_proof\n".encode()},
         )
-        job = store.worker_lease_job(actor=worker, worker_id="ci-worker", capabilities=["standard"])
         desk = app.DESKS[task["desk"]]
         with desk.transaction(write=True) as conn:
             ensure_verdicts_table(conn, desk.db_path)
@@ -575,8 +488,13 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             conn.execute("INSERT INTO verdicts VALUES (1, 1, ?)", (json.dumps(verdict).encode(),))
 
         imports = store.get_verified_imports_bytes()
-        store.worker_complete_job(
-            job["job_id"], actor=worker, lease_token=job["lease_token"], body={"verdict": "accepted"},
+        store.apply_ci_v4_event(
+            {
+                "event_id": "evt-superseded-desk-1",
+                "event_type": "completed",
+                "job_id": sub["job_id"],
+                "verdict": "accepted",
+            }
         )
         submission = store.get_submission(sub["submission_id"])
         self.assertEqual(submission["state"], "superseded")
@@ -676,40 +594,33 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         upload_res = json.loads(raw)
         self.assertTrue(upload_res["received"])
 
-        # 5) Worker leases & accepts job -> legacy `goldbach.py status` shows accepted + published_sha!
-        w_hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {worker_tok['token']}"}
-        st, _, raw = self._req(
-            "POST",
-            "/api/v1/worker/lease",
-            headers=w_hdrs,
-            body=json.dumps({"worker_id": "w-dyn", "capabilities": ["standard"], "lease_seconds": 120}).encode("utf-8"),
-        )
-        self.assertEqual(st, 200)
-        job = json.loads(raw)["job"]
-        self.assertIsNotNone(job)
-
-        st, _, raw = self._req(
-            "POST",
-            f"/api/v1/worker/jobs/{job['job_id']}/result",
-            headers=w_hdrs,
-            body=json.dumps({
-                "lease_token": job["lease_token"],
+        # 5) CI v4 webhook accepts & archives job -> legacy `goldbach.py status` shows accepted + published_sha!
+        job_id = upload_res["job_id"]
+        st, _, raw = self._post_v4_webhook(
+            "/api/v1/ci-v4/events",
+            {
+                "event_type": "completed",
+                "job_id": job_id,
                 "verdict": "accepted",
                 "manifest": {"engine": "leck", "module": gap["module"], "kind": "prove"},
                 "diagnostic": "",
-                "elapsed_ms": 25,
-            }).encode("utf-8"),
+                "metrics": {"total_ms": 25},
+            },
         )
         self.assertEqual(st, 200, raw.decode("utf-8", "replace"))
 
-        # Merge train ack populates published_sha
-        st, _, raw = self._req(
-            "POST",
-            "/api/v1/worker/archive/ack",
-            headers=w_hdrs,
-            body=json.dumps({"archived": [{"module": gap["module"], "commit_sha": "b" * 40, "pr_url": "https://example/pr/1"}]}).encode("utf-8"),
+        st, _, raw = self._post_v4_webhook(
+            "/api/v1/ci-v4/archived",
+            {
+                "job_id": job_id,
+                "task_id": tid,
+                "module": gap["module"],
+                "archive_status": "archived",
+                "commit_sha": "b" * 40,
+                "pr_url": "https://example/pr/1",
+            },
         )
-        self.assertEqual(st, 200)
+        self.assertEqual(st, 200, raw.decode("utf-8", "replace"))
 
         # Legacy `goldbach.py status` endpoint sees accepted + published_sha!
         st, _, raw = self._req(
@@ -769,28 +680,17 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             }).encode("utf-8"),
         )
         self.assertEqual(st, 201, raw.decode("utf-8", "replace"))
+        sub_rej = json.loads(raw)
 
-        w_hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {worker_tok['token']}"}
-        st, _, raw = self._req(
-            "POST",
-            "/api/v1/worker/lease",
-            headers=w_hdrs,
-            body=json.dumps({"worker_id": "w-rej", "capabilities": ["standard"], "lease_seconds": 120}).encode("utf-8"),
-        )
-        self.assertEqual(st, 200)
-        job = json.loads(raw)["job"]
-        self.assertIsNotNone(job)
-
-        st, _, raw = self._req(
-            "POST",
-            f"/api/v1/worker/jobs/{job['job_id']}/result",
-            headers=w_hdrs,
-            body=json.dumps({
-                "lease_token": job["lease_token"],
+        st, _, raw = self._post_v4_webhook(
+            "/api/v1/ci-v4/events",
+            {
+                "event_type": "completed",
+                "job_id": sub_rej["job_id"],
                 "verdict": "rejected",
                 "diagnostic": "REJECTED (source): lean compile failed",
-                "elapsed_ms": 420,
-            }).encode("utf-8"),
+                "metrics": {"total_ms": 420},
+            },
         )
         self.assertEqual(st, 200, raw.decode("utf-8", "replace"))
 
@@ -953,11 +853,12 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads(raw)["claims_closed_reason"], "seed defective")
 
     def test_10_v3_cut_assembly_and_premise_refutation_sync_to_dag_and_graph(self) -> None:
+        import time as _time
+        from deploy.web.control_plane import bridge
+
         cp = self.rt.current_app.CONTROL_PLANE
         admin_tok = cp.store.issue_token("cut-admin", ["admin", "publish", "submit"])
-        worker_tok = cp.store.issue_token("cut-worker", ["worker"])
         a_hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {admin_tok['token']}"}
-        w_hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {worker_tok['token']}"}
 
         # Create two fresh parent tasks: one to complete via assembly, one whose cut premise will be refuted.
         p_asm = "L-goldbach-v3-cut-asm-parent"
@@ -986,57 +887,90 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(st, 201, raw.decode("utf-8", "replace"))
 
-        def lease_and_accept(expected_kind=None, extra=None):
-            st_l, _, raw_l = self._req(
-                "POST",
-                "/api/v1/worker/lease",
-                headers=w_hdrs,
-                body=json.dumps({"worker_id": "w-dag", "capabilities": ["standard"], "lease_seconds": 120}).encode("utf-8"),
-            )
-            self.assertEqual(st_l, 200)
-            job = json.loads(raw_l)["job"]
-            self.assertIsNotNone(job)
-            if expected_kind:
-                self.assertEqual(job["kind"], expected_kind)
-            body = {
-                "lease_token": job["lease_token"],
-                "verdict": "accepted",
-                "manifest": {"engine": "leck"},
-                "diagnostic": "",
-                "elapsed_ms": 10,
-                **(extra or {}),
-            }
-            st_r, _, raw_r = self._req(
-                "POST",
-                f"/api/v1/worker/jobs/{job['job_id']}/result",
-                headers=w_hdrs,
-                body=json.dumps(body).encode("utf-8"),
+        def seed_historical_cut(parent_id: str, red_id: str, cut_mod: str, child_specs: list[tuple[str, str, str]]) -> list[str]:
+            now = int(_time.time())
+            cut_sub_id = f"sub_{red_id}"
+            cut_file = f"lean/{cut_mod.replace('.', '/')}.lean"
+            cut_src = f"theorem {cut_mod} (h1 : True) (h2 : True) : True := trivial\n".encode("utf-8")
+            (cp.store.submissions_dir / cut_sub_id / cut_file).parent.mkdir(parents=True, exist_ok=True)
+            (cp.store.submissions_dir / cut_sub_id / cut_file).write_bytes(cut_src)
+            (cp.store.proofs_dir / cut_file).parent.mkdir(parents=True, exist_ok=True)
+            (cp.store.proofs_dir / cut_file).write_bytes(cut_src)
+            cids = []
+            with cp.store._tx():
+                cp.store._conn.execute(
+                    """
+                    INSERT INTO submissions(
+                        id, desk, task_id, kind, module, entry_file, actor_id, handle,
+                        bundle_sha256, file_count, total_bytes, files_json, uses_grh, state, created_at, finished_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        cut_sub_id, "goldbach", parent_id, "cut", cut_mod, cut_file,
+                        admin_tok["actor_id"], "cut-admin",
+                        "0" * 64, 1, len(cut_src),
+                        json.dumps([{"path": cut_file, "sha256": "0" * 64, "bytes": len(cut_src)}]),
+                        0, "accepted", now, now,
+                    ),
+                )
+                cp.store._conn.execute(
+                    """
+                    INSERT INTO reductions(id, desk, parent_id, submission_id, module, file, decl_name, state, created_at)
+                    VALUES(?,?,?,?,?,?,?,?,?)
+                    """,
+                    (red_id, "goldbach", parent_id, cut_sub_id, cut_mod, cut_file, cut_mod, "live", now),
+                )
+                for idx, (cid, cmod, stmt) in enumerate(child_specs):
+                    cfile = f"lean/{cmod.replace('.', '/')}.lean"
+                    cp.store._conn.execute(
+                        """
+                        INSERT INTO tasks(
+                            id, desk, route_id, module, file, statement, statement_sha256, origin,
+                            parent_id, depth, status, points_base, opened_at, depends_on_json,
+                            imports_json, metadata_json, author_handle, created_at, updated_at
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            cid, "goldbach", "default", cmod, cfile,
+                            stmt, hashlib.sha256(stmt.encode("utf-8")).hexdigest(), "cut",
+                            parent_id, 1, "open", 20, now, "[]", "[]", "{}", "cut-admin", now, now,
+                        ),
+                    )
+                    cp.store._conn.execute(
+                        "INSERT INTO reduction_premises(reduction_id, position, child_task_id) VALUES(?,?,?)",
+                        (red_id, idx, cid),
+                    )
+                    cids.append(cid)
+            bridge.sync_dynamic_tasks_to_desks(self.rt.current_app, cp.store, task_ids=cids)
+            bridge.sync_v3_reductions_to_desks(self.rt.current_app, cp.store)
+            return cids
+
+        def accept_v4_job(job_id: str):
+            st_r, _, raw_r = self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {
+                    "event_type": "completed",
+                    "job_id": job_id,
+                    "verdict": "accepted",
+                    "manifest": {"engine": "leck"},
+                    "diagnostic": "",
+                    "metrics": {"total_ms": 10},
+                },
             )
             self.assertEqual(st_r, 200, raw_r.decode("utf-8", "replace"))
-            return job, json.loads(raw_r)
+            return json.loads(raw_r)
 
-        # 1) Submit a v3 cut on p_asm -> parent must enter awaiting_premises, children must show parent & progress,
-        #    and /api/graph/subgraph must include parent <-> child edges!
-        st, _, raw = self._req(
-            "POST", "/api/v1/prepare", headers=a_hdrs,
-            body=json.dumps({"task_id": p_asm, "kind": "cut"}).encode("utf-8"),
+        # 1) Historical live cut on p_asm -> parent enters awaiting_premises, children show parent & progress,
+        #    and /api/graph/subgraph includes parent <-> child edges!
+        c1, c2 = seed_historical_cut(
+            p_asm,
+            "red_hist_asm_01",
+            "Conjectures.Cuts.Cut000000000000000000000101",
+            [
+                ("L-goldbach-hist-asm-c1", "Conjectures.Cuts.Child000000000000000000000101", "∀ a : Nat, a + 11 = 11 + a"),
+                ("L-goldbach-hist-asm-c2", "Conjectures.Cuts.Child000000000000000000000102", "∀ b : Nat, b + 12 = 12 + b"),
+            ],
         )
-        prep = json.loads(raw)
-        st, _, raw = self._req(
-            "POST", "/api/v1/submissions", headers=a_hdrs,
-            body=json.dumps({
-                "task_id": p_asm,
-                "kind": "cut",
-                "entry_file": prep["target_file"],
-                "source": f"theorem {prep['target_module']} (h1 : True) (h2 : True) : (∀ k : Nat, k + 7 = 7 + k) := by sorry_free\n",
-            }).encode("utf-8"),
-        )
-        self.assertEqual(st, 201, raw.decode("utf-8", "replace"))
-        _, cut_res = lease_and_accept(
-            "verify",
-            {"children": ["∀ a : Nat, a + 11 = 11 + a", "∀ b : Nat, b + 12 = 12 + b"]},
-        )
-        c1, c2 = [c["id"] for c in cut_res["children"]]
 
         st, _, raw = self._req("GET", f"/api/task?lemma={p_asm}")
         p_detail = json.loads(raw)
@@ -1053,7 +987,7 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         sub = json.loads(raw)
         self.assertEqual({n["id"] for n in sub["nodes"]}, {p_asm, c1, c2})
 
-        # 2) Prove both cut children -> auto-queued assembly job completes -> parent MUST mirror as proved on Desk!
+        # 2) Prove both cut children -> auto-queued assembly job completes via CI v4 -> parent mirrors as proved on Desk!
         for cid, expr in ((c1, "∀ a : Nat, a + 11 = 11 + a"), (c2, "∀ b : Nat, b + 12 = 12 + b")):
             ctask = cp.store.get_task(cid)
             st, _, raw = self._req(
@@ -1066,36 +1000,31 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
                 }).encode("utf-8"),
             )
             self.assertEqual(st, 201, raw.decode("utf-8", "replace"))
-            lease_and_accept("verify")
+            accept_v4_job(json.loads(raw)["job_id"])
 
-        asm_job, _ = lease_and_accept("assembly")
-        self.assertEqual(asm_job["payload"]["parent_id"], p_asm)
-        self.assertEqual(asm_job["payload"]["task_id"], p_asm)
+        with cp.store._lock:
+            asm_row = cp.store._conn.execute(
+                "SELECT id, payload_json FROM jobs WHERE kind = 'assembly' AND target_id = 'red_hist_asm_01' ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+        self.assertIsNotNone(asm_row)
+        asm_payload = json.loads(asm_row["payload_json"])
+        self.assertEqual(asm_payload["parent_id"], p_asm)
+        self.assertEqual(asm_payload["task_id"], p_asm)
+        accept_v4_job(asm_row["id"])
         st, _, raw = self._req("GET", f"/api/task?lemma={p_asm}")
         p_after = json.loads(raw)
         self.assertTrue(p_after["proved"], f"assembled parent not mirrored to Desk: {p_after}")
 
-        # 3) Submit a v3 cut on p_ref, then refute one premise via pure v3 API -> Desk sees refutation & releases parent!
-        st, _, raw = self._req(
-            "POST", "/api/v1/prepare", headers=a_hdrs,
-            body=json.dumps({"task_id": p_ref, "kind": "cut"}).encode("utf-8"),
+        # 3) Historical live cut on p_ref, then refute one premise via CI v4 -> Desk sees refutation & releases parent!
+        bad_child, _ = seed_historical_cut(
+            p_ref,
+            "red_hist_ref_01",
+            "Conjectures.Cuts.Cut000000000000000000000201",
+            [
+                ("L-goldbach-hist-ref-c1", "Conjectures.Cuts.Child000000000000000000000201", "∀ x : Nat, x = x + 99"),
+                ("L-goldbach-hist-ref-c2", "Conjectures.Cuts.Child000000000000000000000202", "∀ y : Nat, y + 13 = 13 + y"),
+            ],
         )
-        prep2 = json.loads(raw)
-        st, _, raw = self._req(
-            "POST", "/api/v1/submissions", headers=a_hdrs,
-            body=json.dumps({
-                "task_id": p_ref,
-                "kind": "cut",
-                "entry_file": prep2["target_file"],
-                "source": f"theorem {prep2['target_module']} (h1 : True) (h2 : True) : (∀ k : Nat, k + 8 = 8 + k) := by sorry_free\n",
-            }).encode("utf-8"),
-        )
-        self.assertEqual(st, 201)
-        _, cut_res2 = lease_and_accept(
-            "verify",
-            {"children": ["∀ x : Nat, x = x + 99", "∀ y : Nat, y + 13 = 13 + y"]},
-        )
-        bad_child = cut_res2["children"][0]["id"]
         st, _, raw = self._req("GET", f"/api/task?lemma={p_ref}")
         self.assertEqual(json.loads(raw)["readiness"], "awaiting_premises")
 
@@ -1114,7 +1043,7 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             }).encode("utf-8"),
         )
         self.assertEqual(st, 201, raw.decode("utf-8", "replace"))
-        lease_and_accept("verify")
+        accept_v4_job(json.loads(raw)["job_id"])
 
         st, _, raw = self._req("GET", f"/api/task?lemma={bad_child}")
         bad_detail = json.loads(raw)

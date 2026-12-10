@@ -1,13 +1,10 @@
-"""CI v4 dual-track dispatch client, webhook HMAC verifier, and background push dispatcher.
+"""CI v4 push dispatch client, webhook HMAC verifier, and background push dispatcher.
 
 Architecture:
-- `DEFAULT_CI_DISPATCH_MODE` is intentionally a single hardcoded constant at the top of this
-  module so blue/green auto-deployments can switch all new jobs between CI v4 and legacy
-  CI v3 with a 1-line commit (while still honoring an explicit `GOLDBACH_CI_DISPATCH_MODE`
-  environment override for tests and emergency ops).
-- In `v4` mode, new jobs are stamped `ci_backend='v4'` and pushed asynchronously to CI v4
-  Master (`POST /ci/v4/jobs`). Legacy CI v3 workers polling `/api/v1/worker/lease` only see
-  in-flight `ci_backend='v3'` jobs, allowing clean zero-downtime draining.
+- CI v4 is the sole active verification backend (`DEFAULT_CI_DISPATCH_MODE = "v4"`).
+- All new jobs are stamped `ci_backend='v4'` and pushed asynchronously to CI v4
+  Master (`POST /ci/v4/jobs`). Historical `ci_backend='v3'` rows remain preserved
+  read-only in SQLite for analytics.
 - Results and GitHub archive notifications return asynchronously via HMAC-SHA256 signed
   webhooks (`POST /api/v1/ci-v4/events` and `POST /api/v1/ci-v4/archived`).
 """
@@ -37,10 +34,8 @@ from . import policy
 
 LOG = logging.getLogger("goldbach.control_plane.ci_v4")
 
-# Hardcoded cutover switch for blue/green auto-deploy rollback safety.
-# Change to "v3" and push a 1-line commit to route all new jobs back to legacy CI v3.
-# (Can also be overridden via GOLDBACH_CI_DISPATCH_MODE=v3|v4 env var.)
-DEFAULT_CI_DISPATCH_MODE: Literal["v3", "v4"] = "v4"
+# CI v4 is the sole runtime verification backend.
+DEFAULT_CI_DISPATCH_MODE: Literal["v4"] = "v4"
 
 DEFAULT_CI_V4_URL = "http://127.0.0.1:8780"
 WEBHOOK_MAX_SKEW_S = 300
@@ -85,19 +80,9 @@ def get_ci_v4_callback_base(public_origin: str = "") -> str:
     return ""
 
 
-def effective_ci_dispatch_mode() -> Literal["v3", "v4"]:
-    """Return active dispatch backend ('v3' or 'v4').
-
-    Explicit env override (`GOLDBACH_CI_DISPATCH_MODE`) always wins.
-    Otherwise `DEFAULT_CI_DISPATCH_MODE` is used whenever CI v4 credentials are configured
-    (falling back to 'v3' automatically in unconfigured test/dev environments).
-    """
-    override = (os.environ.get("GOLDBACH_CI_DISPATCH_MODE") or "").strip().lower()
-    if override in ("v3", "v4"):
-        return override  # type: ignore[return-value]
-    if DEFAULT_CI_DISPATCH_MODE == "v4" and get_ci_v4_token():
-        return "v4"
-    return "v3"
+def effective_ci_dispatch_mode() -> Literal["v4"]:
+    """Return active dispatch backend (always 'v4'; legacy CI v3 runtime is retired)."""
+    return "v4"
 
 
 def sign_ci_v4_webhook(secret: str, raw_body: bytes, *, timestamp: int | None = None) -> tuple[str, str]:

@@ -1636,7 +1636,7 @@ class PlatformStore:
         job_id = "job_" + secrets.token_hex(12)
         now = int(time.time())
         ci_backend = self.current_dispatch_mode()
-        if ci_backend == "v4" and kind == "cut":
+        if kind == "cut":
             raise StoreError(
                 "cut_disabled",
                 "user cut submissions are disabled on CI v4; reductions are authored directly in the problem bank",
@@ -1698,14 +1698,11 @@ class PlatformStore:
                         # Always server-minted Cut module bound exclusively to this submission_id
                         module, entry_file = policy.cut_module_for(desk, task_id, sub_id)
 
-                if ci_backend == "v4":
-                    # Main repository (baseline snapshot + proofs already archived to main) is the source of truth on CI v4
-                    verified_mods = (
-                        set(self._baseline_verified_imports.keys())
-                        | set(self._archived_verified_imports_from_db_locked().keys())
-                    )
-                else:
-                    verified_mods = set(self._baseline_verified_imports.keys()) | set(self._verified_imports_map_from_db_locked().keys())
+                # Main repository (baseline snapshot + proofs already archived to main) is the source of truth on CI v4
+                verified_mods = (
+                    set(self._baseline_verified_imports.keys())
+                    | set(self._archived_verified_imports_from_db_locked().keys())
+                )
 
             # Phase 2: CPU-heavy static guard + disk fsync writes run strictly OUTSIDE self._lock / SQLite tx.
             norm_files: dict[str, bytes] = {}
@@ -2179,223 +2176,8 @@ class PlatformStore:
             return out
 
     # ------------------------------------------------------------------
-    # Pull-Based Worker Protocol (Bound Lease Ownership + Expiry Checks)
+    # Job Completion (invoked by CI v4 Webhook Ingestion)
     # ------------------------------------------------------------------
-
-    def worker_heartbeat(self, *, actor: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
-        worker_id = str(body.get("worker_id") or actor["handle"]).strip()
-        if not worker_id or len(worker_id) > 64:
-            raise StoreError("invalid_worker_id", "invalid worker_id")
-        caps = sorted({str(c).strip() for c in (body.get("capabilities") or ["standard", "statement"]) if str(c).strip()})
-        now = int(time.time())
-        with self._tx():
-            self._conn.execute(
-                """
-                INSERT INTO workers(
-                    worker_id, actor_id, capabilities_json, slots_total, slots_busy,
-                    cpu_count, mem_free_mb, base_revision, status, last_seen_at, meta_json
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(worker_id) DO UPDATE SET
-                    capabilities_json=excluded.capabilities_json,
-                    slots_total=excluded.slots_total,
-                    slots_busy=excluded.slots_busy,
-                    cpu_count=excluded.cpu_count,
-                    mem_free_mb=excluded.mem_free_mb,
-                    base_revision=excluded.base_revision,
-                    status='online',
-                    last_seen_at=excluded.last_seen_at,
-                    meta_json=excluded.meta_json
-                """,
-                (
-                    worker_id,
-                    actor["actor_id"],
-                    json.dumps(caps),
-                    int(body.get("slots_total", 1)),
-                    int(body.get("slots_busy", 0)),
-                    int(body.get("cpu_count", 0)),
-                    int(body.get("mem_free_mb", 0)),
-                    str(body.get("base_revision", "")),
-                    "online",
-                    now,
-                    json.dumps(body.get("meta") or {}),
-                ),
-            )
-        return {"ok": True, "worker_id": worker_id, "server_time": now, "verified_imports_sha256": self.verified_imports_sha256()}
-
-    def _reap_expired_leases_locked(self, now: int) -> None:
-        expired = self._conn.execute(
-            "SELECT id, kind, target_id, attempts, max_attempts FROM jobs WHERE ci_backend='v3' AND state='running' AND lease_expires_at < ?",
-            (now,),
-        ).fetchall()
-        for row in expired:
-            if row["attempts"] < row["max_attempts"]:
-                self._conn.execute(
-                    """
-                    UPDATE jobs
-                    SET state='queued', worker_id=NULL, worker_actor_id=NULL,
-                        lease_token=NULL, lease_expires_at=NULL, stage='requeued'
-                    WHERE id=?
-                    """,
-                    (row["id"],),
-                )
-                if row["kind"] == "verify":
-                    self._conn.execute("UPDATE submissions SET state='queued' WHERE id=? AND state='running'", (row["target_id"],))
-            else:
-                self._conn.execute(
-                    "UPDATE jobs SET state='failed', finished_at=?, stage='lease_timeout', result_json=? WHERE id=?",
-                    (now, json.dumps({"verdict": "error", "diagnostic": "worker lease expired repeatedly"}), row["id"]),
-                )
-                if row["kind"] == "verify":
-                    self._conn.execute(
-                        "UPDATE submissions SET state='error', finished_at=?, diagnostic='worker lease expired' WHERE id=?",
-                        (now, row["target_id"]),
-                    )
-
-    def worker_lease_job(
-        self,
-        *,
-        actor: dict[str, Any],
-        worker_id: str,
-        capabilities: list[str],
-        lease_seconds: int = 120,
-    ) -> dict[str, Any] | None:
-        caps = [str(c).strip() for c in capabilities if str(c).strip()]
-        if not caps:
-            caps = ["standard", "statement"]
-        now = int(time.time())
-        lease_seconds = max(30, min(600, int(lease_seconds)))
-        with self._tx():
-            self._reap_expired_leases_locked(now)
-            placeholders = ",".join("?" for _ in caps)
-            row = self._conn.execute(
-                f"""
-                SELECT * FROM jobs
-                WHERE ci_backend = 'v3' AND state = 'queued' AND capability IN ({placeholders})
-                ORDER BY
-                    CASE kind WHEN 'check_statement' THEN 0 WHEN 'assembly' THEN 1 ELSE 2 END,
-                    created_at ASC
-                LIMIT 1
-                """,
-                caps,
-            ).fetchone()
-            if not row:
-                return None
-
-            lease_token = "ls_" + secrets.token_hex(16)
-            expires = now + lease_seconds
-            cur = self._conn.execute(
-                """
-                UPDATE jobs
-                SET state='running', worker_id=?, worker_actor_id=?, lease_token=?, lease_expires_at=?,
-                    attempts=attempts+1, stage='leased', started_at=COALESCE(started_at, ?)
-                WHERE id=? AND state='queued'
-                """,
-                (worker_id, actor["actor_id"], lease_token, expires, now, row["id"]),
-            )
-            if cur.rowcount != 1:
-                return None
-            if row["kind"] == "verify":
-                self._conn.execute(
-                    "UPDATE submissions SET state='running', started_at=COALESCE(started_at, ?) WHERE id=?",
-                    (now, row["target_id"]),
-                )
-            return {
-                "job_id": row["id"],
-                "kind": row["kind"],
-                "desk": row["desk"],
-                "target_id": row["target_id"],
-                "capability": row["capability"],
-                "lease_token": lease_token,
-                "lease_expires_at": expires,
-                "payload": json.loads(row["payload_json"]),
-            }
-
-    def _assert_active_worker_lease_locked(
-        self,
-        job_id: str,
-        *,
-        actor: dict[str, Any],
-        lease_token: str,
-        now: int,
-    ) -> sqlite3.Row:
-        row = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        if not row:
-            raise StoreError("job_not_found", "job not found", status=404)
-        if row["state"] != "running":
-            raise StoreError("invalid_lease", f"job is not running (state={row['state']})", status=409)
-        if row["worker_actor_id"] != actor["actor_id"]:
-            raise StoreError("lease_owner_mismatch", "job is leased by a different worker", status=403)
-        if not lease_token or not secrets.compare_digest(str(row["lease_token"] or ""), lease_token):
-            raise StoreError("invalid_lease", "invalid lease_token", status=409)
-        if row["lease_expires_at"] is None or int(row["lease_expires_at"]) < now:
-            raise StoreError("lease_expired", "job lease has expired", status=409)
-        return row
-
-    def worker_renew_job(
-        self,
-        job_id: str,
-        *,
-        actor: dict[str, Any],
-        lease_token: str,
-        stage: str = "running",
-        lease_seconds: int = 120,
-    ) -> dict[str, Any]:
-        now = int(time.time())
-        expires = now + max(30, min(600, int(lease_seconds)))
-        with self._tx():
-            self._assert_active_worker_lease_locked(job_id, actor=actor, lease_token=lease_token, now=now)
-            self._conn.execute(
-                "UPDATE jobs SET lease_expires_at=?, stage=? WHERE id=?",
-                (expires, stage[:64], job_id),
-            )
-            return {"ok": True, "lease_expires_at": expires}
-
-    def get_job_bundle_files(self, job_id: str, *, actor: dict[str, Any], lease_token: str) -> tuple[dict[str, Any], dict[str, str]]:
-        """Return (job_meta, {relpath: utf8_source}) only to the active lease holder."""
-        now = int(time.time())
-        with self._lock:
-            row = self._assert_active_worker_lease_locked(job_id, actor=actor, lease_token=lease_token, now=now)
-            payload = json.loads(row["payload_json"])
-            job_meta = {
-                "id": row["id"],
-                "kind": row["kind"],
-                "desk": row["desk"],
-                "target_id": row["target_id"],
-                "capability": row["capability"],
-                "payload": payload,
-            }
-        if job_meta["kind"] == "verify":
-            sub_dir = self.submissions_dir / job_meta["target_id"]
-            files: dict[str, str] = {}
-            for f in payload.get("files") or []:
-                p = policy.safe_join(sub_dir, f["path"])
-                files[f["path"]] = p.read_text(encoding="utf-8")
-            return job_meta, files
-        if job_meta["kind"] == "assembly":
-            return job_meta, payload.get("sources") or {}
-        return job_meta, {}
-
-    def worker_complete_job(
-        self,
-        job_id: str,
-        *,
-        actor: dict[str, Any],
-        lease_token: str,
-        body: dict[str, Any],
-    ) -> dict[str, Any]:
-        now = int(time.time())
-        post_commit_writes: list[tuple[Path, bytes]] = []
-        rebuild_index = False
-        with self._tx():
-            job = self._assert_active_worker_lease_locked(job_id, actor=actor, lease_token=lease_token, now=now)
-            outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
-
-        if post_commit_writes or rebuild_index:
-            for dest, data in post_commit_writes:
-                atomic_write_bytes(dest, data)
-            if rebuild_index:
-                self._rebuild_verified_index()
-        return outcome
 
     def _complete_job_locked(
         self,
@@ -3162,96 +2944,6 @@ class PlatformStore:
         if policy.sha256_bytes(raw) != expected_sha:
             raise StoreError("proof_digest_mismatch", f"on-disk proof digest mismatch for {module!r}", status=500)
         return entry_file, raw
-
-    def list_unarchived_proofs(self, *, limit: int = 16) -> list[dict[str, Any]]:
-        """Return accepted proofs not yet archived into the Git data-warehouse repository."""
-        cap = max(1, min(64, int(limit)))
-        with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT vp.*,
-                       t.route_id AS task_route_id,
-                       t.statement AS task_statement,
-                       t.imports_json AS task_imports_json,
-                       t.depends_on_json AS task_depends_on_json,
-                       t.metadata_json AS task_metadata_json,
-                       t.origin AS task_origin,
-                       s.kind AS submission_kind,
-                       s.model AS submission_model,
-                       s.harness AS submission_harness,
-                       a.handle AS author_handle
-                FROM verified_proofs vp
-                LEFT JOIN tasks t ON t.id = vp.task_id
-                LEFT JOIN submissions s ON s.id = vp.submission_id
-                LEFT JOIN actors a ON a.id = s.actor_id
-                WHERE vp.archived_commit_sha IS NULL AND vp.ci_backend = 'v3'
-                ORDER BY vp.verified_at ASC, vp.module ASC
-                LIMIT ?
-                """,
-                (cap,),
-            ).fetchall()
-
-        items: list[dict[str, Any]] = []
-        for r in rows:
-            file_records = json.loads(r["files_json"] or "[]")
-            files_content: dict[str, str] = {}
-            files_sha256: dict[str, str] = {}
-            missing = False
-            for rec in file_records:
-                rel = str(rec.get("path") or "").strip()
-                expected_sha = str(rec.get("sha256") or "").strip()
-                if not rel:
-                    continue
-                try:
-                    p = policy.safe_join(self.proofs_dir, rel)
-                except ValueError:
-                    missing = True
-                    break
-                if not p.is_file():
-                    missing = True
-                    break
-                raw = p.read_bytes()
-                actual_sha = policy.sha256_bytes(raw)
-                if expected_sha and actual_sha != expected_sha:
-                    missing = True
-                    break
-                files_content[rel] = raw.decode("utf-8")
-                files_sha256[rel] = actual_sha
-            if missing or r["entry_file"] not in files_content:
-                continue
-            if files_sha256.get(r["entry_file"]) != r["entry_sha256"]:
-                continue
-
-            meta = json.loads(r["task_metadata_json"] or "{}")
-            items.append({
-                "module": r["module"],
-                "desk": r["desk"],
-                "task_id": r["task_id"],
-                "submission_id": r["submission_id"],
-                "kind": r["submission_kind"] or ("assembly" if str(r["submission_id"]).startswith("asm:") else "prove"),
-                "entry_file": r["entry_file"],
-                "entry_sha256": r["entry_sha256"],
-                "decl_name": r["decl_name"],
-                "files": files_content,
-                "files_sha256": files_sha256,
-                "manifest": json.loads(r["manifest_json"] or "{}"),
-                "verified_at": r["verified_at"],
-                "author_handle": r["author_handle"] or "goldbach-ci",
-                "model": r["submission_model"] or "",
-                "harness": r["submission_harness"] or "",
-                "task": {
-                    "id": r["task_id"],
-                    "desk": r["desk"],
-                    "route_id": r["task_route_id"] or "default",
-                    "statement": r["task_statement"] or "",
-                    "imports": json.loads(r["task_imports_json"] or "[]"),
-                    "depends_on": json.loads(r["task_depends_on_json"] or "[]"),
-                    "origin": r["task_origin"] or "seed",
-                    "plain_statement": meta.get("plain_statement") or {},
-                    "brief": meta.get("brief") or {},
-                },
-            })
-        return items
 
     def mark_proofs_archived(
         self,

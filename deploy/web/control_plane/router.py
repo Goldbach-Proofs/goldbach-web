@@ -551,39 +551,6 @@ class ControlPlane:
                     require_auth("admin")
                     self._send_json(handler, 200, {"tokens": self.store.list_tokens()})
                     return
-                if path == "/api/v1/worker/proofs/sync":
-                    require_auth("worker")
-                    known = q1("known_sha")
-                    cur_sha = self.store.verified_imports_sha256()
-                    if known and known == cur_sha:
-                        self._send_json(handler, 200, {"up_to_date": True, "sha256": cur_sha})
-                        return
-                    self._send_json(
-                        handler,
-                        200,
-                        {"up_to_date": False, "sha256": cur_sha, "modules": self.store.get_verified_imports_map()},
-                    )
-                    return
-                if path == "/api/v1/worker/proofs/file":
-                    require_auth("worker")
-                    mod = q1("module")
-                    if not mod:
-                        raise StoreError("missing_module", "query param 'module' required")
-                    rel, raw = self.store.read_verified_proof_file(mod)
-                    handler.reply(200, raw, "text/plain")
-                    return
-                if path == "/api/v1/worker/archive/pending":
-                    require_auth("worker")
-                    limit = int(q1("limit") or "16")
-                    self._send_json(handler, 200, {"proofs": self.store.list_unarchived_proofs(limit=limit)})
-                    return
-                m = re.fullmatch(r"/api/v1/worker/jobs/([^/]+)/payload", path)
-                if m:
-                    actor = require_auth("worker")
-                    lease_token = (handler.headers.get("X-Goldbach-Lease") or q1("lease_token") or "").strip()
-                    job_meta, files = self.store.get_job_bundle_files(m.group(1), actor=actor, lease_token=lease_token)
-                    self._send_json(handler, 200, {"job": job_meta, "files": files})
-                    return
                 raise StoreError("not_found", f"unknown GET {path}", status=404)
 
             if method == "POST":
@@ -929,65 +896,6 @@ class ControlPlane:
                         if queued_asms:
                             self.ci_v4_dispatcher.wake()
                     self._send_json(handler, 200, res)
-                    return
-
-                if path == "/api/v1/worker/heartbeat":
-                    actor = require_auth("worker")
-                    body = self._read_json(handler)
-                    self._send_json(handler, 200, self.store.worker_heartbeat(actor=actor, body=body))
-                    return
-
-                if path == "/api/v1/worker/lease":
-                    actor = require_auth("worker")
-                    body = self._read_json(handler)
-                    worker_id = str(body.get("worker_id") or actor["handle"]).strip()
-                    caps = body.get("capabilities") or ["standard", "statement"]
-                    lease_s = int(body.get("lease_seconds", 120))
-                    job = self.store.worker_lease_job(
-                        actor=actor,
-                        worker_id=worker_id,
-                        capabilities=caps,
-                        lease_seconds=lease_s,
-                    )
-                    self._send_json(handler, 200, {"job": job})
-                    return
-
-                m = re.fullmatch(r"/api/v1/worker/jobs/([^/]+)/renew", path)
-                if m:
-                    actor = require_auth("worker")
-                    body = self._read_json(handler)
-                    res = self.store.worker_renew_job(
-                        m.group(1),
-                        actor=actor,
-                        lease_token=str(body.get("lease_token", "")),
-                        stage=str(body.get("stage", "running")),
-                        lease_seconds=int(body.get("lease_seconds", 120)),
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/worker/jobs/([^/]+)/result", path)
-                if m:
-                    actor = require_auth("worker")
-                    body = self._read_json(handler)
-                    res = self.store.worker_complete_job(
-                        m.group(1),
-                        actor=actor,
-                        lease_token=str(body.get("lease_token", "")),
-                        body=body,
-                    )
-                    self._sync_completed_job_outcome(m.group(1), res)
-                    self._send_json(handler, 200, res)
-                    return
-
-                if path == "/api/v1/worker/archive/ack":
-                    actor = require_auth("worker")
-                    body = self._read_json(handler)
-                    entries = body.get("archived") if isinstance(body, dict) else None
-                    out = self.store.mark_proofs_archived(entries or [], actor_handle=actor["handle"])
-                    if self.app_view is not None and entries:
-                        bridge.sync_archived_to_desk(self.app_view, self.store, entries)
-                    self._send_json(handler, 200, out)
                     return
 
                 if path == "/api/v1/admin/tokens":

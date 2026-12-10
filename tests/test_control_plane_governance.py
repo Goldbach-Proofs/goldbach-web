@@ -9,18 +9,20 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from deploy.web.board import desk_routes
-from deploy.web.control_plane import bridge
+from deploy.web.control_plane import bridge, ci_v4
 from deploy.web.control_plane.router import ControlPlane
 from deploy.web.control_plane.store import PlatformStore
 
@@ -803,23 +805,27 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
             self.admin_tok,
         )
         self.assertEqual(st, 202, queued)
-        worker_tok = self.store.issue_token("stmt-worker", ["worker"])["token"]
-        st_l, leased = self._call(
-            "POST",
-            "/api/v1/worker/lease",
-            {"worker_id": "w-stmt", "capabilities": ["statement"], "lease_seconds": 120},
-            worker_tok,
-        )
-        self.assertEqual(st_l, 200)
-        job = leased["job"]
-        self.assertEqual(job["kind"], "check_statement")
-        st_r, done = self._call(
-            "POST",
-            f"/api/v1/worker/jobs/{job['job_id']}/result",
-            {"lease_token": job["lease_token"], "verdict": "accepted", "diagnostic": "", "elapsed_ms": 5},
-            worker_tok,
-        )
-        self.assertEqual(st_r, 200, done)
+        job_id = queued["job_id"]
+        wh_secret = "gov-test-ci-v4-secret"
+        with patch.dict(os.environ, {"GOLDBACH_CI_V4_TOKEN": wh_secret}):
+            wh_body = {
+                "event_id": "evt-gov-stmt-1",
+                "event_type": "completed",
+                "job_id": f"{job_id}__s0",
+                "verdict": "accepted",
+                "diagnostic": "",
+                "metrics": {"total_ms": 5},
+            }
+            raw_wh = json.dumps(wh_body).encode("utf-8")
+            ts_hdr, sig_hdr = ci_v4.sign_ci_v4_webhook(wh_secret, raw_wh)
+            h = _FakeHandler("POST", "/api/v1/ci-v4/events", body=wh_body)
+            h.rfile = io.BytesIO(raw_wh)
+            h.headers["Content-Length"] = str(len(raw_wh))
+            h.headers["X-Goldbach-CI-Timestamp"] = ts_hdr
+            h.headers["X-Goldbach-CI-Signature"] = sig_hdr
+            self.router.handle_request(h, "POST")
+            self.assertEqual(h.status, 200, h.resp_body)
+            done = h.json()
         self.assertEqual(done["verdict"], "accepted")
 
         published = self.store.get_task("L-goldbach-async-cross-target")

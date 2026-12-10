@@ -157,8 +157,8 @@ class TestCiV4DualDispatch(unittest.TestCase):
     def test_switch_default_and_credentials_file_and_rollback(self) -> None:
         self.assertEqual(ci_v4.DEFAULT_CI_DISPATCH_MODE, "v4")
         with patch.dict(os.environ, {}, clear=True):
-            # Unconfigured env falls back to v3 safely
-            self.assertEqual(ci_v4.effective_ci_dispatch_mode(), "v3")
+            # CI v4 is the sole runtime backend (legacy CI v3 dispatch is retired)
+            self.assertEqual(ci_v4.effective_ci_dispatch_mode(), "v4")
 
         creds_dir = Path(self._tmp.name) / "creds"
         creds_dir.mkdir()
@@ -166,22 +166,20 @@ class TestCiV4DualDispatch(unittest.TestCase):
         with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": str(creds_dir)}, clear=True):
             self.assertEqual(ci_v4.get_ci_v4_token(), "file-token-abc")
             self.assertEqual(ci_v4.effective_ci_dispatch_mode(), "v4")
-            with patch.object(ci_v4, "DEFAULT_CI_DISPATCH_MODE", "v3"):
-                self.assertEqual(ci_v4.effective_ci_dispatch_mode(), "v3")
 
     def test_dual_track_isolation_v3_drain_and_v4_webhook_lifecycle(self) -> None:
-        # 1. Enqueue Job A under v3
-        with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v3", "GOLDBACH_CI_V4_TOKEN": self.token}):
-            sub_a = self.store.create_submission(
-                task_id="L-goldbach-dual-a",
-                kind="prove",
-                files={"lean/Conjectures/Goldbach/DualA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := rfl\n"},
-                actor=self.alice,
-            )
-            self.assertEqual(sub_a["ci_backend"], "v3")
+        # 1. Verify legacy /api/v1/worker/* endpoints are retired (404)
+        h_legacy = _FakeHandler(
+            "POST",
+            "/api/v1/worker/lease",
+            body=b'{"worker_id":"old-v3"}',
+            headers={"Authorization": f"Bearer {self.store.issue_token('old-v3', ['worker'])['token']}"},
+        )
+        self.cp.handle_request(h_legacy, "POST")
+        self.assertEqual(h_legacy.status, 404)
 
-        # 2. Flip switch to v4 and enqueue Job B
-        with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+        # 2. Enqueue Job B on CI v4
+        with patch.dict(os.environ, {"GOLDBACH_CI_V4_TOKEN": self.token}):
             sub_b = self.store.create_submission(
                 task_id="L-goldbach-dual-b",
                 kind="prove",
@@ -192,15 +190,7 @@ class TestCiV4DualDispatch(unittest.TestCase):
             )
             self.assertEqual(sub_b["ci_backend"], "v4")
 
-            # Legacy v3 worker ONLY leases Job A and NEVER sees Job B!
-            leased_1 = self.store.worker_lease_job(actor=self.worker, worker_id="old-v3", capabilities=["standard"])
-            self.assertIsNotNone(leased_1)
-            assert leased_1 is not None
-            self.assertEqual(leased_1["job_id"], sub_a["job_id"])
-            leased_2 = self.store.worker_lease_job(actor=self.worker, worker_id="old-v3", capabilities=["standard"])
-            self.assertIsNone(leased_2)
-
-            # CI v4 dispatcher pushes ONLY Job B with valid .tar.gz & callback_url
+            # CI v4 dispatcher pushes Job B with valid .tar.gz & callback_url
             n = self.cp.ci_v4_dispatcher.dispatch_pending_once()
             self.assertEqual(n, 1)
             self.assertEqual(len(self.fake_client.submitted), 1)
@@ -255,19 +245,8 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertEqual(h_dup.status, 200)
             self.assertTrue(h_dup.json().get("duplicate"))
 
-            # Task B is proved, AND v3's Merge Train does NOT see Job B (no duplicate PR race!)
+            # Task B is proved
             self.assertEqual(self.store.get_task("L-goldbach-dual-b")["status"], "proved")
-            self.assertEqual(self.store.list_unarchived_proofs(), [])
-
-            # Meanwhile in-flight v3 Job A finishes normally and appears in v3's archive queue!
-            self.store.worker_complete_job(
-                sub_a["job_id"],
-                actor=self.worker,
-                lease_token=leased_1["lease_token"],
-                body={"verdict": "accepted", "manifest": {"module": "Conjectures.Goldbach.DualA"}},
-            )
-            v3_unarchived = self.store.list_unarchived_proofs()
-            self.assertEqual([x["module"] for x in v3_unarchived], ["Conjectures.Goldbach.DualA"])
 
             # CI v4 archive webhook marks DualB archived
             sha40 = "b" * 40
@@ -287,24 +266,20 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertEqual(h_arch.json()["archived"], 1)
 
     def test_v4_disables_user_cuts_and_enforces_main_only_imports(self) -> None:
-        # Complete DualA on v3 so it exists in local verified_proofs but NOT in baseline (main)
-        with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v3"}):
+        with patch.dict(os.environ, {"GOLDBACH_CI_V4_TOKEN": self.token}):
+            # Complete DualA via CI v4 webhook (accepted, NOT yet archived to main)
             sub_a = self.store.create_submission(
                 task_id="L-goldbach-dual-a",
                 kind="prove",
                 files={"lean/Conjectures/Goldbach/DualA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := rfl\n"},
                 actor=self.alice,
             )
-            leased = self.store.worker_lease_job(actor=self.worker, worker_id="old-v3", capabilities=["standard"])
-            assert leased is not None
-            self.store.worker_complete_job(
-                sub_a["job_id"],
-                actor=self.worker,
-                lease_token=leased["lease_token"],
-                body={"verdict": "accepted", "manifest": {}},
+            h_done = self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {"event_id": "evt-duala-1", "event_type": "completed", "job_id": sub_a["job_id"], "verdict": "accepted", "manifest": {}},
             )
+            self.assertEqual(h_done.status, 200)
 
-        with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
             # 1. Ordinary user cut submissions are disabled on CI v4
             with self.assertRaises(StoreError) as cm_cut:
                 self.store.create_submission(
@@ -316,7 +291,7 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertEqual(cm_cut.exception.code, "cut_disabled")
             self.assertEqual(cm_cut.exception.status, 403)
 
-            # 2. Importing DualA (not in main baseline) is rejected on CI v4
+            # 2. Importing unarchived DualA (not yet in main) is rejected on CI v4
             with self.assertRaises(StoreError) as cm_imp:
                 self.store.create_submission(
                     task_id="L-goldbach-dual-b",
@@ -391,27 +366,77 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertIn("bad import", sub_view["diagnostic"])
 
     def test_v4_handles_legacy_cut_assembly_via_verify_proof(self) -> None:
-        # 1. Create a legacy live cut under v3
-        with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v3"}):
-            sub_cut = self.store.create_submission(
-                task_id="L-goldbach-dual-a",
-                kind="cut",
-                files={"Proof.lean": b"import Mathlib\ntheorem cut_demo : (True -> True -> 1 + 1 = 2) := fun _ _ => rfl\n"},
-                actor=self.alice,
+        # 1. Seed a historical pre-v4 live cut directly in SQLite (preserving legacy cut assembly support)
+        now = int(time.time())
+        cut_sub_id = "sub_legacy_cut_01"
+        cut_mod = "Conjectures.Cuts.Cut000000000000000000000001"
+        cut_file = "lean/Conjectures/Cuts/Cut000000000000000000000001.lean"
+        cut_src = b"import Mathlib\ntheorem cut_demo : (True -> True -> 1 + 1 = 2) := fun _ _ => rfl\n"
+        cut_dir = self.store.submissions_dir / cut_sub_id
+        cut_dir.mkdir(parents=True, exist_ok=True)
+        (cut_dir / cut_file).parent.mkdir(parents=True, exist_ok=True)
+        (cut_dir / cut_file).write_bytes(cut_src)
+        (self.store.proofs_dir / cut_file).parent.mkdir(parents=True, exist_ok=True)
+        (self.store.proofs_dir / cut_file).write_bytes(cut_src)
+        children = [
+            {
+                "id": "L-goldbach-cut-child-0",
+                "module": "Conjectures.Cuts.Child000000000000000000000000",
+                "file": "lean/Conjectures/Cuts/Child000000000000000000000000.lean",
+                "statement": "1 = 1",
+            },
+            {
+                "id": "L-goldbach-cut-child-1",
+                "module": "Conjectures.Cuts.Child000000000000000000000001",
+                "file": "lean/Conjectures/Cuts/Child000000000000000000000001.lean",
+                "statement": "2 = 2",
+            },
+        ]
+        with self.store._tx():
+            self.store._conn.execute(
+                """
+                INSERT INTO submissions(
+                    id, desk, task_id, kind, module, entry_file, actor_id, handle,
+                    bundle_sha256, file_count, total_bytes, files_json, uses_grh, state, created_at, finished_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    cut_sub_id, "goldbach", "L-goldbach-dual-a", "cut", cut_mod, cut_file,
+                    self.alice["actor_id"], self.alice["handle"],
+                    "0" * 64, 1, len(cut_src),
+                    json.dumps([{"path": cut_file, "sha256": "0" * 64, "bytes": len(cut_src)}]),
+                    0, "accepted", now, now,
+                ),
             )
-            leased_cut = self.store.worker_lease_job(actor=self.worker, worker_id="old-v3", capabilities=["standard"])
-            assert leased_cut is not None
-            cut_res = self.store.worker_complete_job(
-                sub_cut["job_id"],
-                actor=self.worker,
-                lease_token=leased_cut["lease_token"],
-                body={"verdict": "accepted", "children": ["1 = 1", "2 = 2"]},
+            self.store._conn.execute(
+                """
+                INSERT INTO reductions(id, desk, parent_id, submission_id, module, file, decl_name, state, created_at)
+                VALUES(?,?,?,?,?,?,?,?,?)
+                """,
+                ("red_legacy_01", "goldbach", "L-goldbach-dual-a", cut_sub_id, cut_mod, cut_file, "cut_demo", "live", now),
             )
-            children = cut_res["children"]
-            self.assertEqual(len(children), 2)
+            for idx, child in enumerate(children):
+                self.store._conn.execute(
+                    """
+                    INSERT INTO tasks(
+                        id, desk, route_id, module, file, statement, statement_sha256, origin,
+                        parent_id, depth, status, points_base, opened_at, depends_on_json,
+                        imports_json, metadata_json, author_handle, created_at, updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        child["id"], "goldbach", "default", child["module"], child["file"],
+                        child["statement"], f"{idx}" * 64, "cut",
+                        "L-goldbach-dual-a", 1, "open", 20, now, "[]", "[]", "{}", "alice", now, now,
+                    ),
+                )
+                self.store._conn.execute(
+                    "INSERT INTO reduction_premises(reduction_id, position, child_task_id) VALUES(?,?,?)",
+                    ("red_legacy_01", idx, child["id"]),
+                )
 
-        # 2. Switch to v4: prove both children via v4 webhooks -> auto-queues assembly on v4!
-        with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+        # 2. Prove both children via v4 webhooks -> auto-queues assembly on v4!
+        with patch.dict(os.environ, {"GOLDBACH_CI_V4_TOKEN": self.token}):
             for idx, child in enumerate(children):
                 c_mod = child["module"]
                 c_file = child["file"]
