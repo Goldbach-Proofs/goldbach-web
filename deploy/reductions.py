@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+from threading import Lock
 import time
 
 MAX_DEPTH = 8
@@ -1231,6 +1232,62 @@ def live_depths(conn):
     return incoming, outgoing
 
 
+def single_live_incoming_depth(conn, gap_id):
+    """Return the longest incoming live cut path length ending at ``gap_id`` without scanning all reductions."""
+    max_depth = 0
+    parents_cache = {}
+
+    def _parents_of(node):
+        res = parents_cache.get(node)
+        if res is None:
+            res = tuple(dict.fromkeys(
+                row[0]
+                for row in conn.execute(
+                    "SELECT r.parent FROM cut_premises p JOIN reductions r ON r.run = p.run "
+                    "WHERE p.child = ? AND r.state = 'live'",
+                    (node,),
+                )
+            ))
+            parents_cache[node] = res
+        return res
+
+    stack = [(gap_id, 0, frozenset({gap_id}))]
+    limit = MAX_DEPTH + 1
+    while stack:
+        cur, depth, seen = stack.pop()
+        if depth >= limit:
+            continue
+        for parent in _parents_of(cur):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                max_depth = next_depth
+            if parent not in seen and next_depth < limit:
+                stack.append((parent, next_depth, seen | {parent}))
+    return max_depth
+
+
+def is_cut_task_active(conn, gap_id, static_ids):
+    """Single-task equivalent of ``gap_id not in inactive_tasks(conn, static_ids)``."""
+    if gap_id in static_ids:
+        return True
+    seen = {gap_id}
+    stack = [gap_id]
+    while stack:
+        cur = stack.pop()
+        for (parent,) in conn.execute(
+            "SELECT r.parent FROM cut_premises p JOIN reductions r ON r.run = p.run "
+            "WHERE p.child = ? AND r.state = 'live'",
+            (cur,),
+        ):
+            if parent in static_ids:
+                if conn.execute("SELECT 1 FROM cut_tasks WHERE id = ? LIMIT 1", (parent,)).fetchone() is None:
+                    return True
+            if parent not in seen:
+                seen.add(parent)
+                stack.append(parent)
+    return False
+
+
 def inactive_tasks(conn, static_ids=None):
     """Dynamic tasks stay active while reachable through any live cut from a live static root."""
     if static_ids is None:
@@ -1291,6 +1348,139 @@ def _is_verified_refuted(gid, gap, refuted_ids):
     return isinstance(ref, dict) and ref.get("status") == "verified"
 
 
+_SR_INDEX_LOCK = Lock()
+_SR_INDEX_CACHE = None
+
+
+def _sr_index_for(all_gaps):
+    """Build or reuse static_reductions reverse indexes for a global_gaps mapping."""
+    global _SR_INDEX_CACHE
+    with _SR_INDEX_LOCK:
+        cached = _SR_INDEX_CACHE
+        if cached is not None and cached[0] is all_gaps and cached[1] == len(all_gaps):
+            return cached[2], cached[3]
+    sr_parents_of = {}
+    bridge_targets_of = {}
+    for pid, pgap in all_gaps.items():
+        for sr in pgap.get("static_reductions", ()):
+            bridge = sr.get("bridge")
+            if bridge and not sr.get("bridge_verified"):
+                sr_parents_of.setdefault(bridge, set()).add(pid)
+                bridge_targets_of.setdefault(bridge, set()).add(pid)
+            for inp in sr.get("inputs", ()):
+                sr_parents_of.setdefault(inp, set()).add(pid)
+    with _SR_INDEX_LOCK:
+        _SR_INDEX_CACHE = (all_gaps, len(all_gaps), sr_parents_of, bridge_targets_of)
+    return sr_parents_of, bridge_targets_of
+
+
+def is_static_task_superseded(
+    gap_id, static_gaps, is_resolved_fn, is_refuted_fn, *, global_gaps=None, global_dependents=None,
+):
+    """Single-task equivalent of ``gap_id in superseded_static_tasks(...)`` without full-graph fixed point."""
+    if gap_id not in static_gaps:
+        return False
+    all_gaps = global_gaps if global_gaps is not None else static_gaps
+    cgap = all_gaps.get(gap_id)
+    if (
+        cgap is None
+        or cgap.get("dynamic")
+        or cgap.get("claims_closed")
+        or cgap.get("role") != "lemma"
+    ):
+        return False
+    if global_dependents is not None:
+        dependents = global_dependents
+    else:
+        dependents = {}
+        for gid, gap in all_gaps.items():
+            for dep in gap.get("depends_on", ()):
+                dependents.setdefault(dep, []).append(gid)
+    sr_parents_of, bridge_targets_of = _sr_index_for(all_gaps)
+
+    resolved_memo = {}
+    refuted_memo = {}
+    superseded_memo = {}
+    evaluating = set()
+
+    def _refuted(gid):
+        res = refuted_memo.get(gid)
+        if res is None:
+            g1 = all_gaps.get(gid)
+            g2 = static_gaps.get(gid)
+            res = bool(
+                (g1 is not None and _is_verified_refuted(gid, g1, ()))
+                or (g2 is not None and _is_verified_refuted(gid, g2, ()))
+                or is_refuted_fn(gid)
+            )
+            refuted_memo[gid] = res
+        return res
+
+    def _resolved(gid):
+        res = resolved_memo.get(gid)
+        if res is None:
+            res = bool(is_resolved_fn(gid))
+            resolved_memo[gid] = res
+        return res
+
+    def _eval(cid):
+        if cid in superseded_memo:
+            return superseded_memo[cid]
+        if cid in evaluating:
+            return False
+        gap = all_gaps.get(cid)
+        if (
+            gap is None
+            or gap.get("dynamic")
+            or gap.get("claims_closed")
+            or gap.get("role") != "lemma"
+            or _refuted(cid)
+            or _resolved(cid)
+        ):
+            superseded_memo[cid] = False
+            return False
+        direct = set(dependents.get(cid, ())) | sr_parents_of.get(cid, set())
+        if not direct:
+            superseded_memo[cid] = False
+            return False
+        evaluating.add(cid)
+        try:
+            queue = list(direct)
+            visited = {cid}
+            terminal_settled = 0
+            still_needed = False
+            while queue:
+                u = queue.pop(0)
+                if u in visited:
+                    continue
+                visited.add(u)
+                ugap = all_gaps.get(u)
+                if ugap is None or _refuted(u):
+                    still_needed = True
+                    break
+                is_implication = ugap.get("role") == "conditional" or u in bridge_targets_of
+                if is_implication:
+                    outs = (set(dependents.get(u, ())) | bridge_targets_of.get(u, set())) - {cid}
+                    if not outs:
+                        still_needed = True
+                        break
+                    queue.extend(outs - visited)
+                else:
+                    positive_u = _resolved(u) and not _refuted(u)
+                    if not positive_u and not _eval(u):
+                        still_needed = True
+                        break
+                    terminal_settled += 1
+            result = (not still_needed) and terminal_settled > 0
+        finally:
+            evaluating.discard(cid)
+        if result or not evaluating:
+            superseded_memo[cid] = result
+        return result
+
+    return _eval(gap_id)
+
+
 def superseded_static_tasks(
     static_gaps, resolved_ids, *, global_gaps=None, global_dependents=None, refuted_ids=frozenset(),
 ):
@@ -1320,16 +1510,7 @@ def superseded_static_tasks(
                 all_refuted.add(gid)
     positive_resolved = set(resolved_ids) - all_refuted
 
-    sr_parents_of = {}
-    bridge_targets_of = {}
-    for pid, pgap in all_gaps.items():
-        for sr in pgap.get("static_reductions", ()):
-            bridge = sr.get("bridge")
-            if bridge and not sr.get("bridge_verified"):
-                sr_parents_of.setdefault(bridge, set()).add(pid)
-                bridge_targets_of.setdefault(bridge, set()).add(pid)
-            for inp in sr.get("inputs", ()):
-                sr_parents_of.setdefault(inp, set()).add(pid)
+    sr_parents_of, bridge_targets_of = _sr_index_for(all_gaps)
 
     superseded = set()
     changed = True

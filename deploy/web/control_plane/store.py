@@ -296,6 +296,9 @@ class PlatformStore:
         self.proofs_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.RLock()
+        self._vault_lock = threading.Lock()
+        self._verified_index_cache: tuple[tuple[int, int] | None, bytes, str] | None = None
+        self._pending_counts_cache: dict[str, tuple[float, dict[str, int]]] = {}
         # isolation_level=None => autocommit mode so every transaction is explicitly BEGIN IMMEDIATE / COMMIT / ROLLBACK
         self._conn = sqlite3.connect(
             str(self.db_path),
@@ -320,8 +323,8 @@ class PlatformStore:
                         "INSERT OR IGNORE INTO desks(slug, title_zh, title_en, created_at) VALUES(?,?,?,?)",
                         (slug, zh, en, now),
                     )
-            # Reconcile verified-imports.json from committed DB truth on startup
-            self._rebuild_verified_index_locked()
+        # Reconcile verified-imports.json from committed DB truth on startup (outside self._lock)
+        self._rebuild_verified_index()
 
     def _ensure_archive_columns_locked(self) -> None:
         cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(verified_proofs)").fetchall()}
@@ -439,6 +442,8 @@ class PlatformStore:
             else:
                 if self._conn.in_transaction:
                     self._conn.execute("COMMIT")
+                # Invalidate cached pending counts atomically upon any committed write transaction.
+                self._pending_counts_cache = {}
 
     def close(self) -> None:
         with self._lock:
@@ -1641,7 +1646,8 @@ class PlatformStore:
         written_files: list[Path] = []
 
         try:
-            with self._tx():
+            # Phase 1: short read under self._lock to validate task metadata & fetch verified module set.
+            with self._lock:
                 row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
                 if not row:
                     raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
@@ -1668,6 +1674,8 @@ class PlatformStore:
                             details={"assembling_parent": asm_parent},
                         )
                 task_imports = json.loads(row["imports_json"] or "[]")
+                task_statement = row["statement"]
+                task_statement_sha256 = row["statement_sha256"]
                 if kind == "prove":
                     module = row["module"]
                     entry_file = row["file"]
@@ -1690,13 +1698,6 @@ class PlatformStore:
                         # Always server-minted Cut module bound exclusively to this submission_id
                         module, entry_file = policy.cut_module_for(desk, task_id, sub_id)
 
-                norm_files: dict[str, bytes] = {}
-                if len(files) == 1 and entry_file not in files:
-                    only_bytes = next(iter(files.values()))
-                    norm_files[entry_file] = only_bytes
-                else:
-                    norm_files = dict(files)
-
                 if ci_backend == "v4":
                     # Main repository (baseline snapshot + proofs already archived to main) is the source of truth on CI v4
                     verified_mods = (
@@ -1705,36 +1706,81 @@ class PlatformStore:
                     )
                 else:
                     verified_mods = set(self._baseline_verified_imports.keys()) | set(self._verified_imports_map_from_db_locked().keys())
-                guard = policy.static_guard_files(
-                    norm_files,
-                    entry_file=entry_file,
-                    kind=kind,
-                    task_imports=task_imports,
-                    verified_modules=verified_mods,
-                )
-                if not guard["ok"]:
-                    raise StoreError("static_guard_failed", "; ".join(guard["errors"]), status=422, details=guard["errors"])
 
-                # Validate every destination path strictly under bundle_root before writing
-                file_records: list[dict[str, Any]] = []
-                hasher = policy.hashlib.sha256()
-                staged_writes: list[tuple[Path, bytes]] = []
-                for relpath in sorted(norm_files.keys()):
-                    raw = norm_files[relpath]
-                    try:
-                        dest = policy.safe_join(bundle_root, relpath)
-                    except ValueError as exc:
-                        raise StoreError("invalid_path", str(exc), status=422)
-                    staged_writes.append((dest, raw))
-                    fsha = policy.sha256_bytes(raw)
-                    hasher.update(f"{relpath}\0{fsha}\n".encode("utf-8"))
-                    file_records.append({"path": relpath, "bytes": len(raw), "sha256": fsha})
-                bundle_sha = hasher.hexdigest()
+            # Phase 2: CPU-heavy static guard + disk fsync writes run strictly OUTSIDE self._lock / SQLite tx.
+            norm_files: dict[str, bytes] = {}
+            if len(files) == 1 and entry_file not in files:
+                only_bytes = next(iter(files.values()))
+                norm_files[entry_file] = only_bytes
+            else:
+                norm_files = dict(files)
 
-                # Write submission bundle blobs cleanly (removed in except if DB commit fails)
-                for dest, raw in staged_writes:
-                    atomic_write_bytes(dest, raw)
-                    written_files.append(dest)
+            guard = policy.static_guard_files(
+                norm_files,
+                entry_file=entry_file,
+                kind=kind,
+                task_imports=task_imports,
+                verified_modules=verified_mods,
+            )
+            if not guard["ok"]:
+                raise StoreError("static_guard_failed", "; ".join(guard["errors"]), status=422, details=guard["errors"])
+
+            # Validate every destination path strictly under bundle_root before writing
+            file_records: list[dict[str, Any]] = []
+            hasher = policy.hashlib.sha256()
+            staged_writes: list[tuple[Path, bytes]] = []
+            for relpath in sorted(norm_files.keys()):
+                raw = norm_files[relpath]
+                try:
+                    dest = policy.safe_join(bundle_root, relpath)
+                except ValueError as exc:
+                    raise StoreError("invalid_path", str(exc), status=422)
+                staged_writes.append((dest, raw))
+                fsha = policy.sha256_bytes(raw)
+                hasher.update(f"{relpath}\0{fsha}\n".encode("utf-8"))
+                file_records.append({"path": relpath, "bytes": len(raw), "sha256": fsha})
+            bundle_sha = hasher.hexdigest()
+
+            # Write submission bundle blobs cleanly (removed in except if DB commit fails)
+            for dest, raw in staged_writes:
+                atomic_write_bytes(dest, raw)
+                written_files.append(dest)
+
+            # Phase 3: short atomic write transaction re-verifying invariants before commit.
+            with self._tx():
+                row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                if not row:
+                    raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
+                if row["status"] != "open":
+                    raise StoreError("task_not_open", f"task {task_id!r} is already {row['status']}", status=409)
+                if row["desk"] != desk or row["statement_sha256"] != task_statement_sha256:
+                    raise StoreError("task_changed", f"task {task_id!r} changed during submission", status=409)
+                active_asm_parents = {
+                    pid for _jid, _dk, pid in self._active_assembly_jobs_locked(desk) if pid
+                }
+                if active_asm_parents:
+                    native_locked = self._native_assembly_locked_tasks_locked(desk, active_asm_parents)
+                    if task_id in native_locked:
+                        asm_parent = native_locked[task_id]
+                        msg = (
+                            f"task {task_id!r} is currently being auto-assembled; new submissions are locked until assembly finishes"
+                            if asm_parent == task_id
+                            else f"task {task_id!r} is locked while ancestor {asm_parent!r} is being auto-assembled"
+                        )
+                        raise StoreError(
+                            "task_assembling",
+                            msg,
+                            status=409,
+                            details={"assembling_parent": asm_parent},
+                        )
+                if kind == "cut":
+                    if row["depth"] >= policy.MAX_CUT_DEPTH:
+                        raise StoreError("cut_depth_limit", "cut depth limit reached", status=409)
+                    live_cnt = self._conn.execute(
+                        "SELECT COUNT(*) FROM reductions WHERE parent_id = ? AND state = 'live'", (task_id,)
+                    ).fetchone()[0]
+                    if live_cnt >= policy.MAX_LIVE_CUTS_PER_PARENT:
+                        raise StoreError("cut_limit_reached", "max live cuts reached for this task", status=409)
 
                 old_active = self._conn.execute(
                     "SELECT id FROM submissions WHERE actor_id=? AND task_id=? AND kind=? AND state IN ('queued', 'running')",
@@ -1794,8 +1840,8 @@ class PlatformStore:
                     "kind": kind,
                     "module": module,
                     "entry_file": entry_file,
-                    "statement": row["statement"],
-                    "statement_sha256": row["statement_sha256"],
+                    "statement": task_statement,
+                    "statement_sha256": task_statement_sha256,
                     "imports": task_imports,
                     "files": file_records,
                     "uses_grh": guard["uses_grh"],
@@ -1836,6 +1882,11 @@ class PlatformStore:
             # Clean up any staged files if transaction rolled back
             for p in written_files:
                 p.unlink(missing_ok=True)
+            try:
+                if bundle_root.is_dir():
+                    bundle_root.rmdir()
+            except OSError:
+                pass
             raise
 
     def task_exists(self, task_id: str) -> bool:
@@ -1889,7 +1940,14 @@ class PlatformStore:
 
     def pending_v3_only_counts(self, desk: str) -> dict[str, int]:
         """Count queued/running direct v3 submissions not already tracked in goldbach_leases."""
+        now_mono = time.monotonic()
+        cached = self._pending_counts_cache.get(desk)
+        if cached is not None and cached[0] > now_mono:
+            return dict(cached[1])
         with self._lock:
+            cached = self._pending_counts_cache.get(desk)
+            if cached is not None and cached[0] > time.monotonic():
+                return dict(cached[1])
             active_subs = self._conn.execute(
                 """
                 SELECT id, task_id
@@ -1899,6 +1957,7 @@ class PlatformStore:
                 (desk,),
             ).fetchall()
             if not active_subs:
+                self._pending_counts_cache[desk] = (time.monotonic() + 5.0, {})
                 return {}
             sub_ids = [str(r["id"]) for r in active_subs]
             placeholders = ",".join("?" for _ in sub_ids)
@@ -1915,13 +1974,14 @@ class PlatformStore:
                     sub_ids,
                 ).fetchall()
             }
-        counts: dict[str, int] = {}
-        for r in active_subs:
-            if str(r["id"]) in desk_linked:
-                continue
-            tid = str(r["task_id"])
-            counts[tid] = counts.get(tid, 0) + 1
-        return counts
+            counts: dict[str, int] = {}
+            for r in active_subs:
+                if str(r["id"]) in desk_linked:
+                    continue
+                tid = str(r["task_id"])
+                counts[tid] = counts.get(tid, 0) + 1
+            self._pending_counts_cache[desk] = (time.monotonic() + 5.0, counts)
+            return dict(counts)
 
     def get_submission(self, submission_id: str, *, viewer: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
@@ -2160,7 +2220,7 @@ class PlatformStore:
                     json.dumps(body.get("meta") or {}),
                 ),
             )
-            return {"ok": True, "worker_id": worker_id, "server_time": now, "verified_imports_sha256": self.verified_imports_sha256()}
+        return {"ok": True, "worker_id": worker_id, "server_time": now, "verified_imports_sha256": self.verified_imports_sha256()}
 
     def _reap_expired_leases_locked(self, now: int) -> None:
         expired = self._conn.execute(
@@ -2304,16 +2364,16 @@ class PlatformStore:
                 "capability": row["capability"],
                 "payload": payload,
             }
-            if row["kind"] == "verify":
-                sub_dir = self.submissions_dir / row["target_id"]
-                files: dict[str, str] = {}
-                for f in payload.get("files") or []:
-                    p = policy.safe_join(sub_dir, f["path"])
-                    files[f["path"]] = p.read_text(encoding="utf-8")
-                return job_meta, files
-            if row["kind"] == "assembly":
-                return job_meta, payload.get("sources") or {}
-            return job_meta, {}
+        if job_meta["kind"] == "verify":
+            sub_dir = self.submissions_dir / job_meta["target_id"]
+            files: dict[str, str] = {}
+            for f in payload.get("files") or []:
+                p = policy.safe_join(sub_dir, f["path"])
+                files[f["path"]] = p.read_text(encoding="utf-8")
+            return job_meta, files
+        if job_meta["kind"] == "assembly":
+            return job_meta, payload.get("sources") or {}
+        return job_meta, {}
 
     def worker_complete_job(
         self,
@@ -2331,11 +2391,10 @@ class PlatformStore:
             outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
 
         if post_commit_writes or rebuild_index:
-            with self._lock:
-                for dest, data in post_commit_writes:
-                    atomic_write_bytes(dest, data)
-                if rebuild_index:
-                    self._rebuild_verified_index_locked()
+            for dest, data in post_commit_writes:
+                atomic_write_bytes(dest, data)
+            if rebuild_index:
+                self._rebuild_verified_index()
         return outcome
 
     def _complete_job_locked(
@@ -3034,37 +3093,75 @@ class PlatformStore:
         ).fetchall()
         return {r["module"]: r["entry_sha256"] for r in rows}
 
+    def _verified_index_stat(self) -> tuple[int, int] | None:
+        try:
+            st = os.stat(self.verified_index_path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _rebuild_verified_index_under_vault_lock(self) -> tuple[bytes, str]:
+        with self._lock:
+            mapping = self._verified_imports_map_from_db_locked()
+        data = (json.dumps(mapping, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        atomic_write_bytes(self.verified_index_path, data)
+        sha = policy.sha256_bytes(data)
+        self._verified_index_cache = (self._verified_index_stat(), data, sha)
+        return data, sha
+
+    def _rebuild_verified_index(self) -> None:
+        with self._vault_lock:
+            self._rebuild_verified_index_under_vault_lock()
+
     def _rebuild_verified_index_locked(self) -> None:
         mapping = self._verified_imports_map_from_db_locked()
         data = (json.dumps(mapping, indent=2, sort_keys=True) + "\n").encode("utf-8")
         atomic_write_bytes(self.verified_index_path, data)
+        sha = policy.sha256_bytes(data)
+        self._verified_index_cache = (self._verified_index_stat(), data, sha)
+
+    def _verified_index_bytes_and_sha(self) -> tuple[bytes, str]:
+        cached = self._verified_index_cache
+        cur_stat = self._verified_index_stat()
+        if cached is not None and cur_stat is not None and cached[0] == cur_stat:
+            return cached[1], cached[2]
+        with self._vault_lock:
+            cached = self._verified_index_cache
+            cur_stat = self._verified_index_stat()
+            if cached is not None and cur_stat is not None and cached[0] == cur_stat:
+                return cached[1], cached[2]
+            if cur_stat is None:
+                return self._rebuild_verified_index_under_vault_lock()
+            data = self.verified_index_path.read_bytes()
+            sha = policy.sha256_bytes(data)
+            self._verified_index_cache = (self._verified_index_stat(), data, sha)
+            return data, sha
 
     def get_verified_imports_bytes(self) -> bytes:
-        with self._lock:
-            if not self.verified_index_path.is_file():
-                self._rebuild_verified_index_locked()
-            return self.verified_index_path.read_bytes()
+        return self._verified_index_bytes_and_sha()[0]
 
     def get_verified_imports_map(self) -> dict[str, str]:
         return json.loads(self.get_verified_imports_bytes().decode("utf-8"))
 
     def verified_imports_sha256(self) -> str:
-        return policy.sha256_bytes(self.get_verified_imports_bytes())
+        return self._verified_index_bytes_and_sha()[1]
 
     def read_verified_proof_file(self, module: str) -> tuple[str, bytes]:
         with self._lock:
             row = self._conn.execute(
                 "SELECT entry_file, entry_sha256 FROM verified_proofs WHERE module = ?", (module,)
             ).fetchone()
-            if not row:
-                raise StoreError("proof_not_found", f"verified proof {module!r} not found", status=404)
-            p = policy.safe_join(self.proofs_dir, row["entry_file"])
-            if not p.is_file():
-                raise StoreError("proof_blob_missing", f"proof file missing on disk for {module!r}", status=404)
-            raw = p.read_bytes()
-            if policy.sha256_bytes(raw) != row["entry_sha256"]:
-                raise StoreError("proof_digest_mismatch", f"on-disk proof digest mismatch for {module!r}", status=500)
-            return row["entry_file"], raw
+        if not row:
+            raise StoreError("proof_not_found", f"verified proof {module!r} not found", status=404)
+        entry_file = str(row["entry_file"])
+        expected_sha = str(row["entry_sha256"])
+        p = policy.safe_join(self.proofs_dir, entry_file)
+        if not p.is_file():
+            raise StoreError("proof_blob_missing", f"proof file missing on disk for {module!r}", status=404)
+        raw = p.read_bytes()
+        if policy.sha256_bytes(raw) != expected_sha:
+            raise StoreError("proof_digest_mismatch", f"on-disk proof digest mismatch for {module!r}", status=500)
+        return entry_file, raw
 
     def list_unarchived_proofs(self, *, limit: int = 16) -> list[dict[str, Any]]:
         """Return accepted proofs not yet archived into the Git data-warehouse repository."""
@@ -3094,67 +3191,67 @@ class PlatformStore:
                 (cap,),
             ).fetchall()
 
-            items: list[dict[str, Any]] = []
-            for r in rows:
-                file_records = json.loads(r["files_json"] or "[]")
-                files_content: dict[str, str] = {}
-                files_sha256: dict[str, str] = {}
-                missing = False
-                for rec in file_records:
-                    rel = str(rec.get("path") or "").strip()
-                    expected_sha = str(rec.get("sha256") or "").strip()
-                    if not rel:
-                        continue
-                    try:
-                        p = policy.safe_join(self.proofs_dir, rel)
-                    except ValueError:
-                        missing = True
-                        break
-                    if not p.is_file():
-                        missing = True
-                        break
-                    raw = p.read_bytes()
-                    actual_sha = policy.sha256_bytes(raw)
-                    if expected_sha and actual_sha != expected_sha:
-                        missing = True
-                        break
-                    files_content[rel] = raw.decode("utf-8")
-                    files_sha256[rel] = actual_sha
-                if missing or r["entry_file"] not in files_content:
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            file_records = json.loads(r["files_json"] or "[]")
+            files_content: dict[str, str] = {}
+            files_sha256: dict[str, str] = {}
+            missing = False
+            for rec in file_records:
+                rel = str(rec.get("path") or "").strip()
+                expected_sha = str(rec.get("sha256") or "").strip()
+                if not rel:
                     continue
-                if files_sha256.get(r["entry_file"]) != r["entry_sha256"]:
-                    continue
+                try:
+                    p = policy.safe_join(self.proofs_dir, rel)
+                except ValueError:
+                    missing = True
+                    break
+                if not p.is_file():
+                    missing = True
+                    break
+                raw = p.read_bytes()
+                actual_sha = policy.sha256_bytes(raw)
+                if expected_sha and actual_sha != expected_sha:
+                    missing = True
+                    break
+                files_content[rel] = raw.decode("utf-8")
+                files_sha256[rel] = actual_sha
+            if missing or r["entry_file"] not in files_content:
+                continue
+            if files_sha256.get(r["entry_file"]) != r["entry_sha256"]:
+                continue
 
-                meta = json.loads(r["task_metadata_json"] or "{}")
-                items.append({
-                    "module": r["module"],
+            meta = json.loads(r["task_metadata_json"] or "{}")
+            items.append({
+                "module": r["module"],
+                "desk": r["desk"],
+                "task_id": r["task_id"],
+                "submission_id": r["submission_id"],
+                "kind": r["submission_kind"] or ("assembly" if str(r["submission_id"]).startswith("asm:") else "prove"),
+                "entry_file": r["entry_file"],
+                "entry_sha256": r["entry_sha256"],
+                "decl_name": r["decl_name"],
+                "files": files_content,
+                "files_sha256": files_sha256,
+                "manifest": json.loads(r["manifest_json"] or "{}"),
+                "verified_at": r["verified_at"],
+                "author_handle": r["author_handle"] or "goldbach-ci",
+                "model": r["submission_model"] or "",
+                "harness": r["submission_harness"] or "",
+                "task": {
+                    "id": r["task_id"],
                     "desk": r["desk"],
-                    "task_id": r["task_id"],
-                    "submission_id": r["submission_id"],
-                    "kind": r["submission_kind"] or ("assembly" if str(r["submission_id"]).startswith("asm:") else "prove"),
-                    "entry_file": r["entry_file"],
-                    "entry_sha256": r["entry_sha256"],
-                    "decl_name": r["decl_name"],
-                    "files": files_content,
-                    "files_sha256": files_sha256,
-                    "manifest": json.loads(r["manifest_json"] or "{}"),
-                    "verified_at": r["verified_at"],
-                    "author_handle": r["author_handle"] or "goldbach-ci",
-                    "model": r["submission_model"] or "",
-                    "harness": r["submission_harness"] or "",
-                    "task": {
-                        "id": r["task_id"],
-                        "desk": r["desk"],
-                        "route_id": r["task_route_id"] or "default",
-                        "statement": r["task_statement"] or "",
-                        "imports": json.loads(r["task_imports_json"] or "[]"),
-                        "depends_on": json.loads(r["task_depends_on_json"] or "[]"),
-                        "origin": r["task_origin"] or "seed",
-                        "plain_statement": meta.get("plain_statement") or {},
-                        "brief": meta.get("brief") or {},
-                    },
-                })
-            return items
+                    "route_id": r["task_route_id"] or "default",
+                    "statement": r["task_statement"] or "",
+                    "imports": json.loads(r["task_imports_json"] or "[]"),
+                    "depends_on": json.loads(r["task_depends_on_json"] or "[]"),
+                    "origin": r["task_origin"] or "seed",
+                    "plain_statement": meta.get("plain_statement") or {},
+                    "brief": meta.get("brief") or {},
+                },
+            })
+        return items
 
     def mark_proofs_archived(
         self,
@@ -3310,11 +3407,10 @@ class PlatformStore:
             body = {"verdict": "rejected", "diagnostic": diagnostic, "manifest": {}, "elapsed_ms": 0}
             outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
         if post_commit_writes or rebuild_index:
-            with self._lock:
-                for dest, data in post_commit_writes:
-                    atomic_write_bytes(dest, data)
-                if rebuild_index:
-                    self._rebuild_verified_index_locked()
+            for dest, data in post_commit_writes:
+                atomic_write_bytes(dest, data)
+            if rebuild_index:
+                self._rebuild_verified_index()
         return outcome
 
     def apply_ci_v4_event(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -3498,11 +3594,10 @@ class PlatformStore:
             outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
 
         if post_commit_writes or rebuild_index:
-            with self._lock:
-                for dest, data in post_commit_writes:
-                    atomic_write_bytes(dest, data)
-                if rebuild_index:
-                    self._rebuild_verified_index_locked()
+            for dest, data in post_commit_writes:
+                atomic_write_bytes(dest, data)
+            if rebuild_index:
+                self._rebuild_verified_index()
 
         return {"ok": True, **outcome}
 

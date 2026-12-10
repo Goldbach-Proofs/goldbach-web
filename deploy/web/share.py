@@ -7,8 +7,9 @@ import time
 
 try:
     import qr
+    import reductions
 except ImportError:
-    from .. import qr
+    from .. import qr, reductions
 
 RANKINGS_PAGE_SIZE = 12
 RANKINGS_TTL = 10
@@ -267,9 +268,14 @@ def share_recent_lemmas(desk, handle, lang, limit=3):
         """, (now, handle, now, handle, now, now, handle, limit)).fetchall()
         lemmas = []
         for row in rows:
-            descriptor = next(desk.research_gaps(conn, row["gap"]), None)
+            gid = row["gap"]
+            descriptor = desk.gaps.get(gid)
+            if descriptor is None:
+                cut_row = conn.execute("SELECT descriptor FROM cut_tasks WHERE id=?", (gid,)).fetchone()
+                if cut_row is not None:
+                    descriptor = reductions.cut_descriptor(cut_row[0])
             lemmas.append({
-                "id": row["gap"],
+                "id": gid,
                 "brief": (descriptor or {}).get("brief", {}).get(lang, ""),
                 "points": row["points"],
                 "finished_at": row["finished_at"],

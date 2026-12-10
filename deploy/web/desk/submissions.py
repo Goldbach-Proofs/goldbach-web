@@ -12,6 +12,7 @@
 
 from contextlib import nullcontext
 import hmac
+import json
 import re
 import secrets
 import time
@@ -389,11 +390,93 @@ class SubmissionsMixin:
             "absolute_expires_at": lease["absolute_expires_at"],
         }
 
-    def direct_task(self, conn, body, now=None):
+    def _prepare_single_gap(self, conn, gap_id, *, external_state=None):
+        """Fast single-task descriptor builder for direct_task/prepare-task without full-catalogue dispatch_context."""
+        base = self.gaps.get(gap_id)
+        is_static = base is not None
+        if base is None:
+            row = conn.execute("SELECT descriptor FROM cut_tasks WHERE id=?", (gap_id,)).fetchone()
+            if row is None:
+                return None
+            base = reductions.cut_descriptor(row[0])
+
+        cuts = reductions.public_records(conn, gap_id).get(gap_id, [])
+        live = sum(c["status"] == "live" for c in cuts)
+        in_depth = reductions.single_live_incoming_depth(conn, gap_id)
+        depth = max(base.get("depth", 0), in_depth)
+        reason = reductions.cut_reason(base, live, depth)
+
+        gap = {
+            **base,
+            "depth": depth,
+            "reductions": base.get("reductions", False),
+            "reductions_live": live,
+            "cuts": cuts,
+        }
+        is_inactive = (not is_static) and (not reductions.is_cut_task_active(conn, gap_id, self.gaps))
+        if is_inactive:
+            gap.update(claims_closed=True, claims_closed_reason="cut_inactive")
+        elif (
+            is_static
+            and not gap.get("claims_closed")
+            and not gap.get("dynamic")
+            and gap.get("role") == "lemma"
+        ):
+            if external_state is not None:
+                ext_resolved, ext_refuted, (gg, gd) = external_state
+            else:
+                ext_resolved = self.external_resolved_fn() if self.external_resolved_fn is not None else set()
+                ext_refuted = self.external_refuted_fn() if self.external_refuted_fn is not None else set()
+                gg, gd = self.global_graph()
+            is_superseded = reductions.is_static_task_superseded(
+                gap_id,
+                self.gaps,
+                lambda gid: (gid in ext_resolved) or self.gap_is_resolved(conn, gid),
+                lambda gid: (gid in ext_refuted) or (
+                    conn.execute(
+                        "SELECT 1 FROM goldbach_leases WHERE kind='refute' AND verdict='ACCEPTED' AND gap=? LIMIT 1",
+                        (gid,),
+                    ).fetchone() is not None
+                ),
+                global_gaps=gg,
+                global_dependents=gd,
+            )
+            if is_superseded:
+                gap.update(claims_closed=True, claims_closed_reason="superseded_by_parent")
+
+        ref_row = conn.execute(
+            "SELECT pr, head, run_id, handle, target_module FROM goldbach_leases "
+            "WHERE kind='refute' AND verdict='ACCEPTED' AND gap=? ORDER BY run_id ASC LIMIT 1",
+            (gap_id,),
+        ).fetchone()
+        if ref_row is not None:
+            gap["refutation"] = {
+                "status": "verified",
+                "pr": ref_row[0],
+                "head": ref_row[1],
+                "run_id": ref_row[2],
+                "handle": ref_row[3],
+                "module": ref_row[4],
+            }
+        asm_row = conn.execute("SELECT certificate FROM assembled_proofs WHERE gap=?", (gap_id,)).fetchone()
+        if asm_row is not None:
+            gap["assembly"] = json.loads(asm_row[0])
+
+        gap["cut_reason"] = (
+            "settled" if gap.get("refutation") or gap.get("assembly")
+            else "cut_inactive" if is_inactive
+            else "superseded_by_parent" if gap.get("claims_closed_reason") == "superseded_by_parent"
+            else "claims_closed" if gap.get("claims_closed")
+            else reason
+        )
+        gap["takes_cuts"] = gap["cut_reason"] is None
+        return gap
+
+    def direct_task(self, conn, body, now=None, *, external_state=None):
         gap_id, kind = body.get("gap"), body.get("kind", "prove")
         if not isinstance(gap_id, str) or not isinstance(kind, str) or kind not in reductions.KINDS:
             return error(400, "invalid_task")
-        gap = next(self.research_gaps(conn, gap_id), None)
+        gap = self._prepare_single_gap(conn, gap_id, external_state=external_state)
         if gap is None:
             return error(404, "unknown_gap")
         if gap.get("answer_review"):
@@ -428,10 +511,19 @@ class SubmissionsMixin:
         if not token or not ip_key or "source_sha256" not in body or body.get("pr") is not None:
             return error(400, "invalid_submission")
         digest = self.token_hash(token[1])
+        req_gap = body.get("gap")
+        static_gap = self.gaps.get(req_gap) if isinstance(req_gap, str) else None
+        need_ext = (
+            isinstance(static_gap, dict)
+            and not static_gap.get("claims_closed")
+            and not static_gap.get("dynamic")
+            and static_gap.get("role") == "lemma"
+        )
+        external_state = self.prefetch_external_state() if need_ext else None
         with self.transaction(write=True) as conn:
             existing = conn.execute("SELECT * FROM goldbach_leases WHERE token_hash=?", (digest,)).fetchone()
             if existing is None:
-                status, result = self.direct_task(conn, body, now)
+                status, result = self.direct_task(conn, body, now, external_state=external_state)
                 if status != 200:
                     return status, result
                 gap = result["gap"]

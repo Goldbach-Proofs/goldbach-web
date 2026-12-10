@@ -12,8 +12,11 @@
 
 from contextlib import closing
 import logging
+import os
 from pathlib import Path
 import sqlite3
+from threading import Lock
+import time
 
 from ..logging_util import emit_event
 from .protocol import (
@@ -22,6 +25,31 @@ from .protocol import (
     error,
     positive_id,
 )
+
+
+_BAN_CACHE_LOCK = Lock()
+_BAN_CACHE = {}
+_BAN_CACHE_TTL = 5.0
+
+
+def _moderation_file_sig(db_path):
+    try:
+        st = os.stat(db_path)
+    except OSError:
+        return None
+    wal = Path(f"{db_path}-wal")
+    try:
+        wst = os.stat(wal)
+        wal_sig = (wst.st_ino, wst.st_mtime_ns, wst.st_size)
+    except OSError:
+        wal_sig = None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, wal_sig)
+
+
+def _invalidate_ban_cache(db_path):
+    key = str(Path(db_path).resolve())
+    with _BAN_CACHE_LOCK:
+        _BAN_CACHE.pop(key, None)
 
 
 class ModerationMixin:
@@ -44,34 +72,63 @@ class ModerationMixin:
             ).fetchone()
             return int(row["github_uid"]) if row else None
 
-    def ban_status(self, github_uid, handle, now):
-        uid = github_uid if positive_id(github_uid) else self.lookup_uid(handle)
+    def _cached_ban_rows(self):
+        key = str(Path(self.moderation_db).resolve())
+        sig = _moderation_file_sig(self.moderation_db)
+        now_m = time.monotonic()
+        if sig is not None:
+            with _BAN_CACHE_LOCK:
+                cached = _BAN_CACHE.get(key)
+                if cached is not None and cached[0] == sig and cached[1] > now_m:
+                    return cached[2]
         with self.moderation_tx() as mconn:
-            clauses = []
-            params = []
-            if uid is not None:
-                clauses.append("actor_key = ? OR github_uid = ?")
-                params.extend((f"uid:{uid}", uid))
-            if handle:
-                clauses.append("actor_key = ? OR handle = ?")
-                params.extend((f"handle:{handle}", handle))
-            if not clauses:
-                return None
-            params.append(now)
-            row = mconn.execute(
-                f"SELECT reason, created_at, expires_at FROM actor_bans "
-                f"WHERE ({' OR '.join(clauses)}) AND (expires_at IS NULL OR expires_at > ?) "
-                f"ORDER BY expires_at IS NOT NULL, expires_at DESC, created_at DESC LIMIT 1",
-                params,
-            ).fetchone()
-            if row is None:
-                return None
-            return {
-                "reason": row["reason"],
-                "created_at": row["created_at"],
-                "expires_at": row["expires_at"],
-                "permanent": row["expires_at"] is None,
-            }
+            rows = tuple(
+                (
+                    row["actor_key"],
+                    row["github_uid"],
+                    row["handle"],
+                    row["reason"],
+                    row["created_at"],
+                    row["expires_at"],
+                )
+                for row in mconn.execute(
+                    "SELECT actor_key, github_uid, handle, reason, created_at, expires_at FROM actor_bans"
+                ).fetchall()
+            )
+        sig_after = _moderation_file_sig(self.moderation_db)
+        if sig_after is not None:
+            with _BAN_CACHE_LOCK:
+                _BAN_CACHE[key] = (sig_after, time.monotonic() + _BAN_CACHE_TTL, rows)
+        return rows
+
+    def ban_status(self, github_uid, handle, now):
+        rows = self._cached_ban_rows()
+        if not rows:
+            return None
+        uid = github_uid if positive_id(github_uid) else self.lookup_uid(handle)
+        if uid is None and not handle:
+            return None
+        uid_key = f"uid:{uid}" if uid is not None else None
+        handle_key = f"handle:{handle}" if handle else None
+        matched = []
+        for actor_key, row_uid, row_handle, reason, created_at, expires_at in rows:
+            if expires_at is not None and expires_at <= now:
+                continue
+            hit = (uid is not None and (actor_key == uid_key or row_uid == uid)) or (
+                handle and (actor_key == handle_key or row_handle == handle)
+            )
+            if hit:
+                matched.append((expires_at is not None, -(expires_at or 0), -created_at, reason, created_at, expires_at))
+        if not matched:
+            return None
+        matched.sort()
+        _, _, _, reason, created_at, expires_at = matched[0]
+        return {
+            "reason": reason,
+            "created_at": created_at,
+            "expires_at": expires_at,
+            "permanent": expires_at is None,
+        }
 
     def strike_info(self, github_uid, handle, now):
         """Automatic strike escalation is disabled; keep a zero-strike stub for API/CI compatibility."""
@@ -126,6 +183,7 @@ class ModerationMixin:
                     "INSERT OR REPLACE INTO actor_bans VALUES (?, ?, ?, ?, ?, ?)",
                     (key, uid, handle, reason, now, expires),
                 )
+        _invalidate_ban_cache(self.moderation_db)
         self._revoke_open_leases_across_desks(uid, handle, now)
         emit_event(
             "actor_banned",
