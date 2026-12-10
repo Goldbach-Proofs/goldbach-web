@@ -7,11 +7,14 @@ from unittest.mock import patch
 
 from ops import migrate_sqlite_3db as migrate
 from ops import phase1_recovery as recovery, phase1_writer as writer
+from ops.sqlite_3db import convert, schema
 
 if __package__:
     from . import test_phase1_catalogue as fixtures, test_phase1_release as release
+    from .test_sqlite_3db_staging import add_staging_desks
 else:
     import test_phase1_catalogue as fixtures, test_phase1_release as release
+    from test_sqlite_3db_staging import add_staging_desks
 
 
 class RecoveryTests(release.ApprovalFixture):
@@ -109,6 +112,73 @@ class RecoveryTests(release.ApprovalFixture):
         with self.assertRaises(ValueError):
             recovery.restore(self.output, self.env, sha, self.parent / 'bad')
         self.assertFalse((self.parent / 'bad').exists())
+
+    def test_reverse_includes_empty_runtime_logo_table(self):
+        # A staging worker can initialize this table on a legacy 13-desk batch.
+        from deploy.web.logo_publication import setup_mirrored_cdn
+
+        self.command('open', *self.options)
+        with closing(sqlite3.connect(self.active()[0] / 'work' / convert.CORE)) as db, db:
+            setup_mirrored_cdn(db)
+        self.command('hold')
+        sha = recovery.backup(self.control, self.env, self.output)['manifest_sha256']
+        legacy = self.parent / 'split'
+        recovery.reverse(self.output, self.env, sha, legacy)
+        with convert.reader(legacy / 'state/contributor-links.sqlite3') as db:
+            self.assertEqual(db.execute('SELECT logo_id,revision FROM mirrored_cdn_logos').fetchall(), [])
+
+    def test_reverse_rejects_unmapped_logo_column_without_publishing(self):
+        self.command('open', *self.options)
+        with closing(sqlite3.connect(self.active()[0] / 'work' / convert.CORE)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS mirrored_cdn_logos(logo_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)')
+            db.execute('ALTER TABLE mirrored_cdn_logos ADD COLUMN future INTEGER')
+            db.execute('INSERT INTO mirrored_cdn_logos VALUES(1,2,3)')
+        self.command('hold')
+        sha = recovery.backup(self.control, self.env, self.output)['manifest_sha256']
+        legacy = self.parent / 'split'
+        with self.assertRaisesRegex(ValueError, 'mirrored_cdn_logos.*字段'):
+            recovery.reverse(self.output, self.env, sha, legacy)
+        self.assertFalse(legacy.exists())
+        self.assertFalse(list(self.parent.glob('.phase1-*')))
+        recovery.verify_backup(self.output, self.env, sha)
+
+    def test_reverse_and_remerge_fifteen_desks_after_new_verdicts(self):
+        add_staging_desks(self)
+        self.edit('platform', "UPDATE desks SET visibility='reserve' WHERE slug != 'goldbach'")
+        self.out = self.parent / 'fifteen'
+        self.migrate()
+        self.command('open', '--backup-root', str(self.root), '--merged-dir', str(self.out),
+                     '--confirm-writers-stopped')
+        work = self.active()[0] / 'work'
+        with closing(sqlite3.connect(work / convert.CORE)) as db, db:
+            db.execute('UPDATE mirrored_cdn_logos SET revision=revision+1')
+            logos = db.execute('SELECT * FROM mirrored_cdn_logos ORDER BY logo_id').fetchall()
+            self.assertTrue(logos)
+            for desk in schema.EXTRA_DESKS:
+                body = json.dumps(dict(verdict='REJECTED', lemma_id=desk)).encode()
+                db.execute('INSERT INTO verdicts(desk,run_id,attempt,body) VALUES(?,7,1,?)', (desk, body))
+                db.execute("UPDATE desk_sequences SET last_id=45 WHERE desk=? AND entity='point_adjustments'", (desk,))
+        self.command('hold')
+        sha = recovery.backup(self.control, self.env, self.output)['manifest_sha256']
+        legacy = self.parent / 'split'
+        summary = recovery.reverse(self.output, self.env, sha, legacy)
+        self.assertEqual(summary[convert.CORE]['files'], 19)
+        src = legacy / 'state'
+        for desk in schema.EXTRA_DESKS:
+            with convert.reader(src / (desk + '.sqlite3')) as db:
+                row = db.execute('SELECT body FROM verdicts WHERE run_id=7 AND attempt=1').fetchone()
+                self.assertEqual(json.loads(row[0])['lemma_id'], desk)
+                self.assertEqual(convert.sequences(db)['point_adjustments'], 45)
+                self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+        merged = self.parent / 'roundtrip'
+        migrate.migrate(src, src / 'control-plane/platform.sqlite3', legacy / 'content/current/fact-graph.sqlite',
+                        merged, legacy)
+        with convert.reader(merged / convert.CORE) as db:
+            self.assertEqual(db.execute('SELECT * FROM mirrored_cdn_logos ORDER BY logo_id').fetchall(), logos)
+            self.assertEqual({r[0] for r in db.execute('SELECT desk FROM verdicts WHERE run_id=7')},
+                             set(schema.EXTRA_DESKS))
+            self.assertEqual(db.execute('SELECT count(*) FROM desk_sequences').fetchone(), (75,))
+        recovery.verify_backup(self.output, self.env, sha)
 
     def test_candidate_failure_and_revert_before_and_after_writes(self):
         self.command('open', *self.options)

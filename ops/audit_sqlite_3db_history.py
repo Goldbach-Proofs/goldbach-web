@@ -17,7 +17,6 @@ else:
     from sqlite_3db import convert, files, schema
 
 
-DESKS = {convert.slug(name): name for name in schema.DESKS}
 RULES = {
     "裁决无租约": "(desk, run_id, attempt)",
     "拆题无租约": "(desk, run, parent)",
@@ -68,13 +67,13 @@ def collect(platform, desks, graph, merged):
     missing_topics = set()
     claim_times = []
     with reader(platform) as db:
-        require({r[0] for r in db.execute("SELECT slug FROM desks")} == set(DESKS), "桌号清单不符")
+        require({r[0] for r in db.execute("SELECT slug FROM desks")} == set(desks), "桌号清单不符")
         tasks = {(d, task) for d, task in db.execute("SELECT desk,id FROM tasks")}
         absent = list(db.execute("""
             SELECT t.desk,t.id,t.route_id,t.origin,t.status FROM tasks t
             WHERE NOT EXISTS (SELECT 1 FROM routes r WHERE r.desk=t.desk AND r.id=t.route_id)
         """))
-        require(all(row[0] in DESKS for row in absent), "未匹配路线的任务含未知桌号")
+        require(all(row[0] in desks for row in absent), "未匹配路线的任务含未知桌号")
         drafts = set()
         for d, body in db.execute("SELECT desk,tasks_json FROM pending_task_drafts"):
             for t in json.loads(body):
@@ -85,7 +84,7 @@ def collect(platform, desks, graph, merged):
         with reader(platform) as db:
             for name in ("goldbach_leases", "verdicts", "desk_reductions", "cut_premises",
                          "goldbach_task_openings", "goldbach_baseline_replays", "cut_tasks"):
-                require({r[0] for r in db.execute(f"SELECT DISTINCT desk FROM {name}")} <= set(DESKS),
+                require({r[0] for r in db.execute(f"SELECT DISTINCT desk FROM {name}")} <= set(desks),
                         "存在未知归属桌")
     for d, path in desks.items():
         with reader(path) as db:
@@ -125,7 +124,13 @@ def collect(platform, desks, graph, merged):
                     evidence["无开题_同桌拆题子题存在"] += gap in track
             seen_runs = set()
             unmatched = set()
-            for run, attempt, blob in rows("verdicts", "run_id,attempt,body"):
+            if not merged and "verdicts" not in local:
+                # Only reviewed, never-initialized desks can have no verdicts table.
+                schema.validate(db, d)
+                verdicts = ()
+            else:
+                verdicts = rows("verdicts", "run_id,attempt,body")
+            for run, attempt, blob in verdicts:
                 seen_runs.add(run)
                 if run in leases:
                     continue
@@ -234,7 +239,8 @@ def audit(root, merged, report, review=None):
     merged = merged.resolve(strict=True)
     state = root / "state"
     core = merged / convert.CORE
-    old_desks = {d: state / (name + ".sqlite3") for d, name in DESKS.items()}
+    old_desks = {convert.slug(name): state / (name + ".sqlite3")
+                 for name in schema.desk_names(schema.source_names(state))}
     old_platform = state / "control-plane/platform.sqlite3"
     old_graph = root / "content/current" / convert.GRAPH
     graph = merged / convert.GRAPH
@@ -246,7 +252,7 @@ def audit(root, merged, report, review=None):
         require(report != review, "脱敏汇总与受控清单必须分开保存")
     initial = hashes(paths)
     old, old_info = collect(old_platform, old_desks, old_graph, False)
-    new, new_info = collect(core, dict.fromkeys(DESKS, core), graph, True)
+    new, new_info = collect(core, dict.fromkeys(old_desks, core), graph, True)
     require(initial == hashes(paths), "审计期间输入文件已变化")
     result = {rule: {"身份": spec, **diff(old[rule], new[rule])} for rule, spec in RULES.items()}
     ok = old_info == new_info and old == new

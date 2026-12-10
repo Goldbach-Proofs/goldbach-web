@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from functools import lru_cache
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -17,6 +18,25 @@ SOURCES = DESKS + (
     "platform", "actor-moderation", "github-device", "contributor-links",
     "task-display", "page-views", "link-clicks", "fact-graph",
 )
+
+# The historical and staging inventories are both supported. Do not infer an
+# arbitrary new desk from an untrusted file name, or accept a partial snapshot.
+EXTRA_DESKS = ("planar-jacobian", "tfc")
+ALL_DESKS = DESKS + EXTRA_DESKS
+ALL_SOURCES = SOURCES + EXTRA_DESKS
+NEVER_INITIALIZED_VERDICTS = frozenset(("legendre", "sieve-parity", *EXTRA_DESKS))
+
+
+def desk_names(names):
+    return tuple(name for name in ALL_DESKS if name in names)
+
+
+def source_names(state):
+    """Select one complete source inventory; files.inputs checks each path."""
+    if any(os.path.lexists(state / (name + ".sqlite3" + suffix))
+           for name in EXTRA_DESKS for suffix in ("", "-wal", "-shm", "-journal")):
+        return ALL_SOURCES
+    return SOURCES
 
 
 CLICK_TARGETS = frozenset({"link_click_targets", "link_click_targets_daily"})
@@ -40,27 +60,32 @@ def _sections():
 
 
 def _history(name):
-    if name in ("neg-moments", "sieve-parity"):
+    if name in ("neg-moments", "sieve-parity", *EXTRA_DESKS):
         return []
     if name in ("erdos", "legendre", "odd-perfect"):
         return ["dynamic"]
     return ["dynamic", "baseline"]
 
 
-def create_empty(conn, name, *, include_recovery=False, include_click_targets=False):
+def create_empty(conn, name, *, include_recovery=False, include_click_targets=False,
+                 include_mirrored_logos=False, include_open_gap=False):
     """Create a schema-only fixture matching the 2026-12-08 source or its dev upgrade."""
-    if name not in SOURCES:
+    if name not in ALL_SOURCES:
         raise ValueError(f"未知源库 {name}")
-    if name not in DESKS:
+    if name not in ALL_DESKS:
         conn.executescript(_sections()[name])
         if name == "link-clicks" and include_click_targets:
             conn.executescript(_sections()["click-targets"])
+        if name == "contributor-links" and include_mirrored_logos:
+            conn.executescript(_sections()["mirrored-logos"])
         return
     sections = ["desk", *_history(name)]
     if name != "hash-collision-lab":
         sections.append("accepted_lemma")
     if include_recovery:
         sections.append("recovery")
+    if include_open_gap:
+        sections.append("open-gap")
     conn.executescript("\n".join(_sections()[section] for section in sections))
 
 
@@ -152,22 +177,28 @@ def validate_empty_control_plane(conn):
 
 def validate_history(records):
     """A freshly initialized desk must not silently replace a historical one."""
-    existing = {name for name in DESKS if "dynamic_tasks" in records[name]["tables"]}
-    expected = {name for name in DESKS if _history(name)}
-    if existing != expected and (existing or any(records[n]["missing_recovery"] for n in DESKS)):
+    desks = desk_names(records)
+    existing = {name for name in desks if "dynamic_tasks" in records[name]["tables"]}
+    expected = {name for name in desks if _history(name)}
+    if existing != expected and (existing or any(records[n]["missing_recovery"] for n in desks)):
         raise ValueError("历史表清单与备份不符，禁止混用新建桌和历史桌")
 
 
 def validate(conn, name):
     """Validate all objects and return only the proven-empty incidental desk tables."""
-    if name not in SOURCES:
+    if name not in ALL_SOURCES:
         raise ValueError(f"未知源库 {name}")
     actual = _catalog(conn)
     sections = [name]
     if name == "link-clicks" and has_click_targets(t for kind, t in actual if kind == "table"):
         sections.append("click-targets")
-    if name in DESKS:
+    if name == "contributor-links" and ("table", "mirrored_cdn_logos") in actual:
+        sections.append("mirrored-logos")
+    unopened = False
+    if name in ALL_DESKS:
         sections = ["desk"]
+        if ("index", "goldbach_leases_open_gap") in actual:
+            sections.append("open-gap")
         # Existing desks keep their exact historical inventory. Fresh dev creates
         # recovery challenges and none of the four retired tables. A partial loss
         # (e.g. just the replay table) must not be mistaken for a version upgrade.
@@ -179,11 +210,16 @@ def validate(conn, name):
             sections.extend(_history(name))
         if recovery:
             sections.append("recovery")
-        # One old desk lacks this non-unique lookup index. Its verdicts table and
-        # accepted_proved_lemma are still mandatory, even if they contain no rows.
+        # The legacy runtime provisions verdicts and both of its indexes lazily.
+        # Only the reviewed, untouched opening-only desks may omit all three.
+        unopened = (name in NEVER_INITIALIZED_VERDICTS and recovery
+                    and ("table", "verdicts") not in actual)
+        # One old desk lacks this non-unique lookup index.
         if fresh or name != "hash-collision-lab" or ("index", "accepted_lemma") in actual:
             sections.append("accepted_lemma")
     business = _expected(tuple(sections))
+    if unopened:
+        business = {key: entry for key, entry in business.items() if entry[0] != "verdicts"}
     incidental = name in SHARED_STORES and ("table", "goldbach_leases") in actual
     expected = {**business, **_empty_desk_catalog()} if incidental else business
     missing = sorted(expected.keys() - actual.keys())
@@ -193,4 +229,9 @@ def validate(conn, name):
         raise ValueError(
             f"{name} 源库结构不符，缺少 {missing}，多出 {extra}，定义不同 {changed}"
         )
+    if unopened:
+        for kind, table in business:
+            if kind == "table" and table != "goldbach_task_openings":
+                if conn.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone():
+                    raise ValueError(f"{name} 缺少 verdicts 但 {table} 非空，不能认定未初始化")
     return _check_empty_desk(conn, name, business) if incidental else []

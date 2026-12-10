@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""独立核对冻结的 21 库与三库。只读输入，不调用迁移器，不读取其报告。
+"""独立核对冻结的 21 或 23 个来源库与三库。只读输入，不调用迁移器，不读取其报告。
 
 逐表构造原始字段值的多重集，按列名取数。只记录计数、序列和文件摘要，
 不把业务值写进报告。内存需求与最大的单张来源表（或单桌分区）成正比。
@@ -29,6 +29,7 @@ else:
 CORE, ACTIVITY, GRAPH = "goldbach.sqlite3", "activity.sqlite3", "fact-graph.sqlite"
 DESKS = """goldbach erdos hash-collision-lab joshi-abc legendre log-rank neg-moments
            no-three-in-line odd-perfect quadratic-primes sieve-parity square-packing twin-primes""".split()
+EXTRA_DESKS = ("planar-jacobian", "tfc")
 DESK_TABLES = set("""additional_proofs assembled_proofs cut_premises cut_tasks goldbach_check_failures
     goldbach_leases goldbach_resolution_targets goldbach_task_openings point_adjustments reductions
     reward_pools reward_shares verdicts workbench_sessions""".split())
@@ -73,7 +74,10 @@ def files(root, merged):
         else:
             path = state / (name + ".sqlite3")
         paths[name] = (path, target, None)
-    for desk in DESKS:
+    additional = [d for d in EXTRA_DESKS if any(
+        os.path.lexists(state / (d + ".sqlite3" + suffix)) for suffix in ("", "-wal", "-shm", "-journal"))]
+    require(not additional or len(additional) == len(EXTRA_DESKS), "扩展来源桌不完整")
+    for desk in [*DESKS, *additional]:
         stem = "verdicts" if desk == "goldbach" else desk
         paths[stem] = (state / (stem + ".sqlite3"), CORE, desk)
     inputs = {name: entry[0] for name, entry in paths.items()}
@@ -138,11 +142,16 @@ def inventory(db, name, report):
 
 def desk_inventory(desk, found):
     history = set()
-    if desk not in ("neg-moments", "sieve-parity"):
+    if desk not in ("neg-moments", "sieve-parity", *EXTRA_DESKS):
         history |= DYNAMIC
         if desk not in ("erdos", "legendre", "odd-perfect"):
             history |= REPLAYS
     expected = DESK_TABLES | history
+    if "verdicts" not in found:
+        # validate() separately checks that all non-opening tables and sequences are empty.
+        if desk not in ("legendre", "sieve-parity", *EXTRA_DESKS) or not RECOVERY <= found:
+            return False
+        found = found | {"verdicts"}
     return found in (expected, expected | RECOVERY, DESK_TABLES | RECOVERY)
 
 
@@ -247,6 +256,7 @@ def history(db):
 
 def verify(root, merged, report):
     sources, inputs = files(root, merged)
+    desks = {desk for _, _, desk in sources.values() if desk}
     before = snapshot(inputs)
     report["sha256_before"] = before
     expected = {name: set() for name in AUX}
@@ -254,6 +264,9 @@ def verify(root, merged, report):
     with readonly(inputs["link-clicks"]) as clicks:
         if objects(clicks, "table") & CLICK_TARGETS:
             global_tables["link-clicks"].update(CLICK_TARGETS)
+    with readonly(inputs["contributor-links"]) as links:
+        if "mirrored_cdn_logos" in objects(links, "table"):
+            global_tables["contributor-links"].add("mirrored_cdn_logos")
     for name, (target, _) in GLOBAL.items():
         expected[target].update(global_tables[name])
     expected[CORE] |= (DESK_TABLES - {"reductions"}) | {"desk_reductions"} | DYNAMIC | REPLAYS | RECOVERY
@@ -267,15 +280,18 @@ def verify(root, merged, report):
             require(views == (VIEWS if name == CORE else set()), f"{name} 视图清单不符")
             require(sequence_map(db).keys() == (GLOBAL_IDS.keys() & tables), f"{name} 全局序列清单异常")
             aux_counts = {t: db.execute(f"SELECT count(*) FROM {q(t)}").fetchone()[0] for t in AUX[name]}
-            require(all(n == (65 if t == "desk_sequences" else 0) for t, n in aux_counts.items()),
+            require(all(n == (len(desks) * len(DESK_IDS) if t == "desk_sequences" else 0)
+                        for t, n in aux_counts.items()),
                     f"{name} 辅助表记录数不符")
             report["targets"][name] = dict(auxiliary=aux_counts, business_tables=len(expected[name]))
-        require({s for s, in dbs[CORE].execute("SELECT slug FROM desks")} == set(DESKS), "平台桌号不符")
+        require({s for s, in dbs[CORE].execute("SELECT slug FROM desks")} == desks, "平台桌号不符")
         for name, (path, target, desk) in sources.items():
             db = dbs[target]
             with readonly(path) as source:
                 tables, views = inventory(source, name, report)
                 incidental = []
+                if desk and "verdicts" not in tables:
+                    schema.validate(source, name)
                 if name in schema.SHARED_STORES:
                     incidental = schema.validate(source, name)
                     if incidental:
@@ -308,7 +324,7 @@ def verify(root, merged, report):
                         table_checks += 1
                         fields += values
                 if desk:
-                    absent = (DYNAMIC | REPLAYS | RECOVERY) - tables
+                    absent = (DYNAMIC | REPLAYS | RECOVERY | {"verdicts"}) - tables
                     record["absent"] = {t: db.execute(f"SELECT count(*) FROM {q(t)} WHERE desk=?", (desk,))
                                         .fetchone()[0] for t in sorted(absent)}
                     require(not any(record["absent"].values()), f"{name} 未提供的表在目标桌下有记录")

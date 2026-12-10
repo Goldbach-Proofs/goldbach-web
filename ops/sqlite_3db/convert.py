@@ -11,7 +11,7 @@ ACTIVITY = "activity.sqlite3"
 GRAPH = "fact-graph.sqlite"
 ACTIVITY_SOURCES = ("task-display", "page-views", "link-clicks")
 EXTRA_CORE = ("contributor-links", "github-device", "actor-moderation")
-DESTINATIONS = {**dict.fromkeys(("platform", *EXTRA_CORE, *schema.DESKS), CORE),
+DESTINATIONS = {**dict.fromkeys(("platform", *EXTRA_CORE, *schema.ALL_DESKS), CORE),
                 **dict.fromkeys(ACTIVITY_SOURCES, ACTIVITY), "fact-graph": GRAPH}
 AUX = {CORE: {"desk_sequences", "core_outbox"},
        ACTIVITY: {"op_receipts", "activity_outbox"}, GRAPH: set()}
@@ -54,7 +54,7 @@ def require(condition, message):
 
 
 def slug(name):
-    if name in schema.DESKS:
+    if name in schema.ALL_DESKS:
         return "goldbach" if name == "verdicts" else name
     return None
 
@@ -112,6 +112,8 @@ def sequences(db):
 
 def expected_counts(records):
     counts = EXPECTED.copy()
+    if "mirrored_cdn_logos" in records["contributor-links"]["tables"]:
+        counts[CORE] += 1
     if schema.has_click_targets(records["link-clicks"]["tables"]):
         counts[ACTIVITY] += len(schema.CLICK_TARGETS)
     return counts
@@ -151,7 +153,8 @@ def import_one(target, path, name, info):
     with reader(path) as source:
         if not desk:
             targets = name == "link-clicks" and schema.has_click_targets(tables(source))
-            schema.create_empty(target, name, include_click_targets=targets)
+            schema.create_empty(target, name, include_click_targets=targets,
+                                include_mirrored_logos="mirrored_cdn_logos" in info["tables"])
         target.execute("ATTACH DATABASE ? AS old", (uri(path),))
         with target:
             for table in info["tables"]:
@@ -186,9 +189,9 @@ def build(paths, directory, records):
         with db:
             for table, info in records["platform"]["sequences"].items():
                 set_sequence(db, table, info["last_id"])
-        for name in (*EXTRA_CORE, *schema.DESKS):
+        for name in (*EXTRA_CORE, *schema.desk_names(paths)):
             import_one(db, paths[name], name, records[name])
-        # Refresh inherited platform estimates only after all 13 partitions and
+        # Refresh inherited platform estimates only after all partitions and
         # indexes exist. Never run ANALYZE against an attached input or live DB.
         db.execute("PRAGMA analysis_limit=0")
         db.execute("ANALYZE main")

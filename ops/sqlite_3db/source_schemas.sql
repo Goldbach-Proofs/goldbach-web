@@ -1,4 +1,4 @@
--- 21 个离线源库的无数据 DDL 白名单，按来源分组，不能整文件执行。
+-- 21 或 23 个离线源库的无数据 DDL 白名单，按来源分组，不能整文件执行。
 -- 2026-12-08 结构和 dev ef4200b 的找回票据。此处不包含目标辅助表。
 
 -- [platform]
@@ -377,6 +377,12 @@ CREATE INDEX sponsor_kind ON sponsor_logos(kind,state,id);
 CREATE INDEX sponsor_owner ON sponsor_logos(owner,submitted);
 CREATE INDEX sponsor_state ON sponsor_logos(state,id);
 
+-- [mirrored-logos]
+CREATE TABLE mirrored_cdn_logos (
+    logo_id INTEGER PRIMARY KEY,
+    revision INTEGER NOT NULL
+);
+
 -- [task-display]
 CREATE TABLE display_heartbeat_credits (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -711,6 +717,11 @@ CREATE TABLE goldbach_baseline_replays (
     used_at INTEGER,
     used_run INTEGER
 );
+
+-- [open-gap]
+CREATE INDEX goldbach_leases_open_gap
+    ON goldbach_leases(gap, expires_at, submitted_at, reward_pool_id, received_at)
+    WHERE released_at IS NULL AND finished_at IS NULL;
 
 -- [accepted_lemma]
 CREATE INDEX accepted_lemma

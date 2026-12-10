@@ -207,6 +207,11 @@ def shared_results(name, path, now):
             store = SimpleNamespace(_conn=db, _lock=nullcontext())
             result["平台跨桌贡献榜前200"] = PlatformStore.rankings(store, limit=200)
         if name == "contributor-links":
+            if "mirrored_cdn_logos" in convert.tables(db):
+                result["预发镜像标志及版本"] = query(db, """
+                    SELECT m.logo_id,m.revision,s.id IS NOT NULL FROM mirrored_cdn_logos m
+                    LEFT JOIN sponsor_logos s ON s.id=m.logo_id AND s.revision=m.revision
+                    ORDER BY m.logo_id""")
             result["已支付订单数和总额"] = tuple(donations._orders_total(db, 0))
             result["已支付订单首屏"] = [tuple(row) for row in donations._orders_page(db, 0, 1, 20)]
             result["支持者按匿名状态分组"] = [[tuple(row) for row in group] for group in donations._supporters(db)]
@@ -230,22 +235,30 @@ def inventory(root, merged):
 
 def run(root, merged, *, lifecycle=None):
     old, new, before = inventory(root, merged)
+    desks = schema.desk_names(old)
+    expected = set(map(convert.slug, desks))
+    for path in (old["platform"], new[convert.CORE]):
+        with closing(frozen(path)) as db:
+            if {r[0] for r in db.execute("SELECT slug FROM desks")} != expected:
+                raise ValueError("平台桌号与来源桌不一致")
     # Use only the legacy event clock, so both sides include the same last hour and live leases.
     with closing(frozen(old["task-display"])) as db:
         times = [db.execute(f"SELECT max({column}) FROM {table}").fetchone()[0]
                  for table, column in (("task_display_leases", "renewed_at"),
                                        ("display_heartbeat_credits", "credited_at"))]
-    for name in schema.DESKS:
+    for name in desks:
         with closing(frozen(old[name])) as db:
+            if "verdicts" not in convert.tables(db):
+                schema.validate(db, name)
             times.extend(db.execute("SELECT max(claimed_at),max(finished_at) FROM goldbach_leases").fetchone())
-    now = max(t for t in times if t is not None)
+    now = max((t for t in times if t is not None), default=0)
     checks, coverage = {}, {}
     core, activity, graph_db = new[convert.CORE], new[convert.ACTIVITY], new[convert.GRAPH]
     # Redirect only these modules' connection factories; no global monkey-patch of sqlite3.
     factory = SimpleNamespace(connect=frozen)
     with patch.object(scoring, "time", SimpleNamespace(time=lambda: now)), \
             patch.object(display, "sqlite3", factory), patch.object(storage, "sqlite3", factory):
-        for name in schema.DESKS:
+        for name in desks:
             desk = convert.slug(name)
             target = (working_transaction(lifecycle, desk) if lifecycle is not None
                       else closing(frozen(core, desk=desk)))
@@ -299,7 +312,7 @@ def run(root, merged, *, lifecycle=None):
         now, timezone.utc).isoformat(), as_of_epoch=now, sqlite=sqlite3.sqlite_version,
         python=sys.version.split()[0], input_sha256=before, input_files_unchanged=True,
         methodology=[
-            "使用旧库领取、完成、续租、心跳入账时间的最大值。两侧复用相同的 dev 只读方法和时间。",
+            "使用旧库领取、完成、续租、心跳入账时间的最大值，无事件时使用 Unix 纪元。两侧复用相同的 dev 只读方法和时间。",
             "在三库只读连接的内存临时视图中按原桌过滤，映射 desk_reductions 和 lease_seq AS rowid。",
             "列表按原顺序比对，字典按键排序，比较完整 JSON 字节。items 是顶层元素数，非业务表行数。",
             "最近活动取 public_status 原始返回的最多 30 项，逐项比较全部字段，另按多重集区分顺序和内容差异。",

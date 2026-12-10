@@ -48,7 +48,7 @@ def empty_placeholders(state, platform):
 
 
 def inputs(state, platform, graph):
-    paths = {name: state / (name + ".sqlite3") for name in schema.SOURCES}
+    paths = {name: state / (name + ".sqlite3") for name in schema.source_names(state)}
     paths.update(platform=platform, **{"fact-graph": graph})
     audited = {**paths, **empty_placeholders(state, platform)}
     # Known snapshot layout only. Archives in other subdirectories are never imported.

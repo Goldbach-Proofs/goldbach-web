@@ -10,7 +10,7 @@ import tempfile
 
 from . import schema
 from .business import check_desk, verify_contract
-from .convert import (ACTIVITY, AUX, CORE, DESTINATIONS, GRAPH, check, columns, expected_counts,
+from .convert import (ACTIVITY, AUX, CORE, DESK_KEYS, DESTINATIONS, GRAPH, check, columns, expected_counts,
                       fields, high_water, mapping, quote, reader, require, sequences,
                       set_sequence, slug, tables, uri)
 from .files import digest
@@ -61,7 +61,8 @@ def graph_info(db):
 
 
 def inspect_sources(paths):
-    require(set(paths) == set(DESTINATIONS), "源库映射不完整")
+    require(set(paths) in (set(schema.SOURCES), set(schema.ALL_SOURCES)), "源库映射不完整")
+    desks = set(map(slug, schema.desk_names(paths)))
     records = {}
     for name, path in paths.items():
         with reader(path) as db:
@@ -72,13 +73,14 @@ def inspect_sources(paths):
                         sequences=high_water(db, name), **check(db, name))
             if name == "platform":
                 slugs = [r[0] for r in db.execute("SELECT slug FROM desks")]
-                require(len(slugs) == 13 and set(slugs) == set(map(slug, schema.DESKS)),
-                        "平台 desks.slug 与 13 个来源桌不一致")
+                require(len(slugs) == len(desks) and set(slugs) == desks,
+                        "平台 desks.slug 与来源桌不一致")
             elif name == "fact-graph":
                 info["graph"] = graph_info(db)
             elif slug(name):
                 info["lease_columns"] = columns(db, "goldbach_leases")
                 info["missing_recovery"] = "consumed_recover_challenges" not in info["tables"]
+                info["missing_verdicts"] = "verdicts" not in info["tables"]
             records[name] = info
     schema.validate_history(records)
     return records
@@ -105,7 +107,12 @@ def restore(source, name, target_path, split, info):
                 (desk,) if desk else ())
         for table, item in water.items():
             if table in tables(source) and table not in ("goldbach_leases", "reward_pools"):
-                set_sequence(split, table, item["last_id"])
+                if item["source_sequence"] is None and item["last_id"] == 0:
+                    # Even an empty INSERT SELECT can create a zero counter.
+                    # Restore absence for never-used AUTOINCREMENT tables.
+                    split.execute("DELETE FROM sqlite_sequence WHERE name=? AND seq=0", (table,))
+                else:
+                    set_sequence(split, table, item["last_id"])
     split.execute("DETACH DATABASE merged")
     require(schema.validate(split, name) == info["verified_empty_desk_tables"],
             f"{name} 拆回附带研究桌表不一致")
@@ -122,6 +129,9 @@ def verify_one(source, target, split, name, info):
     for key, item in info["sequences"].items():
         require(actual_seq.get(key) == item["last_id"], f"{name}.{key} 高水位错误")
     if desk:
+        if info["missing_verdicts"]:
+            require(not target.execute("SELECT 1 FROM verdicts WHERE desk=? LIMIT 1", (desk,)).fetchone(),
+                    f"{name} 未初始化的裁决表在目标中出现记录")
         info["reward_recovery"] = check_desk(source, target, desk, info["missing_recovery"])
     info["checks"] = {}
     for table in info["tables"] + (["public_reward_pools", "posted_reward_shares"] if desk else []):
@@ -155,6 +165,7 @@ def verify_statistics(db, counts):
 def verify(paths, directory, records):
     outputs = {}
     expected = expected_counts(records)
+    desk_count = len(schema.desk_names(paths))
     totals = {filename: Counter() for filename in expected}
     with ExitStack() as stack:
         targets = {file: stack.enter_context(reader(directory / file)) for file in expected}
@@ -187,7 +198,8 @@ def verify(paths, directory, records):
             for table in business:
                 require(counts[table] == totals[file][table], f"{file}.{table} 物理行数异常")
             for table in AUX[file]:
-                require(counts[table] == (65 if table == "desk_sequences" else 0), f"{table} 初始化错误")
+                required_rows = desk_count * len(DESK_KEYS) if table == "desk_sequences" else 0
+                require(counts[table] == required_rows, f"{table} 初始化错误")
             outputs[file] = dict(business_tables=len(business), business_rows=sum(totals[file].values()),
                                  table_rows=counts, auxiliary=sorted(AUX[file]),
                                  sha256=digest(directory / file), **check(db, file))
@@ -199,6 +211,6 @@ def verify(paths, directory, records):
             FROM display_heartbeat_credits c LEFT JOIN task_display_leases l USING(lease_id)
         """).fetchone()
         outputs[ACTIVITY]["credits"] = dict(rows=credits, points=points, without_current_lease=historical)
-        require(targets[CORE].execute("SELECT count(*) FROM desks").fetchone()[0] == 13,
+        require(targets[CORE].execute("SELECT count(*) FROM desks").fetchone()[0] == desk_count,
                 "平台桌数异常")
     return outputs

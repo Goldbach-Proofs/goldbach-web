@@ -36,6 +36,9 @@ def migrate(state, platform, graph, output, backup_root=None):
         convert.require(not unexpected, f"临时目录文件异常 {sorted(unexpected)}")
         summary = {
             "source_databases": len(records),
+            "desks": sorted(r["desk"] for r in records.values() if r["desk"]),
+            "uninitialized_verdicts_desks": sorted(
+                r["desk"] for r in records.values() if r["desk"] and "verdicts" not in r["tables"]),
             "source_tables": sum(len(r["tables"]) for r in records.values()),
             "verified_empty_desk_tables": sum(len(r["verified_empty_desk_tables"]) for r in records.values()),
             "verified_empty_files": sorted(key for key in before if key.startswith("state/")),

@@ -1,24 +1,37 @@
 """Project a verified stopped backup back into the legacy layout, never the live directory."""
 from collections import Counter
 from contextlib import closing
-from pathlib import Path
 import re
 import sqlite3
 
 if __package__:
     from .sqlite_3db import audit, convert as c, schema
-    from . import phase1_writer as writer
 else:
     from sqlite_3db import audit, convert as c, schema
-    import phase1_writer as writer
+
+
+# These columns coordinate work across the two writable databases. Only the
+# matched three-database backup can represent them. All business fields must fit.
+_WORKSPACE_COLUMNS = {
+    'tasks': {'task_rev', 'closing_event'},
+    'goldbach_leases': {'task_rev'},
+    'task_display_leases': {'task_rev'},
+}
 
 
 def split_database(target, db_path, path, name, desk, totals):
     with closing(sqlite3.connect(path, uri=True)) as out:
         out.execute('PRAGMA foreign_keys=ON')
-        if name in schema.SOURCES:
-            schema.create_empty(out, name, include_recovery=True,
-                                include_click_targets=name == 'link-clicks' and schema.has_click_targets(c.tables(target)))
+        known = name in schema.ALL_SOURCES
+        mapping_name = name if known else 'verdicts'
+        if known:
+            # Rebuild a complete usable desk even if the original lazy schema
+            # lacked verdicts. It may have received its first verdict since.
+            schema.create_empty(
+                out, name, include_recovery=True, include_open_gap=bool(desk),
+                include_click_targets=name == 'link-clicks' and schema.has_click_targets(c.tables(target)),
+                include_mirrored_logos=name == 'contributor-links' and 'mirrored_cdn_logos' in c.tables(target),
+            )
         else:
             # A desk introduced after cutover has no retired legacy-only tables.
             c.require(desk and desk == name, '未知旧库')
@@ -34,7 +47,13 @@ def split_database(target, db_path, path, name, desk, totals):
             out.execute('BEGIN')
             out.execute('PRAGMA defer_foreign_keys=ON')
             for table in c.tables(out):
-                dest, old, new = c.mapping(out, name if name in schema.SOURCES else 'verdicts', table)
+                dest, old, new = c.mapping(out, mapping_name, table)
+                required = (set(new) - {'rowid'}) | ({'desk'} if desk else set())
+                # Include generated columns too, so a future business extension
+                # cannot silently disappear from an otherwise valid legacy table.
+                columns = {row[1] for row in target.execute(f'PRAGMA table_xinfo({c.quote(dest)})')}
+                c.require(required <= columns <= required | _WORKSPACE_COLUMNS.get(dest, set()),
+                          f'{name}.{table} 字段不能无损投影')
                 where = ' WHERE desk=?' if desk else ''
                 # Desk views page cuts in creation order, independently of their text keys.
                 if table in ('cut_tasks', 'tasks'):
@@ -45,10 +64,10 @@ def split_database(target, db_path, path, name, desk, totals):
                     c.set_sequence(out, table, water[table])
         out.execute('DETACH DATABASE merged')
         c.check(out, name)
-        if name in schema.SOURCES:
+        if known:
             schema.validate(out, name)
         for table in c.tables(out):
-            dest, old, new = c.mapping(out, name if name in schema.SOURCES else 'verdicts', table)
+            dest, old, new = c.mapping(out, mapping_name, table)
             actual = audit.signature(out, table, old)
             c.require(actual == audit.signature(target, dest, new, desk), f'{name}.{table} 逐值检查失败')
             totals[dest] += actual[0]
@@ -57,7 +76,7 @@ def split_database(target, db_path, path, name, desk, totals):
                 cols = c.columns(out, table)
                 c.require(audit.signature(out, table, cols) == audit.signature(target, table, cols, desk),
                           f'{name}.{table} 奖励视图不匹配')
-        restored = c.high_water(out, name if name in schema.SOURCES else 'verdicts')
+        restored = c.high_water(out, mapping_name)
         for table, record in restored.items():
             c.require(record['last_id'] == water.get(table, 0), f'{name}.{table} 序列不能无损恢复')
 
@@ -68,7 +87,7 @@ def export(work, state):
     with c.reader(work / c.CORE) as core:
         slugs = {row[0] for row in core.execute('SELECT slug FROM desks')}
         c.require('goldbach' in slugs, '主桌缺失')
-        reserved = (set(schema.SOURCES) - set(schema.DESKS)) | {'verdicts', 'control_plane', 'goldbach.sqlite3'}
+        reserved = (set(schema.ALL_SOURCES) - set(schema.ALL_DESKS)) | {'verdicts', 'control-plane', 'activity'}
         c.require(all(re.fullmatch('[a-z]+(?:-[a-z]+)*', slug) and slug not in reserved for slug in slugs),
                   '研究桌无法安全映射到旧文件名')
         c.require(not core.execute('SELECT 1 FROM lifecycle_tasks WHERE closing_event IS NOT NULL LIMIT 1').fetchone(),
