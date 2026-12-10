@@ -587,6 +587,65 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         self.assertFalse((store.proofs_dir / task["file"]).exists())
         self.assertEqual(store.get_verified_imports_bytes(), imports)
 
+    def test_refute_superseded_when_desk_solves_during_verification(self) -> None:
+        from web.desk.schema import ensure_verdicts_table
+
+        app = self.rt.current_app
+        store = app.CONTROL_PLANE.store
+        task = store.list_tasks(desk="goldbach", status="open", limit=1)["tasks"][0]
+        submitter = store.issue_token("alice", ["submit"])
+        worker = store.issue_token("ci-worker", ["worker"])
+        prep = store.prepare_task_target(task["id"], "refute")
+        sub = store.create_submission(
+            task_id=task["id"], kind="refute", actor=submitter,
+            files={prep["target_file"]: f"theorem refuted_demo : ¬ ({task['statement']}) := by sorry_free_proof\n".encode()},
+        )
+        job = store.worker_lease_job(actor=worker, worker_id="ci-worker", capabilities=["standard"])
+        desk = app.DESKS[task["desk"]]
+        with desk.transaction(write=True) as conn:
+            ensure_verdicts_table(conn, desk.db_path)
+            verdict = {"lemma_id": task["id"], "kind": "prove", "verdict": "ACCEPTED"}
+            conn.execute("INSERT INTO verdicts VALUES (1, 1, ?)", (json.dumps(verdict).encode(),))
+
+        imports = store.get_verified_imports_bytes()
+        store.worker_complete_job(
+            job["job_id"], actor=worker, lease_token=job["lease_token"], body={"verdict": "accepted"},
+        )
+        submission = store.get_submission(sub["submission_id"])
+        self.assertEqual(submission["state"], "superseded")
+        self.assertEqual(submission["points_awarded"], 0)
+        self.assertEqual(store.get_task(task["id"])["status"], "proved")
+        self.assertFalse((store.proofs_dir / prep["target_file"]).exists())
+        self.assertEqual(store.get_verified_imports_bytes(), imports)
+
+    def test_desk_read_error_prevents_submission_settlement(self) -> None:
+        import sqlite3
+        from unittest.mock import patch
+
+        app = self.rt.current_app
+        store = app.CONTROL_PLANE.store
+        task = store.list_tasks(desk="goldbach", status="open", limit=1)["tasks"][0]
+        submitter = store.issue_token("alice", ["submit"])
+        worker = store.issue_token("ci-worker", ["worker"])
+        sub = store.create_submission(
+            task_id=task["id"], kind="prove", actor=submitter,
+            files={task["file"]: f"theorem solved_demo : {task['statement']} := by sorry_free_proof\n".encode()},
+        )
+        job = store.worker_lease_job(actor=worker, worker_id="ci-worker", capabilities=["standard"])
+        desk = app.DESKS[task["desk"]]
+        with patch.object(desk, "proved_gaps", side_effect=sqlite3.OperationalError("Desk read failed")):
+            st, _, raw = self._req(
+                "POST", f"/api/v1/worker/jobs/{job['job_id']}/result",
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {worker['token']}"},
+                body=json.dumps({"lease_token": job["lease_token"], "verdict": "accepted"}).encode(),
+            )
+        self.assertEqual(st, 500, raw.decode("utf-8", "replace"))
+        self.assertEqual(json.loads(raw)["error"], "internal_error")
+        submission = store.get_submission(sub["submission_id"])
+        self.assertEqual(submission["state"], "running")
+        self.assertEqual(submission["points_awarded"], 0)
+        self.assertEqual(store.get_task(task["id"])["status"], "open")
+
     def test_07_legacy_goldbach_cli_submits_dynamic_task_via_desk_upload(self) -> None:
         import struct
         import time

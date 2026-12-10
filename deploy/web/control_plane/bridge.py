@@ -192,18 +192,15 @@ def ensure_legacy_cut_task_seeded(
 
 
 def _desk_refuted_gaps(conn: sqlite3.Connection) -> set[str]:
-    try:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(goldbach_leases)").fetchall()}
-        if not {"gap", "kind", "verdict"} <= cols:
-            return set()
-        return {
-            r[0]
-            for r in conn.execute(
-                "SELECT DISTINCT gap FROM goldbach_leases WHERE kind='refute' AND verdict='ACCEPTED'"
-            ).fetchall()
-        }
-    except sqlite3.Error:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(goldbach_leases)").fetchall()}
+    if not {"gap", "kind", "verdict"} <= cols:
         return set()
+    return {
+        r[0]
+        for r in conn.execute(
+            "SELECT DISTINCT gap FROM goldbach_leases WHERE kind='refute' AND verdict='ACCEPTED'"
+        ).fetchall()
+    }
 
 
 def _sync_control_plane_reductions(
@@ -366,28 +363,25 @@ def seed_tasks_from_desks(
         static_gaps = getattr(desk, "gaps", None) or {}
         gap: dict[str, Any] = static_gaps.get(task["id"], {})
         if desk is not None:
-            try:
-                with desk.transaction() as conn:
-                    proved = set(desk.proved_gaps(conn))
-                    refuted = _desk_refuted_gaps(conn)
-                    if not gap and conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cut_tasks'"
-                    ).fetchone():
-                        crow = conn.execute(
-                            "SELECT descriptor FROM cut_tasks WHERE id = ?", (task["id"],)
-                        ).fetchone()
-                        if crow is not None:
-                            parsed = _parse_cut_descriptor(crow[0])
-                            if parsed is not None:
-                                gap = parsed
-                                if _reductions is not None:
-                                    try:
-                                        if task["id"] in _reductions.inactive_tasks(conn, static_gaps):
-                                            gap = {**gap, "claims_closed": True}
-                                    except (sqlite3.Error, ValueError, KeyError):
-                                        pass
-            except sqlite3.Error:
-                pass
+            with desk.transaction() as conn:
+                proved = set(desk.proved_gaps(conn))
+                refuted = _desk_refuted_gaps(conn)
+                if not gap and conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cut_tasks'"
+                ).fetchone():
+                    crow = conn.execute(
+                        "SELECT descriptor FROM cut_tasks WHERE id = ?", (task["id"],)
+                    ).fetchone()
+                    if crow is not None:
+                        parsed = _parse_cut_descriptor(crow[0])
+                        if parsed is not None:
+                            gap = parsed
+                            if _reductions is not None:
+                                try:
+                                    if task["id"] in _reductions.inactive_tasks(conn, static_gaps):
+                                        gap = {**gap, "claims_closed": True}
+                                except (ValueError, KeyError):
+                                    pass
         status = desk_status(task["id"], task["module"], gap, proved, refuted)
         if status != "open":
             close_if_open(task["id"], task["desk"], task["module"], status)

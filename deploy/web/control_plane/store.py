@@ -2411,7 +2411,7 @@ class PlatformStore:
             if final_verdict == "accepted":
                 # Enforce business rules BEFORE any proof publication
                 status = task["status"]
-                if status == "open" and sub["kind"] == "prove" and task["origin"] == "seed" and self.desk_task_status:
+                if status == "open" and sub["kind"] in ("prove", "refute") and task["origin"] == "seed" and self.desk_task_status:
                     # The original Desk may have solved this task since import; the hook also closes the row.
                     status = self.desk_task_status(task)
                 if status != "open":
