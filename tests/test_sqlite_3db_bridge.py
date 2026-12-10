@@ -214,6 +214,97 @@ class BridgeTests(unittest.TestCase):
             self.archived()
         self.assertIsNone(self.lease()["published_sha"])
 
+    def test_non_pool_superseded_lease_accept_reject_cancel_and_error(self):
+        # Production GOLDBACH_SHARED_REWARDS=0: desk.settle() releases competing in-flight
+        # leases with release_reason='superseded' before their CI v4 jobs finish.
+        released_at = FINISHED - 120
+        self.db.execute(
+            "UPDATE goldbach_leases SET released_at=?, release_reason='superseded' WHERE desk='goldbach' AND token_hash='old'",
+            (released_at,),
+        )
+        # 1) Concurrent accepted proof after winner already settled the gap
+        self.db.execute("UPDATE submissions SET state='superseded'")
+        self.db.execute("UPDATE jobs SET stage='superseded'")
+        self.db.execute("UPDATE tasks SET canonical_submission_id='winner' WHERE id='g'")
+        self.db.execute("UPDATE verified_proofs SET submission_id='winner'")
+        self.assertTrue(self.verified())
+        self.assertFalse(self.verified())
+        lease = self.lease()
+        self.assertEqual(lease["verdict"], "ACCEPTED")
+        self.assertEqual(lease["finished_at"], FINISHED)
+        self.assertEqual(lease["released_at"], released_at)
+        self.assertEqual(lease["release_reason"], "superseded")
+        self.assertEqual(self.verdict_count(), 1)
+        with self.assertRaises(ValueError):
+            self.archived()
+
+        # 2) Rejected callback on a lease already marked superseded
+        self.db.execute("DELETE FROM verdicts")
+        self.db.execute(
+            "UPDATE goldbach_leases SET run_id=NULL, verdict=NULL, finished_at=NULL, private_diagnostic=NULL "
+            "WHERE desk='goldbach' AND token_hash='old'"
+        )
+        self._set_outcome("rejected")
+        args = self.app, self.store, "j", dict(verdict="rejected")
+        self.assertTrue(bridge.sync_rejected_to_desk(*args))
+        self.assertFalse(bridge.sync_rejected_to_desk(*args))
+        lease = self.lease()
+        self.assertEqual(lease["verdict"], "REJECTED")
+        self.assertEqual(lease["finished_at"], FINISHED)
+        self.assertEqual(lease["released_at"], released_at)
+        self.assertEqual(lease["release_reason"], "superseded")
+        self.assertEqual(lease["private_diagnostic"], "test")
+
+        # 3) Error & cancelled callbacks on a lease already marked superseded preserve release metadata
+        self.db.execute("DELETE FROM verdicts")
+        self.db.execute(
+            "UPDATE goldbach_leases SET run_id=NULL, verdict=NULL, finished_at=NULL, private_diagnostic=NULL "
+            "WHERE desk='goldbach' AND token_hash='old'"
+        )
+        self._set_outcome("error")
+        self.assertTrue(bridge.sync_rejected_to_desk(self.app, self.store, "j", dict(verdict="error")))
+        self.assertFalse(bridge.sync_rejected_to_desk(self.app, self.store, "j", dict(verdict="error")))
+        lease = self.lease()
+        self.assertEqual((lease["released_at"], lease["release_reason"], lease["private_diagnostic"]),
+                         (released_at, "superseded", "test"))
+        self.db.execute("UPDATE submissions SET state='superseded', diagnostic='cancelled after settle'")
+        self.db.execute("UPDATE jobs SET state='cancelled', stage='superseded', result_json='{}'")
+        self.assertTrue(bridge.sync_cancelled_to_desk(self.app, self.store, "j"))
+        self.assertFalse(bridge.sync_cancelled_to_desk(self.app, self.store, "j"))
+        lease = self.lease()
+        self.assertEqual((lease["released_at"], lease["release_reason"], lease["private_diagnostic"]),
+                         (released_at, "superseded", "cancelled after settle"))
+        self.assertEqual(self.verdict_count(), 0)
+
+    def test_corrupted_release_reason_still_rejected(self):
+        self.db.execute(
+            "UPDATE goldbach_leases SET released_at=?, release_reason='bogus' WHERE desk='goldbach' AND token_hash='old'",
+            (FINISHED - 10,),
+        )
+        with self.assertRaises(ValueError):
+            self.verified()
+        self.assertEqual(self.verdict_count(), 0)
+
+    def test_recover_bound_jobs_drains_superseded_outbox_head(self):
+        released_at = FINISHED - 60
+        self.db.execute(
+            "UPDATE goldbach_leases SET released_at=?, release_reason='superseded' WHERE desk='goldbach' AND token_hash='old'",
+            (released_at,),
+        )
+        self.db.execute("UPDATE submissions SET state='superseded'")
+        self.db.execute("UPDATE jobs SET stage='superseded'")
+        self.db.execute("UPDATE tasks SET canonical_submission_id='winner' WHERE id='g'")
+        self.db.execute("UPDATE verified_proofs SET submission_id='winner'")
+        job = self.db.execute("SELECT * FROM jobs WHERE id='j'").fetchone()
+        bridge.queue_bound_job(self.db, job, "accepted", FINISHED)
+        self.store.three_db_lifecycle = self.desk.three_db_lifecycle
+        self.store._tx = lambda: self.db
+        bridge.recover_bound_jobs(self.app, self.store)
+        pending = self.db.execute("SELECT COUNT(*) FROM core_outbox WHERE processed_at IS NULL").fetchone()[0]
+        self.assertEqual(pending, 0)
+        self.assertEqual(self.lease()["verdict"], "ACCEPTED")
+        self.assertEqual(self.lease()["released_at"], released_at)
+
     def test_helper_file_needs_confirmed_parent_commit(self):
         helper = dict(path="lean/Conjectures/Test/Extra.lean", sha256="d"*64, bytes=2)
         files = FILES + [helper]

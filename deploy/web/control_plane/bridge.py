@@ -22,7 +22,7 @@ from typing import Any
 from . import policy
 from .store import PlatformStore
 from ..dep_overlay import apply_runtime_proof_imports
-from ..desk.protocol import submission_files_digest
+from ..desk.protocol import RELEASE_REASONS, submission_files_digest
 
 try:
     if __package__ and __package__.startswith("deploy."):
@@ -33,6 +33,17 @@ except ImportError:
     _reductions = None
 
 _VALID_ROLES = frozenset({"lemma", "target", "conditional", "endpoint"})
+_RELEASED_LEASE_REASONS = frozenset(RELEASE_REASONS | {"refused"})
+
+
+def _valid_bound_lease_release(lease) -> bool:
+    if lease["released_at"] is None:
+        return True
+    return (
+        isinstance(lease["released_at"], int)
+        and lease["released_at"] > 0
+        and lease["release_reason"] in _RELEASED_LEASE_REASONS
+    )
 
 
 def _parse_cut_descriptor(raw_json: str) -> dict[str, Any] | None:
@@ -843,21 +854,34 @@ def _apply_bound_job(app, store, job_id, outcome, result=None):
         diag = job["diagnostic"][:4000]
         if outcome in ("cancelled", "error"):
             _require_binding(lease["verdict"] is None and lease["finished_at"] is None)
+            _require_binding(_valid_bound_lease_release(lease))
             reason = "superseded" if job["sub_state"] == "superseded" else "abandoned"
-            release = (when, reason) if outcome == "cancelled" else (None, None)
+            if lease["released_at"] is not None:
+                # Preserve an existing release timestamp/reason (e.g. desk.settle() marking a
+                # competing non-pool lease superseded, or an explicit cancel/refusal) while
+                # still recording the latest CI diagnostic idempotently.
+                release = (lease["released_at"], lease["release_reason"])
+            else:
+                release = (when, reason) if outcome == "cancelled" else (None, None)
             if (lease["released_at"], lease["release_reason"], lease["private_diagnostic"]) == (*release, diag):
                 return False
-            _require_binding(lease["released_at"] is None)
             updated = db.execute("""UPDATE main.goldbach_leases
                 SET released_at=?, release_reason=?, private_diagnostic=?
-                WHERE desk=? AND token_hash=? AND task_rev=? AND released_at IS NULL
-                 AND verdict IS NULL AND finished_at IS NULL""", (*release, diag, *key))
+                WHERE desk=? AND token_hash=? AND task_rev=?
+                 AND released_at IS ? AND release_reason IS ?
+                 AND verdict IS NULL AND finished_at IS NULL""",
+                (*release, diag, *key, lease["released_at"], lease["release_reason"]))
             _require_binding(updated.rowcount == 1)
             check = db.execute("""SELECT released_at,release_reason,private_diagnostic
                 FROM main.goldbach_leases WHERE desk=? AND token_hash=? AND task_rev=?""", key).fetchone()
             _require_binding(check and tuple(check) == (*release, diag))
         else:
-            _require_binding(lease["released_at"] is None and isinstance(when, int) and when > 0)
+            # A competing non-pool acceptance (desk.settle with reward_pool_id IS NULL),
+            # a newer submission, or a concurrent user cancel/refusal may release an in-flight
+            # lease before CI finishes. Preserve released_at/release_reason while still
+            # recording the authoritative verdict (used for 50% concurrent-submission scoring
+            # and private diagnostics).
+            _require_binding(_valid_bound_lease_release(lease) and isinstance(when, int) and when > 0)
             # The legacy helper falls back to wall clock for small timestamps.
             # A replay must have the same ID even with a synthetic or old clock.
             seed = f"v3:bound:{job_id}:{job['sub_id']}".encode()
@@ -923,7 +947,7 @@ def apply_bound_archives_locked(db, entries, desks):
                          and hashes.get(proof["entry_file"]) == proof["entry_sha256"]
                          and policy.relpath_to_module(proof["entry_file"]) == module
                          and lease["verdict"] == "ACCEPTED" and lease["finished_at"] is not None
-                         and lease["run_id"] is not None and lease["released_at"] is None)
+                         and lease["run_id"] is not None and _valid_bound_lease_release(lease))
         # A helper alone cannot publish the parent proof's receipt.
         canonical = db.execute("""SELECT 1 FROM verified_proofs WHERE submission_id=? AND module=?
             AND archived_commit_sha=? AND archived_at IS NOT NULL""", (job["sub_id"], job["module"], sha)).fetchone()
