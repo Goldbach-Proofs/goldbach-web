@@ -1417,6 +1417,67 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertIsNone(self.cp.assembly_lock_info("goldbach", "L-goldbach-dual-a"))
             self.assertIsNone(self.cp.assembly_lock_info("goldbach", child_exclusive))
 
+    def test_verify_and_assembly_forward_statement_imports_to_ci_v4(self) -> None:
+        """Issue #80: tasks declaring verified statement imports must forward statement_imports to CI v4."""
+        env = {
+            "GOLDBACH_CI_DISPATCH_MODE": "v4",
+            "GOLDBACH_CI_V4_URL": "http://127.0.0.1:8780",
+            "GOLDBACH_CI_V4_TOKEN": self.token,
+        }
+        with patch.dict(os.environ, env):
+            self.store.create_tasks(
+                desk="goldbach",
+                items=[
+                    {
+                        "id": "L-goldbach-with-ctx",
+                        "module": "Conjectures.Goldbach.WithCtx",
+                        "statement": "3 + 3 = 6",
+                        "imports": ["Conjectures.Goldbach.InMain"],
+                        "plain_statement": {"zh": "带依赖题面", "en": "Contextual statement"},
+                    }
+                ],
+                actor=self.store.authenticate_token(self.admin["token"]),
+                skip_lean_check=True,
+            )
+            sub_res = self.store.create_submission(
+                task_id="L-goldbach-with-ctx",
+                kind="prove",
+                files={
+                    "lean/Conjectures/Goldbach/WithCtx.lean": (
+                        b"import Mathlib\nimport Conjectures.Goldbach.InMain\n"
+                        b"theorem Conjectures.Goldbach.WithCtx : 3 + 3 = 6 := rfl\n"
+                    )
+                },
+                actor=self.alice,
+            )
+            self.assertTrue(sub_res.get("job_id"))
+            dispatcher = ci_v4.CiV4Dispatcher(self.store, client=self.fake_client, public_origin="https://www.goldbach.tech")
+            self.assertGreaterEqual(dispatcher.dispatch_pending_once(), 1)
+            verify_metas = [m for m, _ in self.fake_client.submitted if m.get("task_id") == "L-goldbach-with-ctx"]
+            self.assertEqual(len(verify_metas), 1)
+            self.assertEqual(verify_metas[0].get("statement_imports"), ["Conjectures.Goldbach.InMain"])
+
+            # Also check legacy assembly forwarding preserves parent's statement_imports (distinct from proof imports)
+            asm_job_id = self.store.enqueue_legacy_assembly_job(
+                desk="goldbach",
+                parent_id="L-goldbach-with-ctx",
+                legacy_run=999,
+                plan_hash="abc123def4567890",
+                module="Conjectures.Cuts.Assembly" + "a" * 24,
+                entry_file="lean/Conjectures/Cuts/Assembly" + "a" * 24 + ".lean",
+                statement="3 + 3 = 6",
+                statement_sha256=policy.sha256_text("3 + 3 = 6"),
+                cut_module="Conjectures.Cuts.Cut9999",
+                premises=[],
+                imports=["Conjectures.Cuts.Cut9999"],
+                source="import Mathlib\n",
+            )
+            self.assertIsNotNone(asm_job_id)
+            self.assertGreaterEqual(dispatcher.dispatch_pending_once(), 1)
+            asm_metas = [m for m, _ in self.fake_client.submitted if m.get("job_id") == asm_job_id]
+            self.assertEqual(len(asm_metas), 1)
+            self.assertEqual(asm_metas[0].get("statement_imports"), ["Conjectures.Goldbach.InMain"])
+
 
 if __name__ == "__main__":
     unittest.main()

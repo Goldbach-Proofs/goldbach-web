@@ -2798,6 +2798,13 @@ class PlatformStore:
                 })
                 premise_terms.append(actual_decl)
 
+            parent_stmt_imports = [
+                str(m).strip() for m in json.loads(parent["imports_json"] or "[]") if str(m).strip()
+            ]
+            for m in parent_stmt_imports:
+                if m not in ordered_imports:
+                    ordered_imports.append(m)
+
             imports_block = "\n".join(["import Mathlib"] + [f"import {m}" for m in ordered_imports])
             asm_source = (
                 f"{imports_block}\n\n"
@@ -2817,6 +2824,7 @@ class PlatformStore:
                 "cut_sha256": cut_sha,
                 "cut_decl": cut_decl,
                 "imports": ordered_imports,
+                "statement_imports": parent_stmt_imports,
                 "premises": premise_entries,
                 "statement": parent["statement"],
                 "statement_sha256": parent["statement_sha256"],
@@ -2856,7 +2864,7 @@ class PlatformStore:
         target_key = f"legacy_asm:{desk}:{legacy_run}:{plan_hash[:16]}"
         now = int(time.time())
         with self._tx():
-            parent = self._conn.execute("SELECT status FROM tasks WHERE id = ?", (parent_id,)).fetchone()
+            parent = self._conn.execute("SELECT status, imports_json FROM tasks WHERE id = ?", (parent_id,)).fetchone()
             if not parent or parent["status"] != "open":
                 return None
             existing = self._conn.execute(
@@ -2865,6 +2873,9 @@ class PlatformStore:
             ).fetchone()
             if existing:
                 return None
+            parent_stmt_imports = [
+                str(m).strip() for m in json.loads(parent["imports_json"] or "[]") if str(m).strip()
+            ]
             job_id = "job_" + secrets.token_hex(12)
             payload = {
                 "legacy_assembly": True,
@@ -2878,6 +2889,7 @@ class PlatformStore:
                 "entry_file": entry_file,
                 "cut_module": cut_module,
                 "imports": imports,
+                "statement_imports": parent_stmt_imports,
                 "premises": premises,
                 "statement": statement,
                 "statement_sha256": statement_sha256,

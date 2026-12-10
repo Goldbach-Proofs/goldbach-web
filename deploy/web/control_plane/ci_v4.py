@@ -456,6 +456,7 @@ class CiV4Dispatcher:
 
                 files = self.store.read_submission_files(item["target_id"])
                 archive_bytes, archive_sha = build_tar_gz(files)
+                stmt_imports = [str(x).strip() for x in (payload.get("imports") or []) if str(x).strip()]
                 meta = {
                     "job_id": job_id,
                     "task_id": str(payload.get("task_id") or ""),
@@ -465,6 +466,7 @@ class CiV4Dispatcher:
                     "entry_file": str(payload["entry_file"]),
                     "frozen_statement": str(payload["statement"]),
                     "statement_sha256": str(payload["statement_sha256"]),
+                    **({"statement_imports": stmt_imports} if stmt_imports else {}),
                     "bundle_sha256": archive_sha,
                     "submitter": str(item.get("submitter") or "contributor"),
                     "submitted_at": _iso_utc(item["created_at"]),
@@ -482,6 +484,7 @@ class CiV4Dispatcher:
                 sources = payload.get("sources") or {}
                 files = {str(k): str(v).encode("utf-8") for k, v in sources.items()}
                 archive_bytes, archive_sha = build_tar_gz(files)
+                asm_stmt_imports = [str(x).strip() for x in (payload.get("statement_imports") or []) if str(x).strip()]
                 meta = {
                     "job_id": job_id,
                     "task_id": str(payload.get("task_id") or payload.get("parent_id") or ""),
@@ -491,6 +494,7 @@ class CiV4Dispatcher:
                     "entry_file": str(payload["entry_file"]),
                     "frozen_statement": str(payload["statement"]),
                     "statement_sha256": str(payload["statement_sha256"]),
+                    **({"statement_imports": asm_stmt_imports} if asm_stmt_imports else {}),
                     "bundle_sha256": archive_sha,
                     "submitter": "goldbach-assembly",
                     "submitted_at": _iso_utc(item["created_at"]),
