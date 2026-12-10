@@ -163,7 +163,7 @@ def request_handler():
                 try:
                     cache_dir.mkdir(parents=True,exist_ok=True)
                     suffix = "-ov" if (overlay_from_fallback and runtime_overlay is not None) else ""
-                    cached_graph=cache_dir/f"fact-graph-{catalogue_rev[:16]}{suffix}.sqlite"
+                    cached_graph=cache_dir/f"fact-graph-{catalogue_rev[:16]}-{proof_base_rev or 'unavailable'}{suffix}.sqlite"
                     if not cached_graph.is_file():
                         gaps_doc=json.loads((snapshot/"gaps.json").read_bytes()) if (snapshot/"gaps.json").is_file() else {}
                         problems_doc=json.loads((snapshot/"problems.json").read_bytes()) if (snapshot/"problems.json").is_file() else {}
@@ -375,21 +375,23 @@ def request_handler():
                 if url.path=="/versions": return self.reply(200,(WEB/"versions.html").read_bytes(),"text/html")
                 if url.path=="/verified-imports.json":
                     cp=getattr(app,"CONTROL_PLANE",None)
-                    cp_has_overlay=cp is not None and cp.store.overview().get("verified_imports_count",0)>0
-                    if cp_has_overlay:
+                    raw=verified_imports_raw
+                    cached_gzip=verified_imports_gz
+                    if cp is not None and cp.store.overview().get("verified_imports_count",0)>0:
                         from web.control_plane.bridge import merge_verified_imports_bytes
-                        raw=merge_verified_imports_bytes(verified_imports_map,cp.store)
-                        compress=app.accepts_gzip(self.headers.get("Accept-Encoding",""))
-                        body=gzip.compress(raw,compresslevel=6,mtime=0) if compress else raw
-                    else:
-                        raw=verified_imports_raw if verified_imports_raw is not None else (snapshot/"verified-imports.json").read_bytes()
-                        compress=app.accepts_gzip(self.headers.get("Accept-Encoding",""))
-                        body=(verified_imports_gz if verified_imports_gz is not None else gzip.compress(raw,compresslevel=6,mtime=0)) if compress else raw
+                        merged=merge_verified_imports_bytes(verified_imports_map,cp.store)
+                        if raw is not None or json.loads(merged):
+                            raw=merged
+                            cached_gzip=None
+                    if raw is None:
+                        return self.reply(503, b'{"error":"verified_imports_unavailable"}')
+                    compress=app.accepts_gzip(self.headers.get("Accept-Encoding",""))
+                    body=(cached_gzip if cached_gzip is not None else gzip.compress(raw,compresslevel=6,mtime=0)) if compress else raw
                     return self.public_conditional(body,encoding="gzip" if compress else None,cache="public, max-age=60",vary=True)
                 if url.path=="/release-status":
                     statusfile=STATE/"status.json"
                     current=json.loads(statusfile.read_bytes()) if statusfile.exists() else {}
-                    return self.reply(200,json.dumps(dict(current,environment=os.environ["WEB_ENV"],serving_sha=os.environ["SITE_SHA"],data_sha=snapshot.name,catalogue_revision=catalogue_rev,proof_base_revision=proof_base_rev)).encode())
+                    return self.reply(200,json.dumps(dict(current,environment=os.environ["WEB_ENV"],serving_sha=os.environ["SITE_SHA"],data_sha=catalogue_rev,catalogue_revision=catalogue_rev,proof_base_revision=proof_base_rev)).encode())
                 if url.path in ("/api/versions/diff","/api/versions/source"):
                     q=parse_qs(url.query); db=POOL/"objects.git"
                     try:

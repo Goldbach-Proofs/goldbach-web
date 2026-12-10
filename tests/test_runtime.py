@@ -224,6 +224,30 @@ class RuntimeVerifiedImports(unittest.TestCase):
                     self.assertEqual(resp_sub.status, 200)
                     self.assertEqual({n["id"] for n in sub["nodes"]}, {"L-goldbach-a", "L-goldbach-b"})
                     self.assertEqual(len(sub["edges"]), 1)
+
+                    for number, updated in enumerate((None, {"Conjectures.New": "c" * 64})):
+                        replacement = snap.with_name(f"{snap.name}-{number:032x}")
+                        replacement.mkdir()
+                        for name in ("revision", "gaps.json", "problems.json", "openings.json"):
+                            (replacement / name).write_bytes((snap / name).read_bytes())
+                        if updated is not None:
+                            (replacement / "verified-imports.json").write_text(json.dumps(updated))
+                        pending = data_root / ".current.next"
+                        pending.symlink_to(replacement)
+                        os.replace(pending, data_root / "current")
+                        conn.request("GET", "/verified-imports.json", headers={"Authorization": auth, "If-None-Match": etag})
+                        changed = conn.getresponse()
+                        changed_body = json.loads(changed.read())
+                        if updated is None:
+                            self.assertEqual(changed.status, 503)
+                            self.assertEqual(changed_body["error"], "verified_imports_unavailable")
+                        else:
+                            self.assertEqual(changed.status, 200)
+                            self.assertEqual(changed_body, updated)
+                        conn.request("GET", "/release-status", headers={"Authorization": auth})
+                        status = conn.getresponse()
+                        self.assertEqual(status.status, 200)
+                        self.assertEqual(json.loads(status.read())["data_sha"], "a" * 40)
                 finally:
                     conn.close()
             finally:
@@ -418,7 +442,8 @@ print(counts)
                 finally:
                     conn.close()
                 self.assertTrue((state / "overlay-cache" / f"overlay-{rev[:16]}.json").is_file())
-                self.assertTrue((state / "graph-cache" / f"fact-graph-{rev[:16]}-ov.sqlite").is_file())
+                index_rev = hashlib.sha256((snap / "verified-imports.json").read_bytes()).hexdigest()[:16]
+                self.assertTrue((state / "graph-cache" / f"fact-graph-{rev[:16]}-{index_rev}-ov.sqlite").is_file())
             finally:
                 proc.terminate()
                 try:

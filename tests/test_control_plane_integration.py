@@ -359,6 +359,18 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         self.assertIn(task["module"], vi)
         self.assertEqual(vi[task["module"]], hashlib.sha256(proof_src.encode("utf-8")).hexdigest())
 
+        if os.name == "posix":
+            current = self.data_root / "current"
+            snapshot = current.resolve()
+            replacement = snapshot.with_name(f"{snapshot.name}-{'0' * 32}")
+            shutil.copytree(snapshot, replacement, ignore=shutil.ignore_patterns("verified-imports.json"))
+            pending = self.data_root / ".current.next"
+            pending.symlink_to(replacement)
+            os.replace(pending, current)
+            st, _, raw = self._req("GET", "/verified-imports.json")
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(raw), {task["module"]: vi[task["module"]]})
+
         # 3) Original Desk DB was updated by bridge so original frontend sees it as proved!
         desk_obj = self.rt.current_app.DESKS["goldbach"]
         with desk_obj.transaction() as dconn:

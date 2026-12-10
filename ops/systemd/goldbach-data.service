@@ -2,6 +2,7 @@
 Description=Refresh the read-only Goldbach data mirror
 [Service]
 Type=oneshot
+TimeoutStartSec=55min
 EnvironmentFile=/etc/goldbach-web/data.env
 ExecStart=/usr/local/lib/goldbach-web/venv/bin/python /usr/local/lib/goldbach-web/ops/content.py
 User=goldbach-data
