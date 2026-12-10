@@ -19,7 +19,7 @@ except ImportError:
     from ..zhihu_oauth import BASE as ZHIHU_PATH
 
 from . import community_showcase, static_release
-from .board import accepts_gzip, verdict_summary
+from .board import accepts_gzip, desk_has_task, verdict_summary
 from .community import QR_CODES, qr_asset
 from .logging_util import emit_event
 from .pages import (
@@ -193,6 +193,13 @@ class GetRoutesMixin:
         key = query.get("lemma", [])
         if set(query) != {"lemma"} or len(key) != 1 or not re.fullmatch(r"L-[A-Za-z0-9_.-]{1,160}", key[0]):
             return self.reply(400, b'{"error":"invalid lemma"}')
+        try:
+            if not desk_has_task(app.BOARD_CACHE, desk, key[0]):
+                return self.reply(404, b'{"error":"task not found"}')
+        except sqlite3.Error as error:
+            app.METRICS.record_sqlite_error()
+            emit_event("sqlite_error", level="ERROR", desk=slug, detail=f"task_exists: {error}")
+            return self.reply(503, b'{"error":"task unavailable"}')
         if not app.BOARD_CACHE.detail_slots.acquire(blocking=False):
             return self.reply(429, b'{"error":"detail_busy"}', retry_after=5)
         try:

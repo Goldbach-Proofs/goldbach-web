@@ -1125,15 +1125,24 @@ class ControlPlane:
 
             raise StoreError("method_not_allowed", f"method {method} not allowed", status=405)
 
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            handler.close_connection = True
+            LOG.debug("control-plane %s %s client disconnected", method, path)
         except StoreError as exc:
             err: dict[str, Any] = {"error": exc.code, "message": exc.message}
             if exc.details is not None:
                 err["details"] = exc.details
-            self._send_json(handler, exc.status, err)
+            try:
+                self._send_json(handler, exc.status, err)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                handler.close_connection = True
         except Exception as exc:
             LOG.exception("control-plane %s %s failed: %s", method, path, exc)
             traceback.print_exc()
-            self._send_json(handler, 500, {"error": "internal_error", "message": str(exc)})
+            try:
+                self._send_json(handler, 500, {"error": "internal_error", "message": str(exc)})
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                handler.close_connection = True
 
     def _handle_desk_upload(self, handler: Any) -> None:
         """Accept a signed legacy goldbach.py GBDL v1/v2 bundle upload for a dynamic control-plane task."""

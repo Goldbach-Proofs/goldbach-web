@@ -295,13 +295,51 @@ def _sync_control_plane_reductions(
     return touched
 
 
-def _apply_control_plane_proof_imports(app: Any, store: PlatformStore) -> set[str]:
+def _invalidate_desk_cache(
+    app: Any,
+    desk_obj: Any,
+    *,
+    verdicts: bool = False,
+    soft: bool = False,
+    trigger_refresh: bool = False,
+) -> None:
+    """Invalidate a desk's board cache, tolerating legacy test mocks without a `soft` kwarg."""
+    inv = getattr(app, "invalidate_desk_cache", None)
+    if callable(inv):
+        if soft:
+            try:
+                inv(desk_obj, verdicts=verdicts, soft=True)
+            except TypeError:
+                inv(desk_obj, verdicts=verdicts)
+        else:
+            inv(desk_obj, verdicts=verdicts)
+    if soft and trigger_refresh:
+        board_cache = getattr(app, "BOARD_CACHE", None)
+        if (
+            board_cache is not None
+            and isinstance(getattr(board_cache, "snapshots", None), dict)
+            and desk_obj in board_cache.snapshots
+            and callable(getattr(app, "research_status", None))
+        ):
+            try:
+                from .. import board as _board
+            except ImportError:
+                from web import board as _board  # type: ignore[no-redef]
+            _board.trigger_background_refresh(app, desk_obj)
+
+
+def _apply_control_plane_proof_imports(
+    app: Any,
+    store: PlatformStore,
+    *,
+    relpaths: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> set[str]:
     """Scan control-plane/proofs/ for verified Lean imports and sync edges into live DESKS + gap lists."""
     desks = getattr(app, "DESKS", None) or {}
     proofs_dir = getattr(store, "proofs_dir", None)
     if not desks or not proofs_dir:
         return set()
-    touched_by_desk = apply_runtime_proof_imports(desks, proofs_dir)
+    touched_by_desk = apply_runtime_proof_imports(desks, proofs_dir, relpaths=relpaths)
     if not touched_by_desk:
         return set()
     goldbach_gaps = getattr(app, "GAPS", None)
@@ -617,13 +655,37 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
 
     module = task.get("resolved_module") or task["module"]
     sha = task.get("resolved_sha256")
-    if not sha:
-        with store._lock:
-            row = store._conn.execute(
-                "SELECT entry_sha256 FROM verified_proofs WHERE module = ?",
-                (module,),
-            ).fetchone()
-        sha = row["entry_sha256"] if row else None
+    proof_relpaths: list[str] = []
+    with store._lock:
+        row = store._conn.execute(
+            "SELECT entry_sha256, entry_file, files_json FROM verified_proofs WHERE module = ?",
+            (module,),
+        ).fetchone()
+    if row:
+        if not sha:
+            sha = row["entry_sha256"]
+        if row["entry_file"]:
+            proof_relpaths.append(str(row["entry_file"]))
+        try:
+            files_meta = json.loads(row["files_json"] or "[]")
+        except (ValueError, TypeError):
+            files_meta = []
+        if isinstance(files_meta, list):
+            for item in files_meta:
+                if isinstance(item, dict) and item.get("path"):
+                    proof_relpaths.append(str(item["path"]))
+    if payload.get("entry_file"):
+        proof_relpaths.append(str(payload["entry_file"]))
+    payload_sources = payload.get("sources")
+    if isinstance(payload_sources, dict):
+        for rel in payload_sources:
+            if isinstance(rel, str):
+                proof_relpaths.append(rel)
+    if not proof_relpaths and task.get("file"):
+        proof_relpaths.append(str(task["file"]))
+    proof_relpaths = list(dict.fromkeys(
+        p.strip() for p in proof_relpaths if str(p or "").strip().endswith(".lean")
+    ))
     if not sha or len(sha) != 64:
         return False
 
@@ -656,8 +718,7 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
                 board_cache = getattr(app, "BOARD_CACHE", None)
                 if board_cache is not None and hasattr(board_cache, "invalidate_claim_counts"):
                     board_cache.invalidate_claim_counts(desk_obj)
-                if hasattr(app, "invalidate_desk_cache"):
-                    app.invalidate_desk_cache(desk_obj, verdicts=True)
+                _invalidate_desk_cache(app, desk_obj, verdicts=True, soft=True, trigger_refresh=True)
             return bool(ok)
         except (sqlite3.Error, ValueError):
             return False
@@ -761,13 +822,17 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
                     desk_obj.record_verdict(record, conn, external_state=external_state)
                 else:
                     desk_obj.record_verdict(record, conn)
-        extra_touched = _apply_control_plane_proof_imports(app, store) if inserted.rowcount == 1 else set()
-        if inserted.rowcount == 1 and hasattr(app, "invalidate_desk_cache"):
-            app.invalidate_desk_cache(desk_obj, verdicts=True)
+        extra_touched = (
+            _apply_control_plane_proof_imports(app, store, relpaths=proof_relpaths)
+            if inserted.rowcount == 1 and proof_relpaths
+            else set()
+        )
+        if inserted.rowcount == 1:
+            _invalidate_desk_cache(app, desk_obj, verdicts=True, soft=True, trigger_refresh=True)
             for other_slug in extra_touched:
                 other_desk = desks.get(other_slug)
                 if other_desk is not None and other_desk is not desk_obj:
-                    app.invalidate_desk_cache(other_desk, verdicts=False)
+                    _invalidate_desk_cache(app, other_desk, verdicts=False, soft=True, trigger_refresh=True)
         return inserted.rowcount == 1
     except (sqlite3.Error, ValueError):
         return False
@@ -836,8 +901,8 @@ def sync_rejected_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
                     (verdict, run_id, verdict, verdict, now, diag, desk_sub_id),
                 )
                 updated_lease = cur.rowcount > 0
-        if (inserted_verdict or updated_lease) and hasattr(app, "invalidate_desk_cache"):
-            app.invalidate_desk_cache(desk_obj, verdicts=True)
+        if inserted_verdict or updated_lease:
+            _invalidate_desk_cache(app, desk_obj, verdicts=True, soft=True, trigger_refresh=True)
         return inserted_verdict or updated_lease
     except (sqlite3.Error, ValueError):
         return False
@@ -892,8 +957,7 @@ def sync_cancelled_to_desk(
             board_cache = getattr(app, "BOARD_CACHE", None)
             if board_cache is not None and hasattr(board_cache, "invalidate_claim_counts"):
                 board_cache.invalidate_claim_counts(desk_obj)
-            if hasattr(app, "invalidate_desk_cache"):
-                app.invalidate_desk_cache(desk_obj, verdicts=False)
+            _invalidate_desk_cache(app, desk_obj, verdicts=False, soft=True, trigger_refresh=True)
         return updated
     except (sqlite3.Error, ValueError):
         return False

@@ -44,6 +44,12 @@ class Gateway(socketserver.UnixStreamServer):
     def finish_request(self, request, address):
         request_handler()(request, address, self)
 
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
 
 def connect_to(path):
     conn = HTTPConnection("localhost", timeout=5)

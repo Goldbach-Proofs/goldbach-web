@@ -8,6 +8,7 @@ directly from a read-only Git mirror without mutating upstream ``gaps.json`` or
 """
 
 from graphlib import TopologicalSorter
+import io
 import json
 import os
 from pathlib import Path
@@ -59,34 +60,37 @@ def _reaches(start, target, graph):
     return False
 
 
-def parse_lean_imports(text):
-    """Extract module names imported in a Lean file header, skipping nested block and line comments."""
+def _parse_lean_imports_lines(lines):
+    """Stream Lean header lines and extract imported module names, skipping nested block and line comments."""
     imports = []
     in_block = 0
-    for raw_line in text.splitlines():
-        line = []
-        i = 0
-        n = len(raw_line)
-        while i < n:
-            if in_block > 0:
-                if raw_line.startswith("/-", i):
-                    in_block += 1
-                    i += 2
-                elif raw_line.startswith("-/", i):
-                    in_block -= 1
-                    i += 2
+    for raw_line in lines:
+        if in_block == 0 and "/-" not in raw_line:
+            cleaned = raw_line.partition("--")[0].strip()
+        else:
+            line = []
+            i = 0
+            n = len(raw_line)
+            while i < n:
+                if in_block > 0:
+                    if raw_line.startswith("/-", i):
+                        in_block += 1
+                        i += 2
+                    elif raw_line.startswith("-/", i):
+                        in_block -= 1
+                        i += 2
+                    else:
+                        i += 1
                 else:
-                    i += 1
-            else:
-                if raw_line.startswith("--", i):
-                    break
-                if raw_line.startswith("/-", i):
-                    in_block += 1
-                    i += 2
-                else:
-                    line.append(raw_line[i])
-                    i += 1
-        cleaned = "".join(line).strip()
+                    if raw_line.startswith("--", i):
+                        break
+                    if raw_line.startswith("/-", i):
+                        in_block += 1
+                        i += 2
+                    else:
+                        line.append(raw_line[i])
+                        i += 1
+            cleaned = "".join(line).strip()
         if not cleaned or cleaned in {"prelude", "module"}:
             continue
         match = HEADER_IMPORT.match(cleaned)
@@ -94,6 +98,17 @@ def parse_lean_imports(text):
             break
         imports.append(match.group(1).replace("«", "").replace("»", ""))
     return imports
+
+
+def parse_lean_imports(text):
+    """Extract module names imported in a Lean file header, skipping nested block and line comments."""
+    return _parse_lean_imports_lines(io.StringIO(text, newline=None))
+
+
+def parse_lean_imports_file(path):
+    """Read only the Lean import header from ``path`` without loading the entire proof body."""
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        return _parse_lean_imports_lines(fh)
 
 
 def _resolve_module_owner(module_name, by_module):
@@ -596,16 +611,44 @@ def apply_dependency_overlay(goldbach_doc, problems_doc, overlay):
     return enriched_goldbach, enriched_problems
 
 
-def apply_runtime_proof_imports(desks, proofs_dir):
+def apply_runtime_proof_imports(desks, proofs_dir, *, relpaths=None):
     """Merge acyclic Lean import dependencies from control-plane/proofs/ into live desk.gaps.
+
+    When ``relpaths`` is provided, only those relative proof paths (e.g. from a newly accepted
+    submission) are scanned instead of walking the entire ``control-plane/proofs/`` tree.
 
     Returns a dict mapping touched desk slug -> set of updated task IDs.
     """
     if not desks or not proofs_dir:
         return {}
-    conjectures_root = Path(proofs_dir) / "lean" / "Conjectures"
+    proofs_base = Path(proofs_dir)
+    conjectures_root = proofs_base / "lean" / "Conjectures"
     if not conjectures_root.is_dir():
         return {}
+
+    if relpaths is not None:
+        root_resolved = conjectures_root.resolve()
+        selected = []
+        seen_paths = set()
+        for raw_rel in relpaths:
+            rel_str = str(raw_rel or "").replace("\\", "/").lstrip("/")
+            if not rel_str.startswith("lean/Conjectures/") or not rel_str.endswith(".lean"):
+                continue
+            candidate = proofs_base / rel_str
+            try:
+                resolved = candidate.resolve()
+                rel_under_conjectures = resolved.relative_to(root_resolved).as_posix()
+            except (OSError, ValueError):
+                continue
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+            selected.append((f"lean/Conjectures/{rel_under_conjectures}", candidate))
+        if not selected:
+            return {}
+        selected.sort(key=lambda item: item[0])
+    else:
+        selected = None
 
     by_id = {}
     owner_slug_of = {}
@@ -632,24 +675,32 @@ def apply_runtime_proof_imports(desks, proofs_dir):
         for gid, gap in by_id.items()
     }
 
-    proofs_base = Path(proofs_dir)
+    if selected is None:
+        iter_items = []
+        for lean_path in sorted(conjectures_root.rglob("*.lean")):
+            try:
+                rel = lean_path.relative_to(proofs_base).as_posix()
+            except ValueError:
+                continue
+            iter_items.append((rel, lean_path))
+    else:
+        iter_items = selected
+
     touched = {}
-    for lean_path in sorted(conjectures_root.rglob("*.lean")):
+    for rel, lean_path in iter_items:
         try:
             if not lean_path.is_file() or lean_path.stat().st_size > MAX_BLOB_BYTES:
                 continue
-            rel = lean_path.relative_to(proofs_base).as_posix()
             if not rel.startswith("lean/") or not rel.endswith(".lean"):
                 continue
             mod_name = rel[5:-5].replace("/", ".")
             owner_id = _resolve_module_owner(mod_name, by_module)
             if owner_id is None:
                 continue
-            text = lean_path.read_text(encoding="utf-8", errors="replace")
+            imports = parse_lean_imports_file(lean_path)
         except (OSError, ValueError):
             continue
 
-        imports = parse_lean_imports(text)
         if not imports:
             continue
 

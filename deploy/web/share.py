@@ -1,6 +1,8 @@
 """Rankings snapshots, Zhihu profile enrichment, and contributor share-card payloads."""
 
 from functools import lru_cache
+import sqlite3
+from threading import Thread
 import time
 
 try:
@@ -9,6 +11,8 @@ except ImportError:
     from .. import qr
 
 RANKINGS_PAGE_SIZE = 12
+RANKINGS_TTL = 10
+RANKINGS_STALE_MAX = 60
 
 SHARE_SITES = (
     {
@@ -114,13 +118,95 @@ def attach_zhihu_profiles(zhihu, rows):
     return enriched
 
 
+def _store_rankings_snapshot(cache, desk, data, start_gen=None):
+    now_done = time.monotonic()
+    refresh_lock = getattr(cache, "refresh_lock", None)
+    stale_map = getattr(cache, "rankings_snapshots_stale", None)
+    if refresh_lock is not None and start_gen is not None and hasattr(cache, "gen"):
+        with refresh_lock:
+            if cache.gen.get(desk, 0) == start_gen:
+                cache.rankings_snapshots[desk] = (now_done + RANKINGS_TTL, data)
+                if isinstance(stale_map, dict):
+                    stale_map[desk] = (now_done, data)
+            elif isinstance(stale_map, dict) and desk in stale_map:
+                stale_map[desk] = (now_done, data)
+        return
+    cache.rankings_snapshots[desk] = (now_done + RANKINGS_TTL, data)
+    if isinstance(stale_map, dict):
+        stale_map[desk] = (now_done, data)
+
+
+def _trigger_rankings_refresh(cache, desk):
+    refresh_lock = getattr(cache, "refresh_lock", None)
+    refreshing = getattr(cache, "rankings_refreshing", None)
+    lock = cache.rankings_lock(desk) if hasattr(cache, "rankings_lock") else None
+    if refresh_lock is None or refreshing is None or lock is None:
+        return False
+    with refresh_lock:
+        if desk in refreshing:
+            return True
+        refreshing.add(desk)
+
+    def _refresh():
+        try:
+            with lock:
+                cached = cache.rankings_snapshots.get(desk)
+                if cached and cached[0] > time.monotonic():
+                    return
+                with refresh_lock:
+                    start_gen = cache.gen.get(desk, 0) if hasattr(cache, "gen") else None
+                desk_status = desk.public_status()
+                data = (desk_status["rankings"], desk_status["agent_rankings"])
+                _store_rankings_snapshot(cache, desk, data, start_gen=start_gen)
+        except sqlite3.Error:
+            pass
+        finally:
+            with refresh_lock:
+                refreshing.discard(desk)
+
+    slug = getattr(desk, "slug", "desk")
+    Thread(target=_refresh, name=f"rankings-{slug}", daemon=True).start()
+    return True
+
+
 def rankings_snapshot(cache, desk):
+    now = time.monotonic()
     cached = cache.rankings_snapshots.get(desk)
-    if cached and cached[0] > time.monotonic():
+    if cached and cached[0] > now:
         return cached[1]
+    stale_data = None
+    if cached and now - cached[0] <= RANKINGS_STALE_MAX:
+        stale_data = cached[1]
+    else:
+        stale_map = getattr(cache, "rankings_snapshots_stale", None)
+        if isinstance(stale_map, dict):
+            stale_entry = stale_map.get(desk)
+            if stale_entry and now - stale_entry[0] <= RANKINGS_STALE_MAX:
+                stale_data = stale_entry[1]
+    if stale_data is not None and _trigger_rankings_refresh(cache, desk):
+        return stale_data
+
+    lock = cache.rankings_lock(desk) if hasattr(cache, "rankings_lock") else None
+    if lock is not None:
+        with lock:
+            now = time.monotonic()
+            cached = cache.rankings_snapshots.get(desk)
+            if cached and cached[0] > now:
+                return cached[1]
+            refresh_lock = getattr(cache, "refresh_lock", None)
+            if refresh_lock is not None and hasattr(cache, "gen"):
+                with refresh_lock:
+                    start_gen = cache.gen.get(desk, 0)
+            else:
+                start_gen = None
+            desk_status = desk.public_status()
+            data = (desk_status["rankings"], desk_status["agent_rankings"])
+            _store_rankings_snapshot(cache, desk, data, start_gen=start_gen)
+            return data
+
     desk_status = desk.public_status()
     data = (desk_status["rankings"], desk_status["agent_rankings"])
-    cache.rankings_snapshots[desk] = (time.monotonic() + 10, data)
+    _store_rankings_snapshot(cache, desk, data)
     return data
 
 

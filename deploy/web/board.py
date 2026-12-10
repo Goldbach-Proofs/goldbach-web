@@ -21,7 +21,7 @@ except ImportError:
     from .. import reductions
 
 from .dep_overlay import _reaches
-from .share import RANKINGS_PAGE_SIZE, attach_zhihu_profiles
+from .share import RANKINGS_PAGE_SIZE, RANKINGS_TTL, attach_zhihu_profiles
 
 ENDPOINT = "L-goldbach-binary-pointwise-positivity"
 
@@ -70,6 +70,9 @@ class BoardCache:
         self.verdict_cache = {}
         self.verdict_lock = Lock()
         self.rankings_snapshots = {}
+        self.rankings_snapshots_stale = {}
+        self.rankings_locks = {}
+        self.rankings_refreshing = set()
         self.resolved_cache = {}
         self.refuted_cache = {}
         self.global_graph = None
@@ -93,6 +96,14 @@ class BoardCache:
             if lock is None:
                 lock = Lock()
                 self.locks[desk] = lock
+            return lock
+
+    def rankings_lock(self, desk):
+        with self.refresh_lock:
+            lock = self.rankings_locks.get(desk)
+            if lock is None:
+                lock = Lock()
+                self.rankings_locks[desk] = lock
             return lock
 
     def _soft_expire_locked(self, scope):
@@ -130,8 +141,18 @@ class BoardCache:
                 with self.verdict_lock:
                     self.verdict_gen[desk] = self.verdict_gen.get(desk, 0) + 1
                     self.verdict_cache.pop(desk, None)
-        self.rankings_snapshots.pop(desk, None)
-        self.claim_counts.pop(desk, None)
+            rankings_entry = self.rankings_snapshots.pop(desk, None)
+            if soft:
+                if rankings_entry is not None:
+                    self.rankings_snapshots_stale[desk] = (time.monotonic(), rankings_entry[1])
+            else:
+                self.rankings_snapshots_stale.pop(desk, None)
+        cc_entry = self.claim_counts.pop(desk, None)
+        if soft:
+            if cc_entry is not None:
+                self.claim_counts_stale[desk] = cc_entry[1]
+        else:
+            self.claim_counts_stale.pop(desk, None)
 
     def invalidate_claim_counts(self, desk):
         entry = self.claim_counts.pop(desk, None)
@@ -601,7 +622,9 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
     desk_status = desk.public_status()
     rankings = desk_status["rankings"]
     agent_rankings = desk_status["agent_rankings"]
-    cache.rankings_snapshots[desk] = (time.monotonic() + 10, (rankings, agent_rankings))
+    now_m = time.monotonic()
+    cache.rankings_snapshots[desk] = (now_m + RANKINGS_TTL, (rankings, agent_rankings))
+    cache.rankings_snapshots_stale[desk] = (now_m, (rankings, agent_rankings))
     if board:
         all_time_rows = attach_zhihu_profiles(app.ZHIHU, rankings["all_time"][:RANKINGS_PAGE_SIZE])
         hour_rows = attach_zhihu_profiles(app.ZHIHU, rankings["hour"][:RANKINGS_PAGE_SIZE])
@@ -828,18 +851,24 @@ def rebuild_snapshot(app, desk):
             meta = snapshot_meta(data)
         stale_refreshed = False
         with cache.refresh_lock:
+            now_done = time.monotonic()
             if cache.gen.get(desk, 0) == gen:
-                cache.snapshots[desk] = (time.monotonic() + SNAPSHOT_TTL, data, meta)
-            elif cache.verdict_gen.get(desk, 0) == verdict_gen:
+                cache.snapshots[desk] = (now_done + SNAPSHOT_TTL, data, meta)
+            else:
                 existing = cache.snapshots.get(desk)
-                if existing is None or existing[0] <= time.monotonic():
+                if (
+                    (existing is None and cache.verdict_gen.get(desk, 0) == verdict_gen)
+                    or (existing is not None and existing[0] <= now_done)
+                ):
                     # gen changed during the build, so whatever is cached is already unusable
                     # (invalidate pops it or soft-expires it). Store the freshly built data as an
                     # already-expired snapshot so queued readers reuse it, and refresh async.
                     # Discarding it would freeze the board whenever invalidations arrive at least
-                    # as often as a build takes. A verdict invalidation must never be masked by
-                    # a pre-verdict snapshot.
-                    cache.snapshots[desk] = (time.monotonic() - 0.001, data, meta)
+                    # as often as a build takes. A hard (soft=False) verdict invalidation pops
+                    # snapshots[desk] and bumps verdict_gen, so a pre-verdict build can never
+                    # repopulate an empty slot; when a soft-expired snapshot already exists, our
+                    # serialized build is strictly newer and safely advances it while staying expired.
+                    cache.snapshots[desk] = (now_done - 0.001, data, meta)
                     stale_refreshed = True
         if stale_refreshed:
             trigger_background_refresh(app, desk)
@@ -855,14 +884,21 @@ def trigger_background_refresh(app, desk):
 
     def refresh():
         try:
-            rebuild_snapshot(app, desk)
+            for _ in range(3):
+                with cache.refresh_lock:
+                    start_gen = cache.gen.get(desk, 0)
+                rebuild_snapshot(app, desk)
+                with cache.refresh_lock:
+                    if cache.gen.get(desk, 0) == start_gen:
+                        break
         except sqlite3.Error:
             pass
         finally:
             with cache.refresh_lock:
                 cache.refreshing.discard(desk)
 
-    Thread(target=refresh, name=f"snapshot-{desk.slug}", daemon=True).start()
+    slug = getattr(desk, "slug", "desk")
+    Thread(target=refresh, name=f"snapshot-{slug}", daemon=True).start()
 
 
 def board_snapshot_bundle(app, desk):
@@ -901,22 +937,52 @@ def board_snapshot_bundle(app, desk):
             meta = snapshot_meta(data)
         stale_refreshed = False
         with cache.refresh_lock:
+            now_done = time.monotonic()
             if cache.gen.get(desk, 0) == gen:
-                cache.snapshots[desk] = (time.monotonic() + SNAPSHOT_TTL, data, meta)
-            elif cache.verdict_gen.get(desk, 0) == verdict_gen:
+                cache.snapshots[desk] = (now_done + SNAPSHOT_TTL, data, meta)
+            else:
                 existing = cache.snapshots.get(desk)
-                if existing is None or existing[0] <= time.monotonic():
+                if (
+                    (existing is None and cache.verdict_gen.get(desk, 0) == verdict_gen)
+                    or (existing is not None and existing[0] <= now_done)
+                ):
                     # gen changed during the build, so whatever is cached is already unusable
                     # (invalidate pops it or soft-expires it). Store the freshly built data as an
                     # already-expired snapshot so queued readers reuse it, and refresh async.
                     # Discarding it would freeze the board whenever invalidations arrive at least
-                    # as often as a build takes. A verdict invalidation must never be masked by
-                    # a pre-verdict snapshot.
-                    cache.snapshots[desk] = (time.monotonic() - 0.001, data, meta)
+                    # as often as a build takes. A hard (soft=False) verdict invalidation pops
+                    # snapshots[desk] and bumps verdict_gen, so a pre-verdict build can never
+                    # repopulate an empty slot; when a soft-expired snapshot already exists, our
+                    # serialized build is strictly newer and safely advances it while staying expired.
+                    cache.snapshots[desk] = (now_done - 0.001, data, meta)
                     stale_refreshed = True
         if stale_refreshed:
             trigger_background_refresh(app, desk)
         return data, meta
+
+
+def desk_has_task(cache, desk, gap_id):
+    """Fast task existence check so unknown GET /api/task probes return 404 without holding detail_slots."""
+    gaps = getattr(desk, "gaps", None)
+    if isinstance(gaps, dict) and gap_id in gaps:
+        return True
+    cached = cache.snapshots.get(desk) if cache is not None else None
+    if cached and gap_id in cached[2]["by_id"]:
+        return True
+    if not isinstance(gaps, dict):
+        return True
+    tx = getattr(desk, "transaction", None)
+    if not callable(tx):
+        return True
+    db_path = getattr(desk, "db_path", None)
+    if db_path is not None and not db_path.exists():
+        return False
+    with tx() as conn:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cut_tasks'"
+        ).fetchone():
+            return False
+        return conn.execute("SELECT 1 FROM cut_tasks WHERE id=? LIMIT 1", (gap_id,)).fetchone() is not None
 
 
 def board_snapshot(app, desk):
