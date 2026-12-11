@@ -261,8 +261,14 @@ def bind_submission(db, task, revision, head, handle, kind, module, files, now):
     from ..desk.protocol import submission_files_digest
     from .store import StoreError
 
-    visible = db.execute("SELECT 1 FROM desks WHERE slug=? AND visibility='public'", (task['desk'],)).fetchone()
-    if not visible or task['visibility'] != 'public' or task['task_rev'] != revision or task['closing_event']:
+    allowed_desk_visibility = ('public',) if head else ('public', 'reserve')
+    placeholders = ','.join('?' for _ in allowed_desk_visibility)
+    visible = db.execute(
+        f"SELECT 1 FROM desks WHERE slug=? AND visibility IN ({placeholders})",
+        (task['desk'], *allowed_desk_visibility),
+    ).fetchone()
+    task_visible = task['visibility'] == 'public' if head else task['visibility'] in ('public', 'reserve')
+    if not visible or not task_visible or task['task_rev'] != revision or task['closing_event']:
         raise StoreError('task_changed', 'task is hidden or its version changed', status=409)
     if not head:
         return  # Native bearer submissions have no Desk receipt.

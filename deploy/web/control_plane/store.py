@@ -3820,11 +3820,22 @@ class PlatformStore:
             )
             return job_id
 
-    def get_task_desk(self, task_id: str) -> str | None:
+    def get_task_desk(self, task_id: str, *, allow_reserved: bool = False) -> str | None:
+        """Return a live task's desk, optionally including reserve tasks and desks.
+
+        Public callers keep the existing visibility fence. The submission route may
+        opt into reserve visibility after authenticating the submit scope so that a
+        known task ID remains answerable while its task or desk is hidden.
+        """
         with self._lock:
+            visibility_clause = (
+                "t.visibility IN ('public', 'reserve') AND d.visibility IN ('public', 'reserve')"
+                if allow_reserved
+                else "t.visibility='public' AND d.visibility='public'"
+            )
             row = self._conn.execute(
-                """SELECT t.desk FROM tasks t JOIN desks d ON d.slug=t.desk
-                   WHERE t.id=? AND t.visibility='public' AND d.visibility='public'""", (task_id,)
+                f"""SELECT t.desk FROM tasks t JOIN desks d ON d.slug=t.desk
+                    WHERE t.id=? AND {visibility_clause}""", (task_id,)
             ).fetchone()
             return str(row["desk"]) if row else None
 

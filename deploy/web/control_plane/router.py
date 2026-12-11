@@ -1020,7 +1020,7 @@ class ControlPlane:
                     raw_body = self._read_body(handler)
                     meta, files = _parse_submission_payload(handler.headers.get("Content-Type", ""), raw_body, qs)
                     sub_task_id = str(meta.get("task_id", "")).strip()
-                    sub_desk = self.store.get_task_desk(sub_task_id)
+                    sub_desk = self.store.get_task_desk(sub_task_id, allow_reserved=True)
                     if not sub_desk:
                         raise StoreError("task_not_found", f"task {sub_task_id!r} not found", status=404)
                     self._enforce_assembly_lock(sub_desk, sub_task_id)

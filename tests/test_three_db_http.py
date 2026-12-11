@@ -316,10 +316,11 @@ class DeskVisibilityTests(ThreeDatabaseHTTPFixture):
         with self.connection("goldbach.sqlite3") as db:
             self.assertEqual(db.execute("SELECT count(*) FROM verdicts").fetchone()[0], 3)
 
-    def test_visibility_rejects_inflight_and_preserves_private_history(self):
+    def test_hidden_submission_and_visibility_preserve_private_history(self):
         path = "/api/v1/desks/erdos/visibility"
         proof = dict(task_id=self.tid, source="theorem solved_demo : True := by trivial")
-        self.call("/api/v1/submissions", 404, method="POST", scope="submit", **proof)
+        hidden_sub = json.loads(self.call("/api/v1/submissions", 201, method="POST", scope="submit", **proof))
+        self.call("/api/v1/submissions/" + hidden_sub["submission_id"] + "/cancel", method="POST", scope="submit")
         self.call(path, method="POST", scope="admin", visibility="public")
         sub = json.loads(self.call("/api/v1/submissions", 201, method="POST", scope="submit", **proof))
         sub_path = "/api/v1/submissions/" + sub["submission_id"]
@@ -337,6 +338,25 @@ class DeskVisibilityTests(ThreeDatabaseHTTPFixture):
         self.assertIn(self.tid.encode(), self.call("/api/v1/submissions"))
         self.call(sub_path)
         self.call(job_path)
+
+    def test_submission_accepts_a_hidden_task_by_id(self):
+        desk_path = "/api/v1/desks/erdos/visibility"
+        task_path = "/api/v1/tasks/" + self.tid + "/visibility"
+        proof = dict(task_id=self.tid, source="theorem solved_hidden : True := by trivial")
+
+        self.call(desk_path, method="POST", scope="admin", visibility="public")
+        self.call(task_path, method="POST", scope="admin", visibility="reserve")
+        sub = json.loads(self.call("/api/v1/submissions", 201, method="POST", scope="submit", **proof))
+        self.call("/api/v1/submissions/" + sub["submission_id"] + "/cancel", method="POST", scope="submit")
+
+        self.call(task_path, method="POST", scope="admin", visibility="public")
+        self.call(desk_path, method="POST", scope="admin", visibility="reserve")
+        sub = json.loads(self.call("/api/v1/submissions", 201, method="POST", scope="submit", **proof))
+        self.call("/api/v1/submissions/" + sub["submission_id"] + "/cancel", method="POST", scope="submit")
+
+        self.call(desk_path, method="POST", scope="admin", visibility="public")
+        self.call(task_path, method="POST", scope="admin", visibility="public")
+        self.call("/api/v1/submissions", 401, method="POST", **proof)
 
     def test_failed_transaction_never_publishes_staged_view(self):
         with patch.object(self.store, "_audit_locked", side_effect=RuntimeError("rollback")), self.assertRaises(RuntimeError):
