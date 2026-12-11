@@ -597,11 +597,23 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                 for row in pool_cursor.execute("SELECT * FROM public_reward_pools")
             }
             descriptors = list(desk.research_gaps(conn))
+            cp_proved = set()
+            if merged:
+                raw_conn = getattr(conn, "_db", None)
+                if raw_conn is not None:
+                    cp_proved = {
+                        r[0]
+                        for r in raw_conn.execute(
+                            "SELECT id FROM main.tasks WHERE desk = ? AND status = 'proved'",
+                            (desk.slug,),
+                        )
+                    }
             refuted_ids = {
                 g["id"] for g in descriptors
                 if isinstance(g.get("refutation"), dict) and g["refutation"].get("status") == "verified"
             }
             settled = {key for key, (_, proved) in latest.items() if proved}
+            settled.update(cp_proved)
             settled.update(
                 g["id"] for g in descriptors
                 if g.get("assembly") or g["id"] in refuted_ids
@@ -623,7 +635,7 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
             for gap in descriptors:
                 key = gap["id"]
                 result, proved = latest.get(key, (None, False))
-                proved = proved or bool(gap.get("assembly"))
+                proved = proved or bool(gap.get("assembly")) or (key in cp_proved)
                 target = desk.refutation_targets.get(key, key)
                 pool = pools.get((target, desk.statement_hashes.get(target) or reductions.digest(gap["statement"])))
                 if pool:
@@ -707,7 +719,12 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
         "counts": {
             "published": len(gaps),
             "accepted": accepted,
-            "open": sum(not g["resolved"] and g.get("refutation", {}).get("status") != "verified" for g in gaps),
+            "open": sum(
+                not g["resolved"]
+                and g.get("refutation", {}).get("status") != "verified"
+                and g.get("claims_closed_reason") not in RETIRED_CLOSE_REASONS
+                for g in gaps
+            ),
             "attempts": attempts,
         },
     }

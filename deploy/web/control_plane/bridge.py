@@ -23,6 +23,7 @@ from . import policy
 from .store import PlatformStore
 from ..dep_overlay import apply_runtime_proof_imports
 from ..desk.protocol import RELEASE_REASONS, submission_files_digest
+from ..logging_util import emit_event
 
 try:
     if __package__ and __package__.startswith("deploy."):
@@ -813,6 +814,114 @@ def recover_bound_jobs(app, store):
             sync_rejected_to_desk(app, store, job_id, job["result"])
         else:
             sync_verified_to_desk(app, store, job_id, {"verdict": outcome})
+
+
+def reconcile_unsettled_bound_proofs(app, store):
+    """Idempotently settle historical canonical bound proofs missing Desk verdicts/leases
+    and backfill missing published_sha on already-settled archived bound leases.
+    """
+    if app is None or getattr(store, "three_db_lifecycle", None) is None:
+        return {"settled": 0, "archived": 0}
+    service = _merged_workspace(app, store)
+    settled = 0
+    archived = 0
+    with store._lock:
+        unsettled = store._conn.execute("""
+            SELECT j.id AS job_id, j.desk, t.id AS task_id, t.module
+            FROM main.tasks t
+            JOIN main.submissions s
+              ON s.id = t.canonical_submission_id AND s.desk = t.desk
+            JOIN main.jobs j
+              ON j.target_id = s.id AND j.desk = t.desk AND j.kind = 'verify'
+            JOIN main.goldbach_leases l
+              ON l.desk = j.desk AND l.pr = 0
+             AND l.head = json_extract(j.payload_json, '$.desk_submission_id')
+            WHERE t.status IN ('proved', 'refuted')
+              AND t.closing_event IS NULL
+              AND s.state = 'accepted'
+              AND j.state = 'completed'
+              AND l.released_at IS NULL
+              AND l.verdict IS NULL
+              AND l.finished_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM main.verdicts v
+                  WHERE v.desk = t.desk
+                    AND json_extract(CAST(v.body AS TEXT), '$.lemma_id') = t.id
+                    AND json_extract(CAST(v.body AS TEXT), '$.verdict') = 'ACCEPTED'
+                    AND coalesce(json_extract(CAST(v.body AS TEXT), '$.kind'), 'prove') = s.kind
+              )
+            ORDER BY j.finished_at
+        """).fetchall()
+    for row in unsettled:
+        if row["desk"] not in app.DESKS:
+            continue
+        job_id = row["job_id"]
+        try:
+            if _apply_bound_job(app, store, job_id, "accepted"):
+                settled += 1
+                emit_event(
+                    "bound_proof_reconciled",
+                    desk=row["desk"],
+                    task_id=row["task_id"],
+                    job_id=job_id,
+                )
+        except Exception as exc:
+            emit_event(
+                "bound_proof_reconcile_failed",
+                level="WARNING",
+                desk=row["desk"],
+                task_id=row["task_id"],
+                job_id=job_id,
+                detail=repr(exc),
+            )
+    with store._lock:
+        unarchived_leases = store._conn.execute("""
+            SELECT j.desk, s.module, vp.archived_commit_sha, vp.archived_pr_url
+            FROM main.tasks t
+            JOIN main.submissions s
+              ON s.id = t.canonical_submission_id AND s.desk = t.desk
+            JOIN main.jobs j
+              ON j.target_id = s.id AND j.desk = t.desk AND j.kind = 'verify'
+            JOIN main.goldbach_leases l
+              ON l.desk = j.desk AND l.pr = 0
+             AND l.head = json_extract(j.payload_json, '$.desk_submission_id')
+            JOIN main.verified_proofs vp
+              ON vp.desk = t.desk AND vp.submission_id = s.id AND vp.module = s.module
+            WHERE t.status IN ('proved', 'refuted')
+              AND t.closing_event IS NULL
+              AND s.state = 'accepted'
+              AND j.state = 'completed'
+              AND l.verdict = 'ACCEPTED'
+              AND l.finished_at IS NOT NULL
+              AND l.published_sha IS NULL
+              AND vp.archived_commit_sha IS NOT NULL
+              AND vp.archived_at IS NOT NULL
+            ORDER BY j.finished_at
+        """).fetchall()
+    touched_desks = set()
+    for row in unarchived_leases:
+        if row["desk"] not in app.DESKS:
+            continue
+        try:
+            n = _sync_bound_archives(app, service, [{
+                "module": row["module"],
+                "commit_sha": row["archived_commit_sha"],
+                "pr_url": row["archived_pr_url"] or "",
+            }])
+            if n:
+                archived += n
+                touched_desks.add(row["desk"])
+        except Exception as exc:
+            emit_event(
+                "bound_archive_reconcile_failed",
+                level="WARNING",
+                desk=row["desk"],
+                module=row["module"],
+                detail=repr(exc),
+            )
+    if touched_desks:
+        invalidate_desk_views(app, touched_desks)
+    return {"settled": settled, "archived": archived}
 
 
 def _ack_job(store, job_id, outcome):

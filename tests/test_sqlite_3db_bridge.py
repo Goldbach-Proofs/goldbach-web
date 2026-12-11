@@ -366,6 +366,129 @@ class BridgeTests(unittest.TestCase):
             self.archived()
         self.assertEqual(self.verdict_count(), 0)
 
+    def test_reconcile_unsettled_bound_proofs_settles_and_backfills_idempotently(self):
+        import time
+
+        # Simulate a competing open lease claimed while the task was open before the
+        # dual-write gap left tasks='proved' without a Desk verdict/lease settlement.
+        future_exp = int(time.time()) + 3600
+        self.db.execute("UPDATE tasks SET status='open' WHERE id='g'")
+        self.db.execute(
+            """INSERT INTO goldbach_leases(
+                desk,lease_seq,task_rev,token_hash,gap,statement_sha256,handle,ip_key,
+                claimed_at,expires_at,absolute_expires_at,kind,target_module,points)
+            VALUES('goldbach',99,1,'rival','g',?,'bob','1.2.3.4',100,?,?, 'prove', ?, 500)""",
+            (self.lease()["statement_sha256"], future_exp, future_exp, M),
+        )
+        self.db.execute("UPDATE tasks SET status='proved' WHERE id='g'")
+        self.store.three_db_lifecycle = self.desk.three_db_lifecycle
+        self.assertEqual(self.verdict_count(), 0)
+        self.assertIsNone(self.lease()["verdict"])
+        self.assertIsNone(self.lease()["published_sha"])
+
+        res = bridge.reconcile_unsettled_bound_proofs(self.app, self.store)
+        self.assertEqual(res, {"settled": 1, "archived": 1})
+        self.assertEqual(self.verdict_count(), 1)
+        winner = self.lease()
+        self.assertEqual(winner["verdict"], "ACCEPTED")
+        self.assertEqual(winner["finished_at"], FINISHED)
+        self.assertEqual(winner["published_sha"], COMMIT)
+
+        rival = self.db.execute(
+            "SELECT released_at, release_reason FROM goldbach_leases WHERE desk='goldbach' AND token_hash='rival'"
+        ).fetchone()
+        self.assertIsNotNone(rival["released_at"])
+        self.assertEqual(rival["release_reason"], "superseded")
+
+        # Second call is a strict no-op.
+        self.assertEqual(bridge.reconcile_unsettled_bound_proofs(self.app, self.store), {"settled": 0, "archived": 0})
+        self.assertEqual(self.verdict_count(), 1)
+
+    def test_reconcile_unsettled_bound_proofs_skips_when_accepted_verdict_exists(self):
+        # Simulate rival-won verdict already present in verdicts table.
+        self.db.execute(
+            "INSERT INTO verdicts(desk,run_id,attempt,body) VALUES('goldbach',123456789,1,?)",
+            (json.dumps({"lemma_id": "g", "verdict": "ACCEPTED", "kind": "prove"}).encode("utf-8"),),
+        )
+        self.store.three_db_lifecycle = self.desk.three_db_lifecycle
+        res = bridge.reconcile_unsettled_bound_proofs(self.app, self.store)
+        self.assertEqual(res, {"settled": 0, "archived": 0})
+        self.assertIsNone(self.lease()["verdict"])
+        self.assertEqual(self.verdict_count(), 1)
+
+    def test_task_points_freezes_when_not_open(self):
+        from deploy.web.control_plane.store import PlatformStore
+
+        open_row = {"points_base": 1, "opened_at": 1000, "updated_at": 1000, "status": "open"}
+        proved_row = {"points_base": 1, "opened_at": 1000, "updated_at": 2800, "status": "proved"}
+        closed_row = {"points_base": 5, "opened_at": 1000, "updated_at": 1900, "status": "closed"}
+        self.assertEqual(PlatformStore._task_points(None, open_row, now=4600), 1 + (4600 - 1000) // 180)
+        self.assertEqual(PlatformStore._task_points(None, proved_row, now=100_000), 1 + (2800 - 1000) // 180)
+        self.assertEqual(PlatformStore._task_points(None, closed_row, now=100_000), 5 + (1900 - 1000) // 180)
+
+    def test_board_counts_open_excludes_retired_cuts(self):
+        from types import SimpleNamespace
+        from deploy.web import board as board_mod
+        from deploy.web.board import BoardCache
+
+        cut_gap = {
+            "id": "L-test-cut-retired",
+            "statement": "True",
+            "claims_closed": True,
+            "claims_closed_reason": "cut_inactive",
+        }
+        open_gap = {
+            "id": "L-test-open",
+            "statement": "True",
+        }
+        db_path = self.root / "mini_board.sqlite3"
+        c = sqlite3.connect(db_path)
+        c.execute(
+            "CREATE VIEW public_reward_pools AS "
+            "SELECT NULL AS target, NULL AS version, NULL AS points, NULL AS opener_handle, "
+            "NULL AS opened_at, NULL AS closes_at, NULL AS finalized_at WHERE 0"
+        )
+        c.commit()
+        c.close()
+
+        class _FakeDesk:
+            slug = "test-desk"
+            gaps = {cut_gap["id"]: cut_gap, open_gap["id"]: open_gap}
+            refutation_targets = {}
+            statement_hashes = {}
+
+            def __init__(self, path):
+                self.db_path = path
+
+            def research_gaps(self, conn):
+                return [cut_gap, open_gap]
+
+            def resolution_group(self, ids):
+                return set(ids)
+
+            def points(self, key, now, conn):
+                return 1
+
+            def public_status(self):
+                return {
+                    "active": 0, "sessions": 0, "activities": [], "assignments": {},
+                    "rankings": {"all_time": [], "hour": []},
+                    "agent_rankings": {"providers": [], "models": [], "harnesses": []},
+                }
+
+        desk = _FakeDesk(db_path)
+        app = SimpleNamespace(
+            DESK=None,
+            DESKS={"test-desk": desk},
+            BOARD_CACHE=BoardCache(),
+            RELEASE_SHA="a" * 40,
+            TASK_ROUTE={},
+            ZHIHU=SimpleNamespace(public_profiles=lambda handles: {}),
+        )
+        status = board_mod.research_status(app, desk)
+        self.assertEqual(status["counts"]["published"], 2)
+        self.assertEqual(status["counts"]["open"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

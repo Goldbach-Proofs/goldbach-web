@@ -1654,7 +1654,14 @@ class PlatformStore:
         now = now or int(time.time())
         base = int(row["points_base"] or 1)
         opened = int(row["opened_at"] or now)
-        return max(1, base) + max(0, now - opened) // 180
+        keys = row.keys()
+        status = row["status"] if "status" in keys else "open"
+        if status != "open":
+            closed_at = row["updated_at"] if "updated_at" in keys else None
+            effective_now = int(closed_at or opened)
+        else:
+            effective_now = now
+        return max(1, base) + max(0, effective_now - opened) // 180
 
     def _hydrate_task(
         self,

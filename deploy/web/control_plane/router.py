@@ -386,6 +386,7 @@ class ControlPlane:
             return 0
         count = bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store)
         bridge.recover_bound_jobs(self.app_view, self.store)
+        bridge.reconcile_unsettled_bound_proofs(self.app_view, self.store)
         return count
 
     def close(self) -> None:
