@@ -79,7 +79,26 @@ def _sample_desk(**overrides):
 class DynamicDeskGovernanceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.store = PlatformStore(self.tmp.name)
+        self.store = PlatformStore(
+            self.tmp.name,
+            static_desk_profiles={
+                "erdos": {
+                    "slug": "erdos",
+                    "title_zh": "Erdős 问题集",
+                    "title_en": "Erdős Problems",
+                    "summary_zh": "静态目录中的 Erdős 摘要",
+                    "summary_en": "Static catalogue Erdős summary",
+                    "question_zh": "静态 Erdős 问题？",
+                    "question_en": "Static Erdős question?",
+                    "formula": "E(n)",
+                    "background_zh": "静态背景说明",
+                    "background_en": "Static background note",
+                    "materials": [
+                        {"zh": "静态资料", "en": "Static ref", "url": "https://www.erdosproblems.com/"},
+                    ],
+                }
+            },
+        )
         self.admin_tok = self.store.issue_token("super-admin", ["admin", "publish", "submit"])["token"]
         self.publish_tok = self.store.issue_token("desk-publisher", ["publish"])["token"]
         self.submit_tok = self.store.issue_token("plain-submitter", ["submit"])["token"]
@@ -300,31 +319,100 @@ class DynamicDeskGovernanceTests(unittest.TestCase):
             st, created = self._call("POST", "/api/v1/desks", _sample_desk(slug="gamma-lab"), token=self.publish_tok)
             self.assertEqual(st, 201, created)
 
-    def test_seed_desk_profile_cannot_be_mutated_via_patch(self):
+    def test_flagship_goldbach_profile_remains_immutable_while_seed_desks_support_overlay(self):
+        # Flagship goldbach profile stays managed by static templates (409 even for admin)
         for payload in (
-            {"formula": "x = 1"},
+            {"formula": "2n = p + q"},
             {"materials": []},
             {"question_zh": "新问题"},
             {"summary_en": "new summary"},
         ):
-            st, err = self._call("PATCH", "/api/v1/desks/erdos", payload, token=self.admin_tok)
+            st, err = self._call("PATCH", "/api/v1/desks/goldbach", payload, token=self.admin_tok)
             self.assertEqual(st, 409, f"expected 409 for {payload}, got {st}: {err}")
             self.assertEqual(err["error"], "immutable_seed_profile")
 
-        # Title-only PATCH by admin on seed desk still works without writing desk_profiles
-        st, ok = self._call("PATCH", "/api/v1/desks/erdos", {"title_zh": "埃尔德什研究台"}, token=self.admin_tok)
-        self.assertEqual(st, 200, ok)
+        # GET /api/v1/desks/erdos merges static baseline before any desk_profiles row exists (2A)
+        st, before = self._call("GET", "/api/v1/desks/erdos")
+        self.assertEqual(st, 200, before)
+        self.assertEqual(before["origin"], "seed")
+        self.assertEqual(before["formula"], "E(n)")
+        self.assertEqual(before["question_zh"], "静态 Erdős 问题？")
+        self.assertEqual(before["summary_en"], "Static catalogue Erdős summary")
+        self.assertEqual(len(before["materials"]), 1)
         with self.store._lock:
-            has_profiles = self.store._has_desk_profiles_locked()
-            if has_profiles:
-                row = self.store._conn.execute("SELECT 1 FROM desk_profiles WHERE slug = 'erdos'").fetchone()
-                self.assertIsNone(row)
+            row = self.store._conn.execute("SELECT 1 FROM desk_profiles WHERE slug = 'erdos'").fetchone()
+            self.assertIsNone(row)
+
+        # Publish token can partially PATCH non-goldbach seed desk without clobbering untouched fields
+        st, patched = self._call(
+            "PATCH",
+            "/api/v1/desks/erdos",
+            {"formula": "E_new(n)", "summary_zh": "更新后的 Erdős 摘要"},
+            token=self.publish_tok,
+        )
+        self.assertEqual(st, 200, patched)
+        self.assertEqual(patched["origin"], "seed")
+        self.assertEqual(patched["formula"], "E_new(n)")
+        self.assertEqual(patched["summary_zh"], "更新后的 Erdős 摘要")
+        self.assertEqual(patched["summary_en"], "Static catalogue Erdős summary")
+        self.assertEqual(patched["question_zh"], "静态 Erdős 问题？")
+        self.assertEqual(patched["title_zh"], "Erdős 问题集")
+        self.assertEqual(len(patched["materials"]), 1)
+
+        # Saved as origin='seed' and does NOT consume MAX_DYNAMIC_DESKS quota
+        with self.store._lock:
+            prow = self.store._conn.execute(
+                "SELECT formula, origin FROM desk_profiles WHERE slug = 'erdos'"
+            ).fetchone()
+            self.assertEqual(tuple(prow), ("E_new(n)", "seed"))
+        with patch.object(policy, "MAX_DYNAMIC_DESKS", 1):
+            st, dyn = self._call("POST", "/api/v1/desks", _sample_desk(slug="quota-lab"), token=self.publish_tok)
+            self.assertEqual(st, 201, dyn)
+
+        # Explicit blanking of required fields fails with 400; clearing optional materials/background succeeds
+        for bad_patch in ({"formula": ""}, {"question_zh": "   "}, {"summary_en": ""}, {"title_zh": ""}):
+            st, err = self._call("PATCH", "/api/v1/desks/erdos", bad_patch, token=self.publish_tok)
+            self.assertEqual(st, 400, f"expected 400 for {bad_patch}, got {st}: {err}")
+        st, cleared = self._call(
+            "PATCH",
+            "/api/v1/desks/erdos",
+            {"materials": [], "background_zh": "", "background_en": ""},
+            token=self.publish_tok,
+        )
+        self.assertEqual(st, 200, cleared)
+        self.assertEqual(cleared["materials"], [])
+        self.assertEqual(cleared["background_zh"], "")
+        self.assertEqual(cleared["background_en"], "")
+
+        # Publish token still CANNOT change seed desk visibility (requires admin)
+        st, err = self._call(
+            "PATCH",
+            "/api/v1/desks/erdos",
+            {"formula": "E_2(n)", "visibility": "reserve"},
+            token=self.publish_tok,
+        )
+        self.assertEqual(st, 403, err)
+
+        # No-op visibility in same PATCH is still allowed for publish
+        st, noop_vis = self._call(
+            "PATCH",
+            "/api/v1/desks/erdos",
+            {"formula": "E_2(n)", "visibility": "public"},
+            token=self.publish_tok,
+        )
+        self.assertEqual(st, 200, noop_vis)
+        self.assertEqual(noop_vis["formula"], "E_2(n)")
 
 
 class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
     """Verify dynamic desk creation under real three-db workspace + catalogue reload + lossless reverse export."""
 
-    def _build_three_db_fixture(self, parent: Path) -> tuple[Path, Path, Path]:
+    def _build_three_db_fixture(
+        self,
+        parent: Path,
+        *,
+        problems_payload: dict | None = None,
+    ) -> tuple[Path, Path, Path]:
         root = parent / "backup_snap"
         state = root / "state"
         platform_db = state / "control-plane" / "platform.sqlite3"
@@ -352,7 +440,10 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
         snapshot_dir = graph_db.parent
         gap = json.loads((ROOT / "tests/fixtures/gaps.json").read_bytes())["gaps"][0]
         (snapshot_dir / "gaps.json").write_text(json.dumps({"gaps": [gap]}), encoding="utf-8")
-        (snapshot_dir / "problems.json").write_text("{}", encoding="utf-8")
+        (snapshot_dir / "problems.json").write_text(
+            json.dumps(problems_payload or {}, ensure_ascii=False),
+            encoding="utf-8",
+        )
         (snapshot_dir / "history.json").write_text("[]", encoding="utf-8")
         (snapshot_dir / "revision").write_text("a" * 40, encoding="utf-8")
         (snapshot_dir / "verified-imports.json").write_text("{}", encoding="utf-8")
@@ -713,6 +804,141 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
         gaps_by_id = {g["id"]: g for g in reloaded["bounty-lab"]["gaps"]}
         self.assertEqual(gaps_by_id["L-bounty-lab-main"].get("points_base"), 250)
         self.assertNotIn("points_base", gaps_by_id["L-bounty-lab-default"])
+
+    def test_three_db_seed_desk_profile_override_hot_reload_and_reverse_export(self):
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        parent = Path(tmp_dir.name).resolve()
+        seed_problems = {
+            "erdos": {
+                "title": {"zh": "Erdős 静态标题", "en": "Erdős Static Title"},
+                "question": {"zh": "原始静态问题？", "en": "Original static question?"},
+                "summary": {"zh": "原始静态摘要。", "en": "Original static summary."},
+                "formula": "E_static(n)",
+                "background": {"zh": "原始静态背景。", "en": "Original static background."},
+                "materials": [
+                    {"zh": "原始资料", "en": "Original ref", "url": "https://www.erdosproblems.com/"}
+                ],
+                "roadmap": [],
+                "gaps": [],
+            }
+        }
+        work, snapshot_dir, _ = self._build_three_db_fixture(parent, problems_payload=seed_problems)
+        mod = self._boot_three_db_server(parent, work, snapshot_dir, "goldbach_server_3db_seed_override_test")
+
+        from http.server import ThreadingHTTPServer
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), mod.Handler)
+        port = httpd.server_port
+        self.addCleanup(httpd.server_close)
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.shutdown)
+
+        def call(method: str, path: str, *, body: dict | None = None, token: str = "") -> tuple[int, bytes]:
+            headers = {}
+            data = None
+            if body is not None:
+                data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            req = Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+            try:
+                with urlopen(req, timeout=10) as resp:
+                    return resp.status, resp.read()
+            except HTTPError as exc:
+                return exc.code, exc.read()
+
+        pub_tok = mod.CONTROL_PLANE.store.issue_token("seed-editor", ["publish"])["token"]
+        admin_tok = mod.CONTROL_PLANE.store.issue_token("seed-admin", ["admin", "publish"])["token"]
+
+        # 1. Unedited reserve seed desk returns merged static baseline via GET without touching desk_profiles
+        st, raw = call("GET", "/api/v1/desks/erdos", token=pub_tok)
+        self.assertEqual(st, 200, raw)
+        detail = json.loads(raw)
+        self.assertEqual(detail["origin"], "seed")
+        self.assertEqual(detail["visibility"], "reserve")
+        self.assertEqual(detail["title_zh"], "Erdős 静态标题")
+        self.assertEqual(detail["formula"], "E_static(n)")
+        self.assertEqual(detail["question_zh"], "原始静态问题？")
+        self.assertEqual(len(detail["materials"]), 1)
+        with mod.CONTROL_PLANE.store._lock:
+            self.assertFalse(mod.CONTROL_PLANE.store._has_desk_profiles_locked())
+
+        # 2. Publish token can edit profile while reserve (preserving untouched static fields)
+        st, raw = call(
+            "PATCH",
+            "/api/v1/desks/erdos",
+            body={"formula": "E_live(n)", "summary_zh": "上线前修订摘要。"},
+            token=pub_tok,
+        )
+        self.assertEqual(st, 200, raw)
+        edited = json.loads(raw)
+        self.assertEqual(edited["origin"], "seed")
+        self.assertEqual(edited["formula"], "E_live(n)")
+        self.assertEqual(edited["summary_zh"], "上线前修订摘要。")
+        self.assertEqual(edited["question_zh"], "原始静态问题？")
+        self.assertEqual(len(edited["materials"]), 1)
+
+        # 3. Admin promotes reserve -> public; promoted page picks up saved desk_profiles override immediately
+        st, raw = call("POST", "/api/v1/desks/erdos/visibility", body={"visibility": "public"}, token=admin_tok)
+        self.assertEqual(st, 200, raw)
+        st, html = call("GET", "/problems/erdos/?lang=zh")
+        self.assertEqual(st, 200)
+        text = html.decode("utf-8")
+        self.assertIn("E_live(n)", text)
+        self.assertIn("上线前修订摘要。", text)
+        self.assertIn("原始静态问题？", text)
+        self.assertIn("原始资料", text)
+
+        # 4. Live PATCH on public seed desk refreshes HTML immediately WITHOUT flushing goldbach BoardCache
+        gold_cache_before = mod.BOARD_CACHE
+        st, raw = call(
+            "PATCH",
+            "/api/v1/desks/erdos",
+            body={
+                "question_zh": "热更新后的问题？",
+                "question_en": "Hot-reloaded question?",
+                "materials": [],
+                "background_zh": "",
+                "background_en": "",
+            },
+            token=pub_tok,
+        )
+        self.assertEqual(st, 200, raw)
+        self.assertIs(mod.BOARD_CACHE, gold_cache_before)
+
+        st, html_zh = call("GET", "/problems/erdos/?lang=zh")
+        self.assertEqual(st, 200)
+        zh_text = html_zh.decode("utf-8")
+        self.assertIn("热更新后的问题？", zh_text)
+        self.assertIn("E_live(n)", zh_text)
+        self.assertNotIn("原始资料", zh_text)
+
+        st, dir_html = call("GET", "/problems/?lang=en")
+        self.assertEqual(st, 200)
+        self.assertIn("Hot-reloaded question?", dir_html.decode("utf-8"))
+
+        # 5. Cold three-DB reload (serve_sqlite_3db.catalogue) persists seed override and cleared materials
+        reloaded = serve_sqlite_3db.catalogue(mod.CONTROL_PLANE.store._conn, snapshot_dir)
+        self.assertEqual(reloaded["erdos"]["formula"], "E_live(n)")
+        self.assertEqual(reloaded["erdos"]["question"]["zh"], "热更新后的问题？")
+        self.assertEqual(reloaded["erdos"]["question"]["en"], "Hot-reloaded question?")
+        self.assertEqual(reloaded["erdos"]["summary"]["zh"], "上线前修订摘要。")
+        self.assertNotIn("materials", reloaded["erdos"])
+        self.assertNotIn("background", reloaded["erdos"])
+
+        # 6. Lossless reverse export preserves desk_profiles with origin='seed'
+        httpd.shutdown()
+        httpd.server_close()
+        mod.stop_background_threads()
+        restored = parent / "restored-seed"
+        summary = phase1_reverse.export(work, restored)
+        self.assertIn("goldbach.sqlite3", summary)
+        with closing(sqlite3.connect(restored / "control-plane" / "platform.sqlite3")) as rdb:
+            prow = rdb.execute("SELECT formula, origin, materials_json FROM desk_profiles WHERE slug='erdos'").fetchone()
+            self.assertEqual(prow, ("E_live(n)", "seed", "[]"))
 
 
 class DynamicDeskLiveHttpTests(unittest.TestCase):

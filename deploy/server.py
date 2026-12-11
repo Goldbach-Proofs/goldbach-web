@@ -177,9 +177,19 @@ PROBLEM_FILE = CATALOGUE_ROOT / "problems.json"
 if THREE_DB_DIR:
     GOLDBACH_CATALOGUE = MERGED_CATALOGUES["goldbach"]
     PROBLEMS = {slug: doc for slug, doc in MERGED_CATALOGUES.items() if slug != "goldbach"}
+    _static_raw_problems = (
+        json.loads(PROBLEM_FILE.read_text(encoding="utf-8")) if PROBLEM_FILE.is_file() else {}
+    )
 else:
     GOLDBACH_CATALOGUE = json.loads((CATALOGUE_ROOT / "gaps.json").read_text(encoding="utf-8"))
     PROBLEMS = json.loads(PROBLEM_FILE.read_text(encoding="utf-8")) if PROBLEM_FILE.exists() else {}
+    _static_raw_problems = PROBLEMS
+STATIC_DESK_PROFILES = {
+    slug: _control_plane.policy.extract_desk_profile_from_problem_doc(slug, doc)
+    for slug, doc in _static_raw_problems.items()
+    if slug != "goldbach" and isinstance(doc, dict)
+}
+del _static_raw_problems
 DEPENDENCY_OVERLAY = globals().get("DEPENDENCY_OVERLAY_OVERRIDE")
 if DEPENDENCY_OVERLAY is None:
     DEPENDENCY_OVERLAY = _dep_overlay.load_dependency_overlay(CATALOGUE_ROOT)
@@ -221,6 +231,7 @@ CONTROL_PLANE = _control_plane.init_control_plane(
     desks=DESKS,
     public_origin=PUBLIC_SITE.rstrip("/"),
     catalogue_docs={"goldbach": GOLDBACH_CATALOGUE, **PROBLEMS},
+    static_desk_profiles=STATIC_DESK_PROFILES,
     verified_imports_map=globals().get("VERIFIED_IMPORTS_MAP"),
     app_view=_APP,
 )
@@ -359,19 +370,14 @@ def _stage_desk_upsert(slug, doc):
         doc = dict(doc)
         if slug in DESKS:
             existing_problem = PROBLEMS.get(slug) or {}
-            doc["gaps"] = list(existing_problem.get("gaps") or [])
-            if existing_problem.get("roadmap"):
-                doc["roadmap"] = list(existing_problem["roadmap"])
-            _validate_problem_doc(doc)
+            staged = _control_plane.policy.apply_desk_profile_overlay(existing_problem, doc)
+            _validate_problem_doc(staged)
 
             def _publish_metadata():
                 # Metadata-only edits on an already mounted desk must not flush the
                 # global BoardCache (including goldbach flagship snapshots/rankings).
                 current = PROBLEMS.get(slug) or {}
-                merged = dict(doc)
-                merged["gaps"] = list(current.get("gaps") or [])
-                if current.get("roadmap"):
-                    merged["roadmap"] = list(current["roadmap"])
+                merged = _control_plane.policy.apply_desk_profile_overlay(current, doc)
                 globals()["PROBLEMS"] = {**PROBLEMS, slug: merged}
 
             return _publish_metadata
@@ -422,17 +428,7 @@ def _stage_desk_visibility(slug, visibility, *, profile_override=None):
                 _, enriched = _dep_overlay.apply_dependency_overlay({}, {slug: docs[slug]}, DEPENDENCY_OVERLAY)
                 doc = dict(enriched[slug])
                 if profile_override:
-                    for key in ("title", "question", "summary", "formula"):
-                        if profile_override.get(key) is not None:
-                            doc[key] = profile_override[key]
-                    if "background" in profile_override:
-                        doc["background"] = profile_override["background"]
-                    else:
-                        doc.pop("background", None)
-                    if "materials" in profile_override:
-                        doc["materials"] = profile_override["materials"]
-                    else:
-                        doc.pop("materials", None)
+                    doc = _control_plane.policy.apply_desk_profile_overlay(doc, profile_override)
                 _validate_problem_doc(doc)
                 candidate = Desk.from_three_db(THREE_DB_DIR, doc["gaps"], SECRET, slug=slug, openings=OPENINGS)
                 if candidate.gaps.keys() & GAP_DESKS.keys():

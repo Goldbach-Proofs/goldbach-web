@@ -16,6 +16,7 @@ def init_control_plane(
     desks: dict[str, Any],
     public_origin: str,
     catalogue_docs: dict[str, dict[str, Any]] | None = None,
+    static_desk_profiles: dict[str, dict[str, Any]] | None = None,
     verified_imports_map: dict[str, str] | None = None,
     app_view: Any = None,
     three_db_dir: Path | str | None = None,
@@ -24,7 +25,19 @@ def init_control_plane(
     if three_db_dir is not None:
         from .three_db import check_desks
         check_desks(three_db_dir, desks)
-    store = PlatformStore(cp_dir, baseline_verified_imports=verified_imports_map, three_db_dir=three_db_dir)
+    resolved_static_profiles = static_desk_profiles
+    if resolved_static_profiles is None and catalogue_docs:
+        resolved_static_profiles = {
+            slug: policy.extract_desk_profile_from_problem_doc(slug, doc)
+            for slug, doc in catalogue_docs.items()
+            if slug != "goldbach" and isinstance(doc, dict)
+        }
+    store = PlatformStore(
+        cp_dir,
+        baseline_verified_imports=verified_imports_map,
+        three_db_dir=three_db_dir,
+        static_desk_profiles=resolved_static_profiles,
+    )
     try:
         if three_db_dir is None:
             bridge.seed_tasks_from_desks(

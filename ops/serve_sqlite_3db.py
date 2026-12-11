@@ -66,21 +66,8 @@ def catalogue(db, directory, *, include_desks=()):
             }
             if slug not in documents:
                 documents[slug] = policy.build_problem_doc_from_desk(rec)
-            elif row[13] == 'dynamic':
-                base = dict(documents[slug])
-                updated = policy.build_problem_doc_from_desk(rec)
-                for key in ('title', 'summary', 'question', 'formula'):
-                    if updated.get(key):
-                        base[key] = updated[key]
-                if 'background' in updated:
-                    base['background'] = updated['background']
-                else:
-                    base.pop('background', None)
-                if 'materials' in updated:
-                    base['materials'] = updated['materials']
-                else:
-                    base.pop('materials', None)
-                documents[slug] = base
+            elif row[13] in ('dynamic', 'seed'):
+                documents[slug] = policy.overlay_desk_profile_record(documents[slug], rec)
     states = dict(db.execute("SELECT slug,visibility FROM desks"))
     visible = {slug for slug, state in states.items() if state == 'public'} | set(include_desks)
     if 'goldbach' not in visible or not visible <= documents.keys() or not visible <= states.keys():

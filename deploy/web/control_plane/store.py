@@ -305,8 +305,14 @@ class StoreError(Exception):
 class PlatformStore:
     """Thread-safe & multi-process-safe SQLite WAL store + immutable proof vault."""
 
-    def __init__(self, state_dir: Path | str, *, baseline_verified_imports: dict[str, str] | None = None,
-                 three_db_dir: Path | str | None = None):
+    def __init__(
+        self,
+        state_dir: Path | str,
+        *,
+        baseline_verified_imports: dict[str, str] | None = None,
+        three_db_dir: Path | str | None = None,
+        static_desk_profiles: dict[str, dict[str, Any]] | None = None,
+    ):
         self.desk_task_status: Callable[[sqlite3.Row], str] | None = None
         self.state_dir = Path(state_dir).resolve()
         from ..three_db_guard import reject_three_db_target
@@ -322,6 +328,15 @@ class PlatformStore:
             for k, v in (baseline_verified_imports or {}).items()
             if isinstance(k, str) and isinstance(v, str) and len(v) == 64
         }
+        self._static_desk_profiles: dict[str, dict[str, Any]] = {}
+        for slug, prof in (static_desk_profiles or {}).items():
+            if not isinstance(slug, str) or slug == "goldbach" or not isinstance(prof, dict):
+                continue
+            mats = prof.get("materials") if isinstance(prof.get("materials"), list) else []
+            self._static_desk_profiles[slug] = {
+                **prof,
+                "materials": [dict(item) for item in mats if isinstance(item, dict)],
+            }
         self.db_path = (self.three_db_lifecycle.core_path if self.three_db_lifecycle is not None
                         else self.state_dir / "platform.sqlite3")
         self.submissions_dir = self.state_dir / "submissions"
@@ -668,9 +683,9 @@ class PlatformStore:
             from .three_db import DESK_PROFILES_DDL
             self._conn.execute(DESK_PROFILES_DDL)
 
-    @staticmethod
-    def _hydrate_desk_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    def _hydrate_desk_row(self, row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         d = dict(row)
+        has_profile_row = bool(d.get("origin"))
         raw_mats = d.pop("materials_json", None)
         if raw_mats is not None:
             try:
@@ -679,7 +694,7 @@ class PlatformStore:
                 d["materials"] = []
         else:
             d.setdefault("materials", [])
-        if not d.get("origin"):
+        if not has_profile_row:
             d["origin"] = "seed"
         for field in (
             "question_zh",
@@ -693,6 +708,29 @@ class PlatformStore:
         ):
             if d.get(field) is None:
                 d[field] = ""
+        if not has_profile_row:
+            baseline = self._static_desk_profiles.get(str(d.get("slug") or ""))
+            if baseline:
+                for field in ("title_zh", "title_en"):
+                    if not d.get(field) and baseline.get(field):
+                        d[field] = baseline[field]
+                for field in (
+                    "question_zh",
+                    "question_en",
+                    "formula",
+                    "background_zh",
+                    "background_en",
+                ):
+                    if baseline.get(field):
+                        d[field] = baseline[field]
+                if not d.get("description_zh") and baseline.get("summary_zh"):
+                    d["description_zh"] = baseline["summary_zh"]
+                if not d.get("description_en") and baseline.get("summary_en"):
+                    d["description_en"] = baseline["summary_en"]
+                d["summary_zh"] = d.get("description_zh") or baseline.get("summary_zh") or ""
+                d["summary_en"] = d.get("description_en") or baseline.get("summary_en") or ""
+                if baseline.get("materials"):
+                    d["materials"] = [dict(item) for item in baseline["materials"]]
         if not d["summary_zh"] and d.get("description_zh"):
             d["summary_zh"] = d["description_zh"]
         if not d["summary_en"] and d.get("description_en"):
@@ -1088,8 +1126,9 @@ class PlatformStore:
             if not cur:
                 raise StoreError("unknown_desk", f"unknown desk: {slug!r}", status=404)
             is_dynamic = cur.get("origin") == "dynamic"
-            if not is_admin and not is_dynamic:
-                raise StoreError("forbidden", "editing seed desks requires admin scope", status=403)
+            is_flagship = slug == "goldbach"
+            if is_flagship and not is_admin:
+                raise StoreError("forbidden", "editing flagship desk 'goldbach' requires admin scope", status=403)
             if cur.get("visibility") == "deleted" and not is_admin:
                 raise StoreError("desk_deleted", f"desk {slug!r} has been removed", status=409)
 
@@ -1101,7 +1140,9 @@ class PlatformStore:
                     raise StoreError("invalid_visibility", "visibility must be public, reserve, or deleted")
                 if not is_admin and new_vis == "deleted":
                     raise StoreError("forbidden", "deleting a desk requires admin scope", status=403)
-                if slug == "goldbach" and new_vis != "public":
+                if not is_admin and not is_dynamic and new_vis != old_vis:
+                    raise StoreError("forbidden", "changing visibility of seed desks requires admin scope", status=403)
+                if is_flagship and new_vis != "public":
                     raise StoreError("protected_desk", "flagship desk 'goldbach' must remain public", status=409)
 
             seed_profile_keys = {
@@ -1114,10 +1155,10 @@ class PlatformStore:
                 "background_en",
                 "materials",
             }
-            if not is_dynamic and (seed_profile_keys & set(patch.keys())):
+            if is_flagship and (seed_profile_keys & set(patch.keys())):
                 raise StoreError(
                     "immutable_seed_profile",
-                    "seed desk problem profile is managed by the static catalogue",
+                    "flagship desk 'goldbach' problem profile is managed by static templates",
                     status=409,
                 )
 
@@ -1143,16 +1184,35 @@ class PlatformStore:
                 if "summary_en" in patch
                 else (patch["description_en"] if "description_en" in patch else (cur.get("summary_en") or cur.get("description_en", "")))
             )
-            summary_zh = self._clean_desk_text(summary_zh_in, "summary_zh", required=is_dynamic, max_len=4000)
-            summary_en = self._clean_desk_text(summary_en_in, "summary_en", required=is_dynamic, max_len=4000)
+            summary_zh = self._clean_desk_text(
+                summary_zh_in,
+                "summary_zh",
+                required=is_dynamic or ("summary_zh" in patch),
+                max_len=4000,
+            )
+            summary_en = self._clean_desk_text(
+                summary_en_in,
+                "summary_en",
+                required=is_dynamic or ("summary_en" in patch),
+                max_len=4000,
+            )
             question_zh = self._clean_desk_text(
-                patch.get("question_zh", cur.get("question_zh", "")), "question_zh", required=is_dynamic, max_len=500
+                patch.get("question_zh", cur.get("question_zh", "")),
+                "question_zh",
+                required=is_dynamic or ("question_zh" in patch),
+                max_len=500,
             )
             question_en = self._clean_desk_text(
-                patch.get("question_en", cur.get("question_en", "")), "question_en", required=is_dynamic, max_len=500
+                patch.get("question_en", cur.get("question_en", "")),
+                "question_en",
+                required=is_dynamic or ("question_en" in patch),
+                max_len=500,
             )
             formula = self._clean_desk_text(
-                patch.get("formula", cur.get("formula", "")), "formula", required=is_dynamic, max_len=200
+                patch.get("formula", cur.get("formula", "")),
+                "formula",
+                required=is_dynamic or ("formula" in patch),
+                max_len=200,
             )
             background_zh = self._clean_desk_text(
                 patch.get("background_zh", cur.get("background_zh", "")), "background_zh", required=False, max_len=4000
@@ -1171,7 +1231,13 @@ class PlatformStore:
                 background_zh = background_zh or summary_zh
                 background_en = background_en or summary_en
 
-            profile_touched = is_dynamic
+            editable_profile_keys = seed_profile_keys | {
+                "title_zh",
+                "title_en",
+                "description_zh",
+                "description_en",
+            }
+            profile_touched = (not is_flagship) and (is_dynamic or bool(editable_profile_keys & set(patch.keys())))
             now = int(time.time())
             updated_preview = {
                 **cur,
@@ -1195,7 +1261,7 @@ class PlatformStore:
                 if self.stage_desk_visibility is not None:
                     override_doc = (
                         policy.build_problem_doc_from_desk(updated_preview)
-                        if new_vis == "public" and is_dynamic
+                        if new_vis == "public" and profile_touched
                         else None
                     )
                     if override_doc is not None:
@@ -1205,7 +1271,7 @@ class PlatformStore:
                             publish = self.stage_desk_visibility(slug, new_vis)
                     else:
                         publish = self.stage_desk_visibility(slug, new_vis)
-            elif new_vis == "public" and is_dynamic and self.stage_desk_upsert is not None:
+            elif new_vis == "public" and profile_touched and self.stage_desk_upsert is not None:
                 publish = self.stage_desk_upsert(slug, policy.build_problem_doc_from_desk(updated_preview))
 
             with self._tx(after_commit=publish):

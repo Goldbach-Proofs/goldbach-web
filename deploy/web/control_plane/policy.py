@@ -501,6 +501,91 @@ def validate_desk_materials(raw_materials: Any) -> list[dict[str, str]]:
     return out
 
 
+def extract_desk_profile_from_problem_doc(slug: str, doc: dict[str, Any]) -> dict[str, Any]:
+    """Extract normalized bilingual profile fields from a static problems.json entry."""
+    if not isinstance(doc, dict):
+        return {}
+    title = doc.get("title") if isinstance(doc.get("title"), dict) else {}
+    summary = doc.get("summary") if isinstance(doc.get("summary"), dict) else {}
+    question = doc.get("question") if isinstance(doc.get("question"), dict) else {}
+    background = doc.get("background") if isinstance(doc.get("background"), dict) else {}
+    raw_mats = doc.get("materials") if isinstance(doc.get("materials"), list) else []
+    materials = [
+        {
+            "zh": str(item.get("zh") or "").strip(),
+            "en": str(item.get("en") or "").strip(),
+            "url": str(item.get("url") or "").strip(),
+        }
+        for item in raw_mats
+        if isinstance(item, dict) and str(item.get("url") or "").strip()
+    ]
+    return {
+        "slug": slug,
+        "title_zh": str(title.get("zh") or "").strip(),
+        "title_en": str(title.get("en") or "").strip(),
+        "summary_zh": str(summary.get("zh") or "").strip(),
+        "summary_en": str(summary.get("en") or "").strip(),
+        "question_zh": str(question.get("zh") or "").strip(),
+        "question_en": str(question.get("en") or "").strip(),
+        "formula": str(doc.get("formula") or "").strip(),
+        "background_zh": str(background.get("zh") or "").strip(),
+        "background_en": str(background.get("en") or "").strip(),
+        "materials": materials,
+    }
+
+
+def apply_desk_profile_overlay(base_doc: dict[str, Any], profile_doc: dict[str, Any]) -> dict[str, Any]:
+    """Overlay profile metadata onto an existing problem doc while preserving gaps/roadmap/extras."""
+    merged = dict(base_doc)
+    for key in ("title", "summary", "question", "formula"):
+        val = profile_doc.get(key)
+        if val is not None and val != "":
+            merged[key] = val
+    if "background" in profile_doc:
+        merged["background"] = profile_doc["background"]
+    else:
+        merged.pop("background", None)
+    if "materials" in profile_doc:
+        merged["materials"] = profile_doc["materials"]
+    else:
+        merged.pop("materials", None)
+    return merged
+
+
+def overlay_desk_profile_record(base_doc: dict[str, Any], rec: dict[str, Any]) -> dict[str, Any]:
+    """Overlay a desk_profiles DB record onto an existing static problem doc without losing base fields."""
+    base_title = base_doc.get("title") if isinstance(base_doc.get("title"), dict) else {}
+    base_summary = base_doc.get("summary") if isinstance(base_doc.get("summary"), dict) else {}
+    base_question = base_doc.get("question") if isinstance(base_doc.get("question"), dict) else {}
+    title_zh = str(rec.get("title_zh") or base_title.get("zh") or rec.get("slug") or "").strip()
+    title_en = str(rec.get("title_en") or base_title.get("en") or title_zh).strip()
+    summary_zh = str(rec.get("summary_zh") or rec.get("description_zh") or base_summary.get("zh") or title_zh).strip()
+    summary_en = str(rec.get("summary_en") or rec.get("description_en") or base_summary.get("en") or title_en).strip()
+    question_zh = str(rec.get("question_zh") or base_question.get("zh") or summary_zh).strip()
+    question_en = str(rec.get("question_en") or base_question.get("en") or summary_en).strip()
+    formula = str(rec.get("formula") or base_doc.get("formula") or "").strip()
+    merged = dict(base_doc)
+    merged["title"] = {"zh": title_zh, "en": title_en}
+    merged["summary"] = {"zh": summary_zh, "en": summary_en}
+    merged["question"] = {"zh": question_zh, "en": question_en}
+    merged["formula"] = formula
+    materials = rec.get("materials")
+    if not isinstance(materials, list):
+        materials = []
+    bg_zh = str(rec.get("background_zh") or "").strip()
+    bg_en = str(rec.get("background_en") or "").strip()
+    if materials:
+        merged["background"] = {"zh": bg_zh or summary_zh, "en": bg_en or summary_en}
+        merged["materials"] = materials
+    elif bg_zh or bg_en:
+        merged["background"] = {"zh": bg_zh or summary_zh, "en": bg_en or summary_en}
+        merged.pop("materials", None)
+    else:
+        merged.pop("background", None)
+        merged.pop("materials", None)
+    return merged
+
+
 def build_problem_doc_from_desk(desk: dict[str, Any]) -> dict[str, Any]:
     """Build the canonical PROBLEMS[slug] document from a desk + profile record."""
     title_zh = str(desk.get("title_zh") or desk.get("slug") or "").strip()
