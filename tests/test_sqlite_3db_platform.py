@@ -176,3 +176,30 @@ class CallbackRecoveryTests(unittest.TestCase):
         with self.assertRaises(StoreError):
             self.store.apply_ci_v4_archived(dict(payload, event_id="other", commit_sha="d" * 40))
         self.assertEqual(self.lease()["published_sha"], synthetic.COMMIT)
+
+    def test_archive_reconciles_cross_system_race_winner(self):
+        # Rival job 'j' won verified_proofs on web, while racing accepted job 'j_race' won CI Merge Train.
+        self.db.execute("UPDATE verified_proofs SET archived_commit_sha=NULL, archived_pr_url=NULL, archived_at=NULL")
+        bridge.sync_verified_to_desk(self.app, self.store, "j", {"verdict": "accepted"})
+        orig = dict(self.db.execute("SELECT * FROM jobs WHERE id='j'").fetchone())
+        race_payload = dict(json.loads(orig["payload_json"]), submission_id="s_race", desk_submission_id="head_race")
+        race_result = json.dumps({"verdict": "accepted", "diagnostic": "task already proved before verification finished"})
+        race_row = dict(orig, id="j_race", target_id="s_race", state="completed",
+                        payload_json=json.dumps(race_payload), result_json=race_result)
+        cols = list(race_row.keys())
+        with self.store._tx():
+            self.store._conn.execute(
+                f"INSERT INTO jobs({','.join(cols)}) VALUES({','.join('?' for _ in cols)})",
+                [race_row[c] for c in cols],
+            )
+        payload = dict(event_id="race-ev-1", job_id="j_race", archive_status="archived",
+                       pr_url="https://github.com/example/pull/9861", **synthetic.ARCHIVE)
+        res = self.store.apply_ci_v4_archived(payload)
+        self.assertEqual(res["archived"], 1)
+        vp = self.db.execute("SELECT archived_commit_sha, archived_pr_url FROM verified_proofs").fetchone()
+        self.assertEqual(vp["archived_commit_sha"], synthetic.COMMIT)
+        self.assertEqual(vp["archived_pr_url"], "https://github.com/example/pull/9861")
+        self.assertEqual(self.lease()["published_sha"], synthetic.COMMIT)
+        # Conflicting SHA from another event is still rejected with 409
+        with self.assertRaises(StoreError):
+            self.store.apply_ci_v4_archived(dict(payload, event_id="race-ev-2", commit_sha="e" * 40))

@@ -319,6 +319,26 @@ def archive_job(store, job_id, module, payload, now):
     rows = db.execute("""SELECT module,archived_commit_sha FROM verified_proofs
         WHERE desk=? AND submission_id=? AND (module=? OR instr(module,? || '.')=1)
         ORDER BY module""", (job['desk'], ref, module, module)).fetchall()
+    reconciled_race = False
+    apply_desk_binding = bool(data.get('desk_submission_id'))
+    if not rows and job['kind'] == 'verify' and data.get('module') == module and data.get('task_id'):
+        # Cross-system race reconciliation: this accepted verify job won CI Merge Train,
+        # while a rival accepted submission for the same (desk, task_id, module) arrived
+        # first and owns `verified_proofs` with no conflicting archive SHA.
+        rival_refs = db.execute("""SELECT DISTINCT submission_id FROM verified_proofs
+            WHERE desk=? AND task_id=? AND module=?""", (job['desk'], data['task_id'], module)).fetchall()
+        if len(rival_refs) == 1:
+            rival_ref = rival_refs[0][0]
+            rival_rows = db.execute("""SELECT module,archived_commit_sha FROM verified_proofs
+                WHERE desk=? AND submission_id=? AND (module=? OR instr(module,? || '.')=1)
+                ORDER BY module""", (job['desk'], rival_ref, module, module)).fetchall()
+            if rival_rows and all(row[1] in (None, sha) for row in rival_rows):
+                ref = rival_ref
+                rows = rival_rows
+                reconciled_race = True
+                rival_job = db.execute("""SELECT payload_json FROM jobs
+                    WHERE desk=? AND target_id=? AND kind='verify' LIMIT 1""", (job['desk'], rival_ref)).fetchone()
+                apply_desk_binding = bool(rival_job and json.loads(rival_job['payload_json']).get('desk_submission_id'))
     modules = [row[0] for row in rows]
     if module not in modules or any(row[1] not in (None, sha) for row in rows):
         raise StoreError('invalid_archive', 'module or previous archive does not match job', status=409)
@@ -326,9 +346,13 @@ def archive_job(store, job_id, module, payload, now):
     for name in modules:
         db.execute("""UPDATE verified_proofs SET archived_commit_sha=?,archived_pr_url=?,archived_at=?
             WHERE module=? AND desk=? AND submission_id=?""", (sha, url, now, name, job['desk'], ref))
-        store._audit_locked('proof.archived', 'ci-v4', name, {'commit_sha': sha, 'pr_url': url})
+        audit_detail = {'commit_sha': sha, 'pr_url': url}
+        if reconciled_race:
+            audit_detail['source_job_id'] = job_id
+            audit_detail['reconciled_from_race'] = True
+        store._audit_locked('proof.archived', 'ci-v4', name, audit_detail)
         entries.append(dict(module=name, commit_sha=sha, pr_url=url))
-    if data.get('desk_submission_id'):
+    if apply_desk_binding:
         apply_bound_archives_locked(db, entries, {job['desk']})
     return dict(ok=True, archive_status='archived', module=module, entries=entries,
                 archived=len(entries), modules=modules)
