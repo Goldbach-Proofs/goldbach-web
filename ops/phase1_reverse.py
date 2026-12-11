@@ -16,6 +16,7 @@ _WORKSPACE_COLUMNS = {
     'tasks': {'task_rev', 'closing_event'},
     'goldbach_leases': {'task_rev'},
     'task_display_leases': {'task_rev'},
+    'submissions': {'priority'},
 }
 
 

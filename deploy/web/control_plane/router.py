@@ -25,7 +25,12 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import bridge, ci_v4, policy
-from .store import PlatformStore, StoreError
+from .store import (
+    DEFAULT_PRIORITY_QUEUE_LEVEL,
+    PlatformStore,
+    StoreError,
+    has_priority_queue_scope,
+)
 
 LOG = logging.getLogger("goldbach.control_plane")
 
@@ -127,6 +132,8 @@ def _parse_submission_payload(content_type: str, raw_body: bytes, qs: dict[str, 
             "harness": (qs.get("harness") or [""])[0],
             "harness_version": (qs.get("harness_version") or [""])[0],
             "compile_profile": (qs.get("compile_profile") or [""])[0],
+            "no_priority": (qs.get("no_priority") or [""])[0],
+            "priority": (qs.get("priority") or [""])[0],
         }
         files = {}
         total = 0
@@ -525,6 +532,10 @@ class ControlPlane:
         def require_auth(scope: str | None = None) -> dict[str, Any]:
             return self.store.authenticate_token(self._bearer_token(handler), required_scope=scope)
 
+        def require_token_manager() -> dict[str, Any]:
+            req_scope = "super_admin" if self.store.has_active_super_admin() else "admin"
+            return require_auth(req_scope)
+
         def optional_auth() -> dict[str, Any] | None:
             return self.store.try_authenticate_token(self._bearer_token(handler))
 
@@ -687,7 +698,7 @@ class ControlPlane:
                     self._send_json(handler, 200, {"permissions": perms})
                     return
                 if path == "/api/v1/admin/tokens":
-                    require_auth("admin")
+                    require_token_manager()
                     self._send_json(handler, 200, {"tokens": self.store.list_tokens()})
                     return
                 raise StoreError("not_found", f"unknown GET {path}", status=404)
@@ -706,7 +717,10 @@ class ControlPlane:
                     if cnt > 0:
                         raise StoreError("already_bootstrapped", "tokens already exist", status=403)
                     admin_tok = self.store.issue_token(
-                        "staging-admin", ["admin", "publish", "submit"], label="staging-bootstrap-admin", issued_by="bootstrap"
+                        "staging-admin",
+                        ["admin", "priority_queue", "publish", "submit", "super_admin"],
+                        label="staging-bootstrap-admin",
+                        issued_by="bootstrap",
                     )
                     worker_tok = self.store.issue_token(
                         "staging-worker", ["worker"], label="staging-bootstrap-worker", issued_by="bootstrap"
@@ -1010,6 +1024,14 @@ class ControlPlane:
                     if not sub_desk:
                         raise StoreError("task_not_found", f"task {sub_task_id!r} not found", status=404)
                     self._enforce_assembly_lock(sub_desk, sub_task_id)
+                    no_prio_hdr = (handler.headers.get("X-Goldbach-No-Priority") or "").strip().lower() in ("1", "true", "yes")
+                    no_prio_meta = str(meta.get("no_priority", "")).strip().lower() in ("1", "true", "yes")
+                    explicit_zero = str(meta.get("priority", "")).strip() == "0"
+                    eff_priority = (
+                        DEFAULT_PRIORITY_QUEUE_LEVEL
+                        if has_priority_queue_scope(actor.get("scopes")) and not (no_prio_hdr or no_prio_meta or explicit_zero)
+                        else 0
+                    )
                     res = self.store.create_submission(
                         task_id=sub_task_id,
                         kind=str(meta.get("kind", "prove")).strip().lower(),
@@ -1019,6 +1041,7 @@ class ControlPlane:
                         harness=str(meta.get("harness", "")),
                         harness_version=str(meta.get("harness_version", "")),
                         compile_profile=str(meta.get("compile_profile", "")),
+                        priority=eff_priority,
                     )
                     for old_jid in res.pop("_superseded_job_ids", ()):
                         bridge.sync_cancelled_to_desk(
@@ -1168,7 +1191,7 @@ class ControlPlane:
                     self._send_json(handler, 200, {"permissions": perms})
                     return
                 if path == "/api/v1/admin/tokens":
-                    actor = require_auth("admin")
+                    actor = require_token_manager()
                     body = self._read_json(handler)
                     res = self.store.issue_token(
                         handle=str(body.get("handle", "")),
@@ -1182,10 +1205,25 @@ class ControlPlane:
 
                 m = re.fullmatch(r"/api/v1/admin/tokens/([^/]+)/revoke", path)
                 if m:
-                    actor = require_auth("admin")
+                    actor = require_token_manager()
                     self._read_body(handler)
                     ok = self.store.revoke_token(m.group(1), revoked_by=actor["handle"])
                     self._send_json(handler, 200, {"revoked": ok, "token_id": m.group(1)})
+                    return
+
+                m = re.fullmatch(r"/api/v1/admin/tokens/([^/]+)/scopes", path)
+                if m:
+                    actor = require_token_manager()
+                    body = self._read_json(handler)
+                    raw_scopes = body.get("scopes")
+                    if not isinstance(raw_scopes, list) or not raw_scopes:
+                        raise StoreError("invalid_scopes", "scopes must be a non-empty list")
+                    res = self.store.update_token_scopes(
+                        m.group(1),
+                        [str(s) for s in raw_scopes],
+                        updated_by=actor["handle"],
+                    )
+                    self._send_json(handler, 200, res)
                     return
 
                 raise StoreError("not_found", f"unknown POST {path}", status=404)
@@ -1420,6 +1458,20 @@ class ControlPlane:
 
         actor_row = self.store.ensure_actor(str(ticket.get("handle") or "contributor"))
         actor = {"actor_id": actor_row["id"], "handle": actor_row["handle"], "scopes": ["submit"]}
+        cp_raw_tok = (handler.headers.get("X-Goldbach-Token") or "").strip()
+        if not cp_raw_tok:
+            auth_hdr = (handler.headers.get("Authorization") or "").strip()
+            if auth_hdr.lower().startswith("bearer "):
+                cand_tok = auth_hdr[7:].strip()
+                if cand_tok.startswith("gb_"):
+                    cp_raw_tok = cand_tok
+        no_prio_hdr = (handler.headers.get("X-Goldbach-No-Priority") or "").strip().lower() in ("1", "true", "yes")
+        cp_actor = self.store.try_authenticate_token(cp_raw_tok) if cp_raw_tok else None
+        eff_priority = (
+            DEFAULT_PRIORITY_QUEUE_LEVEL
+            if (cp_actor and has_priority_queue_scope(cp_actor.get("scopes")) and not no_prio_hdr)
+            else 0
+        )
         sub = self.store.create_submission(
             task_id=task_id,
             kind=str(ticket.get("kind") or "prove"),
@@ -1432,6 +1484,7 @@ class ControlPlane:
             target_file=entry_file or None,
             desk_submission_id=desk_sub_id,
             compile_profile=str(ticket.get("compile_profile") or ""),
+            priority=eff_priority,
         )
         if (desk_obj is not None and desk_sub_id and has_desk_lease
                 and self.store.three_db_lifecycle is None):
@@ -1462,6 +1515,8 @@ class ControlPlane:
                 "control_plane_submission_id": sub["submission_id"],
                 "job_id": sub["job_id"],
                 "ci_backend": sub.get("ci_backend", "v3"),
+                "priority": sub.get("priority", 0),
+                "queue": sub.get("queue", "normal"),
                 "superseded": sub.get("superseded") or [],
                 "fast_track": False,
             },

@@ -442,11 +442,13 @@ class CiV4Dispatcher:
                 files = self.store.read_submission_files(item["target_id"])
                 archive_bytes, archive_sha = build_tar_gz(files)
                 stmt_imports = [str(x).strip() for x in (payload.get("imports") or []) if str(x).strip()]
+                job_priority = max(0, min(10, int(payload.get("priority") or 0)))
                 meta = {
                     "job_id": job_id,
                     "task_id": str(payload.get("task_id") or ""),
                     "kind": v4_kind,
                     "tier": "grh",
+                    **({"priority": job_priority} if job_priority > 0 else {}),
                     "module": str(payload["module"]),
                     "entry_file": str(payload["entry_file"]),
                     "frozen_statement": str(payload["statement"]),
@@ -510,11 +512,13 @@ class CiV4Dispatcher:
                         for imp in st_imports
                         for pref in ("Main", "Statements", "Lib", "New", "ResearchSupport.GRH")
                     )
+                    stmt_priority = max(0, min(10, int(payload.get("priority") if payload.get("priority") is not None else 10)))
                     meta = {
                         "job_id": sub_job_id,
                         "task_id": st_id,
                         "kind": "check_statement",
                         "tier": "grh",
+                        **({"priority": stmt_priority} if stmt_priority > 0 else {}),
                         "module": mod,
                         "entry_file": None,
                         "frozen_statement": st_text,

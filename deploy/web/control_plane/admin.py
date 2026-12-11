@@ -19,7 +19,11 @@ def main(argv: list[str] | None = None) -> None:
 
     p_issue = tsub.add_parser("issue", help="Issue a new bearer token")
     p_issue.add_argument("--handle", required=True)
-    p_issue.add_argument("--scopes", required=True, help="Comma-separated: submit,publish,worker,admin")
+    p_issue.add_argument(
+        "--scopes",
+        required=True,
+        help="Comma-separated: submit,publish,priority_queue,worker,admin,super_admin",
+    )
     p_issue.add_argument("--label", default="")
     p_issue.add_argument("--ttl-days", type=int, default=0, help="0 = no expiry")
 
@@ -27,6 +31,14 @@ def main(argv: list[str] | None = None) -> None:
 
     p_rev = tsub.add_parser("revoke", help="Revoke a token by token_id")
     p_rev.add_argument("token_id")
+
+    p_set = tsub.add_parser("set-scopes", help="Replace scopes on an existing active token")
+    p_set.add_argument("token_id")
+    p_set.add_argument(
+        "--scopes",
+        required=True,
+        help="Comma-separated: submit,publish,priority_queue,worker,admin,super_admin",
+    )
 
     sub.add_parser("overview", help="Show database summary")
 
@@ -44,6 +56,10 @@ def main(argv: list[str] | None = None) -> None:
             elif args.tcmd == "revoke":
                 ok = store.revoke_token(args.token_id)
                 print(json.dumps({"revoked": ok, "token_id": args.token_id}))
+            elif args.tcmd == "set-scopes":
+                scopes = [s.strip() for s in args.scopes.split(",") if s.strip()]
+                res = store.update_token_scopes(args.token_id, scopes)
+                print(json.dumps(res, indent=2, ensure_ascii=False))
         elif args.cmd == "overview":
             print(json.dumps(store.overview(), indent=2, ensure_ascii=False))
     finally:

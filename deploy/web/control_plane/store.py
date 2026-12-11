@@ -165,6 +165,7 @@ CREATE TABLE IF NOT EXISTS submissions (
     total_bytes      INTEGER NOT NULL,
     files_json       TEXT NOT NULL,
     uses_grh         INTEGER NOT NULL DEFAULT 0,
+    priority         INTEGER NOT NULL DEFAULT 0,
     state            TEXT NOT NULL DEFAULT 'queued', -- queued | running | accepted | rejected | error | cancelled | superseded
     manifest_json    TEXT,
     diagnostic       TEXT NOT NULL DEFAULT '',
@@ -352,6 +353,23 @@ def _conn_has_hard_flag_tables(conn: sqlite3.Connection) -> bool:
     return len(rows) == 2
 
 
+VALID_TOKEN_SCOPES = frozenset({"submit", "publish", "priority_queue", "worker", "admin", "super_admin"})
+DEFAULT_PRIORITY_QUEUE_LEVEL = 10
+MAX_SUBMISSION_PRIORITY = 10
+
+
+def has_admin_scope(scopes: Any) -> bool:
+    return bool(set(scopes or ()) & {"admin", "super_admin"})
+
+
+def has_super_admin_scope(scopes: Any) -> bool:
+    return "super_admin" in set(scopes or ())
+
+
+def has_priority_queue_scope(scopes: Any) -> bool:
+    return bool(set(scopes or ()) & {"priority_queue", "super_admin"})
+
+
 class StoreError(Exception):
     def __init__(self, code: str, message: str, status: int = 400, details: Any = None):
         super().__init__(message)
@@ -400,6 +418,9 @@ class PlatformStore:
             from .three_db import connect_store
             self._conn = connect_store(self.three_db_lifecycle)
             try:
+                with self._lock:
+                    self._ensure_submission_priority_column_locked()
+                    self._migrate_token_scopes_locked()
                 self._rebuild_verified_index()
             except BaseException:
                 self._conn.close()
@@ -421,6 +442,7 @@ class PlatformStore:
             self._ensure_archive_columns_locked()
             self._ensure_governance_columns_locked()
             self._ensure_ci_v4_columns_locked()
+            self._migrate_token_scopes_locked()
             now = int(time.time())
             with self._tx():
                 for slug, zh, en in DEFAULT_DESKS:
@@ -539,6 +561,8 @@ class PlatformStore:
         if "ci_backend" not in vp_cols:
             self._conn.execute("ALTER TABLE verified_proofs ADD COLUMN ci_backend TEXT NOT NULL DEFAULT 'v3'")
 
+        self._ensure_submission_priority_column_locked()
+
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS ci_v4_events (
@@ -549,6 +573,68 @@ class PlatformStore:
             )
             """
         )
+
+    def _ensure_submission_priority_column_locked(self) -> None:
+        sub_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(submissions)").fetchall()}
+        if "priority" not in sub_cols:
+            self._conn.execute("ALTER TABLE submissions ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+
+    def _migrate_token_scopes_locked(self) -> None:
+        """One-shot atomic migration: grant `priority_queue` (+ `submit`) to existing active
+        publish/admin tokens and `super_admin` to designated root governance tokens without
+        rotating secrets. Guarded by a durable `token.auto_migrate.v1` audit sentinel so
+        subsequent admin `set-scopes` changes are never overwritten on restart."""
+        already = self._conn.execute(
+            "SELECT 1 FROM audit_log WHERE action = 'token.auto_migrate.v1' LIMIT 1"
+        ).fetchone()
+        if already:
+            return
+        super_handles = {"catalogue-admin", "owner-admin", "staging-admin"}
+        super_label_markers = ("super-admin", "prod-owner", "bootstrap-admin")
+        with self._tx():
+            if self._conn.execute(
+                "SELECT 1 FROM audit_log WHERE action = 'token.auto_migrate.v1' LIMIT 1"
+            ).fetchone():
+                return
+            rows = self._conn.execute(
+                """
+                SELECT t.id, t.scopes, t.label, a.handle
+                FROM api_tokens t JOIN actors a ON a.id = t.actor_id
+                WHERE t.revoked_at IS NULL
+                """
+            ).fetchall()
+            migrated = 0
+            for r in rows:
+                cur = {s.strip().lower() for s in str(r["scopes"] or "").split(",") if s.strip()}
+                nxt = set(cur)
+                if cur & {"publish", "admin", "super_admin"}:
+                    nxt.add("priority_queue")
+                    nxt.add("submit")
+                handle_l = str(r["handle"] or "").strip().lower()
+                label_l = str(r["label"] or "").strip().lower()
+                if "admin" in cur and (
+                    handle_l in super_handles or any(mk in label_l for mk in super_label_markers)
+                ):
+                    nxt.add("super_admin")
+                if nxt != cur:
+                    norm = sorted(nxt)
+                    self._conn.execute(
+                        "UPDATE api_tokens SET scopes = ? WHERE id = ?",
+                        (",".join(norm), r["id"]),
+                    )
+                    self._audit_locked(
+                        "token.auto_migrate",
+                        "system",
+                        r["id"],
+                        {"handle": r["handle"], "old_scopes": sorted(cur), "new_scopes": norm},
+                    )
+                    migrated += 1
+            self._audit_locked(
+                "token.auto_migrate.v1",
+                "system",
+                "api_tokens",
+                {"checked": len(rows), "migrated": migrated},
+            )
 
     def current_dispatch_mode(self) -> str:
         return ci_v4.effective_ci_dispatch_mode()
@@ -610,11 +696,16 @@ class PlatformStore:
         label: str = "",
         ttl_seconds: int | None = None,
         issued_by: str = "admin",
+        auto_grant_priority: bool = True,
     ) -> dict[str, Any]:
-        valid_scopes = {"submit", "publish", "worker", "admin"}
-        norm_scopes = sorted({s.strip().lower() for s in scopes if s.strip()})
-        if not norm_scopes or not set(norm_scopes) <= valid_scopes:
-            raise StoreError("invalid_scopes", f"scopes must be subset of {sorted(valid_scopes)}")
+        scope_set = {s.strip().lower() for s in scopes if s.strip()}
+        if not scope_set or not scope_set <= VALID_TOKEN_SCOPES:
+            raise StoreError("invalid_scopes", f"scopes must be subset of {sorted(VALID_TOKEN_SCOPES)}")
+        if "super_admin" in scope_set:
+            scope_set.update({"admin", "publish", "submit", "priority_queue"})
+        elif auto_grant_priority and (scope_set & {"publish", "admin"}):
+            scope_set.update({"priority_queue", "submit"})
+        norm_scopes = sorted(scope_set)
         actor = self.ensure_actor(handle)
         raw_token = "gb_" + secrets.token_urlsafe(32)
         token_hash = policy.sha256_text(raw_token)
@@ -637,11 +728,97 @@ class PlatformStore:
             "expires_at": expires_at,
         }
 
-    def revoke_token(self, token_id: str, *, revoked_by: str = "admin") -> bool:
+    def _count_other_active_super_admins_locked(self, exclude_token_id: str, now: int) -> int:
+        rows = self._conn.execute(
+            "SELECT id, scopes FROM api_tokens WHERE id != ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at >= ?)",
+            (exclude_token_id, now),
+        ).fetchall()
+        return sum(
+            1 for r in rows if "super_admin" in {s.strip() for s in str(r["scopes"] or "").split(",")}
+        )
+
+    def update_token_scopes(
+        self,
+        token_id: str,
+        scopes: list[str] | tuple[str, ...],
+        *,
+        updated_by: str = "admin",
+    ) -> dict[str, Any]:
+        scope_set = {s.strip().lower() for s in scopes if s.strip()}
+        if not scope_set or not scope_set <= VALID_TOKEN_SCOPES:
+            raise StoreError("invalid_scopes", f"scopes must be subset of {sorted(VALID_TOKEN_SCOPES)}")
+        if "super_admin" in scope_set:
+            scope_set.add("admin")
+        norm_scopes = sorted(scope_set)
+        now = int(time.time())
         with self._tx():
+            row = self._conn.execute(
+                """
+                SELECT t.id, t.scopes, t.revoked_at, t.expires_at, a.handle
+                FROM api_tokens t JOIN actors a ON a.id = t.actor_id
+                WHERE t.id = ?
+                """,
+                (token_id,),
+            ).fetchone()
+            if not row:
+                raise StoreError("token_not_found", f"token {token_id!r} not found", status=404)
+            if row["revoked_at"] is not None:
+                raise StoreError("token_revoked", f"token {token_id!r} is revoked", status=409)
+            old_scopes = [s for s in str(row["scopes"] or "").split(",") if s]
+            is_active = row["expires_at"] is None or int(row["expires_at"]) >= now
+            if (
+                is_active
+                and "super_admin" in old_scopes
+                and "super_admin" not in norm_scopes
+                and self._count_other_active_super_admins_locked(token_id, now) == 0
+            ):
+                raise StoreError(
+                    "last_super_admin",
+                    "cannot remove super_admin from the last active super_admin token",
+                    status=409,
+                )
+            self._conn.execute("UPDATE api_tokens SET scopes = ? WHERE id = ?", (",".join(norm_scopes), token_id))
+            self._audit_locked(
+                "token.update_scopes",
+                updated_by,
+                token_id,
+                {"handle": row["handle"], "old_scopes": old_scopes, "new_scopes": norm_scopes},
+            )
+        return {"token_id": token_id, "handle": row["handle"], "scopes": norm_scopes}
+
+    def has_active_super_admin(self) -> bool:
+        now = int(time.time())
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT scopes FROM api_tokens WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at >= ?)",
+                (now,),
+            ).fetchall()
+            return any("super_admin" in {s.strip() for s in str(r["scopes"] or "").split(",")} for r in rows)
+
+    def revoke_token(self, token_id: str, *, revoked_by: str = "admin") -> bool:
+        now = int(time.time())
+        with self._tx():
+            row = self._conn.execute(
+                "SELECT scopes, revoked_at, expires_at FROM api_tokens WHERE id = ?",
+                (token_id,),
+            ).fetchone()
+            if not row or row["revoked_at"] is not None:
+                return False
+            cur_scopes = {s.strip() for s in str(row["scopes"] or "").split(",") if s.strip()}
+            is_active = row["expires_at"] is None or int(row["expires_at"]) >= now
+            if (
+                is_active
+                and "super_admin" in cur_scopes
+                and self._count_other_active_super_admins_locked(token_id, now) == 0
+            ):
+                raise StoreError(
+                    "last_super_admin",
+                    "cannot revoke the last active super_admin token",
+                    status=409,
+                )
             cur = self._conn.execute(
                 "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
-                (int(time.time()), token_id),
+                (now, token_id),
             )
             if cur.rowcount:
                 self._audit_locked("token.revoke", revoked_by, token_id, {})
@@ -687,8 +864,13 @@ class PlatformStore:
             if row["banned"]:
                 raise StoreError("actor_banned", row["ban_reason"] or "account banned", status=403)
             scopes = {s for s in row["scopes"].split(",") if s}
-            if required_scope and required_scope not in scopes and "admin" not in scopes:
-                raise StoreError("forbidden", f"token lacks required scope {required_scope!r}", status=403)
+            if required_scope:
+                if required_scope == "super_admin":
+                    allowed = "super_admin" in scopes
+                else:
+                    allowed = required_scope in scopes or bool(scopes & {"admin", "super_admin"})
+                if not allowed:
+                    raise StoreError("forbidden", f"token lacks required scope {required_scope!r}", status=403)
             self._conn.execute("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (now, row["token_id"]))
             return {
                 "token_id": row["token_id"],
@@ -2061,6 +2243,7 @@ class PlatformStore:
             payload = {
                 "desk": desk,
                 "allow_cross_desk": is_admin,
+                "priority": DEFAULT_PRIORITY_QUEUE_LEVEL,
                 "statements": [
                     {"id": p["id"], "statement": p["statement"], "imports": p["imports"]}
                     for p in prepared
@@ -2465,6 +2648,7 @@ class PlatformStore:
         target_file: str | None = None,
         desk_submission_id: str = "",
         compile_profile: str = "",
+        priority: int = 0,
     ) -> dict[str, Any]:
         if kind not in ("prove", "refute", "cut"):
             raise StoreError("invalid_kind", "kind must be prove, refute, or cut")
@@ -2472,6 +2656,7 @@ class PlatformStore:
             norm_compile_profile = policy.normalize_compile_profile(compile_profile)
         except ValueError as exc:
             raise StoreError("invalid_compile_profile", str(exc), status=422)
+        eff_priority = max(0, min(MAX_SUBMISSION_PRIORITY, int(priority or 0)))
 
         sub_id = "sub_" + secrets.token_hex(16)
         job_id = "job_" + secrets.token_hex(12)
@@ -2665,14 +2850,14 @@ class PlatformStore:
                     INSERT INTO submissions(
                         id, desk, task_id, kind, module, entry_file, actor_id, handle,
                         model, harness, harness_version, bundle_sha256, file_count, total_bytes,
-                        files_json, uses_grh, state, created_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        files_json, uses_grh, priority, state, created_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         sub_id, desk, task_id, kind, module, entry_file, actor["actor_id"], actor["handle"],
                         model.strip(), harness.strip(), harness_version.strip(), bundle_sha,
                         len(file_records), guard["total_bytes"], json.dumps(file_records),
-                        1 if guard["uses_grh"] else 0, "queued", now,
+                        1 if guard["uses_grh"] else 0, eff_priority, "queued", now,
                     ),
                 )
                 capability = "grh" if guard["uses_grh"] else "standard"
@@ -2688,6 +2873,7 @@ class PlatformStore:
                     "imports": task_imports,
                     "files": file_records,
                     "uses_grh": guard["uses_grh"],
+                    "priority": eff_priority,
                     **({"desk_submission_id": desk_submission_id} if desk_submission_id else {}),
                     **({"task_rev": task_rev} if task_rev is not None else {}),
                     **({"compile_profile": norm_compile_profile} if norm_compile_profile else {}),
@@ -2717,6 +2903,8 @@ class PlatformStore:
                     "bundle_sha256": bundle_sha,
                     "capability": capability,
                     "ci_backend": ci_backend,
+                    "priority": eff_priority,
+                    "queue": "priority" if eff_priority > 0 else "normal",
                     "state": "queued",
                     "superseded": superseded_ids,
                     **({"_superseded_job_ids": superseded_job_ids} if superseded_job_ids else {}),
@@ -2861,6 +3049,8 @@ class PlatformStore:
                 "file_count": row["file_count"],
                 "total_bytes": row["total_bytes"],
                 "uses_grh": bool(row["uses_grh"]),
+                "priority": int(row["priority"] or 0) if "priority" in row.keys() else 0,
+                "queue": "priority" if ("priority" in row.keys() and int(row["priority"] or 0) > 0) else "normal",
                 "state": row["state"],
                 "points_awarded": row["points_awarded"],
                 "elapsed_ms": row["elapsed_ms"],
