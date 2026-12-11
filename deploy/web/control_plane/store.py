@@ -1587,6 +1587,23 @@ class PlatformStore:
         opened = int(row["opened_at"] or now)
         return max(1, base) + max(0, now - opened) // 180
 
+    @staticmethod
+    def _task_readiness(
+        deps: list[str],
+        *,
+        proved_ids: set[str] | None = None,
+        refuted_ids: set[str] | None = None,
+    ) -> str:
+        # Dependency semantics: depends_on are mathematical/workflow prerequisites that should be proved.
+        # A task is 'ready' iff all depends_on are 'proved'; 'blocked_refuted' if any prerequisite was refuted.
+        # Contributors may still submit directly on any 'open' task if they prove it independently.
+        if deps and (proved_ids is not None or refuted_ids is not None):
+            if refuted_ids and any(d in refuted_ids for d in deps):
+                return "blocked_refuted"
+            if proved_ids is not None and not all(d in proved_ids for d in deps):
+                return "deps_incomplete"
+        return "ready"
+
     def _hydrate_task(
         self,
         row: sqlite3.Row,
@@ -1594,26 +1611,21 @@ class PlatformStore:
         proved_ids: set[str] | None = None,
         refuted_ids: set[str] | None = None,
         now: int | None = None,
+        include_brief: bool = True,
+        include_statement: bool = True,
     ) -> dict[str, Any]:
         deps = json.loads(row["depends_on_json"] or "[]")
         imports = json.loads(row["imports_json"] or "[]")
         meta = json.loads(row["metadata_json"] or "{}")
-        # Dependency semantics: depends_on are mathematical/workflow prerequisites that should be proved.
-        # A task is 'ready' iff all depends_on are 'proved'; 'blocked_refuted' if any prerequisite was refuted.
-        # Contributors may still submit directly on any 'open' task if they prove it independently.
-        readiness = "ready"
-        if deps and (proved_ids is not None or refuted_ids is not None):
-            if refuted_ids and any(d in refuted_ids for d in deps):
-                readiness = "blocked_refuted"
-            elif proved_ids is not None and not all(d in proved_ids for d in deps):
-                readiness = "deps_incomplete"
-        return {
+        readiness = self._task_readiness(deps, proved_ids=proved_ids, refuted_ids=refuted_ids)
+        stmt = row["statement"] or ""
+        brief_raw = meta.get("brief", {})
+        out: dict[str, Any] = {
             "id": row["id"],
             "desk": row["desk"],
             "route_id": row["route_id"],
             "module": row["module"],
             "file": row["file"],
-            "statement": row["statement"],
             "statement_sha256": row["statement_sha256"],
             "origin": row["origin"],
             "parent_id": row["parent_id"],
@@ -1628,7 +1640,7 @@ class PlatformStore:
             "imports": imports,
             "readiness": readiness,
             "plain_statement": meta.get("plain_statement", {}),
-            "brief": meta.get("brief", {}),
+            "brief": brief_raw if include_brief else {},
             "source": meta.get("source", ""),
             "program": meta.get("program", ""),
             "role": meta.get("role", "lemma"),
@@ -1641,6 +1653,14 @@ class PlatformStore:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
+        if include_statement:
+            out["statement"] = stmt
+        else:
+            out["statement_chars"] = len(stmt)
+            out["statement_preview"] = stmt[:240]
+        if not include_brief and brief_raw:
+            out["brief_omitted"] = True
+        return out
 
     def list_tasks(
         self,
@@ -1654,8 +1674,14 @@ class PlatformStore:
         can_view_deleted: bool = False,
         limit: int = 50,
         offset: int = 0,
+        include_brief: bool = False,
+        include_statement: bool = True,
+        max_limit: int = 100,
     ) -> dict[str, Any]:
-        limit = max(1, min(200, int(limit)))
+        cap = max(1, min(100, int(max_limit)))
+        if include_brief:
+            cap = min(cap, 25)
+        limit = max(1, min(cap, int(limit)))
         offset = max(0, int(offset))
         vis = visibility if can_view_reserve else "public"
         if vis not in ("public", "reserve", "all"):
@@ -1693,12 +1719,29 @@ class PlatformStore:
                 params,
             ).fetchall()
             now = int(time.time())
-            items = [self._hydrate_task(r, proved_ids=proved_ids, refuted_ids=refuted_ids, now=now) for r in rows]
-            if ready_only:
-                items = [it for it in items if it["readiness"] == "ready"]
-            items.sort(key=lambda x: (0 if x["readiness"] == "ready" else (1 if x["readiness"] == "deps_incomplete" else 2), -x["points"], x["id"]))
-            total = len(items)
-            return {"total": total, "limit": limit, "offset": offset, "tasks": items[offset : offset + limit]}
+            ranked: list[tuple[int, int, str, sqlite3.Row]] = []
+            for r in rows:
+                deps = json.loads(r["depends_on_json"] or "[]")
+                readiness = self._task_readiness(deps, proved_ids=proved_ids, refuted_ids=refuted_ids)
+                if ready_only and readiness != "ready":
+                    continue
+                rank = 0 if readiness == "ready" else (1 if readiness == "deps_incomplete" else 2)
+                ranked.append((rank, -self._task_points(r, now), r["id"], r))
+            ranked.sort(key=lambda x: (x[0], x[1], x[2]))
+            total = len(ranked)
+            page_rows = [entry[3] for entry in ranked[offset : offset + limit]]
+            items = [
+                self._hydrate_task(
+                    r,
+                    proved_ids=proved_ids,
+                    refuted_ids=refuted_ids,
+                    now=now,
+                    include_brief=include_brief,
+                    include_statement=include_statement,
+                )
+                for r in page_rows
+            ]
+            return {"total": total, "limit": limit, "offset": offset, "tasks": items}
 
     def get_task(self, task_id: str, *, can_view_reserve: bool = True,
                  can_view_deleted: bool = True) -> dict[str, Any]:

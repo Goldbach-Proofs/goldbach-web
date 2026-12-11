@@ -8,6 +8,7 @@ Strictly scoped to `/api/v1/*` and `/downloads/gb.py` so the original frontend (
 from __future__ import annotations
 
 import base64
+from functools import lru_cache
 import gzip
 import hashlib
 import hmac
@@ -34,6 +35,28 @@ MAX_DECOMPRESSED_BYTES = policy.MAX_BUNDLE_BYTES + 2 * 1024 * 1024  # 18 MiB ant
 
 # SHA-256 of the one-time staging bootstrap secret (only active when WEB_ENV == "staging" and 0 tokens exist).
 STAGING_BOOTSTRAP_SHA256 = "f81f0809c9502b67d6b67fdd98a53be8a67f7031c8e4d0d27a49e207509d7dbb"
+
+
+@lru_cache(maxsize=32)
+def _gzip_json_bytes(raw: bytes) -> bytes:
+    return gzip.compress(raw, compresslevel=3, mtime=0)
+
+
+def _accepts_gzip(header_value: str | None) -> bool:
+    for item in (header_value or "").lower().split(","):
+        coding, _, params = item.partition(";")
+        if coding.strip() == "gzip":
+            q_val = 1.0
+            for param in params.split(";"):
+                key, sep, val = param.partition("=")
+                if sep and key.strip() == "q":
+                    try:
+                        q_val = float(val.strip())
+                    except ValueError:
+                        q_val = 0.0
+            if q_val > 0.0:
+                return True
+    return False
 
 
 def should_close_unread_body(handler: Any, status: int) -> bool:
@@ -428,10 +451,45 @@ class ControlPlane:
             raise StoreError("invalid_json", "JSON body must be an object")
         return obj
 
-    @staticmethod
-    def _send_json(handler: Any, status: int, payload: Any) -> None:
+    def _send_json(
+        self,
+        handler: Any,
+        status: int,
+        payload: Any,
+        *,
+        allow_public_cache: bool = False,
+        reuse_encoding: bool = False,
+    ) -> None:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        handler.reply(status, raw, "application/json")
+        headers = getattr(handler, "headers", None)
+        method = (getattr(handler, "command", "") or "").upper()
+        is_read = method in ("GET", "HEAD")
+        compress = (
+            status == 200
+            and is_read
+            and headers is not None
+            and _accepts_gzip(headers.get("Accept-Encoding"))
+        )
+        if compress:
+            body = _gzip_json_bytes(raw) if (reuse_encoding and len(raw) <= 1024 * 1024) else gzip.compress(raw, compresslevel=3, mtime=0)
+            encoding = "gzip"
+        else:
+            body = raw
+            encoding = None
+        if allow_public_cache and status == 200 and is_read:
+            cache = "public, no-cache" if self.store.three_db_lifecycle is not None else "public, max-age=10"
+            etag = '"' + hashlib.sha256(body).hexdigest() + '"'
+            inm = (headers.get("If-None-Match") or "") if headers is not None else ""
+            validators = {item.strip().removeprefix("W/") for item in inm.split(",") if item.strip()}
+            if etag in validators or "*" in validators:
+                handler.reply(304, b"", "application/json", cache=cache, etag=etag, vary=True)
+                return
+            handler.reply(200, body, "application/json", encoding=encoding, cache=cache, etag=etag, vary=True)
+            return
+        if encoding is not None or is_read:
+            handler.reply(status, body, "application/json", encoding=encoding, vary=is_read)
+        else:
+            handler.reply(status, body, "application/json")
 
     def handle_request(self, handler: Any, method: str) -> None:
         parsed = urlparse(handler.path)
@@ -455,10 +513,22 @@ class ControlPlane:
                     handler.reply(200, self.render_cli_bytes(), "text/plain", cache="public, max-age=60")
                     return
                 if path == "/api/v1/policy":
-                    self._send_json(handler, 200, policy.export_policy_document(self.store.verified_imports_sha256()))
+                    self._send_json(
+                        handler,
+                        200,
+                        policy.export_policy_document(self.store.verified_imports_sha256()),
+                        allow_public_cache=not self._bearer_token(handler),
+                        reuse_encoding=True,
+                    )
                     return
                 if path == "/api/v1/overview":
-                    self._send_json(handler, 200, self.store.overview(public_only=True))
+                    self._send_json(
+                        handler,
+                        200,
+                        self.store.overview(public_only=True),
+                        allow_public_cache=not self._bearer_token(handler),
+                        reuse_encoding=True,
+                    )
                     return
                 if path == "/api/v1/whoami":
                     self._send_json(handler, 200, require_auth())
@@ -483,11 +553,23 @@ class ControlPlane:
                             desks_list = self.store.list_desks(include_hidden=False, visibility="public")
                     else:
                         desks_list = self.store.list_desks(include_hidden=False, visibility="public")
-                    self._send_json(handler, 200, {"desks": desks_list})
+                    self._send_json(
+                        handler,
+                        200,
+                        {"desks": desks_list},
+                        allow_public_cache=(not self._bearer_token(handler) and not inc and vis in (None, "public")),
+                        reuse_encoding=True,
+                    )
                     return
                 m = re.fullmatch(r"/api/v1/desks/([^/]+)", path)
                 if m:
-                    self._send_json(handler, 200, self.store.get_desk(m.group(1), **task_access()))
+                    self._send_json(
+                        handler,
+                        200,
+                        self.store.get_desk(m.group(1), **task_access()),
+                        allow_public_cache=not self._bearer_token(handler),
+                        reuse_encoding=True,
+                    )
                     return
                 if path == "/api/v1/routes":
                     viewer = optional_auth()
@@ -502,7 +584,13 @@ class ControlPlane:
                         status=req_status,
                         include_all=can_see_non_approved and req_status != "approved",
                     )
-                    self._send_json(handler, 200, {"routes": routes})
+                    self._send_json(
+                        handler,
+                        200,
+                        {"routes": routes},
+                        allow_public_cache=(not self._bearer_token(handler) and req_status == "approved"),
+                        reuse_encoding=True,
+                    )
                     return
                 if path == "/api/v1/tasks":
                     access = task_access()
@@ -510,6 +598,11 @@ class ControlPlane:
                     req_vis = (q1("visibility", "public") or "public").strip().lower()
                     if req_vis != "public" and not can_view_reserve:
                         raise StoreError("forbidden", "viewing reserve-pool tasks requires publish or admin scope", status=403)
+                    view = (q1("view", "default") or "default").strip().lower()
+                    if view not in ("default", "compact", "full"):
+                        raise StoreError("invalid_view", "view must be default, compact, or full")
+                    include_brief = view == "full" or q1("include_brief") in ("1", "true", "yes")
+                    include_statement = view != "compact"
                     res = self.store.list_tasks(
                         desk=q1("desk") or None,
                         status=q1("status", "open"),
@@ -519,12 +612,32 @@ class ControlPlane:
                         **access,
                         limit=int(q1("limit", "50")),
                         offset=int(q1("offset", "0")),
+                        include_brief=include_brief,
+                        include_statement=include_statement,
+                        max_limit=25 if include_brief else 100,
                     )
-                    self._send_json(handler, 200, res)
+                    is_public_tasks = (
+                        not self._bearer_token(handler)
+                        and req_vis == "public"
+                        and not can_view_reserve
+                    )
+                    self._send_json(
+                        handler,
+                        200,
+                        res,
+                        allow_public_cache=is_public_tasks,
+                        reuse_encoding=True,
+                    )
                     return
                 m = re.fullmatch(r"/api/v1/tasks/([^/]+)", path)
                 if m:
-                    self._send_json(handler, 200, self.store.get_task(m.group(1), **task_access()))
+                    self._send_json(
+                        handler,
+                        200,
+                        self.store.get_task(m.group(1), **task_access()),
+                        allow_public_cache=not self._bearer_token(handler),
+                        reuse_encoding=True,
+                    )
                     return
                 if path == "/api/v1/submissions":
                     subs = self.store.list_submissions(
@@ -547,7 +660,13 @@ class ControlPlane:
                     self._send_json(handler, 200, self.store.get_job(m.group(1), viewer=optional_auth()))
                     return
                 if path == "/api/v1/rankings":
-                    self._send_json(handler, 200, {"rankings": self.store.rankings(limit=int(q1("limit", "50")))})
+                    self._send_json(
+                        handler,
+                        200,
+                        {"rankings": self.store.rankings(limit=int(q1("limit", "50")))},
+                        allow_public_cache=not self._bearer_token(handler),
+                        reuse_encoding=True,
+                    )
                     return
                 if path == "/api/v1/workers":
                     self._send_json(handler, 200, {"workers": self.store.list_workers()})

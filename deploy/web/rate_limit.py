@@ -583,6 +583,8 @@ def classify_http_policy(method: str, raw_path: str) -> str:
         return "control_plane_write"
 
     if upper in ("GET", "HEAD"):
+        if route == "/api/v1/tasks":
+            return "search_graph"
         if route.startswith("/sponsors/logo/") or route.startswith("/downloads/") or route == "/platform-logo.svg":
             return "static_asset"
         if scoped in ("/join.txt", "/join-zh.txt") or _STATIC_EXT_RE.search(route):
