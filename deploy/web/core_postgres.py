@@ -129,6 +129,8 @@ def translate(sql, schema):
     sql = re.sub(r"\bjson_object\(", "json_build_object(", sql, flags=re.I)
     sql = re.sub(r"json_extract\((convert_from\([\w.]+,'UTF8'\)),\s*'\$\.check_id'\)",
                  r"(\1::jsonb->'check_id')",sql,flags=re.I)
+    sql = re.sub(r"\bjson_extract\(\s*convert_from\(([\w.]*body),'UTF8'\)\s*,",
+                 r"core_json_bytea(\1,", sql, flags=re.I)
     sql = sql.replace("coalesce(json_type(convert_from(v.body,'UTF8'), '$.manifest') != 'null', 0)",
                       "coalesce(json_type(convert_from(v.body,'UTF8'), '$.manifest') != 'null', false)")
     sql = re.sub(r"\?(?=\s+IS\s+(?:NOT\s+)?NULL\b)", "?::text", sql, flags=re.I)

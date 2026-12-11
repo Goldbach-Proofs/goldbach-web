@@ -145,3 +145,29 @@ class ProductionCoreCompatibilityTests(unittest.TestCase):
         self.assertIn("greatest(%s, coalesce(", translated)
         self.assertIn("SELECT max(id) FROM sponsor_logos", translated)
         self.assertIn("SELECT max(logo_id) FROM logo_publications", translated)
+
+    def test_translate_rewrites_verdict_body_json_extract_to_indexed_core_json_bytea(self):
+        schema = "core_00000000000000000000000000000000"
+        assembly_sql = (
+            "SELECT v.body,l.handle,l.pr,l.head FROM verdicts v "
+            "LEFT JOIN goldbach_leases l ON l.run_id=v.run_id WHERE "
+            "json_extract(CAST(v.body AS TEXT),'$.verdict')='ACCEPTED' "
+            "AND json_extract(CAST(v.body AS TEXT),'$.lemma_id')=? "
+            "AND coalesce(json_extract(CAST(v.body AS TEXT),'$.kind'),'prove')='prove' "
+            "ORDER BY v.run_id, v.attempt LIMIT 1"
+        )
+        translated = core_postgres.translate(assembly_sql, schema)
+        self.assertIn("core_json_bytea(v.body,'$.verdict')='ACCEPTED'", translated)
+        self.assertIn("core_json_bytea(v.body,'$.lemma_id')=%s", translated)
+        self.assertIn("coalesce(core_json_bytea(v.body,'$.kind'),'prove')='prove'", translated)
+        self.assertNotIn("json_extract(convert_from(", translated)
+
+        summary_sql = (
+            "SELECT json_object('lemma_id', json_extract(CAST(v.body AS TEXT), '$.lemma_id'), "
+            "'check_id', json_extract(CAST(v.body AS TEXT), '$.check_id')) "
+            "FROM verdicts v JOIN jobs j ON json_extract(j.payload_json, '$.desk_submission_id') = ?"
+        )
+        summary_pg = core_postgres.translate(summary_sql, schema)
+        self.assertIn("core_json_bytea(v.body, '$.lemma_id')", summary_pg)
+        self.assertIn("(convert_from(v.body,'UTF8')::jsonb->'check_id')", summary_pg)
+        self.assertIn("json_extract(j.payload_json, '$.desk_submission_id')", summary_pg)
