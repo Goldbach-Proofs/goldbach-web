@@ -2704,6 +2704,7 @@ class PlatformStore:
         except ValueError as exc:
             raise StoreError("invalid_compile_profile", str(exc), status=422)
         eff_priority = max(0, min(MAX_SUBMISSION_PRIORITY, int(priority or 0)))
+        limits = policy.bundle_limits_for_scopes(actor.get("scopes"))
 
         sub_id = "sub_" + secrets.token_hex(16)
         job_id = "job_" + secrets.token_hex(12)
@@ -2792,9 +2793,16 @@ class PlatformStore:
                 kind=kind,
                 task_imports=task_imports,
                 verified_modules=verified_mods,
+                limits=limits,
             )
             if not guard["ok"]:
                 raise StoreError("static_guard_failed", "; ".join(guard["errors"]), status=422, details=guard["errors"])
+            if ci_v4.submission_tar_size(norm_files) > limits.max_decompressed_bytes:
+                raise StoreError(
+                    "decompressed_payload_too_large",
+                    f"CI tar exceeds {limits.max_decompressed_bytes} bytes before compression",
+                    status=413,
+                )
 
             # Validate every destination path strictly under bundle_root before writing
             file_records: list[dict[str, Any]] = []
@@ -2921,6 +2929,7 @@ class PlatformStore:
                     "files": file_records,
                     "uses_grh": guard["uses_grh"],
                     "priority": eff_priority,
+                    "bundle_profile": limits.profile,
                     **({"desk_submission_id": desk_submission_id} if desk_submission_id else {}),
                     **({"task_rev": task_rev} if task_rev is not None else {}),
                     **({"compile_profile": norm_compile_profile} if norm_compile_profile else {}),

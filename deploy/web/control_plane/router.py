@@ -20,6 +20,7 @@ import struct
 import tarfile
 import time
 import traceback
+import zlib
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
@@ -35,7 +36,6 @@ from .store import (
 LOG = logging.getLogger("goldbach.control_plane")
 
 MAX_REQUEST_BODY_BYTES = 24 * 1024 * 1024  # 24 MiB
-MAX_DECOMPRESSED_BYTES = policy.MAX_BUNDLE_BYTES + 2 * 1024 * 1024  # 18 MiB anti-zip-bomb cap
 
 # SHA-256 of the one-time staging bootstrap secret (only active when WEB_ENV == "staging" and 0 tokens exist).
 STAGING_BOOTSTRAP_SHA256 = "f81f0809c9502b67d6b67fdd98a53be8a67f7031c8e4d0d27a49e207509d7dbb"
@@ -61,7 +61,7 @@ def should_close_unread_body(handler: Any, status: int) -> bool:
         return True
 
 
-def _bounded_gzip_decompress(raw: bytes, max_bytes: int = MAX_DECOMPRESSED_BYTES) -> bytes:
+def _bounded_gzip_decompress(raw: bytes, max_bytes: int = policy.MAX_DECOMPRESSED_BYTES) -> bytes:
     out = bytearray()
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
@@ -78,13 +78,21 @@ def _bounded_gzip_decompress(raw: bytes, max_bytes: int = MAX_DECOMPRESSED_BYTES
                 out.extend(chunk)
     except StoreError:
         raise
-    except (OSError, EOFError) as exc:
+    except (OSError, EOFError, zlib.error) as exc:
         raise StoreError("invalid_gzip", f"failed to decompress gzip body: {exc}")
     return bytes(out)
 
 
-def _parse_submission_payload(content_type: str, raw_body: bytes, qs: dict[str, list[str]]) -> tuple[dict[str, Any], dict[str, bytes]]:
+def _parse_submission_payload(
+    content_type: str,
+    raw_body: bytes,
+    qs: dict[str, list[str]],
+    *,
+    limits: policy.BundleLimits = policy.STANDARD_BUNDLE_LIMITS,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
     ct = (content_type or "").split(";", 1)[0].strip().lower()
+    max_files = limits.max_files
+    max_file_bytes = limits.max_file_bytes
     if ct in ("", "application/json"):
         try:
             body = json.loads(raw_body.decode("utf-8"))
@@ -95,8 +103,8 @@ def _parse_submission_payload(content_type: str, raw_body: bytes, qs: dict[str, 
         files: dict[str, bytes] = {}
         total = 0
         if isinstance(body.get("files"), list):
-            if len(body["files"]) > policy.MAX_BUNDLE_FILES:
-                raise StoreError("too_many_files", f"file count exceeds {policy.MAX_BUNDLE_FILES}", status=413)
+            if max_files is not None and len(body["files"]) > max_files:
+                raise StoreError("too_many_files", f"file count exceeds {max_files}", status=413)
             for item in body["files"]:
                 if not isinstance(item, dict) or "path" not in item:
                     raise StoreError("invalid_files", "each file entry must have 'path'")
@@ -107,24 +115,26 @@ def _parse_submission_payload(content_type: str, raw_body: bytes, qs: dict[str, 
                     raw = str(item["content"]).encode("utf-8")
                 else:
                     raise StoreError("invalid_files", f"file {rel!r} missing content")
-                if len(raw) > policy.MAX_FILE_BYTES:
-                    raise StoreError("file_too_large", f"{rel} exceeds {policy.MAX_FILE_BYTES} bytes", status=413)
+                if max_file_bytes is not None and len(raw) > max_file_bytes:
+                    raise StoreError("file_too_large", f"{rel} exceeds {max_file_bytes} bytes", status=413)
                 total += len(raw)
-                if total > policy.MAX_BUNDLE_BYTES:
-                    raise StoreError("bundle_too_large", f"bundle exceeds {policy.MAX_BUNDLE_BYTES} bytes", status=413)
+                if total > limits.max_source_bytes:
+                    raise StoreError("bundle_too_large", f"bundle exceeds {limits.max_source_bytes} bytes", status=413)
                 files[rel] = raw
         elif "source" in body:
             entry = str(body.get("entry_file") or "Proof.lean")
             raw = str(body["source"]).encode("utf-8")
-            if len(raw) > policy.MAX_FILE_BYTES:
-                raise StoreError("file_too_large", f"{entry} exceeds {policy.MAX_FILE_BYTES} bytes", status=413)
+            if max_file_bytes is not None and len(raw) > max_file_bytes:
+                raise StoreError("file_too_large", f"{entry} exceeds {max_file_bytes} bytes", status=413)
+            if len(raw) > limits.max_source_bytes:
+                raise StoreError("bundle_too_large", f"bundle exceeds {limits.max_source_bytes} bytes", status=413)
             files[entry] = raw
         else:
             raise StoreError("missing_files", "submission requires 'files' list or 'source' string")
         return body, files
 
     if ct in ("application/gzip", "application/octet-stream"):
-        unpacked = _bounded_gzip_decompress(raw_body)
+        unpacked = _bounded_gzip_decompress(raw_body, limits.max_decompressed_bytes)
         meta = {
             "task_id": (qs.get("task_id") or [""])[0],
             "kind": (qs.get("kind") or ["prove"])[0],
@@ -143,7 +153,7 @@ def _parse_submission_payload(content_type: str, raw_body: bytes, qs: dict[str, 
                 raise StoreError("invalid_bundle", "truncated GBDL v1 header")
             lean_len = struct.unpack("<I", unpacked[off : off + 4])[0]
             off += 4
-            if lean_len > policy.MAX_FILE_BYTES or off + lean_len > len(unpacked):
+            if off + lean_len > len(unpacked) or (max_file_bytes is not None and lean_len > max_file_bytes):
                 raise StoreError("invalid_bundle", "invalid or oversized GBDL v1 payload", status=413)
             files["Proof.lean"] = unpacked[off : off + lean_len]
         elif unpacked.startswith(b"GBDL\x02"):
@@ -152,8 +162,10 @@ def _parse_submission_payload(content_type: str, raw_body: bytes, qs: dict[str, 
                 raise StoreError("invalid_bundle", "truncated GBDL v2 header")
             count = struct.unpack("<I", unpacked[off : off + 4])[0]
             off += 4
-            if count == 0 or count > policy.MAX_BUNDLE_FILES:
-                raise StoreError("too_many_files", f"GBDL v2 file count must be 1..{policy.MAX_BUNDLE_FILES}", status=413)
+            if count == 0:
+                raise StoreError("invalid_bundle", "GBDL v2 must contain at least one file")
+            if max_files is not None and count > max_files:
+                raise StoreError("too_many_files", f"GBDL v2 file count exceeds {max_files}", status=413)
             for _ in range(count):
                 if off + 4 > len(unpacked):
                     raise StoreError("invalid_bundle", "truncated GBDL v2 path length")
@@ -167,11 +179,11 @@ def _parse_submission_payload(content_type: str, raw_body: bytes, qs: dict[str, 
                 off += 32
                 size = struct.unpack("<I", unpacked[off : off + 4])[0]
                 off += 4
-                if size > policy.MAX_FILE_BYTES or off + size > len(unpacked):
+                if off + size > len(unpacked) or (max_file_bytes is not None and size > max_file_bytes):
                     raise StoreError("file_too_large", f"{rel} invalid/oversized entry", status=413)
                 total += size
-                if total > policy.MAX_BUNDLE_BYTES:
-                    raise StoreError("bundle_too_large", f"bundle exceeds {policy.MAX_BUNDLE_BYTES} bytes", status=413)
+                if total > limits.max_source_bytes:
+                    raise StoreError("bundle_too_large", f"bundle exceeds {limits.max_source_bytes} bytes", status=413)
                 data = unpacked[off : off + size]
                 off += size
                 if policy.sha256_bytes(data) != expected_sha:
@@ -182,18 +194,20 @@ def _parse_submission_payload(content_type: str, raw_body: bytes, qs: dict[str, 
                 with tarfile.open(fileobj=io.BytesIO(unpacked), mode="r:") as tf:
                     file_count = 0
                     for member in tf:
+                        if member.size < 0:
+                            raise StoreError("invalid_bundle", f"tar member {member.name!r} has negative size")
                         if member.isdir():
                             continue
-                        if not member.isfile() or member.issym() or member.islnk():
+                        if not member.isfile() or member.issparse():
                             raise StoreError("invalid_bundle", f"tar member {member.name!r} must be a regular file")
                         file_count += 1
-                        if file_count > policy.MAX_BUNDLE_FILES:
-                            raise StoreError("too_many_files", f"tar exceeds {policy.MAX_BUNDLE_FILES} files", status=413)
-                        if member.size < 0 or member.size > policy.MAX_FILE_BYTES:
-                            raise StoreError("file_too_large", f"tar member {member.name!r} exceeds {policy.MAX_FILE_BYTES} bytes", status=413)
+                        if max_files is not None and file_count > max_files:
+                            raise StoreError("too_many_files", f"tar exceeds {max_files} files", status=413)
+                        if max_file_bytes is not None and member.size > max_file_bytes:
+                            raise StoreError("file_too_large", f"tar member {member.name!r} exceeds {max_file_bytes} bytes", status=413)
                         total += member.size
-                        if total > policy.MAX_BUNDLE_BYTES:
-                            raise StoreError("bundle_too_large", f"tar exceeds {policy.MAX_BUNDLE_BYTES} bytes", status=413)
+                        if total > limits.max_source_bytes:
+                            raise StoreError("bundle_too_large", f"tar exceeds {limits.max_source_bytes} bytes", status=413)
                         raw_name = member.name.replace("\\", "/")
                         parts = [pt for pt in raw_name.split("/") if pt != ""]
                         if raw_name.startswith("/") or ".." in parts:
@@ -206,13 +220,11 @@ def _parse_submission_payload(content_type: str, raw_body: bytes, qs: dict[str, 
                         f = tf.extractfile(member)
                         if f is None:
                             raise StoreError("invalid_bundle", f"cannot read tar member {member.name!r}")
-                        data = f.read(policy.MAX_FILE_BYTES + 1)
-                        if len(data) > policy.MAX_FILE_BYTES:
-                            raise StoreError("file_too_large", f"tar member {member.name!r} exceeded declared size", status=413)
+                        data = f.read()
                         files[rel] = data
             except StoreError:
                 raise
-            except tarfile.TarError as exc:
+            except (tarfile.TarError, RecursionError) as exc:
                 raise StoreError("invalid_bundle", f"unsupported binary bundle: {exc}")
         return meta, files
 
@@ -549,7 +561,11 @@ class ControlPlane:
                     handler.reply(200, self.render_cli_bytes(), "text/plain", cache="public, max-age=60")
                     return
                 if path == "/api/v1/policy":
-                    self._send_json(handler, 200, policy.export_policy_document(self.store.verified_imports_sha256()))
+                    actor = optional_auth() or {}
+                    limits = policy.bundle_limits_for_scopes(actor.get("scopes"))
+                    self._send_json(
+                        handler, 200, policy.export_policy_document(self.store.verified_imports_sha256(), limits=limits),
+                    )
                     return
                 if path == "/api/v1/overview":
                     self._send_json(handler, 200, self.store.overview(public_only=True))
@@ -1019,7 +1035,10 @@ class ControlPlane:
                 if path == "/api/v1/submissions":
                     actor = require_auth("submit")
                     raw_body = self._read_body(handler)
-                    meta, files = _parse_submission_payload(handler.headers.get("Content-Type", ""), raw_body, qs)
+                    limits = policy.bundle_limits_for_scopes(actor.get("scopes"))
+                    meta, files = _parse_submission_payload(
+                        handler.headers.get("Content-Type", ""), raw_body, qs, limits=limits,
+                    )
                     sub_task_id = str(meta.get("task_id", "")).strip()
                     sub_desk = self.store.get_task_desk(sub_task_id, allow_reserved=True)
                     if not sub_desk:
