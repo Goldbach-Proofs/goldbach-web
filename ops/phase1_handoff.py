@@ -137,10 +137,11 @@ def request_line(request):
 
 class Handoff:
     """Exactly one activation per validated candidate. Never own the writer lock here."""
-    def __init__(self, gate, snapshot, paths):
+    def __init__(self, gate, snapshot, paths, expires=float('inf')):
         self.gate = gate
         self.snapshot = snapshot
         self.paths = paths
+        self.expires = expires
         self.started = False
         self.lock = Lock()
         self.ready = Event()
@@ -164,19 +165,32 @@ class Handoff:
                 self.result = self.gate.current()
         finally:
             self.ready.set()
-            if self.gate.handoff is self:
-                self.gate.handoff = None
             print(json.dumps(dict(event='writer_handoff', stage='promotion',
                                   ok=self.result is self.gate.writer,
                                   elapsed_ms=round((time.monotonic() - started) * 1000, 1))),
                   file=sys.stderr, flush=True)
+            try:
+                if self.result is self.gate.writer:
+                    self.result.warm_board()
+            except Exception:
+                # The live route can retry a failed cache build. Never demote a valid writer.
+                pass
+            finally:
+                if self.gate.handoff is self:
+                    self.gate.handoff = None
 
     def __call__(self, request, address, server):
         gate = self.gate
-        if not self.ready.is_set():
+        if not self.ready.is_set() or (gate.handoff is self and time.monotonic() < self.expires):
             method, path = request_line(request)
-            if method in (b'GET', b'HEAD') and snapshot_key(path) in self.paths and not self.ready.is_set():
-                return self.snapshot(request, address, server)
+            if (method in (b'GET', b'HEAD') and snapshot_key(path) in self.paths
+                    and gate.handoff is self and time.monotonic() < self.expires):
+                board = path.partition('?')[0] in ('/api/overview', '/api/task-page', '/api/tasks', '/api/catalogue-status')
+                if not self.ready.is_set() or (board and self.result is gate.writer):
+                    return self.snapshot(request, address, server)
+        else:
+            method, path = b'', ''
+        if not self.ready.is_set():
             if method in (b'GET', b'HEAD') and path == '/health':
                 # The live health probe must see the actual writer, never standby success.
                 slots, timeout = self.probes, 120

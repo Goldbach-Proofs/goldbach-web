@@ -56,6 +56,15 @@ def start(root):
             while not (slot / 'finish-request').exists() and time.monotonic() < deadline:
                 time.sleep(.01)
         return handler(*args)
+    def warm_board():
+        if (slot / 'pause-board').exists():
+            (slot / 'warming').touch()
+            deadline = time.monotonic() + 12
+            while not (slot / 'finish-board').exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+        handler.warm_board()
+        (slot / 'warmed').touch()
+    serve.warm_board = warm_board
     return serve, stop
 runtime.phase1.writer_factory = start
 dispatch = socket_server.Gateway.finish_request
@@ -170,6 +179,7 @@ class ThreeDatabaseReleaseTests(ApprovalFixture):
             self.request('/health', target=new, authenticated=False, status=401)
         # One old POST remains in flight as the next requests reach the new slot.
         (old.parent/'pause-request').touch()
+        (new.parent/'pause-board').touch()
         with ThreadPoolExecutor(4) as clients:
             outgoing = clients.submit(self.request, '/api/track', method='POST', data=CLICK)
             self.wait_for((old.parent/'admitted').exists)
@@ -193,6 +203,10 @@ class ThreeDatabaseReleaseTests(ApprovalFixture):
             outgoing.result()
             incoming.result()
             self.assertTrue(health.result()['writes_enabled'])
+            self.wait_for((new.parent/'warming').exists)
+            self.assertIn('tasks', json.loads(self.request('/api/tasks?view=compact', handoff=True)))
+            (new.parent/'finish-board').touch()
+            self.wait_for((new.parent/'warmed').exists)
         self.assertTrue(self.request('/health')['writes_enabled'])
         self.assertEqual(self.request('/health')['site_revision'], NEXT)
         self.assertIsInstance(json.loads(self.request('/api/tasks?view=compact'))['tasks'], list)

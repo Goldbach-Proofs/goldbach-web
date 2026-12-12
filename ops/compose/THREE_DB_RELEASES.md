@@ -34,6 +34,8 @@ python3 -B ops/phase1_gate.py hold --environment production \
 
 切槽后，已预检的新槽可在等待写锁和启动应用期间提供中文首页、看板、常见任务分页等匿名 GET 和 HEAD 快照。响应带有 `X-Goldbach-Mode: three-db-handoff` 和 `Cache-Control: no-store`。快照从预检完成起最多保留 180 秒，统计数字可能滞后。每批读取都重新核对活动槽、授权、维护开关和公开研究桌及任务范围。复核失败返回 503。预发仍需要认证。
 
+写端接管后立即处理健康检查和写请求，同时在后台构建主看板。预热期间只有已批准的看板概览、任务列表、任务分页和目录查询继续使用快照，沿用原有的有效期和公开范围复核。预热耗时单独记录为 `board_warmup`，不计入写端接管耗时。预热失败或快照过期后由正常业务接口处理。
+
 活动槽的 `/health` 最多允许 4 个请求等待写端就绪，每个最多等待 120 秒。CI v4 的 events 和 archived 回调单独保留 8 个等待名额，最多等待 25 秒。其他未命中快照的请求共用 24 个名额，最多等待 2 秒。超额或超时返回 503 和 `Retry-After`。回调在业务处理前不会确认成功，等待队列不持久化。
 
 排查时在两槽的容器日志中按 `writer_handoff` 筛选，查看 `ok` 和 `elapsed_ms`。旧槽看 `requests_drain` 和 `background_stop`，新槽看 `writer_lock_wait`、`writer_validation` 和 `application_start`。新槽的 `promotion` 是交接总耗时，已包含上述等待和启动过程。旧版容器首次退役时可能没有分段日志。

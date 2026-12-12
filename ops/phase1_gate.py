@@ -360,6 +360,9 @@ class Gate:
             # valid() verifies the active socket, hold, binding, pin and file identities.
             # Writer.__call__ rechecks on entry, including after a concurrent switch.
             if current.valid() and self.writer is current and not current.done.is_set():
+                pending = getattr(self, 'handoff', None)
+                if pending is not None and pending.result is current:
+                    return pending
                 return current
         except (OSError, KeyError, ValueError, TypeError):
             pass
@@ -386,7 +389,7 @@ class Gate:
                         return self.retired_request
                     standby = self.prepare_standby(doc)
                     if self.handoff is None:
-                        self.handoff = Handoff(self, standby.transfer, standby.paths)
+                        self.handoff = Handoff(self, standby.transfer, standby.paths, standby.expires)
                     return standby
                 if self.writer is None or self.writer.done.is_set():
                     if routed and doc['site_revision'] != self.sha:
@@ -440,19 +443,21 @@ class Gate:
 
         def valid_snapshot():
             try:
+                pending = self.handoff
                 return (time.monotonic() < expires and self.active() and not os.path.lexists(self.hold)
+                        and pending is not None and pending.snapshot is standby.transfer
                         and release_serves(doc, self.sha, release_policy(self.manifest), routed=True)
                         and writer.read_binding(self.binding, self.env) == doc
                         and writer.file_identity(root, doc) == checked
                         and writer.key_digest(self.binding.parent) == key_digest
                         and scope_valid() and self.active() and not os.path.lexists(self.hold)
-                        and self.handoff is not None and self.handoff.snapshot is standby.transfer
-                        and not self.handoff.ready.is_set())
+                        and (not pending.ready.is_set() or pending.result is self.writer))
             except Exception:
                 return False
 
         standby = self.wrap(BaseHTTPRequestHandler, None, mode='three-db-standby', pages=pages, revision=revision)
         standby.paths = frozenset(responses) | {'/', '/?lang=zh'}
+        standby.expires = expires
         standby.transfer = self.wrap(BaseHTTPRequestHandler, None, mode='three-db-handoff', pages=pages,
                                      responses=responses, valid_snapshot=valid_snapshot)
         return standby

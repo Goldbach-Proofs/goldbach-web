@@ -294,6 +294,16 @@ class Writer:
         self.done.set()
 
     def __call__(self, *args):
+        return self._dispatch(self.site, self.closed, *args)
+
+    def warm_board(self):
+        # Count this read as admitted work so shutdown cannot close its DB mid-build.
+        warm = getattr(self.site, 'warm_board', None)
+        if warm is not None:
+            with timed('board_warmup'):
+                self._dispatch(warm, lambda: None)
+
+    def _dispatch(self, serve, closed, *args):
         # File checks can block. Let independent readers validate concurrently,
         # then linearize admission against the watcher's drain under the condition.
         valid = self.valid()
@@ -302,9 +312,9 @@ class Writer:
             if accepted:
                 self._requests += 1
         if not accepted:
-            return self.closed(*args)
+            return closed(*args)
         try:
-            return self.site(*args)
+            return serve(*args)
         finally:
             with self._condition:
                 self._requests -= 1

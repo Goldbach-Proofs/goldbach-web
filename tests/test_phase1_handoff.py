@@ -73,6 +73,26 @@ class HandoffTests(unittest.TestCase):
             self.ready.set()
         self.assertTrue(self.transfer.ready.wait(2))
 
+    def test_cold_board_does_not_delay_health_writes_or_public_reads(self):
+        warming, finish = Event(), Event()
+
+        def warm():
+            warming.set()
+            finish.wait(5)
+
+        self.writer.warm_board.side_effect = warm
+        self.ready.set()
+        try:
+            self.assertEqual(self.request(b'GET /health'), 'live')
+            self.assertTrue(warming.wait(2))
+            self.assertEqual(self.request(b'GET /api/overview?lang=zh'), 'snapshot')
+            self.assertEqual(self.request(b'POST /api/presence'), 'live')
+            self.assertEqual(self.request(b'GET /'), 'live')
+            self.transfer.expires = 0
+            self.assertEqual(self.request(b'GET /api/overview?lang=zh'), 'live')
+        finally:
+            finish.set()
+
     def test_queued_reads_share_a_fresh_scope_check_and_fail_closed(self):
         scope = ScopeGuard('work', 'visible')
         barrier = Barrier(8, timeout=3)
