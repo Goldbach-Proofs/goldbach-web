@@ -8,6 +8,10 @@ The independent data timer fetches branch refs into a bare Git store. It publish
 
 `/versions` compares two branches or full commit IDs. Its API exposes paginated file and line statistics, per-file Lean patches and versioned catalogue or source content. Claims, verdicts, points and presence belong to the database and are excluded from snapshots.
 
+## Polling task lists
+
+Use `GET /api/v1/tasks?summary=1&limit=100` for polling. The envelope, filters, permissions and order are the same as the full list. Each task contains `id`, `desk`, `status`, `statement_sha256`, `updated_at`, `points` and `readiness`. Fetch `GET /api/v1/tasks/{id}` for the statement, metadata and flags. Omitting `summary` preserves the full list response.
+
 ## Community donations
 
 The home page discloses community donations collected through [Afdian](https://ifdian.net/a/lifesize): all-time, monthly and daily totals, today's and this month's records, and the full supporter list with nickname search. Totals are public; individual amounts and order notes stay private unless the donor writes `公开金额` or `公开留言` in the order note, and `匿名` hides the nickname.

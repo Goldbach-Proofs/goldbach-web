@@ -51,3 +51,33 @@ class PostgresDesk(DeskConnection):
         if sql.lstrip().split(None,1)[0].upper() in ("SELECT","WITH"):
             validate_select(self._db.schema,self.model_fields,sql,len(args))
         return super()._execute(cursor,sql,args)
+
+    def indexed_verdicts(self, hidden):
+        """Parse each scoped verdict once. Keep the SELECT valid for projection checks."""
+        where = ""
+        if hidden:
+            marks = ",".join("?" for _ in hidden)
+            where = f"WHERE coalesce(lemma NOT IN ({marks}), 1)"
+        # Only carry small fields through the window sort. -> preserves numeric check IDs.
+        return self.execute(f"""
+            WITH parsed AS MATERIALIZED (
+                SELECT run_id, attempt, json(CAST(body AS TEXT)) AS doc FROM verdicts
+            ), runs AS (
+                SELECT run_id, attempt, doc ->> 'lemma_id' AS lemma,
+                       coalesce(doc ->> 'kind', 'prove') AS kind, doc ->> 'verdict' AS verdict,
+                       doc -> 'check_id' AS check_id, doc ->> 'head_sha' AS head_sha
+                FROM parsed
+            ), ranked AS (
+                SELECT *, ROW_NUMBER() OVER (
+                           PARTITION BY lemma ORDER BY run_id DESC, attempt DESC
+                       ) AS position,
+                       MAX(verdict = 'ACCEPTED' AND kind = 'prove') OVER (PARTITION BY lemma) AS proved,
+                       COUNT(*) OVER (PARTITION BY lemma) AS attempts
+                FROM runs {where}
+            )
+            SELECT lemma, json_object(
+                       'lemma_id', lemma, 'kind', kind, 'verdict', verdict, 'run_id', run_id,
+                       'run_attempt', attempt, 'check_id', check_id, 'head_sha', head_sha
+                   ), proved, attempts
+            FROM ranked WHERE position = 1
+        """, hidden)

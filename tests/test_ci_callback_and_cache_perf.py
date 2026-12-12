@@ -621,6 +621,33 @@ class ApiTask404FastPathTests(unittest.TestCase):
 
 
 class RankingsAntiStampedeAndRefreshCatchUpTests(unittest.TestCase):
+    def test_prewarm_evicts_old_verdict_and_skips_if_reader_already_rebuilt(self):
+        cache, desk, cold = BoardCache(), object(), object()
+        data = {"gaps": [], "counts": {"accepted": 1, "published": 1}}
+        app = SimpleNamespace(BOARD_CACHE=cache, invalidate_desk_cache=cache.invalidate,
+                              research_status=mock.Mock(return_value=data))
+        cache.snapshots[desk] = (time.monotonic() + 10, {}, {})
+        cache.verdict_cache[desk] = (("old",), ([], {}, 0))
+        with mock.patch.object(web_board, "Thread") as thread:
+            for target in (desk, cold):
+                bridge._invalidate_desk_cache(app, target, verdicts=True, trigger_refresh=True)
+            self.assertNotIn(desk, cache.snapshots)
+            self.assertNotIn(desk, cache.verdict_cache)
+            trigger_background_refresh(app, desk)
+            thread.assert_called_once()
+            self.assertIs(web_board.board_snapshot_bundle(app, desk)[0], data)
+            thread.call_args.kwargs["target"]()
+        app.research_status.assert_called_once()
+        self.assertFalse(cache.refreshing)
+        self.assertEqual(cache.cache_stats()["snapshot_refresh_skips"], 1)
+        self.assertEqual(cache.cache_stats()["snapshot_builds"], 1)
+
+    def test_failed_thread_start_leaves_snapshot_retryable(self):
+        cache, desk = BoardCache(), object()
+        with mock.patch.object(web_board, "Thread", side_effect=RuntimeError):
+            trigger_background_refresh(SimpleNamespace(BOARD_CACHE=cache), desk)
+        self.assertNotIn(desk, cache.refreshing)
+
     def test_rankings_snapshot_single_flight_cold_miss(self):
         cache = BoardCache()
         started = threading.Event()

@@ -338,6 +338,8 @@ def _invalidate_desk_cache(
     trigger_refresh: bool = False,
 ) -> None:
     """Invalidate a desk's board cache, tolerating legacy test mocks without a `soft` kwarg."""
+    snapshots = getattr(getattr(app, "BOARD_CACHE", None), "snapshots", None)
+    warm = trigger_refresh and isinstance(snapshots, dict) and desk_obj in snapshots
     inv = getattr(app, "invalidate_desk_cache", None)
     if callable(inv):
         if soft:
@@ -347,19 +349,12 @@ def _invalidate_desk_cache(
                 inv(desk_obj, verdicts=verdicts)
         else:
             inv(desk_obj, verdicts=verdicts)
-    if soft and trigger_refresh:
-        board_cache = getattr(app, "BOARD_CACHE", None)
-        if (
-            board_cache is not None
-            and isinstance(getattr(board_cache, "snapshots", None), dict)
-            and desk_obj in board_cache.snapshots
-            and callable(getattr(app, "research_status", None))
-        ):
-            try:
-                from .. import board as _board
-            except ImportError:
-                from web import board as _board  # type: ignore[no-redef]
-            _board.trigger_background_refresh(app, desk_obj)
+    if warm and callable(getattr(app, "research_status", None)):
+        try:
+            from .. import board as _board
+        except ImportError:
+            from web import board as _board  # type: ignore[no-redef]
+        _board.trigger_background_refresh(app, desk_obj)
 
 
 def _apply_control_plane_proof_imports(
@@ -1038,7 +1033,10 @@ def _apply_bound_job(app, store, job_id, outcome, result=None):
                 WHERE l.desk=? AND l.token_hash=? AND l.task_rev=? AND l.run_id=? AND v.attempt=1""",
                 (*key, run_id)).fetchone()
             _require_binding(check and tuple(check) == (verdict, when, raw), "三库裁决写入后核对失败")
-    invalidate_desk_views(app, {desk.slug})
+    # A cancellation or infrastructure error only updates the lease. Preserve the
+    # verdict index. Real verdicts still evict the snapshot before prewarming.
+    lease_only = outcome in ("cancelled", "error")
+    _invalidate_desk_cache(app, desk, verdicts=not lease_only, soft=lease_only, trigger_refresh=True)
     return True
 
 

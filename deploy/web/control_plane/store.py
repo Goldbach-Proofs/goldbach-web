@@ -1913,6 +1913,7 @@ class PlatformStore:
         desk: str | None = None,
         status: str | None = "open",
         ready_only: bool = False,
+        summary: bool = False,
         query: str | None = None,
         visibility: str = "public",
         can_view_reserve: bool = False,
@@ -1980,11 +1981,30 @@ class PlatformStore:
             # Reapply all filters and restore rank order independently of SQL IN.
             placeholders = ",".join("?" for _ in page_ids)
             page_where = " AND ".join([*clauses, f"t.id IN ({placeholders})"])
+            # Pollers need identity, readiness and version, not multi-MB source/metadata.
+            columns = (
+                "t.id, t.desk, t.status, t.statement_sha256, t.updated_at, "
+                "t.points_base, t.opened_at, t.depends_on_json"
+                if summary else "t.*"
+            )
             page = {
                 row["id"]: row for row in self._conn.execute(
-                    f"SELECT t.* {source} WHERE {page_where}", [*params, *page_ids]
+                    f"SELECT {columns} {source} WHERE {page_where}", [*params, *page_ids]
                 )
             }
+            if summary:
+                for task_id in page_ids:
+                    row = page.get(task_id)
+                    if row is None:
+                        continue
+                    deps = json.loads(row["depends_on_json"] or "[]")
+                    result["tasks"].append({
+                        "id": row["id"], "desk": row["desk"], "status": row["status"],
+                        "statement_sha256": row["statement_sha256"], "updated_at": row["updated_at"],
+                        "points": self._task_points(row, now),
+                        "readiness": self._task_readiness(deps, proved_ids, refuted_ids),
+                    })
+                return result
             hard_flags_map = self._active_hard_flags_map_locked(desk=desk)
             result["tasks"] = [
                 self._hydrate_task(

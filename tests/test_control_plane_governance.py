@@ -159,6 +159,31 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertEqual(store.list_tasks(status="all", visibility="all", can_view_reserve=True,
                                           can_view_deleted=True)["total"], 7)
 
+    def test_summary_is_a_small_projection_of_the_same_authorized_page(self):
+        for i in range(4):
+            self._create_admin_task(f"L-goldbach-small-{i}", f"∀ n : Nat, n + {i} = n + {i}",
+                                    visibility="reserve" if i == 3 else "public")
+        path = "/api/v1/tasks?desk=goldbach&q=small-&offset=1&limit=2"
+        status, full = self._call("GET", path)
+        self.assertEqual((status, full["total"]), (200, 3))
+        statements = []
+        self.store._conn.set_trace_callback(statements.append)
+        try:
+            with patch.object(self.store, "_hydrate_task", side_effect=AssertionError):
+                status, small = self._call("GET", path + "&summary=1")
+        finally:
+            self.store._conn.set_trace_callback(None)
+        self.assertEqual(status, 200)
+        fields = ("id", "desk", "status", "statement_sha256", "updated_at", "points", "readiness")
+        self.assertIn("statement", full["tasks"][0])
+        self.assertEqual(small, {**full, "tasks": [{k: t[k] for k in fields} for t in full["tasks"]]})
+        pages = [s for s in statements if "t.id IN (" in s]
+        self.assertEqual(len(pages), 1)
+        self.assertNotIn("t.*", pages[0])
+        self.assertIn("d.visibility = 'public'", pages[0])
+        self.assertIn("t.visibility = 'public'", pages[0])
+        self.assertEqual(self._call("GET", path + "&summary=1&visibility=reserve")[0], 403)
+
     def test_member_can_publish_edit_copy_close_and_delete_but_cannot_move(self):
         # Member can publish (enqueues check_statement; cannot skip_lean_check)
         st, data = self._call(
