@@ -403,6 +403,80 @@ class StoreLockDecouplingAndCachingTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_list_tasks_and_get_task_release_store_lock_during_ranking_and_hydration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store, _actor = self._setup_store_with_task(Path(folder))
+            try:
+                readiness_lock_free = []
+                hydrate_lock_free = []
+                orig_readiness = store._task_readiness
+                orig_hydrate = store._hydrate_task
+
+                def _spy_readiness(*a, **kw):
+                    readiness_lock_free.append(self._assert_store_lock_is_free_from_other_thread(store))
+                    return orig_readiness(*a, **kw)
+
+                def _spy_hydrate(*a, **kw):
+                    hydrate_lock_free.append(self._assert_store_lock_is_free_from_other_thread(store))
+                    return orig_hydrate(*a, **kw)
+
+                with (
+                    mock.patch.object(store, "_task_readiness", side_effect=_spy_readiness),
+                    mock.patch.object(store, "_hydrate_task", side_effect=_spy_hydrate),
+                ):
+                    listed = store.list_tasks(desk="goldbach", status="open", limit=10)
+                    self.assertEqual(listed["total"], 1)
+                    self.assertEqual(listed["tasks"][0]["id"], "L-goldbach-locktest")
+                    self.assertTrue(readiness_lock_free and all(readiness_lock_free))
+                    self.assertTrue(hydrate_lock_free and all(hydrate_lock_free))
+
+                    hydrate_lock_free.clear()
+                    detail = store.get_task("L-goldbach-locktest")
+                    self.assertEqual(detail["id"], "L-goldbach-locktest")
+                    self.assertEqual(hydrate_lock_free, [True])
+            finally:
+                store.close()
+
+    def test_overview_uses_lock_free_short_ttl_cache_and_invalidates_on_write(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store, actor = self._setup_store_with_task(Path(folder))
+            try:
+                first = store.overview(public_only=True)
+                self.assertEqual(first["tasks"].get("open"), 1)
+                self.assertEqual(first["submissions"], {})
+
+                # While main thread holds store._lock, another thread still gets cached overview immediately.
+                cached_out = []
+                with store._lock:
+                    t = threading.Thread(target=lambda: cached_out.append(store.overview(public_only=True)))
+                    t.start()
+                    t.join(timeout=2.0)
+                self.assertEqual(len(cached_out), 1)
+                self.assertEqual(cached_out[0]["tasks"].get("open"), 1)
+
+                # Mutating returned dict does not poison the cache.
+                cached_out[0]["tasks"]["open"] = 999
+                self.assertEqual(store.overview(public_only=True)["tasks"].get("open"), 1)
+
+                # Committing a write via _tx() immediately invalidates overview cache.
+                proof_src = b"theorem Conjectures.Goldbach.LockTest : 1 = 1 := rfl\n"
+                store.create_submission(
+                    task_id="L-goldbach-locktest",
+                    kind="prove",
+                    files={"lean/Conjectures/Goldbach/LockTest.lean": proof_src},
+                    actor=actor,
+                )
+                after_sub = store.overview(public_only=True)
+                self.assertEqual(after_sub["submissions"].get("queued"), 1)
+
+                # Direct SQLite write outside _tx() also invalidates via total_changes token.
+                store._conn.execute("UPDATE tasks SET status = 'proved' WHERE id = 'L-goldbach-locktest'")
+                after_direct = store.overview(public_only=True)
+                self.assertEqual(after_direct["tasks"].get("proved"), 1)
+                self.assertNotIn("open", after_direct["tasks"])
+            finally:
+                store.close()
+
 
 class ModerationBanCacheAndDisplayLeaseTests(unittest.TestCase):
     def test_ban_status_cache_avoids_redundant_db_opens_and_invalidates_immediately(self):

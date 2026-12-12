@@ -2290,9 +2290,12 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
         touched_desks.update(desks)
     board_cache = getattr(app, "BOARD_CACHE", None)
     if touched_desks:
+        use_soft = not membership_changed
         for slug in touched_desks:
             desk_obj = desks[slug]
-            if hasattr(app, "invalidate_desk_cache"):
+            if use_soft:
+                _invalidate_desk_cache(app, desk_obj, verdicts=True, soft=True, trigger_refresh=True)
+            elif hasattr(app, "invalidate_desk_cache"):
                 try:
                     app.invalidate_desk_cache(desk_obj, verdicts=True)
                 except Exception:

@@ -413,6 +413,9 @@ class PlatformStore:
         self._vault_lock = threading.Lock()
         self._verified_index_cache: tuple[tuple[int, int] | None, bytes, str] | None = None
         self._pending_counts_cache: dict[str, tuple[float, dict[str, int]]] = {}
+        self._overview_cache: dict[tuple[bool, str, bool], tuple[float, int, int, dict[str, Any]]] = {}
+        self._task_status_sets_cache: tuple[float, int, int, frozenset[str], frozenset[str]] | None = None
+        self._write_epoch: int = 0
         # isolation_level=None => autocommit mode so every transaction is explicitly BEGIN IMMEDIATE / COMMIT / ROLLBACK
         if self.three_db_lifecycle is not None:
             from .three_db import connect_store
@@ -639,6 +642,19 @@ class PlatformStore:
     def current_dispatch_mode(self) -> str:
         return ci_v4.effective_ci_dispatch_mode()
 
+    def _conn_change_token(self) -> tuple[int, int]:
+        try:
+            changes = int(getattr(self._conn, "total_changes", 0) or 0)
+        except sqlite3.Error:
+            changes = -1
+        return (self._write_epoch, changes)
+
+    def _invalidate_read_caches(self) -> None:
+        self._write_epoch += 1
+        self._pending_counts_cache = {}
+        self._overview_cache = {}
+        self._task_status_sets_cache = None
+
     @contextmanager
     def _tx(self, *, after_commit=None) -> Iterator[None]:
         """Explicit BEGIN IMMEDIATE write transaction with guaranteed ROLLBACK on error."""
@@ -652,7 +668,7 @@ class PlatformStore:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
-            self._pending_counts_cache = {}
+            self._invalidate_read_caches()
             if after_commit is not None:
                 after_commit()
             if self.three_db_lifecycle is not None:
@@ -1833,22 +1849,47 @@ class PlatformStore:
         except ValueError as exc:
             raise StoreError("invalid_points_base", str(exc), status=400) from exc
 
-    def _task_points(self, row: sqlite3.Row | dict[str, Any], now: int | None = None) -> int:
-        now = now or int(time.time())
-        base = int(row["points_base"] or 1)
-        opened = int(row["opened_at"] or now)
-        keys = row.keys()
-        status = row["status"] if "status" in keys else "open"
+    @staticmethod
+    def _calc_task_points(
+        points_base: Any,
+        opened_at: Any,
+        status: str,
+        updated_at: Any,
+        now: int,
+    ) -> int:
+        base = int(points_base or 1)
+        opened = int(opened_at or now)
         if status != "open":
-            closed_at = row["updated_at"] if "updated_at" in keys else None
-            effective_now = int(closed_at or opened)
+            effective_now = int(updated_at or opened)
         else:
             effective_now = now
         return max(1, base) + max(0, effective_now - opened) // 180
 
+    def _task_points(self, row: sqlite3.Row | dict[str, Any], now: int | None = None) -> int:
+        now = now or int(time.time())
+        keys = row.keys()
+        status = row["status"] if "status" in keys else "open"
+        updated_at = row["updated_at"] if "updated_at" in keys else None
+        return PlatformStore._calc_task_points(row["points_base"], row["opened_at"], status, updated_at, now)
+
+    def _task_status_sets_locked(self) -> tuple[frozenset[str], frozenset[str]]:
+        now_mono = time.monotonic()
+        epoch, changes = self._conn_change_token()
+        cached = self._task_status_sets_cache
+        if cached is not None and cached[0] > now_mono and cached[1] == epoch and cached[2] == changes:
+            return cached[3], cached[4]
+        proved_ids = frozenset(
+            r[0] for r in self._conn.execute("SELECT id FROM tasks WHERE status = 'proved'").fetchall()
+        )
+        refuted_ids = frozenset(
+            r[0] for r in self._conn.execute("SELECT id FROM tasks WHERE status = 'refuted'").fetchall()
+        )
+        self._task_status_sets_cache = (now_mono + 2.0, epoch, changes, proved_ids, refuted_ids)
+        return proved_ids, refuted_ids
+
     @staticmethod
     def _task_readiness(
-        deps: list[str], proved_ids: set[str] | None, refuted_ids: set[str] | None,
+        deps: list[str], proved_ids: set[str] | frozenset[str] | None, refuted_ids: set[str] | frozenset[str] | None,
     ) -> str:
         # A refuted prerequisite takes precedence over an unproved one.
         if refuted_ids and any(d in refuted_ids for d in deps):
@@ -1859,10 +1900,10 @@ class PlatformStore:
 
     def _hydrate_task(
         self,
-        row: sqlite3.Row,
+        row: sqlite3.Row | dict[str, Any],
         *,
-        proved_ids: set[str] | None = None,
-        refuted_ids: set[str] | None = None,
+        proved_ids: set[str] | frozenset[str] | None = None,
+        refuted_ids: set[str] | frozenset[str] | None = None,
         hard_flags_map: dict[str, dict[str, Any]] | None = None,
         now: int | None = None,
     ) -> dict[str, Any]:
@@ -1926,97 +1967,105 @@ class PlatformStore:
         vis = visibility if can_view_reserve else "public"
         if vis not in ("public", "reserve", "all"):
             raise StoreError("invalid_visibility", "visibility must be public, reserve, or all")
-        with self._lock:
-            proved_ids = {
-                r["id"] for r in self._conn.execute("SELECT id FROM tasks WHERE status = 'proved'").fetchall()
-            }
-            refuted_ids = {
-                r["id"] for r in self._conn.execute("SELECT id FROM tasks WHERE status = 'refuted'").fetchall()
-            }
-            clauses: list[str] = []
-            params: list[Any] = []
-            if desk:
-                clauses.append("t.desk = ?")
-                params.append(desk)
-            if status and status != "all":
-                clauses.append("t.status = ?")
-                params.append(status)
-            if vis == "public":
-                clauses.append("t.visibility = 'public'")
-                clauses.append("d.visibility = 'public'")
-            elif vis == "reserve":
-                clauses.append("(t.visibility = 'reserve' OR d.visibility = 'reserve')")
-                clauses.append("d.visibility != 'deleted'")
-            elif not can_view_deleted:
-                clauses.append("d.visibility != 'deleted'")
-            if query:
-                q = f"%{query.strip()}%"
-                clauses.append("(t.id LIKE ? OR t.statement LIKE ? OR t.metadata_json LIKE ?)")
-                params.extend([q, q, q])
-            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-            # Rank lightweight candidates first. Statements and metadata can be
-            # several MB per catalogue and are only needed for the selected page.
-            source = "FROM tasks t JOIN desks d ON d.slug = t.desk"
-            rows = self._conn.execute(
-                "SELECT t.id, t.status, t.depends_on_json, t.points_base, t.opened_at, t.updated_at "
-                f"{source} {where}",
-                params,
-            ).fetchall()
-            now = int(time.time())
-            priority = {"ready": 0, "deps_incomplete": 1, "blocked_refuted": 2}
-            ranked = []
-            for row in rows:
-                deps = json.loads(row["depends_on_json"] or "[]")
-                readiness = self._task_readiness(deps, proved_ids, refuted_ids)
-                if ready_only and readiness != "ready":
-                    continue
-                ranked.append((priority[readiness], -self._task_points(row, now), row["id"]))
-            ranked.sort()
-            page_ids = [entry[2] for entry in ranked[offset : offset + limit]]
-            result = {"total": len(ranked), "limit": limit, "offset": offset, "tasks": []}
-            if not page_ids:
-                return result
+        clauses: list[str] = []
+        params: list[Any] = []
+        if desk:
+            clauses.append("t.desk = ?")
+            params.append(desk)
+        if status and status != "all":
+            clauses.append("t.status = ?")
+            params.append(status)
+        if vis == "public":
+            clauses.append("t.visibility = 'public'")
+            clauses.append("d.visibility = 'public'")
+        elif vis == "reserve":
+            clauses.append("(t.visibility = 'reserve' OR d.visibility = 'reserve')")
+            clauses.append("d.visibility != 'deleted'")
+        elif not can_view_deleted:
+            clauses.append("d.visibility != 'deleted'")
+        if query:
+            q = f"%{query.strip()}%"
+            clauses.append("(t.id LIKE ? OR t.statement LIKE ? OR t.metadata_json LIKE ?)")
+            params.extend([q, q, q])
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        # Rank lightweight candidates first. Statements and metadata can be
+        # several MB per catalogue and are only needed for the selected page.
+        source = "FROM tasks t JOIN desks d ON d.slug = t.desk"
 
-            # Another writer may change task or desk visibility between reads.
-            # Reapply all filters and restore rank order independently of SQL IN.
-            placeholders = ",".join("?" for _ in page_ids)
-            page_where = " AND ".join([*clauses, f"t.id IN ({placeholders})"])
-            # Pollers need identity, readiness and version, not multi-MB source/metadata.
-            columns = (
-                "t.id, t.desk, t.status, t.statement_sha256, t.updated_at, "
-                "t.points_base, t.opened_at, t.depends_on_json"
-                if summary else "t.*"
-            )
-            page = {
-                row["id"]: row for row in self._conn.execute(
-                    f"SELECT {columns} {source} WHERE {page_where}", [*params, *page_ids]
-                )
-            }
-            if summary:
-                for task_id in page_ids:
-                    row = page.get(task_id)
-                    if row is None:
-                        continue
-                    deps = json.loads(row["depends_on_json"] or "[]")
-                    result["tasks"].append({
-                        "id": row["id"], "desk": row["desk"], "status": row["status"],
-                        "statement_sha256": row["statement_sha256"], "updated_at": row["updated_at"],
-                        "points": self._task_points(row, now),
-                        "readiness": self._task_readiness(deps, proved_ids, refuted_ids),
-                    })
-                return result
-            hard_flags_map = self._active_hard_flags_map_locked(desk=desk)
-            result["tasks"] = [
-                self._hydrate_task(
-                    page[task_id],
-                    proved_ids=proved_ids,
-                    refuted_ids=refuted_ids,
-                    hard_flags_map=hard_flags_map,
-                    now=now,
-                )
-                for task_id in page_ids if task_id in page
+        # Lock window 1: SQL read only — keep heavy JSON parsing & sorting outside self._lock
+        # so CI v4 callbacks and writes never stall behind catalogue scans.
+        with self._lock:
+            proved_ids, refuted_ids = self._task_status_sets_locked()
+            candidates = [
+                (r[0], r[1], r[2], r[3], r[4], r[5])
+                for r in self._conn.execute(
+                    "SELECT t.id, t.status, t.depends_on_json, t.points_base, t.opened_at, t.updated_at "
+                    f"{source} {where}",
+                    params,
+                ).fetchall()
             ]
+
+        now = int(time.time())
+        priority = {"ready": 0, "deps_incomplete": 1, "blocked_refuted": 2}
+        ranked = []
+        for tid, row_status, deps_json, points_base, opened_at, updated_at in candidates:
+            deps = json.loads(deps_json or "[]")
+            readiness = self._task_readiness(deps, proved_ids, refuted_ids)
+            if ready_only and readiness != "ready":
+                continue
+            pts = self._calc_task_points(points_base, opened_at, row_status, updated_at, now)
+            ranked.append((priority[readiness], -pts, tid))
+        ranked.sort()
+        page_ids = [entry[2] for entry in ranked[offset : offset + limit]]
+        result = {"total": len(ranked), "limit": limit, "offset": offset, "tasks": []}
+        if not page_ids:
             return result
+
+        # Another writer may change task or desk visibility between reads.
+        # Reapply all filters and restore rank order independently of SQL IN.
+        placeholders = ",".join("?" for _ in page_ids)
+        page_where = " AND ".join([*clauses, f"t.id IN ({placeholders})"])
+        # Pollers need identity, readiness and version, not multi-MB source/metadata.
+        columns = (
+            "t.id, t.desk, t.status, t.statement_sha256, t.updated_at, "
+            "t.points_base, t.opened_at, t.depends_on_json"
+            if summary else "t.*"
+        )
+
+        # Lock window 2: fetch only the selected page rows + active hard flags.
+        with self._lock:
+            proved_ids, refuted_ids = self._task_status_sets_locked()
+            page = {
+                row["id"]: dict(row) for row in self._conn.execute(
+                    f"SELECT {columns} {source} WHERE {page_where}", [*params, *page_ids]
+                ).fetchall()
+            }
+            hard_flags_map = None if summary else self._active_hard_flags_map_locked(desk=desk)
+
+        if summary:
+            for task_id in page_ids:
+                row = page.get(task_id)
+                if row is None:
+                    continue
+                deps = json.loads(row["depends_on_json"] or "[]")
+                result["tasks"].append({
+                    "id": row["id"], "desk": row["desk"], "status": row["status"],
+                    "statement_sha256": row["statement_sha256"], "updated_at": row["updated_at"],
+                    "points": self._task_points(row, now),
+                    "readiness": self._task_readiness(deps, proved_ids, refuted_ids),
+                })
+            return result
+        result["tasks"] = [
+            self._hydrate_task(
+                page[task_id],
+                proved_ids=proved_ids,
+                refuted_ids=refuted_ids,
+                hard_flags_map=hard_flags_map,
+                now=now,
+            )
+            for task_id in page_ids if task_id in page
+        ]
+        return result
 
     def get_task(self, task_id: str, *, can_view_reserve: bool = True,
                  can_view_deleted: bool = True) -> dict[str, Any]:
@@ -2027,17 +2076,12 @@ class PlatformStore:
             ).fetchone()
             if not row:
                 raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
-            if ((not can_view_reserve and (row["visibility"] != "public" or row["desk_visibility"] != "public"))
-                    or (not can_view_deleted and row["desk_visibility"] == "deleted")):
+            row_dict = dict(row)
+            if ((not can_view_reserve and (row_dict["visibility"] != "public" or row_dict["desk_visibility"] != "public"))
+                    or (not can_view_deleted and row_dict["desk_visibility"] == "deleted")):
                 raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
-            proved_ids = {
-                r["id"] for r in self._conn.execute("SELECT id FROM tasks WHERE status = 'proved'").fetchall()
-            }
-            refuted_ids = {
-                r["id"] for r in self._conn.execute("SELECT id FROM tasks WHERE status = 'refuted'").fetchall()
-            }
+            proved_ids, refuted_ids = self._task_status_sets_locked()
             hard_flags_map = self._active_hard_flags_map_locked(task_id=task_id)
-            task = self._hydrate_task(row, proved_ids=proved_ids, refuted_ids=refuted_ids, hard_flags_map=hard_flags_map)
             cuts = self._conn.execute(
                 "SELECT * FROM reductions WHERE parent_id = ? ORDER BY created_at DESC",
                 (task_id,),
@@ -2052,15 +2096,17 @@ class PlatformStore:
                     ).fetchall()
                 ]
                 cut_list.append({**dict(c), "premises": premises})
-            task["reductions"] = cut_list
             proof = None
-            if row["resolved_module"]:
-                proof = self._conn.execute(
+            if row_dict["resolved_module"]:
+                proof_row = self._conn.execute(
                     "SELECT module, entry_file, entry_sha256, decl_name, verified_at, submission_id FROM verified_proofs WHERE module = ?",
-                    (row["resolved_module"],),
+                    (row_dict["resolved_module"],),
                 ).fetchone()
-            task["verified_proof"] = dict(proof) if proof else None
-            return task
+                proof = dict(proof_row) if proof_row else None
+        task = self._hydrate_task(row_dict, proved_ids=proved_ids, refuted_ids=refuted_ids, hard_flags_map=hard_flags_map)
+        task["reductions"] = cut_list
+        task["verified_proof"] = proof
+        return task
 
     def _check_desk_dag_locked(self, desk: str, overrides: dict[str, set[str]], *, allow_cross_desk: bool = False) -> None:
         if allow_cross_desk:
@@ -4541,16 +4587,15 @@ class PlatformStore:
     def list_workers(self) -> list[dict[str, Any]]:
         now = int(time.time())
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM workers ORDER BY worker_id ASC").fetchall()
-            out = []
-            for r in rows:
-                d = dict(r)
-                d["capabilities"] = json.loads(d.pop("capabilities_json") or "[]")
-                d["meta"] = json.loads(d.pop("meta_json") or "{}")
-                d["online"] = (now - int(d["last_seen_at"])) <= 180
-                d["status"] = "online" if d["online"] else "stale"
-                out.append(d)
-            return out
+            rows = [dict(r) for r in self._conn.execute("SELECT * FROM workers ORDER BY worker_id ASC").fetchall()]
+        out = []
+        for d in rows:
+            d["capabilities"] = json.loads(d.pop("capabilities_json") or "[]")
+            d["meta"] = json.loads(d.pop("meta_json") or "{}")
+            d["online"] = (now - int(d["last_seen_at"])) <= 180
+            d["status"] = "online" if d["online"] else "stale"
+            out.append(d)
+        return out
 
     def rankings(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
@@ -5542,8 +5587,29 @@ class PlatformStore:
                 "records": restored_rows,
             }
 
+    @staticmethod
+    def _copy_overview(data: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **data,
+            "tasks": dict(data["tasks"]),
+            "submissions": dict(data["submissions"]),
+            "jobs": dict(data["jobs"]),
+        }
+
     def overview(self, *, public_only: bool = False) -> dict[str, Any]:
+        dispatch_mode = self.current_dispatch_mode()
+        v4_configured = bool(ci_v4.get_ci_v4_token())
+        cache_key = (bool(public_only), dispatch_mode, v4_configured)
+        now_mono = time.monotonic()
+        epoch, changes = self._conn_change_token()
+        cached = self._overview_cache.get(cache_key)
+        if cached is not None and cached[0] > now_mono and cached[1] == epoch and cached[2] == changes:
+            return self._copy_overview(cached[3])
         with self._lock:
+            epoch, changes = self._conn_change_token()
+            cached = self._overview_cache.get(cache_key)
+            if cached is not None and cached[0] > time.monotonic() and cached[1] == epoch and cached[2] == changes:
+                return self._copy_overview(cached[3])
             task_filter = ("WHERE visibility='public' AND desk IN (SELECT slug FROM desks WHERE visibility='public')"
                            if public_only else "")
             sub_filter = f"WHERE {_PUBLIC_SUBMISSION}" if public_only else ""
@@ -5559,11 +5625,11 @@ class PlatformStore:
             )
             verified_count = self._conn.execute("SELECT COUNT(*) FROM verified_proofs").fetchone()[0]
         workers = self.list_workers()
-        return {
+        result = {
             "policy_version": policy.POLICY_VERSION,
             "lean_toolchain": policy.LEAN_TOOLCHAIN,
-            "ci_dispatch_mode": self.current_dispatch_mode(),
-            "ci_v4_configured": bool(ci_v4.get_ci_v4_token()),
+            "ci_dispatch_mode": dispatch_mode,
+            "ci_v4_configured": v4_configured,
             "ci_v3_inflight": int(backend_inflight.get("v3", 0)),
             "ci_v4_inflight": int(backend_inflight.get("v4", 0)),
             "verified_imports_count": verified_count,
@@ -5574,3 +5640,7 @@ class PlatformStore:
             "workers_online": sum(1 for w in workers if w["online"]),
             "workers_total": len(workers),
         }
+        cur_epoch, cur_changes = self._conn_change_token()
+        if cur_epoch == epoch and cur_changes == changes:
+            self._overview_cache[cache_key] = (time.monotonic() + 2.0, epoch, changes, result)
+        return self._copy_overview(result)

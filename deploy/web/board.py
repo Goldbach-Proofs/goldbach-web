@@ -25,8 +25,11 @@ from .share import RANKINGS_PAGE_SIZE, RANKINGS_TTL, attach_zhihu_profiles
 
 ENDPOINT = "L-goldbach-binary-pointwise-positivity"
 
-SNAPSHOT_TTL = 10
+SNAPSHOT_TTL = 25
 SNAPSHOT_STALE_MAX = 60
+SNAPSHOT_REFRESH_COALESCE_S = 1.0
+SNAPSHOT_REFRESH_COALESCE_MAX_S = 12.0
+SNAPSHOT_REFRESH_BUILD_MULT = 3.0
 CLAIM_COUNTS_TTL = 5
 RESOLVED_CACHE_TTL = 5.0
 GLOBAL_GRAPH_TTL = 5.0
@@ -59,12 +62,18 @@ class BoardCache:
     def __init__(self):
         # Bound the memory used by concurrent full-history renders across all problem desks.
         self.detail_slots = BoundedSemaphore(16)
-        self.status_build = BoundedSemaphore(2)
+        # Single-process CPython shares one GIL; running two full-board builds concurrently
+        # doubles wall-clock build time and starves light HTTP endpoints (/health, webhooks).
+        self.status_build = BoundedSemaphore(1)
         self.snapshots = {}
         self.locks = {}
         self.gen = {}
         self.refreshing = set()
         self.refresh_lock = Lock()
+        self.refresh_coalesce_s = SNAPSHOT_REFRESH_COALESCE_S
+        self.refresh_coalesce_max_s = SNAPSHOT_REFRESH_COALESCE_MAX_S
+        self.last_refresh_finished = {}
+        self.last_build_duration_s = {}
         self.claim_counts = {}
         self.claim_counts_stale = {}
         self.claim_counts_lock = Lock()
@@ -83,6 +92,7 @@ class BoardCache:
         self.snapshot_misses = 0
         self.snapshot_recheck_hits = 0
         self.snapshot_refresh_skips = 0
+        self.snapshot_refresh_coalesced = 0
         self.snapshot_lock_ms = 0
         self.snapshot_slot_ms = 0
         self.snapshot_build_ms = 0
@@ -96,6 +106,7 @@ class BoardCache:
             "snapshot_misses": self.snapshot_misses,
             "snapshot_recheck_hits": self.snapshot_recheck_hits,
             "snapshot_refresh_skips": self.snapshot_refresh_skips,
+            "snapshot_refresh_coalesced": self.snapshot_refresh_coalesced,
             "snapshot_lock_ms": self.snapshot_lock_ms,
             "snapshot_slot_ms": self.snapshot_slot_ms,
             "snapshot_build_ms": self.snapshot_build_ms,
@@ -143,6 +154,7 @@ class BoardCache:
                     self.gen[scope] = self.gen.get(scope, 0) + 1
                     if scope is desk and not soft:
                         self.snapshots.pop(scope, None)
+                        self.last_refresh_finished.pop(scope, None)
                     else:
                         self._soft_expire_locked(scope)
             else:
@@ -151,6 +163,7 @@ class BoardCache:
                     self._soft_expire_locked(desk)
                 else:
                     self.snapshots.pop(desk, None)
+                    self.last_refresh_finished.pop(desk, None)
             # verdict_gen must move with gen while refresh_lock is still held, so a
             # concurrent snapshot store can never see gen bumped but verdict_gen stale.
             if verdicts:
@@ -925,8 +938,13 @@ def _build_snapshot(app, desk):
             data = app.research_status(desk, compact=True, board=True, index=True)
             return data, snapshot_meta(data)
         finally:
-            cache.snapshot_build_ms += round((time.monotonic() - started) * 1000)
+            finished = time.monotonic()
+            duration = max(0.0, finished - started)
+            cache.snapshot_build_ms += round(duration * 1000)
             cache.snapshot_builds += 1
+            with cache.refresh_lock:
+                cache.last_build_duration_s[desk] = duration
+                cache.last_refresh_finished[desk] = finished
 
 
 def rebuild_snapshot(app, desk, *, if_stale=False):
@@ -967,6 +985,20 @@ def rebuild_snapshot(app, desk, *, if_stale=False):
         return data, meta
 
 
+def _refresh_cooldown_delay(cache, desk):
+    with cache.refresh_lock:
+        last_done = cache.last_refresh_finished.get(desk, 0.0)
+        last_dur = cache.last_build_duration_s.get(desk, 0.0)
+    if last_done <= 0.0:
+        return 0.0
+    min_gap = max(0.0, float(cache.refresh_coalesce_s))
+    max_gap = max(min_gap, float(cache.refresh_coalesce_max_s))
+    target_gap = max(min_gap, min(max_gap, last_dur * SNAPSHOT_REFRESH_BUILD_MULT))
+    if target_gap <= 0.0:
+        return 0.0
+    return max(0.0, target_gap - (time.monotonic() - last_done))
+
+
 def trigger_background_refresh(app, desk):
     cache = app.BOARD_CACHE
     with cache.refresh_lock:
@@ -977,6 +1009,16 @@ def trigger_background_refresh(app, desk):
     def refresh():
         try:
             for _ in range(3):
+                with cache.refresh_lock:
+                    entry = cache.snapshots.get(desk)
+                    if entry and entry[0] > time.monotonic():
+                        cache.snapshot_refresh_skips += 1
+                        break
+                delay = _refresh_cooldown_delay(cache, desk)
+                if delay > 0.0:
+                    with cache.refresh_lock:
+                        cache.snapshot_refresh_coalesced += 1
+                    time.sleep(delay)
                 with cache.refresh_lock:
                     start_gen = cache.gen.get(desk, 0)
                 rebuild_snapshot(app, desk, if_stale=True)
