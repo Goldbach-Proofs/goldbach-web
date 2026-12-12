@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from . import proofmesh
 import stat
 import sys
 import time
@@ -209,6 +210,7 @@ def initialize_working_copy(directory, *, confirm_working_copy=False):
                 db.execute(f"INSERT INTO {alias}.lifecycle_workspace VALUES (?,?)", (KIND, workspace))
             db.execute("ALTER TABLE tasks ADD COLUMN task_rev INTEGER NOT NULL DEFAULT 1 CHECK(task_rev>=1)")
             db.execute("ALTER TABLE tasks ADD COLUMN closing_event TEXT")
+            proofmesh.install_scoped(db)
             cuts = _install_cut_bindings(db)
             db.execute("ALTER TABLE goldbach_leases ADD COLUMN task_rev INTEGER CHECK(task_rev>=1)")
             formal = db.execute("""UPDATE main.goldbach_leases AS l SET task_rev=1
@@ -244,7 +246,7 @@ def initialize_working_copy(directory, *, confirm_working_copy=False):
                 mapped_formal_leases=formal, legacy_cut_bindings=cuts, unmapped_tasks=missing)
 
 
-def account_heartbeat(db, row, uid, handle, desk, now, gap_info):
+def account_heartbeat(db, row, uid, handle, desk, now, gap_info, delegated=False):
     """Account and build the response inside the same write transaction as the lease."""
     row_lease_id, row_gap, row_sha, created_at, renewed_at, expires_at, credited_hours = row
     elapsed = max(0, renewed_at - created_at)
@@ -264,6 +266,11 @@ def account_heartbeat(db, row, uid, handle, desk, now, gap_info):
             (completed_hours, handle, row_lease_id),
         )
         credited_hours = completed_hours
+    proofmesh.mark_source(db, row_lease_id, credited_hours, delegated)
+    if delegated:
+        return 200, dict(lease_id=row_lease_id, gap=row_gap, credited_now=credited_now,
+                         credited_hours=credited_hours, pending_verifications=0,
+                         next_bonus_at=created_at+(credited_hours+1)*HEARTBEAT_BONUS_SECONDS)
     total_bonus = db.execute(
         "SELECT COALESCE(SUM(points), 0) FROM display_heartbeat_credits WHERE desk=? AND github_uid=?",
         (desk, uid),
@@ -540,12 +547,12 @@ class Lifecycle:
                     gap_status="open" if cutoff is None else "reward_window_open")
 
     def display(self, action, *, uid, handle, desk, gap=None, lease_id=None, now=None, ticket=None,
-                catalogue=None):
+                catalogue=None, delegated=False):
         """Internal authenticated entry. An optional expected ticket is never trusted as current state."""
         with self._slots:
-            return self._display(action, uid, handle, desk, gap, lease_id, now, ticket, catalogue)
+            return self._display(action, uid, handle, desk, gap, lease_id, now, ticket, catalogue, delegated)
 
-    def _display(self, action, uid, handle, desk, gap, lease_id, now, ticket, catalogue):
+    def _display(self, action, uid, handle, desk, gap, lease_id, now, ticket, catalogue, delegated=False):
         handle = canonical_handle(handle)
         if not positive_id(uid) or not handle:
             return error(400, "invalid_identity")
@@ -572,6 +579,8 @@ class Lifecycle:
                 # exact lease observed before waiting, including its generation.
                 writer = nullcontext(activity) if activity is not None else self._db(self.activity_path, "display")
                 with writer as conn:
+                    if delegated and not proofmesh.may_report(conn, uid, action, lease_id, _now(now)):
+                        return error(409, "already_reporting")
                     deleted = conn.execute("""DELETE FROM task_display_leases
                         WHERE lease_id=? AND github_uid=? AND desk=? AND gap=?
                           AND task_rev=? AND statement_sha256=?""",
@@ -608,6 +617,8 @@ class Lifecycle:
             if info["reward_closes_at"] is not None and ts >= info["reward_closes_at"]:
                 return closed("reward_window_closed", db)
             returning = " RETURNING lease_id,gap,statement_sha256,created_at,renewed_at,expires_at,credited_hours"
+            if delegated and not proofmesh.may_report(db, uid, action, lease_id, ts):
+                return error(409, "already_reporting")
             deadline = ts + WORKBENCH_WINDOW
             if action == "renew":
                 row = db.execute("""UPDATE task_display_leases SET handle=?,renewed_at=max(renewed_at,?),
@@ -636,4 +647,4 @@ class Lifecycle:
                     if active["task_rev"] is None:
                         return error(409, "unmapped_display_lease")
                     return 409, dict(error="already_reporting", lease_id=active[0], desk=active[1], gap=active[2])
-            return account_heartbeat(db,row,uid,handle,desk,ts,info)
+            return account_heartbeat(db,row,uid,handle,desk,ts,info,delegated)

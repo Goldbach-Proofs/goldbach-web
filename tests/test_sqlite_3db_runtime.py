@@ -45,6 +45,21 @@ class RuntimeTests(SnapshotFixture):
         return desk.claim({'handle':handle, 'gap':self.gaps[desk.slug][0]['id'], 'token':token},
                           '192.0.2.1', 10000)
 
+    def test_proofmesh_credits_are_scoped_to_the_receipt_desk(self):
+        from deploy.web.desk.proofmesh import distribution
+        from unittest.mock import Mock
+        app = SimpleNamespace(DESKS={"goldbach": self.a, "erdos": self.b}, invalidate_desk_cache=Mock())
+        self.assertEqual(self.claim(self.a)[0], 201)
+        with self.a.transaction(write=True) as conn:
+            conn.execute("""UPDATE goldbach_leases SET github_uid=91,receipt_id='receipt',run_id=123,
+                verdict='ACCEPTED',finished_at=10100,points=101 WHERE gap='g'""")
+        batch = dict(desk="goldbach", gap="g", run_id=123, submission_id="receipt",
+                     version=1, total=10, members=[[1, "one", 3], [2, "two", 7]])
+        self.assertEqual(distribution(app, batch, 10200, 91)[0], 200)
+        self.assertEqual(distribution(app, dict(batch, desk="erdos"), 10200, 91)[0], 409)
+        self.assertEqual(self.a.public_status()["rankings"]["all_time"][0]["proofmesh_points"], 71)
+        self.assertEqual(self.b.public_status()["rankings"]["all_time"], [])
+
     def test_legacy_startup_cannot_touch_either_batch(self):
         from deploy.web.control_plane.store import PlatformStore
         for root in (self.out, self.work):

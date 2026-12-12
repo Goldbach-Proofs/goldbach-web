@@ -801,3 +801,11 @@ CREATE TABLE consumed_recover_challenges (
     consumed_at INTEGER NOT NULL
 );
 CREATE INDEX consumed_recover_challenges_expires ON consumed_recover_challenges(expires_at);
+
+-- [proofmesh-shares]
+CREATE TABLE proofmesh_distributions(
+    receipt TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
+
+-- [proofmesh-reports]
+CREATE TABLE proofmesh_reports(
+    lease_id INTEGER PRIMARY KEY, active INTEGER NOT NULL, hours INTEGER NOT NULL);

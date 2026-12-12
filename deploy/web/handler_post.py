@@ -18,6 +18,7 @@ except ImportError:
     from .. import donations, reductions
     from ..zhihu_oauth import BASE as ZHIHU_PATH
 
+from .desk import proofmesh
 from .desk.protocol import submission_files_digest, verify_contributor_pass, verify_upload_ticket
 from .desk.schema import ensure_verdicts_table
 from .logging_util import emit_event
@@ -111,7 +112,8 @@ class PostRoutesMixin:
         try:
             size = int(self.headers.get("Content-Length", "0"))
             submission = path in ("/api/desk/submit", "/api/desk/submit-direct")
-            limit = 262144 if submission or path == "/api/desk/assembly-complete" else 8192
+            internal = path in (proofmesh.PREFIX+"heartbeat", proofmesh.PREFIX+"distributions")
+            limit = 262144 if internal or submission or path == "/api/desk/assembly-complete" else 8192
             if not 1 <= size <= limit:
                 return self.reply(413, b'{"error":"invalid request size"}')
             self.connection.settimeout(10)
@@ -119,6 +121,9 @@ class PostRoutesMixin:
             self._body_consumed = True
             if len(raw) != size:
                 raise ValueError()
+            if internal:
+                status, result = proofmesh.dispatch(app, path, self.headers, raw)
+                return self.reply(status, json.dumps(result, separators=(",", ":")).encode())
             body = json.loads(raw)
             if not isinstance(body, dict):
                 raise ValueError()
@@ -525,6 +530,8 @@ class PostRoutesMixin:
             return self.afdian_webhook()
         if self.path.startswith(ZHIHU_PATH + "/"):
             return self.zhihu_request(url.path)
+        if self.path in (proofmesh.PREFIX+"heartbeat", proofmesh.PREFIX+"distributions"):
+            return self.desk_post(self.APP.DESK, self.path, "goldbach")
         desk, path, slug = self.scope(self.path)
         if desk is not None and path.startswith("/api/desk/"):
             return self.desk_post(desk, path, slug)

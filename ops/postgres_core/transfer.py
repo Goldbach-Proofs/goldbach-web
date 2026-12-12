@@ -67,6 +67,8 @@ def create_desk_views(pg, schema, role):
         fields = [row[0] for row in pg.execute(
             "SELECT column_name FROM information_schema.columns WHERE table_schema=%s AND table_name=%s "
             "ORDER BY ordinal_position", (schema, table))]
+        if not fields and name == "proofmesh_distributions":
+            continue
         if not fields or fields[0] != "desk":
             raise ValueError("Invalid merged table " + table)
         cols = [ident(c) for c in fields if c not in ("desk","task_rev","lease_seq")]

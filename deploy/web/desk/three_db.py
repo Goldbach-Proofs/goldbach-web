@@ -18,7 +18,7 @@ _TABLES = frozenset("""
 goldbach_leases verdicts goldbach_check_failures goldbach_task_openings
 goldbach_resolution_targets workbench_sessions consumed_recover_challenges
 reductions cut_tasks cut_premises assembled_proofs point_adjustments
-additional_proofs reward_pools reward_shares goldbach_baseline_replays
+proofmesh_distributions additional_proofs reward_pools reward_shares goldbach_baseline_replays
 dynamic_routes dynamic_tasks dynamic_task_audit
 """.split())
 _VIEWS = {'posted_reward_shares', 'public_reward_pools'}
@@ -136,6 +136,8 @@ class DeskConnection:
         for name in sorted(_TABLES | _VIEWS):
             source = name if name in _VIEWS else _physical(name)
             fields = [r[1] for r in db.execute(f'PRAGMA main.table_info({source})')]
+            if not fields and name == 'proofmesh_distributions':
+                continue  # Pre-integration working copy, read-only rankings remain available.
             if not fields or fields[0] != 'desk':
                 raise ValueError(f'Invalid merged table {source}')
             if name == 'goldbach_leases':
@@ -169,6 +171,9 @@ class DeskConnection:
         elif action == sqlite3.SQLITE_UPDATE and column in ('desk', 'lease_seq', 'task_rev'):
             return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
+
+    def has_proofmesh(self):
+        return 'proofmesh_distributions' in self._fields
 
     def hidden_task_ids(self):
         """Exclude explicitly hidden IDs anywhere, including old verdicts on a previous desk."""

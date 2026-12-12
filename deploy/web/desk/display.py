@@ -14,6 +14,7 @@
 
 from contextlib import closing
 import sqlite3
+from . import proofmesh
 import time
 
 if __package__ and __package__.startswith("deploy."):
@@ -111,8 +112,8 @@ class DisplayMixin:
             "reward_closes_at": cutoff,
         }
 
-    def display_lease(self, action, body, auth, now, *, realtime=False):
-        identity = verify_contributor_pass(self.secret, auth, now)
+    def display_lease(self, action, body, auth, now, *, realtime=False, delegated=None):
+        identity = delegated or verify_contributor_pass(self.secret, auth, now)
         if not identity:
             return error(401, "contributor_auth_required")
         uid, handle = identity
@@ -123,7 +124,7 @@ class DisplayMixin:
             status, result = lifecycle.display(action, uid=uid, handle=handle, desk=self.slug,
                                                gap=body.get("gap"), lease_id=body.get("lease_id"),
                                                now=None if realtime else now,
-                                               catalogue=getattr(self, "gaps", None))
+                                               catalogue=getattr(self, "gaps", None), delegated=bool(delegated))
             if status == 200:
                 result["pending_verifications"] += self._external_pending_for(result["gap"])
             return status, result
@@ -158,6 +159,8 @@ class DisplayMixin:
                 with db_write_lock(self.display_db), closing(sqlite3.connect(self.display_db, timeout=30)) as db, db:
                     configure_connection(db, timeout_ms=30000, write=True)
                     db.execute("BEGIN IMMEDIATE")
+                    if delegated and not proofmesh.may_report(db, uid, action, lease_id, now):
+                        return error(409, "already_reporting")
                     db.execute(
                         "DELETE FROM task_display_leases WHERE lease_id=? AND github_uid=? AND desk=?",
                         (lease_id, uid, self.slug),
@@ -175,6 +178,8 @@ class DisplayMixin:
             with db_write_lock(self.display_db), db:
                 db.execute("BEGIN IMMEDIATE")
                 now = int(time.time())
+                if delegated and not proofmesh.may_report(db, uid, action, lease_id, now):
+                    return error(409, "already_reporting")
                 deadline = now + WORKBENCH_WINDOW
                 if action == "renew":
                     row = db.execute("""
@@ -230,6 +235,11 @@ class DisplayMixin:
                         (completed_hours, handle, row_lease_id),
                     )
                     credited_hours = completed_hours
+                proofmesh.mark_source(db, row_lease_id, credited_hours, delegated)
+                if delegated:
+                    return 200, dict(lease_id=row_lease_id, gap=row_gap, credited_now=credited_now,
+                                     credited_hours=credited_hours,
+                                     next_bonus_at=created_at+(credited_hours+1)*HEARTBEAT_BONUS_SECONDS)
             # Read-only aggregates run after COMMIT and outside db_write_lock(display_db).
             total_bonus = db.execute(
                 "SELECT COALESCE(SUM(points), 0) FROM display_heartbeat_credits WHERE desk=? AND github_uid=?",
@@ -264,17 +274,21 @@ class DisplayMixin:
                   else closing(sqlite3.connect(self.display_db, timeout=15)))
         with source as db:
             configure_connection(db, timeout_ms=15000, write=False)
-            rows = db.execute("""
+            attributed = ("EXISTS (SELECT 1 FROM proofmesh_reports p WHERE p.lease_id=c.lease_id "
+                          "AND p.hours>=c.hour_index)" if proofmesh.has_reports(db) else "0")
+            rows = db.execute(f"""
                 SELECT lower(handle) AS key,
                        MAX(handle) AS handle,
                        SUM(points) AS points,
                        SUM(CASE WHEN credited_at >= ? THEN points ELSE 0 END) AS hour_points,
                        MAX(credited_at) AS latest_at,
                        MAX(CASE WHEN credited_at >= ? THEN credited_at END) AS hour_latest
-                FROM display_heartbeat_credits
+                       ,SUM(CASE WHEN {attributed} THEN points ELSE 0 END)
+                       ,SUM(CASE WHEN credited_at >= ? AND {attributed} THEN points ELSE 0 END)
+                FROM display_heartbeat_credits c
                 WHERE desk = ? AND credited_at <= ?
                 GROUP BY lower(handle)
-            """, (now - 3600, now - 3600, self.slug, now)).fetchall()
+            """, (now - 3600, now - 3600, now - 3600, self.slug, now)).fetchall()
         return {
             key: {
                 "handle": handle,
@@ -282,6 +296,8 @@ class DisplayMixin:
                 "hour_points": hour_points,
                 "latest_at": latest_at,
                 "hour_latest": hour_latest,
+                "proofmesh": delegated,
+                "hour_proofmesh": hour_delegated,
             }
-            for key, handle, points, hour_points, latest_at, hour_latest in rows
+            for key, handle, points, hour_points, latest_at, hour_latest, delegated, hour_delegated in rows
         }

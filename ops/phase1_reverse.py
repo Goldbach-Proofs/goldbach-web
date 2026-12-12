@@ -41,6 +41,10 @@ def split_database(target, db_path, path, name, desk, totals):
             sections = schema._sections()
             for section in ('desk', 'accepted_lemma', 'recovery'):
                 out.executescript(sections[section])
+        if desk and 'proofmesh_distributions' in c.tables(target):
+            out.executescript(schema._sections()['proofmesh-shares'])
+        if name == 'task-display' and 'proofmesh_reports' in c.tables(target):
+            out.executescript(schema._sections()['proofmesh-reports'])
         water = (dict(target.execute('SELECT entity,last_id FROM desk_sequences WHERE desk=?', (desk,)))
                  if desk else c.sequences(target))
         if desk:

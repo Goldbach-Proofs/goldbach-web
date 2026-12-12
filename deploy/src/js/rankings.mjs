@@ -78,10 +78,21 @@ export function renderRankingResult(entry, period) {
   const detail = [];
   if (hasPoints && Number.isSafeInteger(entry.accepted)) detail.push(strings.verifiedCount(entry.accepted));
   if (entry.cuts) detail.push(entry.cuts.toLocaleString(locale) + (lang === 'zh' ? ' 套拆题' : entry.cuts === 1 ? ' cut' : ' cuts'));
-  if (entry.heartbeat_points) {
+  const viaHeartbeat = entry.proofmesh_heartbeat_points || 0;
+  if (entry.proofmesh_points) {
+    const total = entry.proofmesh_points.toLocaleString(locale);
+    const breakdown = [];
+    if (entry.proofmesh_solve_points) breakdown.push((lang === 'zh' ? '过题 ' : 'proofs ') + entry.proofmesh_solve_points.toLocaleString(locale));
+    if (viaHeartbeat) breakdown.push((lang === 'zh' ? '保底 ' : 'heartbeat ') + viaHeartbeat.toLocaleString(locale));
     detail.push(lang === 'zh'
-      ? `含心跳保底 +${entry.heartbeat_points.toLocaleString(locale)} 分`
-      : `incl. +${entry.heartbeat_points.toLocaleString(locale)} heartbeat bonus`);
+      ? `含 ProofMesh +${total} 分（${breakdown.join('，')}）`
+      : `incl. ProofMesh +${total} (${breakdown.join(', ')})`);
+  }
+  const direct = (entry.heartbeat_points || 0) - viaHeartbeat;
+  if (direct > 0) {
+    detail.push(lang === 'zh'
+      ? `${viaHeartbeat ? '其他' : '含'}心跳保底 +${direct.toLocaleString(locale)} 分`
+      : `incl. +${direct.toLocaleString(locale)} ${viaHeartbeat ? 'other ' : ''}heartbeat bonus`);
   }
   detail.push(period);
   result.append(score, element('span', detail.join(' · '), 'ranking-period'));

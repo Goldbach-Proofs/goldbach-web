@@ -112,6 +112,10 @@ def sequences(db):
 
 def expected_counts(records):
     counts = EXPECTED.copy()
+    if any("proofmesh_distributions" in records[d]["tables"] for d in schema.desk_names(records)):
+        counts[CORE] += 1
+    if "proofmesh_reports" in records["task-display"]["tables"]:
+        counts[ACTIVITY] += 1
     if "mirrored_cdn_logos" in records["contributor-links"]["tables"]:
         counts[CORE] += 1
     if "desk_profiles" in records["platform"]["tables"]:
@@ -159,6 +163,12 @@ def import_one(target, path, name, info):
             targets = name == "link-clicks" and schema.has_click_targets(tables(source))
             schema.create_empty(target, name, include_click_targets=targets,
                                 include_mirrored_logos="mirrored_cdn_logos" in info["tables"])
+        if "proofmesh_distributions" in info["tables"]:
+            target.execute("""CREATE TABLE IF NOT EXISTS proofmesh_distributions(
+                desk TEXT NOT NULL REFERENCES desks(slug), receipt TEXT NOT NULL,
+                payload TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(desk, receipt))""")
+        if "proofmesh_reports" in info["tables"]:
+            target.executescript(schema._sections()["proofmesh-reports"])
         target.execute("ATTACH DATABASE ? AS old", (uri(path),))
         with target:
             for table in info["tables"]:

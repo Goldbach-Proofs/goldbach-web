@@ -25,6 +25,7 @@ from .models import (
     model_ranking_name,
     provider_brand_icon,
 )
+from . import proofmesh
 from .protocol import positive_id
 
 
@@ -42,7 +43,7 @@ class ScoringMixin:
     _QUALIFIED_ACCEPTANCES_CTE = """
             WITH accepted_raw AS (
                 SELECT COALESCE(target, goldbach_leases.gap) AS target_key,
-                       gap, handle, github_uid, model, harness, pr, head,
+                       gap, handle, github_uid, receipt_id, model, harness, pr, head,
                        submitted_at, received_at, finished_at,
                        COALESCE(kernel_verified_at, finished_at) AS approved_at,
                        ROW_NUMBER() OVER (
@@ -62,7 +63,7 @@ class ScoringMixin:
                   AND run_id IS NOT NULL AND finished_at <= ?
             ),
             qualified AS (
-                SELECT target_key, gap, handle, model, harness, pr, head, finished_at,
+                SELECT target_key, gap, handle, receipt_id, model, harness, pr, head, finished_at,
                        CASE WHEN position = 1 THEN locked_points
                             ELSE MAX(1, CAST(locked_points AS INTEGER) / 2) END AS points,
                        position,
@@ -393,14 +394,18 @@ class ScoringMixin:
                    FROM posted_reward_shares WHERE credited_at<=?""",
                 (now,),
             ).fetchone()[0] + concurrent_extra
+            transfers = proofmesh.transfers(self, conn, now)
             agent_rankings = self.agent_rankings(conn, now)
         from .rewards import merge_heartbeat_rankings
 
-        ranked_all = merge_heartbeat_rankings(first_acceptances, self.heartbeat_ranking_totals(now))
+        heartbeat = self.heartbeat_ranking_totals(now)
+        ranked_all = merge_heartbeat_rankings(first_acceptances + transfers, heartbeat)
+        proofmesh.attribute(ranked_all, transfers, heartbeat)
         all_time = [
             {
                 **{key: row[key] for key in ("handle", "accepted", "points", "latest_accepted_at")},
                 **({"cuts": row["cuts"]} if row["cuts"] else {}),
+                **proofmesh.labels(row, ""),
                 **({"heartbeat_points": row["heartbeat_points"]} if row["heartbeat_points"] else {}),
             }
             for row in ranked_all
@@ -413,6 +418,7 @@ class ScoringMixin:
                     "points": row["hour_points"],
                     "latest_accepted_at": row["hour_latest"],
                     **({"cuts": row["hour_cuts"]} if row["hour_cuts"] else {}),
+                    **proofmesh.labels(row, "hour_"),
                     **({"heartbeat_points": row["hour_heartbeat_points"]} if row["hour_heartbeat_points"] else {}),
                 }
                 for row in ranked_all

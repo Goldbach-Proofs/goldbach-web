@@ -245,3 +245,12 @@ test('renders cross-desk dependencyEvidence and static_reductions from bundled s
   assert.match(vbCutHtml, /已证伪 · 输入前提 · /);
   assert.match(vbCutHtml, /已核验 · 桥接蕴涵 · .*B11 固定目标接回证明/);
 });
+
+test('reports ProofMesh shares and only the remaining independent heartbeat bonus', () => {
+  const entry = {points: 130, accepted: 1, heartbeat_points: 10, proofmesh_points: 128,
+    proofmesh_solve_points: 120, proofmesh_heartbeat_points: 8};
+  const zh = renderRanking(entry, '累计', 'zh').outerHTML;
+  assert.match(zh, /含 ProofMesh \+128 分（过题 120，保底 8）/);
+  assert.match(zh, /其他心跳保底 \+2 分/);
+  assert.match(renderRanking(entry, 'Hour', 'en').outerHTML, /ProofMesh \+128/);
+});

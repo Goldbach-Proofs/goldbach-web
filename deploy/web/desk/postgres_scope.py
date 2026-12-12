@@ -42,7 +42,7 @@ class PostgresDesk(DeskConnection):
             fields = {}
             for table, column in cursor:
                 fields.setdefault(table, []).append(column)
-        if set(fields) != _TABLES | _VIEWS:
+        if set(fields) not in (_TABLES | _VIEWS, (_TABLES | _VIEWS) - {"proofmesh_distributions"}):
             raise ValueError("Incomplete PostgreSQL desk projections")
         self.model_fields = tuple((k,tuple(v)) for k,v in fields.items())
         self._fields = {k:[c for c in v if c != "rowid"] for k,v in fields.items()}

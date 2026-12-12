@@ -17,6 +17,7 @@ except ImportError:
 import os
 from pathlib import Path
 import sqlite3
+from . import proofmesh
 from threading import Lock, Timer
 import time
 
@@ -117,6 +118,7 @@ def init_display_db(display_db):
                 display.execute("ALTER TABLE task_display_leases ADD COLUMN handle TEXT NOT NULL DEFAULT ''")
             if "credited_hours" not in display_cols:
                 display.execute("ALTER TABLE task_display_leases ADD COLUMN credited_hours INTEGER NOT NULL DEFAULT 0")
+            display.execute(proofmesh.REPORTS)
             display.commit()
             _mark_schema_ready(_AUX_SCHEMA_READY, "display", display_db, display)
 
@@ -366,6 +368,7 @@ def init_desk_db(desk, openings):
             "INSERT OR IGNORE INTO goldbach_resolution_targets VALUES (?, ?)",
             desk.refutation_targets.items(),
         )
+        conn.execute(proofmesh.DISTRIBUTIONS)
         conn.execute("""CREATE TABLE IF NOT EXISTS point_adjustments (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             handle TEXT NOT NULL,

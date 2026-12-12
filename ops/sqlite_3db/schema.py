@@ -235,6 +235,10 @@ def validate(conn, name):
         # One old desk lacks this non-unique lookup index.
         if fresh or name != "hash-collision-lab" or ("index", "accepted_lemma") in actual:
             sections.append("accepted_lemma")
+    if name in ALL_DESKS and ("table", "proofmesh_distributions") in actual:
+        sections.append("proofmesh-shares")
+    if name == "task-display" and ("table", "proofmesh_reports") in actual:
+        sections.append("proofmesh-reports")
     business = _expected(tuple(sections))
     if unopened:
         business = {key: entry for key, entry in business.items() if entry[0] != "verdicts"}
