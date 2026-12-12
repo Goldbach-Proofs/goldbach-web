@@ -1131,11 +1131,14 @@ class ControlPlane:
                         raise StoreError("invalid_json", "JSON body must be an object")
                     res = self.store.apply_ci_v4_archived(body)
                     entries = res.get("entries") or []
-                    if self.app_view is not None and entries and not res.get("duplicate"):
-                        if self.store.three_db_lifecycle is None:
-                            bridge.sync_archived_to_desk(self.app_view, self.store, entries)
-                        queued_asms = bridge.enqueue_ready_legacy_assemblies(self.app_view, self.store)
-                        if queued_asms:
+                    if entries and not res.get("duplicate"):
+                        queued_asms: list[str] = []
+                        if self.app_view is not None:
+                            if self.store.three_db_lifecycle is None:
+                                bridge.sync_archived_to_desk(self.app_view, self.store, entries)
+                            queued_asms = bridge.enqueue_ready_legacy_assemblies(self.app_view, self.store)
+                        nudged = self.store.nudge_waiting_ci_v4_assemblies()
+                        if queued_asms or nudged:
                             self.ci_v4_dispatcher.wake()
                     self._send_json(handler, 200, res)
                     return

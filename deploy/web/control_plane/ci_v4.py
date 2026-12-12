@@ -325,6 +325,15 @@ class CiV4Client:
         }
 
 
+ASSEMBLY_UNMERGED_DEP_MARKER = "is not merged in main branch"
+ASSEMBLY_UNMERGED_MAX_RETRIES = 120
+
+
+def _is_assembly_unmerged_dep_rejection(diag: str) -> bool:
+    """Return True when CI v4 422 rejected an assembly solely because a premise is still pending Merge Train."""
+    return ASSEMBLY_UNMERGED_DEP_MARKER in (diag or "").lower()
+
+
 def _format_ci_v4_rejection(err_body: dict[str, Any] | str) -> str:
     if isinstance(err_body, str):
         return err_body[:4000]
@@ -477,6 +486,7 @@ class CiV4Dispatcher:
                     "task_id": str(payload.get("task_id") or payload.get("parent_id") or ""),
                     "kind": "verify_proof",
                     "tier": "grh",
+                    "priority": 5,
                     "module": str(payload["module"]),
                     "entry_file": str(payload["entry_file"]),
                     "frozen_statement": str(payload["statement"]),
@@ -539,6 +549,22 @@ class CiV4Dispatcher:
         except CiV4HttpError as exc:
             if exc.status in (400, 413, 422):
                 diag = _format_ci_v4_rejection(exc.body)
+                attempts = int(item.get("ci_v4_attempts") or 0)
+                if (
+                    exc.status == 422
+                    and kind == "assembly"
+                    and _is_assembly_unmerged_dep_rejection(diag)
+                    and attempts < ASSEMBLY_UNMERGED_MAX_RETRIES
+                ):
+                    LOG.info(
+                        "CI v4 assembly job %s waiting for premise merge into main (attempt %d/%d): %s",
+                        job_id,
+                        attempts + 1,
+                        ASSEMBLY_UNMERGED_MAX_RETRIES,
+                        diag,
+                    )
+                    self.store.record_ci_v4_dispatch_error(job_id, diag)
+                    return False
                 LOG.warning("CI v4 permanently rejected job %s (HTTP %d): %s", job_id, exc.status, diag)
                 outcome = self.store.reject_ci_v4_dispatch(job_id, diag)
                 if outcome and self.on_job_rejected:
