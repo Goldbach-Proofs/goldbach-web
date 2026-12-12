@@ -1,0 +1,60 @@
+#!/bin/sh
+# Host-side thin launcher for Goldbach Web local system operations CLI.
+# Install once on production or staging host:
+#   sudo install -m 0755 /opt/goldbach-web-compose/releases/<sha>/ops/compose/gb-admin /usr/local/bin/gb-admin
+set -eu
+
+env_hint=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    --env|--environment)
+      env_hint="$arg"
+      break
+      ;;
+  esac
+  case "$arg" in
+    --env=*|--environment=*)
+      env_hint="${arg#*=}"
+      break
+      ;;
+  esac
+  prev="$arg"
+done
+
+pick_base() {
+  case "$env_hint" in
+    prod|production) echo "/opt/goldbach-web-compose goldbach-prod-" ;;
+    stage|staging)   echo "/var/lib/goldbach-compose goldbach-" ;;
+    "")
+      if [ -e /opt/goldbach-web-compose/active.sock ]; then
+        echo "/opt/goldbach-web-compose goldbach-prod-"
+      elif [ -e /var/lib/goldbach-compose/active.sock ]; then
+        echo "/var/lib/goldbach-compose goldbach-"
+      else
+        echo "gb-admin: cannot detect active.sock; specify --env production|staging" >&2
+        exit 1
+      fi
+      ;;
+    *)
+      echo "gb-admin: unsupported --env '$env_hint' for host launcher" >&2
+      exit 1
+      ;;
+  esac
+}
+
+set -- $(pick_base) "$@"
+base="$1"
+prefix="$2"
+shift 2
+
+slot=$(basename "$(dirname "$(readlink -f "$base/active.sock")")")
+container="${prefix}${slot}-web-1"
+app=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app"}}{{.Source}}{{end}}{{end}}' "$container")
+
+if [ -z "$app" ] || [ ! -f "$app/ops/gb_admin.py" ]; then
+  echo "gb-admin: active release at '$app' does not contain ops/gb_admin.py" >&2
+  exit 1
+fi
+
+exec python3 -B "$app/ops/gb_admin.py" "$@"
