@@ -201,6 +201,12 @@ def default_policies():
             capacity=45.0,
             refill_rate=6.0,
         ),
+        # A home render also writes a page view. Keep repeated refreshes
+        # independent of other navigation and of the task workers' API quota.
+        "homepage": TokenBucketPolicy("homepage", capacity=20.0, refill_rate=1.0),
+        # KiB of encoded /api/v1/tasks response bodies, per client network.
+        # A burst accommodates full pagination; a 304 consumes no bandwidth.
+        "task_list_kib": TokenBucketPolicy("task_list_kib", capacity=32768.0, refill_rate=256.0),
         # General read-only JSON APIs.
         "read_api": TokenBucketPolicy(
             "read_api",
@@ -753,6 +759,14 @@ class RateLimiter:
         decision = pool.consume(key, cost=cost, now=now)
         return self._record_decision(decision)
 
+    def check_task_list_bytes(self, ip_value, size: int) -> RateLimitDecision:
+        policy = self.policies.get("task_list_kib")
+        cost = size / 1024
+        if policy is not None:
+            # Even an unusually large page must fit after the bucket refills.
+            cost = min(cost, policy.capacity, policy.global_capacity or policy.capacity)
+        return self.check_bucket("task_list_kib", ip_value, cost=cost)
+
     def check_request(
         self,
         method: str,
@@ -772,6 +786,10 @@ class RateLimiter:
             if not auth_decision.allowed:
                 return auth_decision
         bucket_name = classify_http_policy(method, raw_path)
+        if method in ("GET", "HEAD") and raw_path.partition("?")[0] == "/":
+            decision = self.check_bucket("homepage", ip_value, now=now)
+            if not decision.allowed:
+                return decision
         return self.check_bucket(bucket_name, ip_value, cost=1.0, now=now)
 
     def check_auth_blocked(self, ip_value, *, now: float | None = None) -> RateLimitDecision:

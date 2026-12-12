@@ -329,6 +329,40 @@ class Lifecycle:
             if phase:
                 self._checkpoint(phase + ".after_commit")
 
+    def public_dependency_states(self, slugs):
+        """Read only the IDs needed by other public desks, in one core snapshot."""
+        slugs = tuple(slugs)
+        if not slugs:
+            return {}
+        marks = ",".join("?" for _ in slugs)
+        # Keep the predicates used by accepted_proved_lemma and proved_gaps.
+        # The first branch also identifies public desks without any results.
+        sql = f"""
+            WITH visible AS (
+                SELECT slug FROM desks WHERE visibility='public' AND slug IN ({marks})
+            )
+            SELECT slug, NULL, 'desk' FROM visible
+            UNION ALL
+            SELECT desk, gap, 'prove' FROM assembled_proofs WHERE desk IN (SELECT slug FROM visible)
+            UNION ALL
+            SELECT DISTINCT desk, json_extract(CAST(body AS TEXT), '$.lemma_id'), 'prove'
+            FROM verdicts WHERE desk IN (SELECT slug FROM visible)
+              AND json_extract(CAST(body AS TEXT), '$.verdict') = 'ACCEPTED'
+              AND COALESCE(json_extract(CAST(body AS TEXT), '$.kind'), 'prove') = 'prove'
+            UNION ALL
+            SELECT desk, gap, 'refute' FROM goldbach_leases
+            WHERE desk IN (SELECT slug FROM visible) AND kind='refute' AND verdict='ACCEPTED'
+        """
+        states = {}
+        with self._db(self.core_path) as db:
+            for slug, gap, kind in db.execute(sql, slugs):
+                proved, refuted = states.setdefault(slug, (set(), set()))
+                if kind == "prove":
+                    proved.add(gap)
+                elif kind == "refute":
+                    refuted.add(gap)
+        return states
+
     @staticmethod
     def _task(db, desk, gap):
         row = db.execute("""SELECT desk,id AS gap,statement_sha256,task_rev,status,source,

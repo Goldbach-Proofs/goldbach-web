@@ -41,6 +41,7 @@ class _FakeHandler:
 
     def reply(self, status, body, content_type="application/json", **kwargs):
         self.status = status
+        self.response_headers = kwargs
         self.resp_body = body if isinstance(body, bytes) else str(body).encode("utf-8")
 
     def json(self):
@@ -183,6 +184,30 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertIn("d.visibility = 'public'", pages[0])
         self.assertIn("t.visibility = 'public'", pages[0])
         self.assertEqual(self._call("GET", path + "&summary=1&visibility=reserve")[0], 403)
+
+    def test_list_validator_rechecks_permissions_and_hidden_tasks(self):
+        tid = "L-goldbach-visibility-check"
+        self._create_admin_task(tid, "∀ n : Nat, n = n")
+        path = "/api/v1/tasks?summary=1"
+        before = _FakeHandler("GET", path)
+        self.router.handle_request(before, "GET")
+        self.assertEqual(before.json()["tasks"][0]["id"], tid)
+        tag = before.response_headers["etag"]
+        status, _ = self._call("POST", f"/api/v1/tasks/{tid}/visibility",
+                               {"visibility": "reserve"}, token=self.admin_tok)
+        self.assertEqual(status, 200)
+        after = _FakeHandler("GET", path)
+        after.headers["If-None-Match"] = tag
+        self.router.handle_request(after, "GET")
+        self.assertEqual((after.status, after.json()["tasks"]), (200, []))
+        self.assertNotEqual(after.response_headers["etag"], tag)
+        private = _FakeHandler("GET", path + "&visibility=reserve", token=self.admin_tok)
+        self.router.handle_request(private, "GET")
+        self.assertEqual(private.response_headers["cache"], "private, no-store")
+        denied = _FakeHandler("GET", private.path)
+        denied.headers["If-None-Match"] = private.response_headers["etag"]
+        self.router.handle_request(denied, "GET")
+        self.assertEqual(denied.status, 403)
 
     def test_member_can_publish_edit_copy_close_and_delete_but_cannot_move(self):
         # Member can publish (enqueues check_statement; cannot skip_lean_check)

@@ -25,6 +25,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import bridge, ci_v4, policy
+from ..board import accepts_gzip
 from .store import (
     DEFAULT_PRIORITY_QUEUE_LEVEL,
     PlatformStore,
@@ -523,6 +524,37 @@ class ControlPlane:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         handler.reply(status, raw, "application/json")
 
+    @staticmethod
+    def _send_task_list(handler: Any, payload: dict[str, Any], *, summary: bool) -> None:
+        # Only validate after authorization, visibility filtering and ranking.
+        # The weak validator covers the same JSON with or without compression.
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        tag = '"' + hashlib.sha256(body).hexdigest() + '"'
+        headers = {
+            "etag": "W/" + tag, "vary": "Authorization, Accept-Encoding",
+            "cache": "private, no-store" if handler.headers.get("Authorization") else "private, no-cache",
+        }
+        app = getattr(handler, "APP", None)
+        stats = getattr(app, "METRICS", None) if handler.command == "GET" else None
+        validators = handler.headers.get("If-None-Match", "").split(",")
+        if any(item.strip().removeprefix("W/") in ("*", tag) for item in validators):
+            handler.reply(304, b"", **headers)
+            if stats is not None:
+                stats.record_task_list(0, summary=summary, not_modified=True)
+            return
+        if len(body) >= 1024 and accepts_gzip(handler.headers.get("Accept-Encoding", "")):
+            body = gzip.compress(body, compresslevel=3, mtime=0)
+            headers["encoding"] = "gzip"
+        limiter = getattr(app, "RATE_LIMITER", None)
+        if limiter is not None and handler.command == "GET":
+            decision = limiter.check_task_list_bytes(handler.client_ip(), len(body))
+            if not decision.allowed:
+                handler.reply_rate_limited(decision)
+                return
+        handler.reply(200, body, **headers)
+        if stats is not None:
+            stats.record_task_list(len(body), summary=summary, compressed="encoding" in headers)
+
     def handle_request(self, handler: Any, method: str) -> None:
         parsed = urlparse(handler.path)
         path = unquote(parsed.path).rstrip("/") or "/"
@@ -604,18 +636,19 @@ class ControlPlane:
                     req_vis = (q1("visibility", "public") or "public").strip().lower()
                     if req_vis != "public" and not can_view_reserve:
                         raise StoreError("forbidden", "viewing reserve-pool tasks requires publish or admin scope", status=403)
+                    summary = q1("summary") in ("1", "true", "yes")
                     res = self.store.list_tasks(
                         desk=q1("desk") or None,
                         status=q1("status", "open"),
                         ready_only=q1("ready_only") in ("1", "true", "yes"),
-                        summary=q1("summary") in ("1", "true", "yes"),
+                        summary=summary,
                         query=q1("q") or None,
                         visibility=req_vis if can_view_reserve else "public",
                         **access,
                         limit=int(q1("limit", "50")),
                         offset=int(q1("offset", "0")),
                     )
-                    self._send_json(handler, 200, res)
+                    self._send_task_list(handler, res, summary=summary)
                     return
                 m = re.fullmatch(r"/api/v1/tasks/([^/]+)", path)
                 if m:

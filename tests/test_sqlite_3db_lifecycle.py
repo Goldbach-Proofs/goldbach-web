@@ -128,6 +128,26 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaises(LifecycleError):
             register(svc)
 
+    def test_public_dependency_states_batch_respects_desk_and_verdict_kind(self):
+        svc = self.start()
+        with database(self.root / CORE) as db:
+            for run, (kind, verdict) in enumerate((
+                (None, "ACCEPTED"), ("prove", "ACCEPTED"), ("cut", "ACCEPTED"),
+                ("refute", "ACCEPTED"), ("prove", "REJECTED"),
+            )):
+                body = json.dumps({"lemma_id": f"L-{run}", "verdict": verdict, "kind": kind}).encode()
+                db.execute("INSERT INTO verdicts VALUES('goldbach', ?, 1, ?)", (run, body))
+            db.execute("INSERT INTO assembled_proofs VALUES('erdos', 'other', 1, '{}')")
+            db.execute("UPDATE goldbach_leases SET verdict='ACCEPTED', kind='refute' WHERE desk='goldbach'")
+        self.assertEqual(svc.public_dependency_states([]), {})
+        self.assertEqual(svc.public_dependency_states(["goldbach", "erdos", "absent"]), {
+            "goldbach": ({"L-0", "L-1"}, {"g"}), "erdos": ({"other"}, set()),
+        })
+        self.assertEqual(svc.public_dependency_states(["erdos"]), {"erdos": ({"other"}, set())})
+        with database(self.root / CORE) as db:
+            db.execute("UPDATE desks SET visibility='reserve' WHERE slug='erdos'")
+        self.assertEqual(svc.public_dependency_states(["erdos"]), {})
+
     def test_backfill_history_and_unmapped_rows_are_preserved(self):
         svc = self.start()
         self.assertEqual((self.summary["mapped_leases"], self.summary["unmapped_leases"],

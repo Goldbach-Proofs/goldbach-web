@@ -31,6 +31,8 @@ def classify_route_group(route):
         return "desk_write"
     if route.endswith("/api/overview") or route == "/api/overview":
         return "overview"
+    if route.rstrip("/") == "/api/v1/tasks":
+        return "v1_tasks"
     if route.endswith(("/api/tasks", "/api/task-page", "/api/task-search")):
         return "tasks"
     if route.endswith("/api/task"):
@@ -52,7 +54,7 @@ class Metrics:
     ENDPOINTS = ("/api/presence", "/api/track", "/health")
     ROUTE_GROUPS = (
         "html", "overview", "tasks", "task_detail", "desk_write",
-        "verdict", "graph", "ops", "internal", "platform", "static", "other",
+        "verdict", "graph", "ops", "internal", "platform", "static", "v1_tasks", "other",
     )
     LATENCY_BOUNDS = (
         ("<=10", 10.0),
@@ -78,6 +80,16 @@ class Metrics:
         self._latency_buckets = Counter(dict.fromkeys([label for label, _ in self.LATENCY_BOUNDS] + [">1000"], 0))
         self._latency_count = 0
         self._latency_sum_ms = 0.0
+        self._task_lists = Counter(dict.fromkeys(("responses", "body_bytes", "summary", "gzip", "not_modified"), 0))
+
+    def record_task_list(self, size, *, summary, compressed=False, not_modified=False):
+        """Successful GETs only. Count bytes after encoding, without any client or task labels."""
+        with self._lock:
+            self._task_lists["responses"] += 1
+            self._task_lists["body_bytes"] += size
+            self._task_lists["summary"] += int(summary)
+            self._task_lists["gzip"] += int(compressed)
+            self._task_lists["not_modified"] += int(not_modified)
 
     def record_sqlite_error(self):
         with self._lock:
@@ -136,6 +148,7 @@ class Metrics:
             by_status, by_class = dict(self._by_status), dict(self._by_class)
             by_method, by_endpoint = dict(self._by_method), dict(self._by_endpoint)
             by_route_group = dict(self._by_route_group)
+            task_lists = dict(self._task_lists)
             lat_buckets = dict(self._latency_buckets)
             lat_count, lat_sum = self._latency_count, round(self._latency_sum_ms, 2)
         payload = {
@@ -161,6 +174,7 @@ class Metrics:
                 "server": by_class["5xx"],
             },
             "db": {"sqlite_errors": sqlite_errors},
+            "v1_task_lists": task_lists,
             "excluded": {"self": self_requests, "failed": failed},
         }
         if cache_stats is not None:

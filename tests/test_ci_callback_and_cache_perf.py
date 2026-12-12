@@ -3,6 +3,7 @@ and Root Cause 2 (soft cache invalidation, /api/task 404 fast-path, and rankings
 """
 
 from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import io
 import json
@@ -38,6 +39,55 @@ from web.dep_overlay import (
 )
 from web.handler_get import GetRoutesMixin
 from web.share import rankings_snapshot
+
+
+class ExternalDependencyTests(unittest.TestCase):
+    class Desk:
+        def __init__(self, slug, lifecycle):
+            self.slug = slug
+            self.three_db_lifecycle = lifecycle
+            self.gaps = {"static-" + slug: {"refutation": {"status": "verified"}}}
+
+        def resolution_group(self, ids):
+            return ids | ({"alias"} if "proved" in ids else set())
+
+    def test_concurrent_readers_reuse_one_batch_and_refresh_only_invalidated_desk(self):
+        cache = BoardCache()
+        lifecycle = SimpleNamespace(core_path="core")
+        desks = {s: self.Desk(s, lifecycle) for s in ("main", "a", "b", "hidden")}
+        calls = []
+
+        def read(slugs):
+            calls.append(set(slugs))
+            return {"a": ({"proved"}, {"refuted"}), "b": (set(), set())}
+
+        lifecycle.public_dependency_states = read
+        resolved = web_board.external_resolved_for(cache, desks, desks["main"])
+        refuted = web_board.external_refuted_for(cache, desks, desks["main"])
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for result in pool.map(lambda _: resolved(), range(12)):
+                self.assertEqual(result, {"alias", "proved", "refuted"})
+        self.assertEqual(refuted(), {"refuted", "static-a", "static-b"})
+        self.assertEqual(calls, [{"a", "b", "hidden"}])
+        cache.invalidate(desks["a"])
+        self.assertEqual(refuted(), {"refuted", "static-a", "static-b"})
+        self.assertEqual(calls[-1], {"a"})
+        self.assertEqual(cache.cache_stats()["dependency_batches"], 2)
+        self.assertEqual(cache.cache_stats()["dependency_desks"], 4)
+
+    def test_invalidation_during_batch_does_not_restore_stale_entries(self):
+        cache = BoardCache()
+        lifecycle = SimpleNamespace(core_path="core")
+        desks = {s: self.Desk(s, lifecycle) for s in ("main", "a")}
+
+        def read(slugs):
+            cache.invalidate(desks["a"], verdicts=True)
+            return {"a": ({"old"}, {"old"})}
+
+        lifecycle.public_dependency_states = read
+        web_board._prefetch_external_states(cache, desks, desks["main"])
+        self.assertNotIn(desks["a"], cache.resolved_cache)
+        self.assertNotIn(desks["a"], cache.refuted_cache)
 
 
 class IncrementalImportScanTests(unittest.TestCase):

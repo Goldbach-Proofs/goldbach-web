@@ -622,14 +622,13 @@ class Handler(
                 retry_after=decision.retry_after,
             )
         err_code = "auth_rate_limited" if decision.bucket == "auth_fail" else "rate_limited"
-        payload = json.dumps(
-            {
-                "error": err_code,
-                "bucket": decision.bucket,
-                "retry_after": decision.retry_after,
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
+        details = {"error": err_code, "bucket": decision.bucket, "retry_after": decision.retry_after}
+        if decision.bucket == "task_list_kib":
+            details["hint"] = (
+                "Wait for Retry-After, then poll /api/v1/tasks with summary=1. "
+                "Use gzip if supported and fetch details by task ID."
+            )
+        payload = json.dumps(details, separators=(",", ":")).encode("utf-8")
         return self.reply(429, payload, retry_after=decision.retry_after, rate_limit=decision)
 
     def reply(self, status, body, content_type="application/json", language=None, encoding=None, static=False, cache=None, etag=None, vary=False, retry_after=None, rate_limit=None, close_connection=False):

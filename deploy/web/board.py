@@ -77,6 +77,9 @@ class BoardCache:
         self.rankings_refreshing = set()
         self.resolved_cache = {}
         self.refuted_cache = {}
+        self.dependency_lock = Lock()
+        self.dependency_batches = 0
+        self.dependency_desks = 0
         self.global_graph = None
         self.graph_lock = Lock()
         self.snapshot_hits = 0
@@ -100,6 +103,8 @@ class BoardCache:
             "snapshot_slot_ms": self.snapshot_slot_ms,
             "snapshot_build_ms": self.snapshot_build_ms,
             "snapshot_builds": self.snapshot_builds,
+            "dependency_batches": self.dependency_batches,
+            "dependency_desks": self.dependency_desks,
             "claim_counts_hits": self.claim_counts_hits,
             "claim_counts_misses": self.claim_counts_misses,
         }
@@ -128,11 +133,11 @@ class BoardCache:
             self.snapshots[scope] = (time.monotonic() - 0.001, data, meta)
 
     def invalidate(self, desk, *, verdicts=False, desks=None, soft=False):
-        self.resolved_cache.pop(desk, None)
-        self.refuted_cache.pop(desk, None)
         with self.graph_lock:
             self.global_graph = None
         with self.refresh_lock:
+            self.resolved_cache.pop(desk, None)
+            self.refuted_cache.pop(desk, None)
             if verdicts and desks:
                 scopes = list(desks.values())
                 if not any(scope is desk for scope in scopes):
@@ -299,8 +304,54 @@ def desk_refuted_fast(cache, target_desk):
     return refuted
 
 
+def _prefetch_external_states(cache, desks, current_desk):
+    """Share one read across concurrent board builds on the same merged core."""
+    lifecycle = getattr(current_desk, "three_db_lifecycle", None)
+    if lifecycle is None:
+        return
+    others = [
+        d for d in desks.values() if d is not current_desk
+        and getattr(getattr(d, "three_db_lifecycle", None), "core_path", None) == lifecycle.core_path
+    ]
+
+    def missing():
+        now = time.monotonic()
+        return [d for d in others if cache.resolved_cache.get(d, (0,))[0] <= now
+                or cache.refuted_cache.get(d, (0,))[0] <= now]
+
+    if not missing():
+        return
+    with cache.dependency_lock:
+        with cache.refresh_lock:
+            generations = {d: cache.gen.get(d, 0) for d in missing()}
+        if not generations:
+            return
+        states = lifecycle.public_dependency_states(d.slug for d in generations)
+        with cache.refresh_lock:
+            cache.dependency_batches += 1
+            cache.dependency_desks += len(generations)
+            now = time.monotonic()
+            expires = now + RESOLVED_CACHE_TTL
+            for desk, generation in generations.items():
+                if cache.gen.get(desk, 0) != generation:
+                    continue
+                proved, refuted = states.get(desk.slug, (set(), set()))
+                # Static refutations affect readiness, but resolved_gaps only
+                # groups proved, assembled and ledger-refuted IDs.
+                if cache.resolved_cache.get(desk, (0,))[0] <= now:
+                    cache.resolved_cache[desk] = (expires, desk.resolution_group(proved | refuted))
+                if cache.refuted_cache.get(desk, (0,))[0] <= now:
+                    if desk.slug in states:
+                        refuted = refuted | {
+                            gid for gid, g in desk.gaps.items()
+                            if isinstance(g.get("refutation"), dict) and g["refutation"].get("status") == "verified"
+                        }
+                    cache.refuted_cache[desk] = (expires, refuted)
+
+
 def external_resolved_for(cache, desks, current_desk):
     def _fetch():
+        _prefetch_external_states(cache, desks, current_desk)
         acc = set()
         for other in desks.values():
             if other is not current_desk:
@@ -311,6 +362,7 @@ def external_resolved_for(cache, desks, current_desk):
 
 def external_refuted_for(cache, desks, current_desk):
     def _fetch():
+        _prefetch_external_states(cache, desks, current_desk)
         acc = set()
         for other in desks.values():
             if other is not current_desk:

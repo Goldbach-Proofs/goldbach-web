@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from email.message import Message
 import gc
+import gzip
 import http.client
 from http.server import ThreadingHTTPServer
 import importlib.util
@@ -300,6 +301,27 @@ class PolicyAndSecurityHelperTests(unittest.TestCase):
         off = RateLimiter(mode="off", secret=b"k" * 32)
         self.assertTrue(off.check_request("GET", "/api/versions/diff", "198.51.100.1").allowed)
 
+    def test_homepage_and_download_budgets_are_independent(self):
+        clock = FakeClock()
+        ip = "203.0.113.7"
+        limiter = RateLimiter(clock=clock, env={})
+        for _ in range(20):
+            self.assertTrue(limiter.check_request("GET", "/?lang=zh", ip).allowed)
+        denied = limiter.check_request("GET", "/", ip)
+        self.assertEqual((denied.allowed, denied.bucket, denied.retry_after), (False, "homepage", 1))
+        for path in ("/community/", "/problems/erdos/", "/api/overview", "/api/v1/tasks"):
+            self.assertTrue(limiter.check_request("GET", path, ip).allowed)
+        self.assertTrue(limiter.check_task_list_bytes(ip, 32 * 1024**2).allowed)
+        self.assertEqual(limiter.check_task_list_bytes(ip, 1024**2).retry_after, 4)
+        self.assertTrue(limiter.check_task_list_bytes("203.0.113.8", 1024**2).allowed)
+        clock.advance(4)
+        self.assertTrue(limiter.check_task_list_bytes(ip, 1024**2).allowed)
+        self.assertTrue(limiter.check_request("GET", "/", ip).allowed)
+        shadow = RateLimiter(clock=clock, mode="shadow", env={"GOLDBACH_RL_TASK_LIST_KIB": "2:1"})
+        self.assertTrue(shadow.check_task_list_bytes(ip, 4096).allowed)
+        self.assertEqual(shadow.check_task_list_bytes(ip, 1024).scope, "shadow")
+        self.assertEqual(shadow.snapshot()["limited_by_bucket"], {"task_list_kib": 1})
+
     def test_js_error_warn_throttle_and_event_debounce(self):
         clock = FakeClock(500.0)
         limiter = RateLimiter(secret=b"k" * 32, clock=clock)
@@ -404,6 +426,49 @@ class HttpSecurityIntegrationTests(unittest.TestCase):
         snap = json.loads(m_body)
         self.assertEqual(snap["rate_limit"]["mode"], "enforce")
         self.assertIn("limited_total", snap["rate_limit"])
+
+    def test_list_revalidation_and_encoded_size_budget(self):
+        path = "/api/v1/tasks?limit=100"
+        clock = FakeClock()
+        self.app.RATE_LIMITER = RateLimiter(clock=clock, env={"GOLDBACH_RL_TASK_LIST_KIB": "2:1"})
+        payload = {"tasks": [{"id": "L-goldbach-rl-1", "statement": "x" * 5000}]}
+        with patch.object(self.app.CONTROL_PLANE.store, "list_tasks", return_value=payload):
+            status, headers, raw = self.request("GET", path, headers={"Accept-Encoding": "br, gzip"})
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["content-encoding"], "gzip")
+            self.assertEqual(json.loads(gzip.decompress(raw)), payload)
+            self.assertEqual(headers["cache-control"], "private, no-cache")
+            self.assertEqual(headers["vary"], "Authorization, Accept-Encoding")
+            self.assertLess(len(raw), 1024)
+            zipped_size = len(raw)
+            for method in ("GET", "HEAD"):
+                status, _, raw = self.request(method, path, headers={"Accept-Encoding": "gzip"})
+                self.assertEqual(status, 200)
+                if method == "HEAD":
+                    self.assertEqual(raw, b"")
+            status, out, raw = self.request("GET", path, headers={"Accept-Encoding": "gzip;q=0"})
+            self.assertEqual((status, out["retry-after"]), (429, "1"))
+            self.assertEqual(json.loads(raw)["bucket"], "task_list_kib")
+            self.assertIn("summary=1", json.loads(raw)["hint"])
+            status, out, raw = self.request("GET", path, headers={"If-None-Match": '"old", ' + headers["etag"]})
+            self.assertEqual((status, raw, out["etag"]), (304, b"", headers["etag"]))
+            self.assertNotIn("content-length", out)
+            clock.advance(1)
+            status, out, raw = self.request("GET", path, headers={"Accept-Encoding": "gzip;q=0"})
+            self.assertEqual(status, 200)
+            self.assertNotIn("content-encoding", out)
+            self.assertEqual(json.loads(raw), payload)
+            full_size = len(raw)
+            self.assertEqual(self.request("GET", path + "&summary=1", headers={"If-None-Match": "*"})[0], 304)
+            self.assertEqual(self.request("HEAD", path)[0], 200)
+            self.assertEqual(self.request("GET", path)[0], 429)
+            metrics = json.loads(self.request("GET", "/api/metrics")[2])
+            self.assertEqual(metrics["v1_task_lists"], {
+                "responses": 5, "body_bytes": 2 * zipped_size + full_size,
+                "summary": 1, "gzip": 2, "not_modified": 2,
+            })
+            self.assertEqual(metrics["rate_limit"]["limited_by_bucket"]["task_list_kib"], 2)
+            self.assertEqual(metrics["requests"]["by_route_group"]["v1_tasks"], 9)
 
     def test_track_origin_gate_and_token_bucket(self):
         ip = "203.0.113.20"
