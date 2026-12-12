@@ -393,6 +393,8 @@ class WebModulesTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(refreshes, [desk])
         self.assertEqual(cache.snapshot_hits, 1)
+        self.assertEqual(cache.cache_stats()["snapshot_recheck_hits"], 1)
+        self.assertGreater(cache.cache_stats()["snapshot_lock_ms"], 0)
         self.assertEqual(cache.snapshot_misses, 0)
 
     def test_sustained_soft_invalidation_does_not_freeze_the_board(self):

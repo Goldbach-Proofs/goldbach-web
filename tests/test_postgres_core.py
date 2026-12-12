@@ -106,4 +106,20 @@ class PostgresHTTPTests(PostgresFixture, http.ThreeDatabaseHTTPTests):
 
 @unittest.skipUnless(TEST_DSN, "requires a disposable PostgreSQL test database")
 class PostgresVisibilityTests(PostgresFixture, http.DeskVisibilityTests):
-    pass
+    def test_scoped_verdict_index_keeps_types_and_prior_proofs(self):
+        desk = self.app.DESKS["goldbach"]
+        with desk.transaction(write=True) as db:
+            for attempt, verdict in ((1, "ACCEPTED"), (2, "REJECTED")):
+                body = dict(lemma_id="L-old", verdict=verdict, check_id=123, head_sha="abc")
+                db.execute("INSERT INTO verdicts VALUES(?,?,?)", (7, attempt, json.dumps(body).encode()))
+            hidden = dict(lemma_id=self.tid, verdict="ACCEPTED", check_id="456")
+            db.execute("INSERT INTO verdicts VALUES(?,1,?)", (8, json.dumps(hidden).encode()))
+        with desk.transaction() as db:
+            rows = list(db.indexed_verdicts((self.tid,)))
+            self.assertEqual(len(rows), 1)
+            lemma, payload, proved, attempts = rows[0]
+            self.assertEqual((lemma, proved, attempts), ("L-old", True, 2))
+            self.assertEqual(json.loads(payload), dict(lemma_id="L-old", verdict="REJECTED",
+                             kind="prove", run_id=7, run_attempt=2, check_id=123, head_sha="abc"))
+            checks = {key: json.loads(value)["check_id"] for key, value, *_ in db.indexed_verdicts(())}
+            self.assertEqual(checks, {"L-old": 123, self.tid: "456"})

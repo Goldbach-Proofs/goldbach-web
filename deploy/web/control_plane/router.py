@@ -608,6 +608,7 @@ class ControlPlane:
                         desk=q1("desk") or None,
                         status=q1("status", "open"),
                         ready_only=q1("ready_only") in ("1", "true", "yes"),
+                        summary=q1("summary") in ("1", "true", "yes"),
                         query=q1("q") or None,
                         visibility=req_vis if can_view_reserve else "public",
                         **access,

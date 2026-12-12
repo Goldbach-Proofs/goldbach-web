@@ -81,6 +81,12 @@ class BoardCache:
         self.graph_lock = Lock()
         self.snapshot_hits = 0
         self.snapshot_misses = 0
+        self.snapshot_recheck_hits = 0
+        self.snapshot_refresh_skips = 0
+        self.snapshot_lock_ms = 0
+        self.snapshot_slot_ms = 0
+        self.snapshot_build_ms = 0
+        self.snapshot_builds = 0
         self.claim_counts_hits = 0
         self.claim_counts_misses = 0
 
@@ -88,6 +94,12 @@ class BoardCache:
         return {
             "snapshot_hits": self.snapshot_hits,
             "snapshot_misses": self.snapshot_misses,
+            "snapshot_recheck_hits": self.snapshot_recheck_hits,
+            "snapshot_refresh_skips": self.snapshot_refresh_skips,
+            "snapshot_lock_ms": self.snapshot_lock_ms,
+            "snapshot_slot_ms": self.snapshot_slot_ms,
+            "snapshot_build_ms": self.snapshot_build_ms,
+            "snapshot_builds": self.snapshot_builds,
             "claim_counts_hits": self.claim_counts_hits,
             "claim_counts_misses": self.claim_counts_misses,
         }
@@ -556,28 +568,31 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                         f"SELECT {projection} FROM {source} ORDER BY run_id DESC, attempt DESC LIMIT ?",
                         (*hidden, 1 if board else 12),
                     )]
-                    payload = "json_remove(CAST(v.body AS TEXT), '$.manifest')" if compact else "v.body"
-                    if index:
-                        payload = verdict_summary("v.")
-                    rows = conn.execute(f"""
-                        WITH runs AS (
-                            SELECT run_id, attempt,
-                                   json_extract(CAST(body AS TEXT), '$.lemma_id') AS lemma,
-                                   json_extract(CAST(body AS TEXT), '$.verdict') AS verdict,
-                                   coalesce(json_extract(CAST(body AS TEXT), '$.kind'),'prove') AS kind
-                            FROM {source}
-                        ), ranked AS (
-                            SELECT run_id, attempt, lemma,
-                                   ROW_NUMBER() OVER (
-                                       PARTITION BY lemma ORDER BY run_id DESC, attempt DESC
-                                   ) AS position,
-                                   MAX(verdict = 'ACCEPTED' AND kind = 'prove') OVER (PARTITION BY lemma) AS proved,
-                                   COUNT(*) OVER (PARTITION BY lemma) AS attempts
-                            FROM runs
-                        )
-                        SELECT lemma, {payload}, proved, attempts FROM ranked
-                        JOIN verdicts AS v USING (run_id, attempt) WHERE position = 1
-                    """, hidden)
+                    if index and hasattr(conn, "indexed_verdicts"):
+                        rows = conn.indexed_verdicts(hidden)
+                    else:
+                        payload = "json_remove(CAST(v.body AS TEXT), '$.manifest')" if compact else "v.body"
+                        if index:
+                            payload = verdict_summary("v.")
+                        rows = conn.execute(f"""
+                            WITH runs AS (
+                                SELECT run_id, attempt,
+                                       json_extract(CAST(body AS TEXT), '$.lemma_id') AS lemma,
+                                       json_extract(CAST(body AS TEXT), '$.verdict') AS verdict,
+                                       coalesce(json_extract(CAST(body AS TEXT), '$.kind'),'prove') AS kind
+                                FROM {source}
+                            ), ranked AS (
+                                SELECT run_id, attempt, lemma,
+                                       ROW_NUMBER() OVER (
+                                           PARTITION BY lemma ORDER BY run_id DESC, attempt DESC
+                                       ) AS position,
+                                       MAX(verdict = 'ACCEPTED' AND kind = 'prove') OVER (PARTITION BY lemma) AS proved,
+                                       COUNT(*) OVER (PARTITION BY lemma) AS attempts
+                                FROM runs
+                            )
+                            SELECT lemma, {payload}, proved, attempts FROM ranked
+                            JOIN verdicts AS v USING (run_id, attempt) WHERE position = 1
+                        """, hidden)
                     for lemma, body, proved, count in rows:
                         latest[lemma] = (json.loads(body), bool(proved))
                         attempts += count
@@ -898,15 +913,32 @@ def snapshot_meta(data):
     }
 
 
-def rebuild_snapshot(app, desk):
+def _build_snapshot(app, desk):
+    cache = app.BOARD_CACHE
+    queued = time.monotonic()
+    with cache.status_build:
+        started = time.monotonic()
+        cache.snapshot_slot_ms += round((started - queued) * 1000)
+        try:
+            data = app.research_status(desk, compact=True, board=True, index=True)
+            return data, snapshot_meta(data)
+        finally:
+            cache.snapshot_build_ms += round((time.monotonic() - started) * 1000)
+            cache.snapshot_builds += 1
+
+
+def rebuild_snapshot(app, desk, *, if_stale=False):
     cache = app.BOARD_CACHE
     with cache.desk_lock(desk):
         with cache.refresh_lock:
+            # A foreground reader may already have rebuilt while the worker waited.
+            entry = cache.snapshots.get(desk)
+            if if_stale and entry and entry[0] > time.monotonic():
+                cache.snapshot_refresh_skips += 1
+                return entry[1], entry[2]
             gen = cache.gen.get(desk, 0)
             verdict_gen = cache.verdict_gen.get(desk, 0)
-        with cache.status_build:
-            data = app.research_status(desk, compact=True, board=True, index=True)
-            meta = snapshot_meta(data)
+        data, meta = _build_snapshot(app, desk)
         stale_refreshed = False
         with cache.refresh_lock:
             now_done = time.monotonic()
@@ -945,7 +977,7 @@ def trigger_background_refresh(app, desk):
             for _ in range(3):
                 with cache.refresh_lock:
                     start_gen = cache.gen.get(desk, 0)
-                rebuild_snapshot(app, desk)
+                rebuild_snapshot(app, desk, if_stale=True)
                 with cache.refresh_lock:
                     if cache.gen.get(desk, 0) == start_gen:
                         break
@@ -956,7 +988,12 @@ def trigger_background_refresh(app, desk):
                 cache.refreshing.discard(desk)
 
     slug = getattr(desk, "slug", "desk")
-    Thread(target=refresh, name=f"snapshot-{slug}", daemon=True).start()
+    try:
+        Thread(target=refresh, name=f"snapshot-{slug}", daemon=True).start()
+    except RuntimeError:
+        # Prewarming is best effort. Leave the next reader free to retry.
+        with cache.refresh_lock:
+            cache.refreshing.discard(desk)
 
 
 def board_snapshot_bundle(app, desk):
@@ -972,17 +1009,21 @@ def board_snapshot_bundle(app, desk):
             cache.snapshot_hits += 1
             trigger_background_refresh(app, desk)
             return data, meta
+    queued = time.monotonic()
     with cache.desk_lock(desk):
         now = time.monotonic()
+        cache.snapshot_lock_ms += round((now - queued) * 1000)
         cached = cache.snapshots.get(desk)
         if cached:
             expires, data, meta = cached
             if expires > now:
+                cache.snapshot_recheck_hits += 1
                 cache.snapshot_hits += 1
                 return data, meta
             if now - expires <= SNAPSHOT_STALE_MAX:
                 # Threads queued on desk_lock must reuse a soft-expired snapshot instead of
                 # all falling through to a synchronous rebuild.
+                cache.snapshot_recheck_hits += 1
                 cache.snapshot_hits += 1
                 trigger_background_refresh(app, desk)
                 return data, meta
@@ -990,9 +1031,7 @@ def board_snapshot_bundle(app, desk):
         with cache.refresh_lock:
             gen = cache.gen.get(desk, 0)
             verdict_gen = cache.verdict_gen.get(desk, 0)
-        with cache.status_build:
-            data = app.research_status(desk, compact=True, board=True, index=True)
-            meta = snapshot_meta(data)
+        data, meta = _build_snapshot(app, desk)
         stale_refreshed = False
         with cache.refresh_lock:
             now_done = time.monotonic()
