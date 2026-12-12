@@ -120,6 +120,45 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         )
         self.assertEqual(st, 201, data)
 
+    def test_list_tasks_ranks_before_fetching_page_details(self):
+        store = self.store
+        db = store._conn
+        prefix = "L-goldbach-page-"
+        for i, suffix in enumerate(("a", "b", "c", "d", "e", "f", "hidden")):
+            self._create_admin_task(prefix + suffix, f"∀ n : Nat, n + {i} = n + {i}",
+                                    visibility="reserve" if suffix == "hidden" else "public")
+        db.execute("UPDATE tasks SET points_base = 2, opened_at = 1000")
+        db.execute("UPDATE tasks SET status = 'proved' WHERE id = ?", (prefix + "e",))
+        db.execute("UPDATE tasks SET status = 'refuted' WHERE id = ?", (prefix + "f",))
+        for suffix, deps, points in (("a", ["b", "f"], 90), ("b", ["d"], 80), ("c", ["e"], 2), ("d", [], 5)):
+            db.execute("UPDATE tasks SET depends_on_json = ?, points_base = ? WHERE id = ?",
+                       (json.dumps([prefix + d for d in deps]), points, prefix + suffix))
+
+        statements = []
+        db.set_trace_callback(statements.append)
+        try:
+            with patch.object(store, "_hydrate_task", wraps=store._hydrate_task) as hydrate:
+                page = store.list_tasks(limit=2, offset=1, query="page-", desk="goldbach")
+                self.assertEqual(hydrate.call_count, 2)
+        finally:
+            db.set_trace_callback(None)
+        self.assertEqual(page["total"], 4)
+        self.assertEqual([(t["id"], t["readiness"]) for t in page["tasks"]],
+                         [(prefix + "c", "ready"), (prefix + "b", "deps_incomplete")])
+        details = [s for s in statements if "SELECT t.* FROM tasks t" in s]
+        self.assertEqual(len(details), 1)
+        self.assertIn("t.id IN (", details[0])
+        self.assertIn("d.visibility = 'public'", details[0])
+        self.assertIn("t.visibility = 'public'", details[0])
+        self.assertNotIn(prefix + "a", details[0])
+        self.assertNotIn(prefix + "d", details[0])
+        self.assertEqual(store.list_tasks(offset=3)["tasks"][0]["readiness"], "blocked_refuted")
+        ready = store.list_tasks(ready_only=True, limit=1)
+        self.assertEqual((ready["total"], ready["tasks"][0]["id"]), (2, prefix + "d"))
+        self.assertEqual(store.list_tasks(offset=4), {"total": 4, "offset": 4, "limit": 50, "tasks": []})
+        self.assertEqual(store.list_tasks(status="all", visibility="all", can_view_reserve=True,
+                                          can_view_deleted=True)["total"], 7)
+
     def test_member_can_publish_edit_copy_close_and_delete_but_cannot_move(self):
         # Member can publish (enqueues check_statement; cannot skip_lean_check)
         st, data = self._call(

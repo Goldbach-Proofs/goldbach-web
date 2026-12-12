@@ -1846,6 +1846,17 @@ class PlatformStore:
             effective_now = now
         return max(1, base) + max(0, effective_now - opened) // 180
 
+    @staticmethod
+    def _task_readiness(
+        deps: list[str], proved_ids: set[str] | None, refuted_ids: set[str] | None,
+    ) -> str:
+        # A refuted prerequisite takes precedence over an unproved one.
+        if refuted_ids and any(d in refuted_ids for d in deps):
+            return "blocked_refuted"
+        if proved_ids is not None and not all(d in proved_ids for d in deps):
+            return "deps_incomplete"
+        return "ready"
+
     def _hydrate_task(
         self,
         row: sqlite3.Row,
@@ -1858,15 +1869,7 @@ class PlatformStore:
         deps = json.loads(row["depends_on_json"] or "[]")
         imports = json.loads(row["imports_json"] or "[]")
         meta = json.loads(row["metadata_json"] or "{}")
-        # Dependency semantics: depends_on are mathematical/workflow prerequisites that should be proved.
-        # A task is 'ready' iff all depends_on are 'proved'; 'blocked_refuted' if any prerequisite was refuted.
-        # Contributors may still submit directly on any 'open' task if they prove it independently.
-        readiness = "ready"
-        if deps and (proved_ids is not None or refuted_ids is not None):
-            if refuted_ids and any(d in refuted_ids for d in deps):
-                readiness = "blocked_refuted"
-            elif proved_ids is not None and not all(d in proved_ids for d in deps):
-                readiness = "deps_incomplete"
+        readiness = self._task_readiness(deps, proved_ids, refuted_ids)
         task_dict = {
             "id": row["id"],
             "desk": row["desk"],
@@ -1950,27 +1953,50 @@ class PlatformStore:
                 clauses.append("(t.id LIKE ? OR t.statement LIKE ? OR t.metadata_json LIKE ?)")
                 params.extend([q, q, q])
             where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            # Rank lightweight candidates first. Statements and metadata can be
+            # several MB per catalogue and are only needed for the selected page.
+            source = "FROM tasks t JOIN desks d ON d.slug = t.desk"
             rows = self._conn.execute(
-                f"SELECT t.* FROM tasks t JOIN desks d ON d.slug = t.desk {where} ORDER BY t.opened_at ASC, t.id ASC",
+                "SELECT t.id, t.status, t.depends_on_json, t.points_base, t.opened_at, t.updated_at "
+                f"{source} {where}",
                 params,
             ).fetchall()
             now = int(time.time())
+            priority = {"ready": 0, "deps_incomplete": 1, "blocked_refuted": 2}
+            ranked = []
+            for row in rows:
+                deps = json.loads(row["depends_on_json"] or "[]")
+                readiness = self._task_readiness(deps, proved_ids, refuted_ids)
+                if ready_only and readiness != "ready":
+                    continue
+                ranked.append((priority[readiness], -self._task_points(row, now), row["id"]))
+            ranked.sort()
+            page_ids = [entry[2] for entry in ranked[offset : offset + limit]]
+            result = {"total": len(ranked), "limit": limit, "offset": offset, "tasks": []}
+            if not page_ids:
+                return result
+
+            # Another writer may change task or desk visibility between reads.
+            # Reapply all filters and restore rank order independently of SQL IN.
+            placeholders = ",".join("?" for _ in page_ids)
+            page_where = " AND ".join([*clauses, f"t.id IN ({placeholders})"])
+            page = {
+                row["id"]: row for row in self._conn.execute(
+                    f"SELECT t.* {source} WHERE {page_where}", [*params, *page_ids]
+                )
+            }
             hard_flags_map = self._active_hard_flags_map_locked(desk=desk)
-            items = [
+            result["tasks"] = [
                 self._hydrate_task(
-                    r,
+                    page[task_id],
                     proved_ids=proved_ids,
                     refuted_ids=refuted_ids,
                     hard_flags_map=hard_flags_map,
                     now=now,
                 )
-                for r in rows
+                for task_id in page_ids if task_id in page
             ]
-            if ready_only:
-                items = [it for it in items if it["readiness"] == "ready"]
-            items.sort(key=lambda x: (0 if x["readiness"] == "ready" else (1 if x["readiness"] == "deps_incomplete" else 2), -x["points"], x["id"]))
-            total = len(items)
-            return {"total": total, "limit": limit, "offset": offset, "tasks": items[offset : offset + limit]}
+            return result
 
     def get_task(self, task_id: str, *, can_view_reserve: bool = True,
                  can_view_deleted: bool = True) -> dict[str, Any]:
