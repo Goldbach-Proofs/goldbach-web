@@ -466,12 +466,15 @@ class ZhihuOAuth:
     def publish_link(db, row, gid, login, err, dest=None):
         p = json.loads(row["profile"])
         try:
-            db.execute("""INSERT INTO links VALUES(?,?,?,?,?,?)
+            cur = db.execute("""INSERT INTO links VALUES(?,?,?,?,?,?)
                           ON CONFLICT(subject) DO UPDATE SET name=excluded.name,
                           handle=excluded.handle,avatar_url=excluded.avatar_url,profile_url=excluded.profile_url
                           WHERE links.github_id=excluded.github_id""",
                        (row["subject"], gid, login, p["name"], p["avatar_url"], p["profile_url"]))
-            if not db.execute("SELECT changes()").fetchone()[0]:
+            # Key off cursor.rowcount, not the SQLite-only changes(): the PG
+            # adapter passes SELECT changes() through and PostgreSQL rejects it.
+            # A zero rowcount means the ownership WHERE blocked the write.
+            if not cur.rowcount:
                 raise sqlite3.IntegrityError("different linked account")
         except sqlite3.IntegrityError:
             return err(409, "账号已有绑定，请先解除原绑定", "Unlink the existing account first")
