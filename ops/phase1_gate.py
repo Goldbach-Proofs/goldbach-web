@@ -338,6 +338,23 @@ class Gate:
             pass
         return handler(request, address, server)
 
+    def running_writer(self):
+        """Read-only lookup for an already active writer, without serializing file checks."""
+        current = self.writer
+        if current is None or self.writer_factory is None or current.done.is_set():
+            return None
+        try:
+            policy = release_policy(self.manifest)
+            if not release_serves(current.doc, self.sha, policy, routed=self.is_active is not None):
+                return None
+            # valid() verifies the active socket, hold, binding, pin and file identities.
+            # Writer.__call__ rechecks on entry, including after a concurrent switch.
+            if current.valid() and self.writer is current and not current.done.is_set():
+                return current
+        except (OSError, KeyError, ValueError, TypeError):
+            pass
+        return None
+
     def current(self):
         marker = self.folder / 'approved.json'
         try:
