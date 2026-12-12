@@ -1514,6 +1514,10 @@ def enqueue_ready_legacy_assemblies(
             premise_mods = [str(p.get("module") or "").strip() for p in premises]
             if any(not m for m in premise_mods):
                 continue
+            if store.unarchived_verified_modules([cut_mod, *premise_mods]):
+                # Wait until CI v4 Merge Train archives every verified premise into `main`;
+                # the subsequent /api/v1/ci-v4/archived webhook will re-run this scan.
+                continue
 
             if not store.task_exists(parent_id):
                 ensure_legacy_cut_task_seeded(store, slug, desk_obj, parent_id)
