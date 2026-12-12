@@ -4,12 +4,14 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 from threading import RLock
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from deploy.desk import Desk
+from deploy.web import board
 from deploy.web.control_plane import bridge
 from deploy.web.control_plane.three_db import callback_reader
 from deploy.web.desk.protocol import submission_files_digest
@@ -94,6 +96,36 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(bridge.sync_verified_to_desk(self.app, store, "j", {"verdict": "accepted"}))
             self.assertFalse(bridge.sync_verified_to_desk(self.app, store, "j", {"verdict": "accepted"}))
             self.assertEqual(self.verdict_count(), 1)
+
+    def _check_board_refresh(self, apply_outcome):
+        cache = self.app.BOARD_CACHE = board.BoardCache()
+        self.app.invalidate_desk_cache = cache.invalidate
+        updated = {"gaps": [], "counts": {"accepted": 1, "published": 1}}
+        self.app.research_status = lambda *args, **kwargs: updated
+        old = {"gaps": [], "counts": {"accepted": 0, "published": 1}}
+        cache.snapshots[self.desk] = (time.monotonic() + 10, old, {})
+        cache.verdict_cache[self.desk] = (("old",), ([], {}, 0))
+        with patch.object(board, "Thread") as worker:
+            self.assertTrue(apply_outcome())
+            self.assertNotIn(self.desk, cache.verdict_cache)
+            self.assertEqual(cache.verdict_gen[self.desk], 1)
+            # Hold the refresh until after the read, as when both build slots are busy.
+            self.assertIs(board.board_snapshot(self.app, self.desk), old)
+            self.assertEqual(cache.snapshot_misses, 0)
+            worker.assert_called_once()
+            worker.call_args.kwargs["target"]()
+        self.assertIs(board.board_snapshot(self.app, self.desk), updated)
+        self.assertEqual(cache.snapshot_builds, 1)
+        bridge.invalidate_desk_views(self.app, {"goldbach"})
+        self.assertNotIn(self.desk, cache.snapshots)
+
+    def test_accepted_job_refreshes_board_without_blocking_reads(self):
+        self._check_board_refresh(self.verified)
+
+    def test_rejected_job_refreshes_board_without_blocking_reads(self):
+        self._set_outcome("rejected")
+        self._check_board_refresh(lambda: bridge.sync_rejected_to_desk(
+            self.app, self.store, "j", {"verdict": "rejected"}))
 
     def test_exact_receipt_archive_and_replays(self):
         self.assertTrue(self.verified())

@@ -124,8 +124,10 @@ class BoardCache:
         """Keep the old snapshot for stale-while-revalidate, but mark it as already expired."""
         entry = self.snapshots.get(scope)
         if entry is not None:
-            _, data, meta = entry
-            self.snapshots[scope] = (time.monotonic() - 0.001, data, meta)
+            expires, data, meta = entry
+            # Repeated updates must not extend the stale window or revive an old snapshot.
+            expired = min(expires, time.monotonic() - 0.001)
+            self.snapshots[scope] = (expired, data, meta)
 
     def invalidate(self, desk, *, verdicts=False, desks=None, soft=False):
         self.resolved_cache.pop(desk, None)

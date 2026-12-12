@@ -41,6 +41,21 @@ class SoftInvalidateTests(unittest.TestCase):
         self.assertLessEqual(now - expires, SNAPSHOT_STALE_MAX)
         self.assertEqual(cache.gen[desk], 1)
 
+    def test_repeated_verdicts_do_not_revive_overdue_snapshots(self):
+        cache, desk, other = BoardCache(), object(), object()
+        desks = {"goldbach": desk, "other": other}
+        expired = time.monotonic() - SNAPSHOT_STALE_MAX - 1
+        for target in desks.values():
+            cache.snapshots[target] = (expired, *_payload())
+        cache.invalidate(desk, soft=True, verdicts=True, desks=desks)
+        cache.invalidate(desk, soft=True)
+        for target in desks.values():
+            self.assertEqual(cache.snapshots[target][0], expired)
+        updated = {"gaps": [], "counts": {"accepted": 0, "published": 1}}
+        app = SimpleNamespace(BOARD_CACHE=cache, research_status=lambda *a, **kw: updated)
+        self.assertIs(board_snapshot_bundle(app, desk)[0], updated)
+        self.assertEqual(cache.snapshot_misses, 1)
+
     def test_soft_expired_snapshot_is_served_while_refreshing(self):
         cache = BoardCache()
         desk = _Sluggable("goldbach")
