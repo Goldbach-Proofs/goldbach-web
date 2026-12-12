@@ -248,8 +248,11 @@ class Writer:
         self.done.set()
 
     def __call__(self, *args):
+        # File checks can block. Let independent readers validate concurrently,
+        # then linearize admission against the watcher's drain under the condition.
+        valid = self.valid()
         with self._condition:
-            accepted = not self._draining and self.valid()
+            accepted = not self._draining and valid
             if accepted:
                 self._requests += 1
         if not accepted:

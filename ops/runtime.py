@@ -42,6 +42,7 @@ POOL = Path(os.environ["DATA_ROOT"])
 STATE = Path(os.environ["RELEASE_ROOT"])
 STAGING = os.environ["WEB_ENV"] == "staging"
 guard = threading.RLock()
+dispatch_timing = threading.local()
 VERSIONS_SLOTS = threading.BoundedSemaphore(4)
 generation = None
 handler = None
@@ -140,8 +141,14 @@ def _resolve_runtime_overlay(snapshot, catalogue_rev):
 
 
 def request_handler():
-    with guard:
-        return phase1.current()
+    started = time.monotonic()
+    site = phase1.running_writer()
+    if site is None:
+        # Opening, changing or retiring a site still requires exclusive lifecycle access.
+        with guard:
+            site = phase1.current()
+    dispatch_timing.lookup = (started, time.monotonic())
+    return site
 
 
 def legacy_request_handler():
@@ -292,6 +299,17 @@ def _load_site(snapshot, work):
             return idx
 
         class Site(app.Handler):
+            def handle_one_request(self):
+                lookup = getattr(dispatch_timing, "lookup", None)
+                dispatch_timing.lookup = None
+                # Only the first request on a connection goes through writer admission.
+                self._lookup_ms = self._admission_ms = None
+                if lookup is not None:
+                    start, ready = lookup
+                    self._lookup_ms = round((ready - start) * 1000, 2)
+                    self._admission_ms = round((time.monotonic() - ready) * 1000, 2)
+                return super().handle_one_request()
+
             def log_request(self, code="-", size="-"):
                 super().log_request(code, size)
                 if ACCESS_LOGGER is not None:
@@ -327,6 +345,8 @@ def _load_site(snapshot, work):
                             "ip_hash": ip_hash,
                             "status": status_code,
                             "latency_ms": latency_ms,
+                            "handler_lookup_ms": getattr(self, "_lookup_ms", None),
+                            "writer_admission_ms": getattr(self, "_admission_ms", None),
                             "bytes": resp_bytes,
                             "env": os.environ["WEB_ENV"],
                             "site_revision": os.environ["SITE_SHA"],
