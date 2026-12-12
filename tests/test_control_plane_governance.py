@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from deploy.web.board import desk_routes
+from deploy.web.board import BoardCache, desk_routes
 from deploy.web.control_plane import bridge, ci_v4
 from deploy.web.control_plane.router import ControlPlane
 from deploy.web.control_plane.store import PlatformStore
@@ -119,6 +120,28 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
             token=self.admin_tok,
         )
         self.assertEqual(st, 201, data)
+
+    def _warm_task_boards(self):
+        cache = self.app.BOARD_CACHE = BoardCache()
+        self.app.invalidate_desk_cache = lambda desk, **kw: cache.invalidate(
+            desk, desks=self.app.DESKS, **kw)
+        for desk in self.app.DESKS.values():
+            cache.snapshots[desk] = (time.monotonic() + 10, {}, {"by_id": {}})
+        return cache
+
+    def test_new_public_task_keeps_boards_but_hide_and_republish_evict(self):
+        cache = self._warm_task_boards()
+        tid = "L-goldbach-board-add"
+        self._create_admin_task(tid, "∀ n : Nat, n + 1 = n + 1")
+        for desk in self.app.DESKS.values():
+            self.assertLess(cache.snapshots[desk][0], time.monotonic())
+        self.assertNotIn(self.erdos_desk, cache.verdict_gen)
+        for visibility in ("reserve", "public"):
+            cache.snapshots[self.goldbach_desk] = (time.monotonic() + 10, {}, {})
+            status, body = self._call("POST", f"/api/v1/tasks/{tid}/visibility",
+                                      {"visibility": visibility}, self.admin_tok)
+            self.assertEqual(status, 200, body)
+            self.assertNotIn(self.goldbach_desk, cache.snapshots)
 
     def test_list_tasks_ranks_before_fetching_page_details(self):
         store = self.store
@@ -873,6 +896,7 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertEqual(st, 202, queued)
         job_id = queued["job_id"]
         wh_secret = "gov-test-ci-v4-secret"
+        cache = self._warm_task_boards()
         with patch.dict(os.environ, {"GOLDBACH_CI_V4_TOKEN": wh_secret}):
             wh_body = {
                 "event_id": "evt-gov-stmt-1",
@@ -894,6 +918,7 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
             done = h.json()
         self.assertEqual(done["verdict"], "accepted")
 
+        self.assertLess(cache.snapshots[self.goldbach_desk][0], time.monotonic())
         published = self.store.get_task("L-goldbach-async-cross-target")
         self.assertEqual(published["role"], "target")
         self.assertEqual(published["depends_on"], ["L-erdos-cross-prereq"])

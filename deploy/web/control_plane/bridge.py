@@ -1975,7 +1975,9 @@ def _release_closed_task_leases(desk_obj: Any, tid: str, reason: str) -> None:
         pass
 
 
-def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[str] | None = None) -> int:
+def sync_dynamic_tasks_to_desks(
+    app: Any, store: PlatformStore, task_ids: list[str] | None = None, *, newly_created: bool = False,
+) -> int:
     """Project control-plane tasks, metadata updates, and close/reopen states into live original DESKS + BOARD_CACHE."""
     if app is None:
         return 0
@@ -2036,6 +2038,18 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
     projected = None
     restored = set()
     membership_changed = False
+    # Only insert receipts can use stale public boards. Recheck the rows in case
+    # a visibility change or move raced the post-commit projection.
+    additions_only = (
+        newly_created and bool(task_ids) and len(rows) == len(task_ids)
+        and all(
+            row["origin"] == "dynamic" and row["status"] == "open"
+            and row["visibility"] == "public" and row["desk"] in desks
+            and row["desk"] not in hidden_desks
+            and all(row["id"] not in desk.gaps for desk in desks.values())
+            for row in rows
+        )
+    )
     for row in rows:
         slug = row["desk"]
         tid = row["id"]
@@ -2232,6 +2246,7 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
             task_route[tid] = route_id
         for other_slug, other_desk in desks.items():
             if other_slug != slug and tid in other_desk.gaps:
+                additions_only = False
                 migrate_task_records_between_desks(app, other_slug, slug, tid)
                 remove_task_from_desk(app, other_slug, tid, reason="moved", invalidate=False)
                 touched_desks.add(other_slug)
@@ -2283,6 +2298,13 @@ def sync_dynamic_tasks_to_desks(app: Any, store: PlatformStore, task_ids: list[s
             ).fetchall():
                 related_parents.add(r["parent_id"])
         touched_desks |= _sync_control_plane_reductions(app, store, parent_ids=related_parents)
+
+    if additions_only:
+        # Invalidation already soft-expires dependent desks. Only prewarm the
+        # affected desks, without dropping every other desk's cached verdicts.
+        for slug in touched_desks:
+            _invalidate_desk_cache(app, desks[slug], verdicts=True, soft=True, trigger_refresh=True)
+        return synced
 
     if service is not None and membership_changed:
         # Old verdicts can belong to another desk after a move. Soft-expiring
