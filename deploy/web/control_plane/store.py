@@ -4529,6 +4529,18 @@ class PlatformStore:
 
         return {"ok": True, **outcome}
 
+    def archived_proof_desks(self, modules: list[str]) -> set[str]:
+        """Resolve entry and helper ownership from persisted proofs, never webhook desk hints."""
+        desks = set()
+        with self._lock:
+            for start in range(0, len(modules), 500):
+                batch = modules[start:start + 500]
+                marks = ",".join("?" for _ in batch)
+                desks.update(row[0] for row in self._conn.execute(
+                    f"SELECT DISTINCT desk FROM verified_proofs WHERE module IN ({marks})", batch
+                ))
+        return desks
+
     def apply_ci_v4_archived(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Idempotently ingest a CI v4 /archived webhook callback."""
         event_id = str(payload.get("event_id") or "").strip()

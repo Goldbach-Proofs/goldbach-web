@@ -337,18 +337,24 @@ class TestCiV4DualDispatch(unittest.TestCase):
 
             # CI v4 archive webhook marks DualB archived
             sha40 = "b" * 40
-            h_arch = self._post_v4_webhook(
-                "/api/v1/ci-v4/archived",
-                {
-                    "event_id": "evt-arch-1",
-                    "job_id": sub_b["job_id"],
-                    "task_id": "L-goldbach-dual-b",
-                    "module": "Conjectures.Goldbach.DualB",
-                    "archive_status": "archived",
-                    "commit_sha": sha40,
-                    "pr_url": "https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/9999",
-                },
-            )
+            archive = {
+                "event_id": "evt-arch-1",
+                "job_id": sub_b["job_id"],
+                "task_id": "L-goldbach-dual-b",
+                "module": "Conjectures.Goldbach.DualB",
+                "archive_status": "archived",
+                "desk": "unrelated",
+                "commit_sha": sha40,
+                "pr_url": "https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/9999",
+            }
+            self.cp.app_view = object()
+            with patch("web.control_plane.bridge.sync_archived_to_desk"), patch(
+                "web.control_plane.bridge.enqueue_ready_legacy_assemblies", return_value=[]
+            ) as scan:
+                h_arch = self._post_v4_webhook("/api/v1/ci-v4/archived", archive)
+                replay = self._post_v4_webhook("/api/v1/ci-v4/archived", archive)
+                self.assertTrue(replay.json()["duplicate"])
+                scan.assert_called_once_with(self.cp.app_view, self.store, desk_slugs={"goldbach"})
             self.assertEqual(h_arch.status, 200)
             self.assertEqual(h_arch.json()["archived"], 1)
 

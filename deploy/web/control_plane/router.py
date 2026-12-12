@@ -1160,7 +1160,11 @@ class ControlPlane:
                         if self.app_view is not None:
                             if self.store.three_db_lifecycle is None:
                                 bridge.sync_archived_to_desk(self.app_view, self.store, entries)
-                            queued_asms = bridge.enqueue_ready_legacy_assemblies(self.app_view, self.store)
+                            desks = self.store.archived_proof_desks(res.get("modules") or [])
+                            if desks:
+                                queued_asms = bridge.enqueue_ready_legacy_assemblies(
+                                    self.app_view, self.store, desk_slugs=desks
+                                )
                         nudged = self.store.nudge_waiting_ci_v4_assemblies()
                         if queued_asms or nudged:
                             self.ci_v4_dispatcher.wake()
