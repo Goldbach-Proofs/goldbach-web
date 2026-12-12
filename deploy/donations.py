@@ -363,11 +363,11 @@ def set_sync(db, key, value):
 
 
 def sync_state(path):
-    with closing(connect_service(path, timeout=30)) as db:
+    with closing(connect_service(path, timeout=30, read_only=True)) as db:
         db.row_factory = sqlite3.Row
         orders = db.execute("SELECT COUNT(*) AS orders, "
                             "COALESCE(SUM(CASE WHEN confirmed=1 AND status=2 THEN total_cents ELSE 0 END),0) AS cents, "
-                            "SUM(confirmed=0) AS pending FROM afdian_orders").fetchone()
+                            "COALESCE(SUM(CASE WHEN confirmed=0 THEN 1 ELSE 0 END),0) AS pending FROM afdian_orders").fetchone()
         sponsors = db.execute("SELECT COUNT(*) FROM afdian_sponsors").fetchone()[0]
         last = db.execute("SELECT value FROM afdian_sync WHERE key='last_sync_at'").fetchone()
     return {"orders": orders["orders"], "total_cents": orders["cents"], "pending": orders["pending"] or 0,

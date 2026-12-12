@@ -213,7 +213,9 @@ def main():
             service = Lifecycle(root / "work")
             slugs = [args.desk]
             if args.all_desks:
-                with closing(sqlite3.connect(service.core_path.as_uri() + "?mode=ro", uri=True)) as db:
+                from deploy.web import core_postgres
+                pg = core_postgres.connect(service.core_path, read_only=True)
+                with closing(pg or sqlite3.connect(service.core_path.as_uri() + "?mode=ro", uri=True)) as db:
                     slugs = [row[0] for row in db.execute(
                         "SELECT slug FROM desks WHERE visibility='public' ORDER BY slug")]
             for slug in slugs:

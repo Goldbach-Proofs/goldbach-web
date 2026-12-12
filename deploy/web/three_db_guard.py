@@ -3,10 +3,12 @@ from pathlib import Path
 import sqlite3
 
 
-def connect_service(path, *, timeout=10):
+def connect_service(path, *, timeout=10, read_only=False):
     """Open a shared service DB without recreating missing managed files."""
     file = Path(path)
     if file.name not in ('goldbach.sqlite3', 'activity.sqlite3'):
+        if read_only:
+            return sqlite3.connect(file.absolute().as_uri() + '?mode=ro', uri=True, timeout=timeout)
         return sqlite3.connect(path, timeout=timeout)
     directory = file.parent
     if (directory / 'report.json').is_file() and not (directory / 'workspace.json').exists():
@@ -16,13 +18,17 @@ def connect_service(path, *, timeout=10):
             or file.is_symlink() or file.stat().st_nlink != 1):
         raise ValueError('需要已验证的三库工作副本')
     from . import core_postgres
-    pg = core_postgres.connect(file, implicit=True, timeout=timeout)
+    pg = core_postgres.connect(file, read_only=read_only, implicit=not read_only, timeout=timeout)
     if pg is not None:
         return pg
-    db = sqlite3.connect(file.absolute().as_uri() + '?mode=rw', uri=True, timeout=timeout)
+    mode = 'ro' if read_only else 'rw'
+    db = sqlite3.connect(file.absolute().as_uri() + f'?mode={mode}', uri=True, timeout=timeout)
     try:
         db.execute('PRAGMA foreign_keys=ON')
-        db.execute('PRAGMA synchronous=FULL')
+        if read_only:
+            db.execute('PRAGMA query_only=ON')
+        else:
+            db.execute('PRAGMA synchronous=FULL')
         return db
     except Exception:
         db.close()

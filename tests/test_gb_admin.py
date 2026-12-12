@@ -390,6 +390,81 @@ class GbAdminPostgresAndHostTests(unittest.TestCase):
                 gb_admin.main(["--env", "prod", "site", "open"])
             self.assertIn("--confirm-writers-stopped", str(ctx.exception))
 
+    def test_connect_service_read_only_and_sync_state(self) -> None:
+        from deploy.web import three_db_guard
+
+        sentinel = object()
+        with mock.patch("deploy.web.core_postgres.connect", return_value=sentinel) as pg_conn:
+            got = three_db_guard.connect_service(self.work / "goldbach.sqlite3", timeout=12, read_only=True)
+        self.assertIs(got, sentinel)
+        pg_conn.assert_called_once_with(self.work / "goldbach.sqlite3", read_only=True, implicit=False, timeout=12)
+
+    def test_export_public_bound_views_uses_pg_read_only_and_closes_pools(self) -> None:
+        from contextlib import contextmanager
+        from ops.snapshots import export_public
+
+        # Prepare minimal SQLite files for backup_pair
+        act = self.work / "activity.sqlite3"
+        act.unlink(missing_ok=True)
+        con = sqlite3.connect(act)
+        try:
+            con.execute("CREATE TABLE t (x INTEGER)")
+            con.commit()
+        finally:
+            con.close()
+        (self.work / "fact-graph.sqlite").write_bytes(b"graph")
+        cat = self.work.parent / "catalogue"
+        cat.mkdir()
+
+        @contextmanager
+        def _fake_workspace(state, env, *, write):
+            self.assertFalse(write)
+            yield self.work.parent
+
+        class _FakeHiddenDb:
+            def __init__(self):
+                self.closed = False
+
+            def execute(self, sql, params=()):
+                self.sql = sql
+                return [("hidden-task-1",)]
+
+            def close(self):
+                self.closed = True
+
+        fake_db = _FakeHiddenDb()
+        fake_app = mock.Mock(DESKS={"goldbach": mock.Mock()})
+        seen_hidden = {}
+
+        def _fake_views(app, desks, projection, *, hidden=None):
+            seen_hidden["value"] = hidden
+            return {"goldbach": {"ok": True}}
+
+        tmp_out = self.tmp / "exp"
+        tmp_out.mkdir()
+        # export_public imports `admin_db` and `web.*` directly from deploy/
+        import sys
+        import types
+        deploy_dir = str(Path(__file__).resolve().parents[1] / "deploy")
+        if deploy_dir not in sys.path:
+            sys.path.insert(0, deploy_dir)
+        fake_gate = types.SimpleNamespace(load_app=mock.Mock(return_value=fake_app))
+        with mock.patch.dict(sys.modules, {"ops.phase1_gate": fake_gate}), \
+             mock.patch("admin_db.workspace", side_effect=_fake_workspace), \
+             mock.patch("web.core_postgres.connect", return_value=fake_db) as pg_conn, \
+             mock.patch("web.core_postgres.close_pools") as close_pools, \
+             mock.patch.object(export_public, "views", side_effect=_fake_views):
+            res = export_public.bound_views(self.state, "production", tmp_out)
+
+        self.assertEqual(res, {"goldbach": {"ok": True}})
+        self.assertEqual(seen_hidden["value"], {"hidden-task-1"})
+        self.assertTrue(fake_db.closed)
+        pg_conn.assert_called_once()
+        self.assertTrue(pg_conn.call_args.kwargs.get("read_only"))
+        close_pools.assert_called_once()
+        ws_copied = json.loads((tmp_out / "work" / "workspace.json").read_text(encoding="utf-8"))
+        self.assertTrue(ws_copied.get("postgres_preview"))
+
 
 if __name__ == "__main__":
     unittest.main()

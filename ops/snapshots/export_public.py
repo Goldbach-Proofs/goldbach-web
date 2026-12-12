@@ -100,6 +100,7 @@ def views(server, desks, projection, *, hidden=None):
 def bound_views(state, env, tmp):
     import admin_db
     from ops.phase1_gate import load_app
+    from web import core_postgres
     from web.board import verdict_summary
 
     with admin_db.workspace(state, env, write=False) as root:
@@ -108,15 +109,27 @@ def bound_views(state, env, tmp):
         backup_pair(root / 'work', work)
         for name in ('workspace.json', 'fact-graph.sqlite'):
             shutil.copyfile(root / 'work' / name, work / name)
+        ws_path = work / 'workspace.json'
+        ws_doc = json.loads(ws_path.read_bytes())
+        is_pg = bool(ws_doc.get('postgres_schema'))
+        if is_pg:
+            # Force every PG checkout inside the exporter to stay strictly read-only.
+            ws_doc['postgres_preview'] = True
+            ws_path.write_text(json.dumps(ws_doc, ensure_ascii=False, sort_keys=True) + '\n', encoding='utf-8')
         # The approved catalogue is immutable and checked against the binding.
         (tmp / 'catalogue').symlink_to(root / 'catalogue', target_is_directory=True)
-        app = load_app(tmp, ORIGIN)
-        with contextlib.closing(sqlite3.connect((work / 'goldbach.sqlite3').as_uri() + '?mode=ro',
-                                                uri=True)) as db:
-            hidden = {row[0] for row in db.execute(
-                "SELECT t.id FROM tasks t LEFT JOIN desks d ON d.slug=t.desk "
-                "WHERE t.visibility IS NOT 'public' OR d.visibility IS NOT 'public'")}
-        return views(app, app.DESKS, verdict_summary(manifest=False), hidden=hidden)
+        try:
+            app = load_app(tmp, ORIGIN)
+            core_file = work / 'goldbach.sqlite3'
+            pg = core_postgres.connect(core_file, read_only=True)
+            with contextlib.closing(pg or sqlite3.connect(core_file.as_uri() + '?mode=ro', uri=True)) as db:
+                hidden = {row[0] for row in db.execute(
+                    "SELECT t.id FROM tasks t LEFT JOIN desks d ON d.slug=t.desk "
+                    "WHERE t.visibility IS NOT 'public' OR d.visibility IS NOT 'public'")}
+            return views(app, app.DESKS, verdict_summary(manifest=False), hidden=hidden)
+        finally:
+            if is_pg:
+                core_postgres.close_pools()
 
 
 def legacy_views(source, app, tmp):
