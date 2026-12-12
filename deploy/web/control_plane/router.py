@@ -348,7 +348,10 @@ class ControlPlane:
             if res.get("kind") == "check_statement":
                 pub_items = res.get("published_tasks") or res.get("tasks") or []
                 pub_ids = [t["id"] for t in pub_items if isinstance(t, dict) and "id" in t]
-                bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=pub_ids or None)
+                bridge.sync_dynamic_tasks_to_desks(
+                    self.app_view, self.store, task_ids=pub_ids or None,
+                    newly_created=bool(res.get("published_tasks")),
+                )
             else:
                 bridge.sync_verified_to_desk(self.app_view, self.store, job_id, res)
                 sync_ids: list[str] = []
@@ -774,7 +777,9 @@ class ControlPlane:
                     )
                     if res.get("status") == "published" and self.app_view is not None:
                         pub_ids = [t["id"] for t in (res.get("tasks") or []) if isinstance(t, dict) and "id" in t]
-                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=pub_ids)
+                        bridge.sync_dynamic_tasks_to_desks(
+                            self.app_view, self.store, task_ids=pub_ids, newly_created=True,
+                        )
                     elif res.get("ci_backend") == "v4":
                         self.ci_v4_dispatcher.wake()
                     self._send_json(handler, 201 if res.get("status") == "published" else 202, res)

@@ -1159,6 +1159,11 @@ def _resolve_dependency_node(app, target_id, current_desk, local_by_id):
 def task_detail_cached(app, desk, gap_id):
     data, meta = board_snapshot_bundle(app, desk)
     gap = meta["by_id"].get(gap_id)
+    if gap is None and gap_id in desk.gaps:
+        # A newly published ID can be live before the background refresh finishes.
+        # Only its detail reader needs to wait. Recheck freshness under desk_lock.
+        data, meta = rebuild_snapshot(app, desk, if_stale=True)
+        gap = meta["by_id"].get(gap_id)
     if gap is None:
         return None
     with desk.transaction() as conn:
