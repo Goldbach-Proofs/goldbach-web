@@ -683,6 +683,16 @@ class DeskScaleTest(DeskServerTestCase):
             self.assertEqual(response.headers.get("Vary"), "Accept")
             self.assertTrue(png_body.startswith(b"\x89PNG"))
             self.assertNotEqual(response.headers.get("ETag"), webp_etag)
+            # The revision-less alias serves mutable content: it must revalidate
+            # instead of caching for a week (#161).
+            png_etag = response.headers.get("ETag")
+            self.assertEqual(response.headers.get("Cache-Control"), "public, max-age=0, must-revalidate")
+        with closing(HTTPSConnection("127.0.0.1", self.port, context=self.context)) as conn:
+            conn.request("GET", "/sponsors/logo/7.png",
+                         headers={"Accept": "image/png", "If-None-Match": png_etag})
+            response = conn.getresponse()
+            response.read()
+            self.assertEqual(response.status, 304)
 
 
 class RetiredStatusTest(DeskServerTestCase):

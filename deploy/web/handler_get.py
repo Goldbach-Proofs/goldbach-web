@@ -136,7 +136,12 @@ class GetRoutesMixin:
         image, name = record
         wants_webp = "image/webp" in self.headers.get("Accept", "").lower()
         body, mime = sponsors.render_public_logo(image, webp=wants_webp, hd=(name == "知乎科学"))
-        return self.public_conditional(body, mime, cache="public, max-age=604800", vary="Accept")
+        # The revision-less URL is an alias for the mutable current logo, so it must not
+        # claim a week of freshness: short TTL with mandatory revalidation keeps the
+        # strong ETag's 304s cheap. Revisioned URLs are versioned snapshots and keep
+        # the week-long cache.
+        cache = "public, max-age=604800" if revision is not None else "public, max-age=0, must-revalidate"
+        return self.public_conditional(body, mime, cache=cache, vary="Accept")
 
     def _get_problems_directory(self, url):
         app = self.APP
