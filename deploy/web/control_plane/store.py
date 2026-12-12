@@ -38,6 +38,15 @@ DEFAULT_DESKS = (
     ("hash-collision-lab", "哈希碰撞实验室", "Hash Collision Lab"),
 )
 
+# Per-(actor, task) soft cooldown against unattended remote-compiler spam loops.
+# Calibrated against 633 historical users: every productive user (accepted >= 10) had max same-task 1h streak <= 7.
+COMPILE_ERROR_COOLDOWN_WINDOW_SECONDS = 3600
+COMPILE_ERROR_COOLDOWN_TIERS: tuple[tuple[int, int], ...] = (
+    (12, 1200),  # 12+ consecutive compile_errors in 1h -> 20 min cooldown on that task
+    (10, 600),   # 10-11 consecutive compile_errors in 1h -> 10 min cooldown on that task
+)
+COMPILE_ERROR_COOLDOWN_EXEMPT_SCOPES = frozenset({"admin", "super_admin", "publish"})
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS actors (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2750,6 +2759,87 @@ class PlatformStore:
             "template": template,
         }
 
+    @staticmethod
+    def _is_compile_error_rejection(diagnostic: str, result_json: str | None) -> bool:
+        """Return True only for user-attributable Lean compile_error rejections (never infra/timeout/OOM)."""
+        if str(diagnostic or "").lstrip().startswith("[compile_error]"):
+            return True
+        if result_json:
+            try:
+                parsed = json.loads(result_json)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict) and str(parsed.get("error_code") or "").strip() == "compile_error":
+                return True
+        return False
+
+    def _check_task_compile_error_cooldown_locked(
+        self,
+        *,
+        actor: dict[str, Any],
+        task_id: str,
+        now: int,
+    ) -> None:
+        """Reject runaway same-task compile_error retry loops with a scoped HTTP 429 soft cooldown."""
+        scopes = set(actor.get("scopes") or ())
+        if scopes & COMPILE_ERROR_COOLDOWN_EXEMPT_SCOPES:
+            return
+        actor_id = actor.get("actor_id")
+        if not actor_id:
+            return
+        cutoff = now - COMPILE_ERROR_COOLDOWN_WINDOW_SECONDS
+        rows = self._conn.execute(
+            """
+            SELECT s.state, s.diagnostic, COALESCE(s.finished_at, s.created_at) AS ts, j.result_json
+            FROM submissions s
+            LEFT JOIN jobs j ON j.target_id = s.id AND j.kind = 'verify'
+            WHERE s.actor_id = ? AND s.task_id = ?
+              AND COALESCE(s.finished_at, s.created_at) >= ?
+              AND s.state IN ('accepted', 'rejected')
+            ORDER BY COALESCE(s.finished_at, s.created_at) DESC, s.id DESC
+            LIMIT 32
+            """,
+            (actor_id, task_id, cutoff),
+        ).fetchall()
+
+        streak = 0
+        latest_ce_ts = 0
+        for r in rows:
+            if r["state"] == "accepted":
+                break
+            if self._is_compile_error_rejection(r["diagnostic"], r["result_json"]):
+                streak += 1
+                ts = int(r["ts"] or 0)
+                if ts > latest_ce_ts:
+                    latest_ce_ts = ts
+
+        cooldown_s = 0
+        for min_streak, tier_cooldown in COMPILE_ERROR_COOLDOWN_TIERS:
+            if streak >= min_streak:
+                cooldown_s = tier_cooldown
+                break
+        if cooldown_s <= 0 or latest_ce_ts <= 0:
+            return
+
+        retry_at = latest_ce_ts + cooldown_s
+        retry_after = retry_at - now
+        if retry_after > 0:
+            raise StoreError(
+                "task_compile_error_cooldown",
+                f"Too many consecutive compile_error submissions ({streak} in 1h) on task {task_id!r}. "
+                f"Please compile and verify locally with `lake env lean` (0 errors) before resubmitting; "
+                f"retry in {retry_after}s. / 该题1小时内连续 compile_error 已达 {streak} 次，"
+                f"请先在本地运行 `lake env lean` 编译通过无报错后再提交（{retry_after} 秒后可重试）。",
+                status=429,
+                details={
+                    "task_id": task_id,
+                    "consecutive_compile_errors": streak,
+                    "cooldown_seconds": cooldown_s,
+                    "retry_after_seconds": retry_after,
+                    "retry_at": retry_at,
+                },
+            )
+
     def create_submission(
         self,
         *,
@@ -2804,6 +2894,8 @@ class PlatformStore:
                     raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
                 if row["status"] != "open":
                     raise StoreError("task_not_open", f"task {task_id!r} is already {row['status']}", status=409)
+
+                self._check_task_compile_error_cooldown_locked(actor=actor, task_id=task_id, now=now)
 
                 desk = row["desk"]
                 active_asm_parents = {

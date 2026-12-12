@@ -534,9 +534,12 @@ class ControlPlane:
         return obj
 
     @staticmethod
-    def _send_json(handler: Any, status: int, payload: Any) -> None:
+    def _send_json(handler: Any, status: int, payload: Any, *, retry_after: int | None = None) -> None:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        handler.reply(status, raw, "application/json")
+        if retry_after is not None:
+            handler.reply(status, raw, "application/json", retry_after=retry_after)
+        else:
+            handler.reply(status, raw, "application/json")
 
     def handle_request(self, handler: Any, method: str) -> None:
         parsed = urlparse(handler.path)
@@ -1401,10 +1404,15 @@ class ControlPlane:
             LOG.debug("control-plane %s %s client disconnected", method, path)
         except StoreError as exc:
             err: dict[str, Any] = {"error": exc.code, "message": exc.message}
+            retry_after: int | None = None
             if exc.details is not None:
                 err["details"] = exc.details
+                if exc.status == 429 and isinstance(exc.details, dict):
+                    raw_ra = exc.details.get("retry_after_seconds")
+                    if isinstance(raw_ra, (int, float)) and raw_ra > 0:
+                        retry_after = int(raw_ra)
             try:
-                self._send_json(handler, exc.status, err)
+                self._send_json(handler, exc.status, err, retry_after=retry_after)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 handler.close_connection = True
         except Exception as exc:
@@ -1531,6 +1539,8 @@ class ControlPlane:
                     cp_raw_tok = cand_tok
         no_prio_hdr = (handler.headers.get("X-Goldbach-No-Priority") or "").strip().lower() in ("1", "true", "yes")
         cp_actor = self.store.try_authenticate_token(cp_raw_tok) if cp_raw_tok else None
+        if cp_actor and cp_actor.get("scopes"):
+            actor = {**actor, "scopes": sorted(set(actor.get("scopes") or ()) | set(cp_actor.get("scopes") or ()))}
         eff_priority = (
             DEFAULT_PRIORITY_QUEUE_LEVEL
             if (cp_actor and has_priority_queue_scope(cp_actor.get("scopes")) and not no_prio_hdr)

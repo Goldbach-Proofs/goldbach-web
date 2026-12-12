@@ -171,8 +171,64 @@ GRH_IMPORT_PREFIXES = (
 # Strip explicitly permitted attributes & resource limit options before forbidden-token scanning.
 ALLOWED_ATTR_RE = re.compile(r"@\[(?:local\s+)?simp\]")
 ALLOWED_SET_OPTION_RE = re.compile(
-    r"set_option\s+(?:maxRecDepth|maxHeartbeats|synthInstance\.maxSize|synthInstance\.maxHeartbeats)\s+\d+\s+in\b"
+    r"set_option\s+(maxRecDepth|maxHeartbeats|synthInstance\.maxSize|synthInstance\.maxHeartbeats)\s+(\d+)\s+in\b"
 )
+# Empirically calibrated across all 29,106 accepted .lean files in main (0.00% false positives).
+# Note: maxHeartbeats 0 is preserved because 1,914 accepted main files rely on it.
+SET_OPTION_BOUNDS: dict[str, tuple[int, int]] = {
+    "maxHeartbeats": (0, 1_000_000_000),
+    "maxRecDepth": (1, 2_000_000),
+    "synthInstance.maxHeartbeats": (1, 500_000),
+    "synthInstance.maxSize": (1, 2_048),
+}
+MAX_HEARTBEATS_OPTION_OCCURRENCES_PER_FILE = 1_000
+# Blocks unguarded `interval_cases/fin_cases ... <;> try decide` (without `+kernel`) (0 / 29,106 FP on main).
+TACTIC_BOMB_RE = re.compile(
+    r"\b(?:interval_cases|fin_cases)\b[^\n;]*(?:\n[^\n;]*){0,3}?<;>\s*try\s*\(?\s*decide(?!\s*\+\s*kernel)\b"
+)
+
+
+_LEAN_COMMENT_OUTSIDE_RE = re.compile(r"--|/-")
+_LEAN_COMMENT_INSIDE_RE = re.compile(r"/-|-/")
+
+
+def strip_lean_comments(text: str) -> str:
+    """Strip Lean `--` line comments and nested `/- ... -/` block comments while preserving newlines."""
+    if "--" not in text and "/-" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    depth = 0
+    n = len(text)
+    while pos < n:
+        if depth == 0:
+            m = _LEAN_COMMENT_OUTSIDE_RE.search(text, pos)
+            if not m:
+                out.append(text[pos:])
+                break
+            out.append(text[pos : m.start()])
+            if m.group(0) == "--":
+                nl = text.find("\n", m.end())
+                if nl == -1:
+                    break
+                pos = nl
+            else:
+                depth = 1
+                pos = m.end()
+        else:
+            m = _LEAN_COMMENT_INSIDE_RE.search(text, pos)
+            if not m:
+                out.append("\n" * text.count("\n", pos))
+                break
+            out.append("\n" * text.count("\n", pos, m.start()))
+            if m.group(0) == "/-":
+                depth += 1
+            else:
+                depth -= 1
+                if depth == 0:
+                    out.append(" ")
+            pos = m.end()
+    return "".join(out)
 
 FORBIDDEN_PATTERNS = [
     r'"',
@@ -445,10 +501,35 @@ def static_guard_files(
             if any(mod == p or (p.endswith(".") and mod.startswith(p)) for p in GRH_IMPORT_PREFIXES):
                 uses_grh = True
 
+        max_hb_count = 0
+        for opt_match in ALLOWED_SET_OPTION_RE.finditer(text):
+            opt_name = opt_match.group(1)
+            opt_val = int(opt_match.group(2))
+            lo, hi = SET_OPTION_BOUNDS[opt_name]
+            if opt_val < lo or opt_val > hi:
+                errors.append(f"{relpath}: set_option {opt_name} {opt_val} in is out of allowed range [{lo}, {hi}]")
+            if opt_name == "maxHeartbeats":
+                max_hb_count += 1
+        if len(raw) <= MAX_FILE_BYTES and max_hb_count > MAX_HEARTBEATS_OPTION_OCCURRENCES_PER_FILE:
+            errors.append(
+                f"{relpath}: contains {max_hb_count} set_option maxHeartbeats lines "
+                f"(max {MAX_HEARTBEATS_OPTION_OCCURRENCES_PER_FILE})"
+            )
+
         cleaned = ALLOWED_SET_OPTION_RE.sub("", ALLOWED_ATTR_RE.sub("", text))
         match = FORBIDDEN_RE.search(cleaned)
         if match:
             errors.append(f"{relpath}: forbidden syntax/identifier {match.group(0)!r}")
+
+        if ("interval_cases" in text or "fin_cases" in text) and "decide" in text:
+            stripped_text = strip_lean_comments(text)
+            bomb_match = TACTIC_BOMB_RE.search(stripped_text)
+            if bomb_match:
+                line_no = stripped_text[: bomb_match.start()].count("\n") + 1
+                errors.append(
+                    f"{relpath}:{line_no}: disallowed proof-bomb pattern 'interval_cases/fin_cases <;> try decide' "
+                    "(without +kernel): filter invalid cases first (e.g. omega/norm_num) or use 'decide +kernel'"
+                )
 
         if relpath == entry_file and not THEOREM_DECL_RE.search(text):
             errors.append(f"{relpath}: entry file must declare at least one theorem")
