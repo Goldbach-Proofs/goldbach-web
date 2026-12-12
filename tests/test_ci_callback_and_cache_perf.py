@@ -621,6 +621,29 @@ class ApiTask404FastPathTests(unittest.TestCase):
 
 
 class RankingsAntiStampedeAndRefreshCatchUpTests(unittest.TestCase):
+    def test_only_newly_published_detail_needs_the_pending_refresh(self):
+        cache = BoardCache()
+        desk = mock.MagicMock()
+        tid = "L-goldbach-new"
+        desk.gaps = {tid: {"id": tid, "resolved": False}}
+        desk.claim_summary_for.return_value = {}
+        desk.pool_summary.return_value = {}
+        desk.additional_proofs_for.return_value = []
+        fresh = {"gaps": [desk.gaps[tid]], "counts": {"accepted": 0, "published": 1}}
+        app = SimpleNamespace(BOARD_CACHE=cache, DESK=desk, DESKS={"goldbach": desk},
+                              research_status=mock.Mock(return_value=fresh))
+        old = {"gaps": []}
+        cache.snapshots[desk] = (time.monotonic() - 1, old, {"by_id": {}})
+        with mock.patch.object(web_board, "Thread") as worker, \
+                mock.patch.object(web_board, "global_graph_snapshot", return_value=({}, {})), \
+                mock.patch.object(web_board, "board_task", return_value={}):
+            self.assertIs(web_board.board_snapshot(app, desk), old)
+            self.assertIsNone(web_board.task_detail_cached(app, desk, "L-unknown"))
+            app.research_status.assert_not_called()
+            self.assertEqual(web_board.task_detail_cached(app, desk, tid)["id"], tid)
+            worker.call_args.kwargs["target"]()
+        app.research_status.assert_called_once()
+
     def test_prewarm_evicts_old_verdict_and_skips_if_reader_already_rebuilt(self):
         cache, desk, cold = BoardCache(), object(), object()
         data = {"gaps": [], "counts": {"accepted": 1, "published": 1}}
