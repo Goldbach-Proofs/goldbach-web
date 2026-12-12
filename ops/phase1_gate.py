@@ -16,12 +16,15 @@ import stat
 import sqlite3
 import subprocess
 import sys
+import time
 import uuid
 
 if __package__:
     from . import phase1_writer as writer
+    from .phase1_handoff import Handoff, ScopeGuard, snapshot_key
 else:
     import phase1_writer as writer
+    from phase1_handoff import Handoff, ScopeGuard, snapshot_key
 
 OPS = Path(__file__).resolve().parent
 WEB = OPS.parent / 'deploy'
@@ -294,6 +297,7 @@ class Gate:
         # binding their private Unix socket. A standalone process stays SHA-bound.
         self.is_active = None
         self.writer = None
+        self.handoff = None
         self.slot = active_slot
         self.manifest = RELEASE_MANIFEST
         self.scratch = Path('/socket')
@@ -338,6 +342,12 @@ class Gate:
             pass
         return handler(request, address, server)
 
+    def handoff_handler(self, guard):
+        pending = self.handoff
+        if pending is not None and self.writer is None and self.active() and not os.path.lexists(self.hold):
+            return pending.start(guard)
+        return None
+
     def running_writer(self):
         """Read-only lookup for an already active writer, without serializing file checks."""
         current = self.writer
@@ -350,6 +360,9 @@ class Gate:
             # valid() verifies the active socket, hold, binding, pin and file identities.
             # Writer.__call__ rechecks on entry, including after a concurrent switch.
             if current.valid() and self.writer is current and not current.done.is_set():
+                pending = getattr(self, 'handoff', None)
+                if pending is not None and pending.result is current:
+                    return pending
                 return current
         except (OSError, KeyError, ValueError, TypeError):
             pass
@@ -372,7 +385,12 @@ class Gate:
                 if not self.active():
                     if not routed:
                         return self.unavailable
-                    return self.retired_request if self.writer is not None else self.prepare_standby(doc)
+                    if self.writer is not None:
+                        return self.retired_request
+                    standby = self.prepare_standby(doc)
+                    if self.handoff is None:
+                        self.handoff = Handoff(self, standby.transfer, standby.paths, standby.expires)
+                    return standby
                 if self.writer is None or self.writer.done.is_set():
                     if routed and doc['site_revision'] != self.sha:
                         # Also covers a process restarted between its private probe and the route switch.
@@ -414,11 +432,35 @@ class Gate:
         root, checked = writer.verify_binding_files(self.binding.parent, doc)
         if tuple(checked) != identity or key_digest != doc['key_hash']:
             raise ValueError('Working set changed during standby validation')
-        revision, pages = preview(self.binding.parent, root, doc, self.scratch, self.origin, load_app)
+        with writer.timed('standby'):
+            revision, pages, responses, scope = preview(
+                self.binding.parent, root, doc, self.scratch, self.origin, load_app)
         if (writer.read_binding(self.binding, self.env) != doc or writer.file_identity(root, doc) != checked
                 or writer.key_digest(self.binding.parent) != key_digest):
             raise ValueError('Working set changed during standby validation')
-        return self.wrap(BaseHTTPRequestHandler, None, mode='three-db-standby', pages=pages, revision=revision)
+        expires = time.monotonic() + 180
+        scope_valid = ScopeGuard(root / 'work', scope)
+
+        def valid_snapshot():
+            try:
+                pending = self.handoff
+                return (time.monotonic() < expires and self.active() and not os.path.lexists(self.hold)
+                        and pending is not None and pending.snapshot is standby.transfer
+                        and release_serves(doc, self.sha, release_policy(self.manifest), routed=True)
+                        and writer.read_binding(self.binding, self.env) == doc
+                        and writer.file_identity(root, doc) == checked
+                        and writer.key_digest(self.binding.parent) == key_digest
+                        and scope_valid() and self.active() and not os.path.lexists(self.hold)
+                        and (not pending.ready.is_set() or pending.result is self.writer))
+            except Exception:
+                return False
+
+        standby = self.wrap(BaseHTTPRequestHandler, None, mode='three-db-standby', pages=pages, revision=revision)
+        standby.paths = frozenset(responses) | {'/', '/?lang=zh'}
+        standby.expires = expires
+        standby.transfer = self.wrap(BaseHTTPRequestHandler, None, mode='three-db-handoff', pages=pages,
+                                     responses=responses, valid_snapshot=valid_snapshot)
+        return standby
 
     @lru_cache(maxsize=1)
     def opened(self, raw, root, signature):
@@ -430,7 +472,8 @@ class Gate:
             raise ValueError('Working set changed during load')
         return self.wrap(make_handler(app, published=self.env != 'local'), app)
 
-    def wrap(self, base, app, *, mode='three-db-readonly', pages=None, revision=None):
+    def wrap(self, base, app, *, mode='three-db-readonly', pages=None, revision=None,
+             responses=None, valid_snapshot=None):
         from web import static_release
         gate = self
 
@@ -447,15 +490,24 @@ class Gate:
                 self.send_header('Content-Type', mime + '; charset=utf-8')
                 self.send_header('Content-Length', str(len(body)))
                 self.send_header('Cache-Control', 'no-store, max-age=0')
+                if mode == 'three-db-handoff':
+                    self.send_header('X-Goldbach-Mode', mode)
                 self.send_header('Connection', 'close')
                 self.send_header('X-Robots-Tag', 'noindex, nofollow')
                 self.send_header('X-Content-Type-Options', 'nosniff')
                 self.send_header('Referrer-Policy', 'no-referrer')
-                self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'self' 'unsafe-inline' https://static.goldbach.tech; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+                if mode == 'three-db-handoff':
+                    self.send_header('Content-Security-Policy', "default-src 'self' https://static.goldbach.tech; "
+                                     "connect-src 'self'; img-src 'self' https://static.goldbach.tech data: blob:; "
+                                     "style-src 'self' https://static.goldbach.tech 'unsafe-inline'; "
+                                     "font-src 'self' https://static.goldbach.tech data:; "
+                                     "frame-ancestors 'none'; object-src 'none'; form-action 'none'; base-uri 'none'")
+                else:
+                    self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'self' 'unsafe-inline' https://static.goldbach.tech; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
                 if status == 401:
                     self.send_header('WWW-Authenticate', 'Basic realm="Goldbach staging"')
                 if status == 503 or (mode == 'maintenance' and mime == 'text/html'):
-                    self.send_header('Retry-After', '5' if mode in ('unavailable', 'three-db-standby') else '120')
+                    self.send_header('Retry-After', '5' if mode in ('unavailable', 'three-db-standby', 'three-db-handoff') else '120')
                 self.end_headers()
                 if self.command != 'HEAD':
                     self.wfile.write(body)
@@ -476,7 +528,18 @@ class Gate:
                 # Intercept before method dispatch, including unknown methods and callbacks.
                 read = self.command in ('GET','HEAD')
                 path = self.path.partition('?')[0]
-                if mode == 'unavailable':
+                if mode == 'three-db-handoff':
+                    home = self.path in ('/', '/?lang=zh')
+                    key = snapshot_key(self.path)
+                    if not read or not (home or key in responses) or not valid_snapshot():
+                        self.respond(503, {'error': 'service_unavailable', 'retry_after': 5})
+                    elif home:
+                        host = self.headers.get('Host', '').partition(':')[0].lower().rstrip('.')
+                        html = pages.get(host, pages['localhost']).decode()
+                        self.respond(200, html.replace('本地只读', '只读浏览').encode(), 'text/html')
+                    else:
+                        self.respond(200, *responses[key])
+                elif mode == 'unavailable':
                     if read and path == '/health':
                         self.respond(503, dict(status='unavailable', environment=gate.env, site_revision=gate.sha,
                             active_slot=gate.slot(), writer_slot_active=gate.active(), maintenance=False,

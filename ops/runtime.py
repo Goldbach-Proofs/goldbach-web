@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from content import compare, source
 from phase1_gate import Gate
+from phase1_writer import timed
 from compose.banner import staging_banner
 import re
 
@@ -144,6 +145,8 @@ def request_handler():
     started = time.monotonic()
     site = phase1.running_writer()
     if site is None:
+        site = phase1.handoff_handler(guard)
+    if site is None:
         # Opening, changing or retiring a site still requires exclusive lifecycle access.
         with guard:
             site = phase1.current()
@@ -190,9 +193,11 @@ def _load_site(snapshot, work):
             from web.control_plane.three_db import callback_reader
             from serve_sqlite_3db import catalogue
             runtime_overlay, overlay_from_fallback = None, False
-            Lifecycle(work).recover()
-            with callback_reader(work) as reader:
-                documents = catalogue(reader._conn, snapshot)
+            with timed("lifecycle_recovery"):
+                Lifecycle(work).recover()
+            with timed("catalogue_load"):
+                with callback_reader(work) as reader:
+                    documents = catalogue(reader._conn, snapshot)
         spec=importlib.util.spec_from_file_location("goldbach_site",WEB/"server.py")
         app=importlib.util.module_from_spec(spec)
         app.ANALYTICS_ROUTE=analytics_route
@@ -210,7 +215,8 @@ def _load_site(snapshot, work):
         if overlay_from_fallback and runtime_overlay is not None:
             app.DEPENDENCY_OVERLAY_OVERRIDE=runtime_overlay
         try:
-            spec.loader.exec_module(app)
+            with timed("application_import"):
+                spec.loader.exec_module(app)
             proof_base_rev_path=snapshot/"proof-base-revision"
             if proof_base_rev_path.exists():
                 proof_base_rev=proof_base_rev_path.read_text(encoding="ascii").strip()
@@ -299,6 +305,10 @@ def _load_site(snapshot, work):
             return idx
 
         class Site(app.Handler):
+            @staticmethod
+            def warm_board():
+                app.board_snapshot(app.DESK)
+
             def handle_one_request(self):
                 lookup = getattr(dispatch_timing, "lookup", None)
                 dispatch_timing.lookup = None
