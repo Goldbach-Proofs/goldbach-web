@@ -13,6 +13,42 @@ SCHEMA_SIGNATURES = {
     "abe9ddab7ead259b5af56463995e00af3f6ce108b0da962853e15c6c444975b4",  # Production current CREATE TABLE (no mirrored_cdn_logos).
 }
 ROWID_TABLES = {"device_starts", "cut_tasks", "tasks", "pending_task_drafts"}
+TELEMETRY_TABLES = ("submissions", "goldbach_leases")
+TELEMETRY_COLUMNS = (("reasoning_effort", "TEXT"), ("token_usage", "BIGINT"), ("task_time_ms", "BIGINT"))
+_TELEMETRY_SUFFIX = "".join(f", {column} {kind}" for column, kind in TELEMETRY_COLUMNS)
+_PRIORITY_SUFFIX = ", priority INTEGER NOT NULL DEFAULT 0"
+_LEASE_KEYS = ", PRIMARY KEY (desk, token_hash), UNIQUE (desk, lease_seq), UNIQUE (desk, run_id) )"
+
+
+def preceding_schema_ddl(table, ddl):
+    if table == "submissions":
+        endings = (
+            (_TELEMETRY_SUFFIX + ")", ")"),
+            (_TELEMETRY_SUFFIX + _PRIORITY_SUFFIX + ")", _PRIORITY_SUFFIX + ")"),
+        )
+    elif table == "goldbach_leases":
+        endings = (
+            (_TELEMETRY_SUFFIX + _LEASE_KEYS, _LEASE_KEYS),
+            (_TELEMETRY_SUFFIX + ", task_rev INTEGER CHECK(task_rev>=1)" + _LEASE_KEYS,
+             ", task_rev INTEGER CHECK(task_rev>=1)" + _LEASE_KEYS),
+        )
+    else:
+        return ddl
+    for suffix, original in endings:
+        if ddl.endswith(suffix):
+            return ddl[:-len(suffix)] + original
+    return ddl
+
+
+def schema_signature(schema, *, preceding=False):
+    statements = []
+    for kind, objects in schema.items():
+        for name, ddl in objects.items():
+            statement = " ".join(ddl.rstrip(";").split())
+            if preceding and kind == "table":
+                statement = preceding_schema_ddl(name, statement)
+            statements.append(statement)
+    return hashlib.sha256("\n".join(sorted(statements)).encode()).hexdigest()
 
 
 def ident(name):
@@ -41,9 +77,8 @@ def read_schema(db):
         "SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
     ):
         schema[kind][name] = ddl
-    statements = sorted(" ".join(ddl.rstrip(";").split()) for objects in schema.values() for ddl in objects.values())
-    signature = hashlib.sha256("\n".join(statements).encode()).hexdigest()
-    if signature not in SCHEMA_SIGNATURES:
+    signature = schema_signature(schema)
+    if signature not in SCHEMA_SIGNATURES and schema_signature(schema, preceding=True) not in SCHEMA_SIGNATURES:
         raise ValueError(f"Unsupported Goldbach schema {signature}")
     parents = {t: {r[2] for r in db.execute(f'PRAGMA foreign_key_list({ident(t)})') if r[2] != t}
                for t in schema["table"]}

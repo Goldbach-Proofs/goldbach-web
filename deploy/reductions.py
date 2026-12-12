@@ -1913,8 +1913,11 @@ def public_records(conn, parent_id=None):
 
 def assembly_plans(conn, gaps, after=0):
     """Freeze the exact accepted modules for each complete alternative, in binder order."""
-    live = conn.execute("SELECT run,parent FROM reductions WHERE state='live' AND run>? ORDER BY run",
-                        (after,)).fetchall()
+    live = {}
+    for run, parent, child in conn.execute("""
+            SELECT r.run,r.parent,p.child FROM reductions r JOIN cut_premises p ON p.run=r.run
+            WHERE r.state='live' AND r.run>? ORDER BY r.run,p.position""", (after,)):
+        live.setdefault((run, parent), []).append(child)
     if not live:
         return
     gaps = catalogue(conn, gaps)
@@ -1922,41 +1925,55 @@ def assembly_plans(conn, gaps, after=0):
     def evidence(record_row, gap):
         if record_row is None:
             return None
-        body, handle, pr, head = record_row
-        record = json.loads(body)
+        record, handle, pr, head = record_row
         module = record.get("module") or gaps[gap].get("module")
         sha = next((item["sha256"] for item in record["manifest"]["rests_on"] if item["module"] == module), None)
         if sha:
             return dict(gap=gap, run=record["run_id"], module=module, sha256=sha,
                         handle=handle, pr=pr, head=head or record.get("head_sha"))
 
-    records = """SELECT v.body,l.handle,l.pr,l.head FROM verdicts v
-                 LEFT JOIN goldbach_leases l ON l.run_id=v.run_id WHERE
-                 json_extract(CAST(v.body AS TEXT),'$.verdict')='ACCEPTED' """
-    ordinary = records + """AND json_extract(CAST(v.body AS TEXT),'$.lemma_id')=?
-                            AND coalesce(json_extract(CAST(v.body AS TEXT),'$.kind'),'prove')='prove'
-                            ORDER BY v.run_id, v.attempt LIMIT 1"""
+    # Both subqueries are independent of verdicts. Even without a JSON index, read
+    # the desk's verdicts once, with a fixed bind count for arbitrarily many gaps.
+    scope = """
+        WITH live_runs AS (SELECT run,parent FROM reductions WHERE state='live' AND run>?),
+        needed AS (SELECT parent AS gap FROM live_runs UNION
+                   SELECT child FROM cut_premises WHERE run IN (SELECT run FROM live_runs))
+    """
+    certificates = dict(conn.execute(scope + """
+        SELECT gap,certificate FROM assembled_proofs WHERE gap IN (SELECT gap FROM needed)
+    """, (after,)))
+    cuts, ordinary = {}, {}
+    for run, body, handle, pr, head in conn.execute(scope + """
+            SELECT v.run_id,v.body,l.handle,l.pr,l.head FROM verdicts v
+            LEFT JOIN goldbach_leases l ON l.run_id=v.run_id
+            WHERE json_extract(CAST(v.body AS TEXT),'$.verdict')='ACCEPTED'
+              AND (v.run_id IN (SELECT run FROM live_runs)
+                   OR (json_extract(CAST(v.body AS TEXT),'$.lemma_id') IN (SELECT gap FROM needed)
+                       AND coalesce(json_extract(CAST(v.body AS TEXT),'$.kind'),'prove')='prove'))
+            ORDER BY v.run_id,v.attempt""", (after,)):
+        record = json.loads(body)
+        row = (record, handle, pr, head)
+        # Preserve the first accepted attempt per cut and earliest prove per gap.
+        cuts.setdefault(run, row)
+        if record.get("kind") in (None, "prove"):
+            ordinary.setdefault(record.get("lemma_id"), row)
     resolved = {}
 
     def child_proof(gap):
         if gap not in resolved:
-            cert = conn.execute("SELECT certificate FROM assembled_proofs WHERE gap=?", (gap,)).fetchone()
-            resolved[gap] = (json.loads(cert[0])["proof"] if cert else
-                             evidence(conn.execute(ordinary, (gap,)).fetchone(), gap))
+            resolved[gap] = (json.loads(certificates[gap])["proof"] if gap in certificates else
+                             evidence(ordinary.get(gap), gap))
         return resolved[gap]
 
     inactive = inactive_tasks(conn, gaps)
-    for run, parent in live:
+    for (run, parent), children in live.items():
         if parent in inactive or parent not in gaps or gaps[parent].get("refutation") or child_proof(parent):
             continue
-        children = [key for key, in conn.execute(
-            "SELECT child FROM cut_premises WHERE run=? ORDER BY position", (run,))]
-        if not children or any(child not in gaps or gaps[child].get("refutation") for child in children):
+        if any(child not in gaps or gaps[child].get("refutation") for child in children):
             continue
         premises = [child_proof(child) for child in children]
         if all(premises):
-            row = conn.execute(records + "AND v.run_id=? ORDER BY v.attempt LIMIT 1", (run,)).fetchone()
-            cut = evidence(row, parent)
+            cut = evidence(cuts.get(run), parent)
             if cut:
                 yield {"parent": parent, "run": run, "statement": gaps[parent]["statement"],
                        "proof": {**cut, "premises": premises}}

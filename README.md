@@ -20,6 +20,40 @@ Orders live in `contributor-links.sqlite3` (`afdian_orders`, `afdian_sponsors`, 
 
 Keep the token in the server environment only: the web service reconciles in a background thread when both variables are present, and the example `goldbach-afdian-sync` units run `python ops/afdian.py sync` from `/etc/goldbach-web/afdian.env` instead. `python ops/afdian.py status` prints the stored totals. The Compose deployment passes `AFDIAN_USER_ID` and `AFDIAN_TOKEN` through from its env file (`/etc/goldbach-web-compose/prod.env`), so a Compose site only needs those two lines added there before the next release recreates the container; host `systemd` sites add them to `/etc/goldbach-web/<instance>.env`. `GOLDBACH_AFDIAN_SYNC_SECONDS` changes the interval (default 300, minimum 60).
 
+## 开发与更新记录
+
+每周由维护者在此追加一条记录；涉及数据库迁移、接口不兼容或生产事故时，随变更补记。每条按「日期、组件、变更、状态（开发中／预发／生产）、PR 或版本、已知问题」记录。标记为生产前，核对实际部署版本；没有上线的改动不要写成已发布。
+
+- **2026-12-12｜现状基线。** 官网生产版本为 `bea46d5`，判题由 CI v4 执行。现有 CI 已记录核验阶段耗时和峰值内存；逐作业 CPU、提交解析耗时留存，以及用户侧推理强度、Token 用量和解题耗时仍待补齐。
+
+当前版本可查 [官网健康接口](https://www.goldbach.tech/health) 和 [CI 状态接口](https://monitor.goldbach.tech/api/public/v1/status)；历史实现可查 [Web 提交记录](https://github.com/Goldbach-Proofs/goldbach-web/commits/main/) 和 [CI 发行说明](https://github.com/Goldbach-Proofs/goldbach-ci/releases)。
+
+- **2026-12-12｜CI 入口计时｜开发中。** 首次成功入队时保存元数据解析耗时 `parse_ms`、入口检查累计耗时 `guard_ms`，单位均为毫秒。`parse_ms` 不含 HTTP 表单解析；`guard_ms` 包含 `parse_ms`，不含入库，不应与 `parse_ms` 相加。旧作业无观测值时返回 `null`，重提或租约重试不覆盖首次记录。
+
+- **2026-12-12｜CI 作业资源｜开发中。** 作业详情保留已有的编译耗时和峰值内存；本次增加 `observed_sandbox_cpu_usec`，按执行尝试保存沙箱 CPU 用时的采样下界，单位为微秒。无有效样本记 `null`；不包含整机开销，也不等同于完整 CPU 用时。
+
+整机 CPU 和内存使用率由 [Beszel 主机监控](https://beszel.goldbach.tech/) 查看。整机采样与 CI 按作业保存的指标口径不同，不能用来推算单次提交的资源开销。
+
+### 证明提交元数据（开发中）
+
+在现有模型标识之外，提交方可附带以下自报数据。Desk 提交将这些字段放在 `agent` 对象内；Control Plane 的 `POST /api/v1/submissions` 将它们放在请求体顶层。
+
+| 字段 | 含义 |
+| --- | --- |
+| `reasoning_effort` | 模型的推理强度：`none`、`minimal`、`low`、`medium`、`high`、`xhigh` 或 `max`。`none` 表示没有启用推理，不表示未知。 |
+| `token_usage` | 完成该任务所用的总 Token 数，为非负整数。 |
+| `task_time_ms` | 提交方完成该任务的实际经过时间，单位为毫秒，为非负整数。不是服务器接收、排队或核验耗时。 |
+
+整数上限为 `9223372036854775807`。
+
+未知值可省略或填 `null`，不要以 `0` 代替；`0` 是有效观测值。旧客户端仍可省略这些字段。自报数据不参与核验或计分，也不在公开结果中展示。
+
+更新后的 CLI 支持 `submit-gap`、`submit` 与 JSON 格式的 `v3 submit`。若 `v3 submit` 需要用 gzip 上传，可改用 `submit-gap --v3-token` 上报；不传数据的旧 gzip 请求保持兼容。例如：
+
+```sh
+python goldbach_cli.py submit-gap ./proof.tar.gz --gap "$GAP_ID" --model "$MODEL_ID" --reasoning-effort high --token-usage 24500 --task-time-ms 180000
+```
+
 ## Development and release
 
 Install Python 3.13, Git, Node and the packages in `requirements.txt`. Run `ops/check.sh` for the independent checks. The large-catalogue integration suite uses `GOLDBACH_TEST_DATA` pointing to a data snapshot. Cross-project proof tests additionally require `GOLDBACH_TEST_CI_TREE` pointing to a separate upstream checkout.

@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 
-from .schema import ident, index_ddl, read_schema, table_ddl
+from .schema import TELEMETRY_COLUMNS, TELEMETRY_TABLES, ident, index_ddl, read_schema, table_ddl
 
 SQL = Path(__file__).resolve().parent
 
@@ -53,6 +53,35 @@ def check_source(sl):
         raise ValueError("Source core database failed integrity check")
 
 
+def pg_columns(pg, schema, table):
+    return [row[0] for row in pg.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema=%s AND table_name=%s "
+        "ORDER BY ordinal_position", (schema, table))]
+
+
+def add_telemetry_columns(pg, schema):
+    additions = ", ".join(f"ADD COLUMN IF NOT EXISTS {ident(column)} {kind}" for column, kind in TELEMETRY_COLUMNS)
+    for table in TELEMETRY_TABLES:
+        pg.execute(f"ALTER TABLE {ident(schema)}.{ident(table)} {additions}")
+
+
+def migrate_submission_telemetry(pg, schema):
+    """Extend an existing core and its lease projection as their owner, preserving grants."""
+    with pg.transaction():
+        select_schema(pg, schema)
+        add_telemetry_columns(pg, schema)
+        scope = "scope_" + schema.removeprefix("core_")
+        fields = pg_columns(pg, scope, "goldbach_leases")
+        if "rowid" not in fields:
+            raise ValueError("Missing scoped lease projection")
+        missing = [column for column, _ in TELEMETRY_COLUMNS if column not in fields]
+        if missing:
+            cols = ["lease_seq AS rowid" if c == "rowid" else ident(c) for c in fields + missing]
+            pg.execute(f"CREATE OR REPLACE VIEW {ident(scope)}.goldbach_leases AS "
+                       f"SELECT {','.join(cols)} FROM {ident(schema)}.goldbach_leases "
+                       "WHERE desk=current_setting('goldbach.desk')")
+
+
 def create_desk_views(pg, schema, role):
     if __package__.startswith("ops."):
         from deploy.web.desk.three_db import _TABLES, _VIEWS, _physical
@@ -64,9 +93,7 @@ def create_desk_views(pg, schema, role):
     pg.execute(f"GRANT USAGE ON SCHEMA {ident(scope)} TO {ident(role)}")
     for name in sorted(_TABLES | _VIEWS):
         table = name if name in _VIEWS else _physical(name)
-        fields = [row[0] for row in pg.execute(
-            "SELECT column_name FROM information_schema.columns WHERE table_schema=%s AND table_name=%s "
-            "ORDER BY ordinal_position", (schema, table))]
+        fields = pg_columns(pg, schema, table)
         if not fields or fields[0] != "desk":
             raise ValueError("Invalid merged table " + table)
         cols = [ident(c) for c in fields if c not in ("desk","task_rev","lease_seq")]
@@ -105,6 +132,7 @@ def import_sqlite(source, pg, schema, web_role):
                     f"SELECT COALESCE(MAX({ident(t.identity)}),0) FROM {ident(t.name)}").fetchone()[0])
                 pg.execute("SELECT setval(pg_get_serial_sequence(%s,%s), %s, %s)",
                            (t.name, t.identity, max(1, hi), hi > 0))
+        add_telemetry_columns(pg, schema)
         for ddl in objects["index"].values():
             pg.execute(index_ddl(ddl))
         for t, c in (("actors", "handle"), ("tasks", "module"), ("tasks", "file")):
@@ -147,15 +175,18 @@ def export_sqlite(template, output, pg, schema):
             sl.execute("BEGIN IMMEDIATE")
             for t in tables:
                 sl.execute(t.ddl)
-                if t.name == "submissions" and "priority" not in t.columns:
-                    # Older receipts keep the source DDL. Preserve priority if the PG writer supports it.
-                    has_priority = pg.execute(
-                        "SELECT 1 FROM information_schema.columns WHERE table_schema=%s "
-                        "AND table_name='submissions' AND column_name='priority'", (schema,),
-                    ).fetchone()
-                    if has_priority:
-                        sl.execute("ALTER TABLE submissions ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
-                        t.columns.append("priority")
+                if t.name in TELEMETRY_TABLES:
+                    fields = pg_columns(pg, schema, t.name)
+                    additions = TELEMETRY_COLUMNS
+                    if t.name == "submissions":
+                        additions = (("priority", "INTEGER NOT NULL DEFAULT 0"), *additions)
+                    present = {column for column, _ in TELEMETRY_COLUMNS if column in fields}
+                    if present and len(present) != len(TELEMETRY_COLUMNS):
+                        raise ValueError(f"Incomplete PostgreSQL telemetry columns in {t.name}")
+                    for column, kind in additions:
+                        if column in fields and column not in t.columns:
+                            sl.execute(f"ALTER TABLE {ident(t.name)} ADD COLUMN {column} {kind}")
+                            t.columns.append(column)
                 sql = f"SELECT {t.fields()} FROM {ident(t.name)}"
                 marks = ",".join("?" for _ in t.fields().split(","))
                 with pg.cursor(name="export_core") as cur:

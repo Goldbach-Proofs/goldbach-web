@@ -801,3 +801,13 @@ CREATE TABLE consumed_recover_challenges (
     consumed_at INTEGER NOT NULL
 );
 CREATE INDEX consumed_recover_challenges_expires ON consumed_recover_challenges(expires_at);
+
+-- [submission-telemetry]
+ALTER TABLE submissions ADD COLUMN reasoning_effort TEXT;
+ALTER TABLE submissions ADD COLUMN token_usage BIGINT;
+ALTER TABLE submissions ADD COLUMN task_time_ms BIGINT;
+
+-- [lease-telemetry]
+ALTER TABLE goldbach_leases ADD COLUMN reasoning_effort TEXT;
+ALTER TABLE goldbach_leases ADD COLUMN token_usage BIGINT;
+ALTER TABLE goldbach_leases ADD COLUMN task_time_ms BIGINT;

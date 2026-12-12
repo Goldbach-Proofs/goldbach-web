@@ -899,11 +899,26 @@ def model_catalog_payload(observed_models=(), query="", provider="", offset=0, l
     return payload
 
 
+REASONING_EFFORTS = frozenset(("none", "minimal", "low", "medium", "high", "xhigh", "max"))
+
+
+def submission_telemetry(*, reasoning_effort=None, token_usage=None, task_time_ms=None):
+    if reasoning_effort is not None and (
+        not isinstance(reasoning_effort, str) or reasoning_effort not in REASONING_EFFORTS
+    ):
+        raise ValueError("invalid_reasoning_effort")
+    for field, value in (("token_usage", token_usage), ("task_time_ms", task_time_ms)):
+        if value is not None and (type(value) is not int or not 0 <= value < 2**63):
+            raise ValueError(f"invalid_{field}")
+    return dict(reasoning_effort=reasoning_effort, token_usage=token_usage, task_time_ms=task_time_ms)
+
+
 def agent_metadata(value):
     """Normalize self-reported identifiers; missing data stays explicitly unknown."""
     if not isinstance(value, dict) or not {"model", "harness"} <= value.keys():
         raise ValueError("agent_model_and_harness_required")
-    if set(value) - {"model", "harness", "harness_version"}:
+    fields = ("reasoning_effort", "token_usage", "task_time_ms")
+    if set(value) - {"model", "harness", "harness_version", *fields}:
         raise ValueError("invalid_agent_metadata")
     result = {}
     for key in ("model", "harness", "harness_version"):
@@ -915,4 +930,4 @@ def agent_metadata(value):
         raise ValueError("invalid_agent_metadata")
     if result["harness"] not in HARNESS_NAMES:
         raise ValueError("invalid_agent_metadata")
-    return result
+    return {**result, **submission_telemetry(**{key: value.get(key) for key in fields})}

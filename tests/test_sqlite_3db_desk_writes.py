@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from deploy import github_identity, reductions
 from deploy.desk import Desk, contributor_pass
+from ops.phase1_reverse import export
 from ops.prepare_sqlite_3db import prepare
 
 if __package__:
@@ -144,7 +145,8 @@ class DeskWriteTests(SnapshotFixture):
         sha = reductions.digest('P')
         module = self.desk.gaps['g']['module']
         body = dict(gap='g', module=module, statement_sha256=sha,
-                    source_sha256='2' * 64, agent=dict(model='demo', harness='codex'))
+                    source_sha256='2' * 64, agent=dict(model='demo', harness='codex',
+                        reasoning_effort='high', token_usage=0, task_time_ms=123))
         args = body, 'Bearer ' + 't' * 43, self.auth, IP, 2100
         code, receipt = self.desk.submit_direct(*args)
         self.assertEqual(code, 200, receipt)
@@ -166,3 +168,8 @@ class DeskWriteTests(SnapshotFixture):
             rows = db.execute('SELECT github_uid,numerator,denominator FROM reward_shares')
             self.assertEqual([tuple(row) for row in rows], [(101, self.desk.points('g', 2100), 1)])
             self.assertEqual(db.execute('SELECT count(*) FROM goldbach_leases').fetchone()[0], 1)
+        restored = self.parent / 'restored'
+        export(self.work, restored)
+        with closing(sqlite3.connect(restored / 'verdicts.sqlite3')) as db:
+            self.assertEqual(db.execute('SELECT reasoning_effort,token_usage,task_time_ms '
+                                        'FROM goldbach_leases').fetchone(), ('high', 0, 123))

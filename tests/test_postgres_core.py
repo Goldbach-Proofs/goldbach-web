@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 import uuid
 
 if __package__:
@@ -17,6 +19,155 @@ from ops.postgres_core.schema import ident, read_schema
 from ops.postgres_core.transfer import export_sqlite, import_sqlite
 
 TEST_DSN = os.environ.get("GOLDBACH_TEST_POSTGRES")
+
+
+LEGACY_DDL = Path(__file__).parent / "fixtures/core-staging-schema.sql"
+TELEMETRY = "reasoning_effort, token_usage, task_time_ms"
+TELEMETRY_DDL = ("reasoning_effort TEXT", "token_usage BIGINT", "task_time_ms BIGINT")
+
+
+class TelemetrySchemaTests(unittest.TestCase):
+    def test_sealed_schema_accepts_fresh_lease_layout_and_telemetry_before_priority(self):
+        ddl = LEGACY_DDL.read_text(encoding="utf-8").replace(
+            "direct_submission INTEGER NOT NULL DEFAULT 0, task_rev INTEGER CHECK(task_rev>=1),",
+            "direct_submission INTEGER NOT NULL DEFAULT 0,\n    " + ",\n    ".join(TELEMETRY_DDL) + ",",
+        )
+        with closing(sqlite3.connect(":memory:")) as sl:
+            sl.executescript(ddl)
+            sl.execute("ALTER TABLE goldbach_leases ADD COLUMN task_rev INTEGER CHECK(task_rev>=1)")
+            for column in (*TELEMETRY_DDL, "priority INTEGER NOT NULL DEFAULT 0"):
+                sl.execute(f"ALTER TABLE submissions ADD COLUMN {column}")
+            _, tables = read_schema(sl)
+            fields = {t.name: t.columns[-4:] for t in tables}
+            self.assertEqual(fields["submissions"], [*TELEMETRY.split(", "), "priority"])
+            self.assertEqual(fields["goldbach_leases"], [*TELEMETRY.split(", "), "task_rev"])
+            sl.execute("ALTER TABLE actors ADD COLUMN unreviewed TEXT")
+            with self.assertRaisesRegex(ValueError, "Unsupported Goldbach schema"):
+                read_schema(sl)
+
+    def test_sealed_schema_accepts_only_reviewed_telemetry_additions(self):
+        for changes, accepted in (
+            (TELEMETRY_DDL, True),
+            (TELEMETRY_DDL[:-1], False),
+            (TELEMETRY_DDL[::-1], False),
+            ((*TELEMETRY_DDL[:2], "task_time_ms INTEGER"), False),
+            ((*TELEMETRY_DDL[:2], "task_time_ms BIGINT DEFAULT 0"), False),
+            ((*TELEMETRY_DDL[:2], "task_time_ms BIGINT NOT NULL"), False),
+            ((*TELEMETRY_DDL, "unreviewed TEXT"), False),
+        ):
+            with self.subTest(changes=changes), closing(sqlite3.connect(":memory:")) as sl:
+                sl.executescript(LEGACY_DDL.read_text(encoding="utf-8"))
+                for table in ("submissions", "goldbach_leases"):
+                    for column in changes:
+                        sl.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+                if accepted:
+                    _, tables = read_schema(sl)
+                    fields = {t.name: t.columns[-3:] for t in tables}
+                    for table in ("submissions", "goldbach_leases"):
+                        self.assertEqual(fields[table], TELEMETRY.split(", "))
+                else:
+                    with self.assertRaisesRegex(ValueError, "Unsupported Goldbach schema"):
+                        read_schema(sl)
+
+
+@unittest.skipUnless(TEST_DSN, "requires a disposable PostgreSQL test database")
+class PostgresTelemetryTests(unittest.TestCase):
+    def setUp(self):
+        import psycopg
+
+        self.pg = psycopg.connect(TEST_DSN, autocommit=True)
+        self.addCleanup(self.pg.close)
+        self.role = "test_" + uuid.uuid4().hex
+        self.pg.execute(f"CREATE ROLE {ident(self.role)}")
+        self.addCleanup(self.pg.execute, f"DROP ROLE {ident(self.role)}")
+        directory = self.enterContext(TemporaryDirectory())
+        self.template = Path(directory) / "legacy.sqlite3"
+        with closing(sqlite3.connect(self.template)) as sl:
+            sl.executescript(LEGACY_DDL.read_text(encoding="utf-8"))
+            sl.executescript("""
+                INSERT INTO desks(slug,title_zh,title_en,created_at) VALUES ('desk','desk','desk',0);
+                INSERT INTO actors(id,handle,created_at) VALUES (1,'actor',0);
+                INSERT INTO tasks(id,desk,module,file,statement,statement_sha256,opened_at,created_at,updated_at)
+                    VALUES ('task','desk','Module','file','stmt','sha',0,0,0);
+                INSERT INTO submissions(id,desk,task_id,kind,module,entry_file,actor_id,handle,
+                    bundle_sha256,file_count,total_bytes,files_json,created_at)
+                    VALUES ('sub','desk','task','prove','Module','file',1,'actor','hash',1,1,'[]',0);
+                INSERT INTO goldbach_task_openings(desk,gap,opened_at) VALUES ('desk','task',0);
+                INSERT INTO goldbach_leases(desk,lease_seq,token_hash,gap,statement_sha256,handle,ip_key,
+                    claimed_at,expires_at,absolute_expires_at,task_rev)
+                    VALUES ('desk',1,'token','task','sha','actor','ip',0,1,2,1);
+            """)
+
+    def import_core(self, source):
+        schema = "core_" + uuid.uuid4().hex
+        scope = "scope_" + schema[5:]
+        for namespace in (schema, scope):
+            self.addCleanup(self.pg.execute, f"DROP SCHEMA IF EXISTS {ident(namespace)} CASCADE")
+        import_sqlite(source, self.pg, schema, self.role)
+        return schema, scope
+
+    def web_telemetry(self, schema, scope, expected):
+        with self.pg.transaction():
+            self.pg.execute(f"SET LOCAL ROLE {ident(self.role)}")
+            self.pg.execute("SET LOCAL goldbach.desk TO 'desk'")
+            self.assertEqual(self.pg.execute(
+                f"SELECT {TELEMETRY}, rowid FROM {scope}.goldbach_leases").fetchall(), [(*expected, 1)])
+            self.assertEqual(self.pg.execute(
+                f"SELECT {TELEMETRY} FROM {schema}.submissions").fetchall(), [expected])
+
+    def test_owner_migrates_legacy_core_and_preserves_web_grants_on_replay(self):
+        from ops.postgres_core.transfer import migrate_submission_telemetry, pg_columns
+        import psycopg
+
+        with patch("ops.postgres_core.transfer.add_telemetry_columns"):
+            schema, scope = self.import_core(self.template)
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege), self.pg.transaction():
+            self.pg.execute(f"SET LOCAL ROLE {ident(self.role)}")
+            migrate_submission_telemetry(self.pg, schema)
+        legacy = self.template.with_name("unmigrated.sqlite3")
+        export_sqlite(self.template, legacy, self.pg, schema)
+        with closing(sqlite3.connect(legacy)) as sl:
+            read_schema(sl)
+            self.assertNotIn("token_usage", [r[1] for r in sl.execute("PRAGMA table_info(submissions)")])
+        migrate_submission_telemetry(self.pg, schema)
+        self.web_telemetry(schema, scope, (None, None, None))
+        expected = ("medium", 2**42, 0)
+        self.write_telemetry(schema, expected)
+        migrate_submission_telemetry(self.pg, schema)
+        self.web_telemetry(schema, scope, expected)
+        exported = self.template.with_name("migrated.sqlite3")
+        export_sqlite(self.template, exported, self.pg, schema)
+        with closing(sqlite3.connect(exported)) as sl:
+            read_schema(sl)
+            for namespace in (schema, scope):
+                pg_fields = pg_columns(self.pg, namespace, "posted_reward_shares")
+                sqlite_fields = [r[1] for r in sl.execute("PRAGMA table_info(posted_reward_shares)")]
+                if namespace == scope:
+                    sqlite_fields = [c for c in sqlite_fields if c not in ("desk", "lease_seq", "task_rev")]
+                self.assertEqual([c for c in sqlite_fields if c not in TELEMETRY.split(", ")], pg_fields)
+                self.assertEqual(set(sqlite_fields) - set(pg_fields), set(TELEMETRY.split(", ")))
+        with self.pg.transaction():
+            self.pg.execute(f"SET LOCAL ROLE {ident(self.role)}")
+            self.pg.execute("SET LOCAL goldbach.desk TO 'other'")
+            self.assertEqual(self.pg.execute(f"SELECT rowid FROM {scope}.goldbach_leases").fetchall(), [])
+
+    def write_telemetry(self, schema, expected):
+        with self.pg.transaction():
+            self.pg.execute(f"SET LOCAL ROLE {ident(self.role)}")
+            for table in ("submissions", "goldbach_leases"):
+                self.pg.execute(f"UPDATE {schema}.{table} SET ({TELEMETRY}) = (%s,%s,%s)", expected)
+
+    def test_legacy_template_preserves_telemetry_in_export_and_reimport(self):
+        schema, scope = self.import_core(self.template)
+        self.web_telemetry(schema, scope, (None, None, None))
+        expected = ("high", 2**40, 2**41)
+        self.write_telemetry(schema, expected)
+        output = self.template.with_name("export.sqlite3")
+        export_sqlite(self.template, output, self.pg, schema)
+        with closing(sqlite3.connect(output)) as sl:
+            for table in ("submissions", "goldbach_leases"):
+                self.assertEqual(sl.execute(f"SELECT {TELEMETRY} FROM {table}").fetchall(), [expected])
+        self.web_telemetry(*self.import_core(output), expected)
 
 
 class PostgresFixture:
