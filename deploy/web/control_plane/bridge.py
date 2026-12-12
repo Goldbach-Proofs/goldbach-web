@@ -1033,10 +1033,11 @@ def _apply_bound_job(app, store, job_id, outcome, result=None):
                 WHERE l.desk=? AND l.token_hash=? AND l.task_rev=? AND l.run_id=? AND v.attempt=1""",
                 (*key, run_id)).fetchone()
             _require_binding(check and tuple(check) == (verdict, when, raw), "三库裁决写入后核对失败")
-    # A cancellation or infrastructure error only updates the lease. Preserve the
-    # verdict index. Real verdicts still evict the snapshot before prewarming.
+    # Bound outcomes do not change visibility. Refresh the display in the background
+    # while evicting the verdict index for actual verdicts. Visibility changes still
+    # call invalidate_desk_views and must evict the snapshot immediately.
     lease_only = outcome in ("cancelled", "error")
-    _invalidate_desk_cache(app, desk, verdicts=not lease_only, soft=lease_only, trigger_refresh=True)
+    _invalidate_desk_cache(app, desk, verdicts=not lease_only, soft=True, trigger_refresh=True)
     return True
 
 
