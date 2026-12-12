@@ -13,7 +13,16 @@ from pathlib import Path
 from unittest.mock import patch
 
 from deploy import github_identity, reductions
-from deploy.desk import CHECK_SECONDS, Desk, NO_RESEARCH_DEADLINE, RECOVER_FAILURE_IP_LIMIT, _RECOVER_FAILURES, fleet_pass
+from deploy.desk import (
+    CHECK_SECONDS,
+    Desk,
+    NO_RESEARCH_DEADLINE,
+    RECOVER_FAILURE_GLOBAL_LIMIT,
+    RECOVER_FAILURE_IP_LIMIT,
+    _RECOVER_FAILURES,
+    contributor_pass,
+    fleet_pass,
+)
 from deploy import _legacy_cli_fixture as cli
 
 GAPS = [
@@ -293,6 +302,102 @@ class DeskTests(unittest.TestCase):
 
     def submit(self, token, *, pr=8, head="a" * 40):
         return self.request("submit", {"pr": pr, "head": head, "agent": {"model": "test-model", "harness": "codex"}}, token=token)
+
+    def test_missing_gist_spam_cannot_lock_out_the_global_auth_quota(self):
+        # #138 part 1: a missing gist is noise, not credential guessing, so
+        # 404-derived failures from many networks must not trip the global
+        # bucket and 429 every other user for an hour.
+        missing = github_identity.GithubProofError("github_proof_mismatch", 422, gist_missing=True)
+        with patch.object(github_identity, "verify_gist", side_effect=missing) as verify:
+            for i in range(RECOVER_FAILURE_GLOBAL_LIMIT):
+                ip = f"10.0.0.{i}"
+                status, data = self.desk.auth_challenge({"handle": f"victim{i}"}, ip, START)
+                self.assertEqual(status, 200)
+                status, _ = self.desk.auth_verify(
+                    {"handle": f"victim{i}", "gist": "f" * 32,
+                     "expires_at": data["expires_at"], "challenge": data["challenge"]},
+                    ip, START)
+                self.assertEqual(status, 422)
+        self.assertEqual(verify.call_count, RECOVER_FAILURE_GLOBAL_LIMIT)
+        with patch.object(github_identity, "verify_gist", return_value=(7, "fresh")):
+            status, data = self.desk.auth_challenge({"handle": "fresh"}, "10.9.9.9", START)
+            self.assertEqual(status, 200)
+            status, _ = self.desk.auth_verify(
+                {"handle": "fresh", "gist": "f" * 32,
+                 "expires_at": data["expires_at"], "challenge": data["challenge"]},
+                "10.9.9.9", START)
+        self.assertEqual(status, 200, data)
+
+    def test_guessing_storm_still_caps_the_global_auth_quota(self):
+        mismatch = github_identity.GithubProofError("github_proof_mismatch", 422)
+        with patch.object(github_identity, "verify_gist", side_effect=mismatch):
+            for i in range(RECOVER_FAILURE_GLOBAL_LIMIT):
+                ip = f"10.1.0.{i}"
+                status, data = self.desk.auth_challenge({"handle": f"h{i:02d}"}, ip, START)
+                self.assertEqual(status, 200)
+                status, _ = self.desk.auth_verify(
+                    {"handle": f"h{i:02d}", "gist": "f" * 32,
+                     "expires_at": data["expires_at"], "challenge": data["challenge"]},
+                    ip, START)
+                self.assertEqual(status, 422)
+        with patch.object(github_identity, "verify_gist", return_value=(8, "fresh")) as verify:
+            status, data = self.desk.auth_challenge({"handle": "fresh"}, "10.8.8.8", START + 1)
+            self.assertEqual(status, 200)
+            status, _ = self.desk.auth_verify(
+                {"handle": "fresh", "gist": "f" * 32,
+                 "expires_at": data["expires_at"], "challenge": data["challenge"]},
+                "10.8.8.8", START + 1)
+        self.assertEqual(status, 429)
+        verify.assert_not_called()
+
+    def test_missing_gist_failures_still_cap_each_network(self):
+        missing = github_identity.GithubProofError("github_proof_mismatch", 422, gist_missing=True)
+        with patch.object(github_identity, "verify_gist", side_effect=missing):
+            for _ in range(RECOVER_FAILURE_IP_LIMIT):
+                status, data = self.desk.auth_challenge({"handle": "sq"}, "10.4.4.4", START)
+                self.assertEqual(status, 200)
+                status, _ = self.desk.auth_verify(
+                    {"handle": "sq", "gist": "f" * 32,
+                     "expires_at": data["expires_at"], "challenge": data["challenge"]},
+                    "10.4.4.4", START)
+                self.assertEqual(status, 422)
+            with patch.object(github_identity, "verify_gist", side_effect=missing) as verify:
+                status, data = self.desk.auth_challenge({"handle": "sq"}, "10.4.4.4", START)
+                self.assertEqual(status, 200)
+                status, _ = self.desk.auth_verify(
+                    {"handle": "sq", "gist": "f" * 32,
+                     "expires_at": data["expires_at"], "challenge": data["challenge"]},
+                    "10.4.4.4", START)
+        self.assertEqual(status, 429)
+        verify.assert_not_called()
+
+    def test_anonymous_self_reported_handle_cannot_lock_verified_claim(self):
+        # #138 part 2: an unauthenticated claim under a self-reported handle
+        # must not hold the verified handle out of claiming.
+        status, data = self.desk.claim({"handle": "alice", "gap": GAPS[0]["id"]}, "10.5.0.1", START)
+        self.assertEqual(status, 201, data)
+        verified = contributor_pass(SECRET, 7, "alice", START + 3600)
+        status, data = self.desk.claim(
+            {"handle": "alice", "gap": GAPS[1]["id"]}, "10.5.0.2", START + 1, None, verified)
+        self.assertEqual(status, 201, data)
+
+    def test_unbound_leases_still_cap_their_own_network(self):
+        status, _ = self.desk.claim({"handle": "bob", "gap": GAPS[0]["id"]}, "10.6.0.1", START)
+        self.assertEqual(status, 201)
+        status, data = self.desk.claim({"handle": "bob", "gap": GAPS[1]["id"]}, "10.6.0.1", START + 1)
+        self.assertEqual(status, 409, data)
+        # A different network is not blocked by someone else's unbound lease.
+        status, data = self.desk.claim({"handle": "bob", "gap": GAPS[1]["id"]}, "10.6.0.2", START + 1)
+        self.assertEqual(status, 201, data)
+
+    def test_verified_uid_still_caps_its_own_unsubmitted_leases(self):
+        verified = contributor_pass(SECRET, 7, "alice", START + 3600)
+        status, _ = self.desk.claim(
+            {"handle": "alice", "gap": GAPS[0]["id"]}, "10.7.0.1", START, None, verified)
+        self.assertEqual(status, 201)
+        status, data = self.desk.claim(
+            {"handle": "alice", "gap": GAPS[1]["id"]}, "10.7.0.2", START + 1, None, verified)
+        self.assertEqual(status, 409, data)
 
     def authorization(self, **changes):
         result = {

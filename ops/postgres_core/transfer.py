@@ -72,7 +72,10 @@ def create_desk_views(pg, schema, role):
         cols = [ident(c) for c in fields if c not in ("desk","task_rev","lease_seq")]
         if name == "goldbach_leases":
             cols.append("lease_seq AS rowid")
-        pg.execute(f"CREATE VIEW {ident(scope)}.{ident(name)} WITH (security_barrier=true) AS "
+        # Do not set security_barrier=true: web_role already has direct CRUD on core_* tables,
+        # and security_barrier blocks pushing non-LEAKPROOF core_json_bytea() and join quals
+        # into partial expression indexes (e.g. verdicts.accepted_proved_lemma).
+        pg.execute(f"CREATE VIEW {ident(scope)}.{ident(name)} AS "
                    f"SELECT {','.join(cols)} FROM {ident(schema)}.{ident(table)} "
                    "WHERE desk=current_setting('goldbach.desk')")
     pg.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA {ident(scope)} TO {ident(role)}")

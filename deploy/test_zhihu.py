@@ -862,3 +862,43 @@ class ZhihuLinkTests(unittest.TestCase):
         self.assertIn(b"/github-start", page)
         status, _, page = self.request("GET", self.home, cookie=cookie)
         self.assertNotIn(b"ABCD-1234", page)
+
+    def test_publish_conflict_with_different_github_account_returns_409(self):
+        cookie, csrf = self.login()
+        status, _, _ = self.request("POST", self.home + "/challenge", {"csrf": csrf, "handle": "alice"}, cookie)
+        self.assertEqual(status, 303)
+        cookie, csrf = self.page(cookie)
+        status, _, _ = self.request(
+            "POST", self.home + "/bind", {"csrf": csrf, "gist": self.gist, "public": "yes"}, cookie)
+        self.assertEqual(status, 303)
+        self.assertIn("alice", self.app.public_profiles())
+
+        # 同一知乎主体改绑另一个 GitHub 账号：所有权 WHERE 必须拦下（409），
+        # 原绑定保持不动。这条冲突判定在 PostgreSQL 上曾因 SELECT changes()
+        # 透传失败而变成裸 400（#249）。
+        status, _, _ = self.request("POST", self.home + "/challenge", {"csrf": csrf, "handle": "bob"}, cookie)
+        self.assertEqual(status, 303)
+        cookie, csrf = self.page(cookie)
+        with patch.object(oauth, "verify_gist", return_value=(999, "bob")):
+            status, _, _ = self.request(
+                "POST", self.home + "/bind", {"csrf": csrf, "gist": self.gist, "public": "yes"}, cookie)
+        self.assertEqual(status, 409)
+        self.assertIn("alice", self.app.public_profiles())
+
+    def test_publish_rebind_same_github_account_updates_profile(self):
+        cookie, csrf = self.login()
+        status, _, _ = self.request("POST", self.home + "/challenge", {"csrf": csrf, "handle": "alice"}, cookie)
+        self.assertEqual(status, 303)
+        cookie, csrf = self.page(cookie)
+        status, _, _ = self.request(
+            "POST", self.home + "/bind", {"csrf": csrf, "gist": self.gist, "public": "yes"}, cookie)
+        self.assertEqual(status, 303)
+
+        # 同一账号重绑走 DO UPDATE（rowcount=1），不得误报 409。
+        status, _, _ = self.request("POST", self.home + "/challenge", {"csrf": csrf, "handle": "alice"}, cookie)
+        self.assertEqual(status, 303)
+        cookie, csrf = self.page(cookie)
+        status, _, _ = self.request(
+            "POST", self.home + "/bind", {"csrf": csrf, "gist": self.gist, "public": "yes"}, cookie)
+        self.assertEqual(status, 303)
+        self.assertIn("alice", self.app.public_profiles())
