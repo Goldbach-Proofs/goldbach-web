@@ -280,5 +280,58 @@ class HandlerSoftInvalidateTests(unittest.TestCase):
         self.assertEqual(recorded, [(desk, False, True)])
 
 
+class RefreshCoalescingTests(unittest.TestCase):
+    def test_burst_soft_invalidations_coalesce_instead_of_rebuilding_back_to_back(self):
+        from web.board import trigger_background_refresh
+
+        cache = BoardCache()
+        cache.refresh_coalesce_s = 0.25
+        cache.refresh_coalesce_max_s = 0.5
+        desk = _Sluggable("goldbach")
+        cache.snapshots[desk] = (time.monotonic() + 10, *_payload())
+
+        build_times = []
+
+        class _App:
+            BOARD_CACHE = cache
+
+            def research_status(self, target, **_kw):
+                build_times.append(time.monotonic())
+                return {"gaps": [], "counts": {"accepted": len(build_times), "published": 1}}
+
+        app = _App()
+        # First invalidation on an idle desk runs immediately.
+        cache.invalidate(desk, verdicts=True, soft=True)
+        t0 = time.monotonic()
+        trigger_background_refresh(app, desk)
+        deadline = time.monotonic() + 2.0
+        while desk in cache.refreshing and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(build_times), 1)
+        self.assertLess(build_times[0] - t0, 0.2)
+
+        # Rapid burst right after build 1 must wait for the coalesce window and run only once.
+        for _ in range(5):
+            cache.invalidate(desk, verdicts=True, soft=True)
+            trigger_background_refresh(app, desk)
+        deadline = time.monotonic() + 2.0
+        while desk in cache.refreshing and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(build_times), 2)
+        self.assertGreaterEqual(build_times[1] - build_times[0], 0.20)
+        self.assertGreaterEqual(cache.cache_stats()["snapshot_refresh_coalesced"], 1)
+
+    def test_hard_invalidation_clears_refresh_cooldown(self):
+        cache = BoardCache()
+        desk = _Sluggable("goldbach")
+        cache.snapshots[desk] = (time.monotonic() + 10, *_payload())
+        cache.last_refresh_finished[desk] = time.monotonic()
+
+        cache.invalidate(desk, verdicts=True, soft=False)
+
+        self.assertNotIn(desk, cache.snapshots)
+        self.assertNotIn(desk, cache.last_refresh_finished)
+
+
 if __name__ == "__main__":
     unittest.main()
