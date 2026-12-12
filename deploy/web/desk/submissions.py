@@ -312,7 +312,8 @@ class SubmissionsMixin:
         conn.execute("""
             UPDATE goldbach_leases SET pr = 0, head = ?, submitted_at = ?, expires_at = ?,
                 model = ?, harness = ?, harness_version = ?, agent_reported = 1, points = ?,
-                github_uid = COALESCE(?, github_uid), source_sha256 = ?, kproof_sha256 = ?
+                github_uid = COALESCE(?, github_uid), source_sha256 = ?, kproof_sha256 = ?,
+                reasoning_effort = ?, token_usage = ?, task_time_ms = ?
             WHERE token_hash = ?
         """, (
             submission_id,
@@ -325,6 +326,9 @@ class SubmissionsMixin:
             github_uid,
             source_sha256,
             kproof_sha256,
+            agent["reasoning_effort"],
+            agent["token_usage"],
+            agent["task_time_ms"],
             digest,
         ))
         ticket = self._build_upload_ticket(
@@ -368,7 +372,7 @@ class SubmissionsMixin:
         conn.execute("""
             UPDATE goldbach_leases SET pr = ?, head = ?, submitted_at = ?, expires_at = ?,
                 model = ?, harness = ?, harness_version = ?, agent_reported = ?, points = ?,
-                github_uid = COALESCE(?, github_uid)
+                github_uid = COALESCE(?, github_uid), reasoning_effort = ?, token_usage = ?, task_time_ms = ?
             WHERE token_hash = ?
         """, (
             pr,
@@ -381,6 +385,9 @@ class SubmissionsMixin:
             1,
             points,
             github_uid,
+            agent["reasoning_effort"],
+            agent["token_usage"],
+            agent["task_time_ms"],
             digest,
         ))
         return 200, {

@@ -229,6 +229,12 @@ class TokenPriorityQueueTest(unittest.TestCase):
         r1 = h1.json_body()
         self.assertEqual(r1["priority"], 10)
         self.assertEqual(r1["queue"], "priority")
+        with self.store._lock:
+            row = self.store._conn.execute(
+                "SELECT reasoning_effort, token_usage, task_time_ms FROM submissions WHERE id=?",
+                (r1["submission_id"],),
+            ).fetchone()
+        self.assertEqual(tuple(row), (None, None, None))
 
         # 2. Publish token with opt-out header -> priority = 0
         h2 = _FakeHandler(

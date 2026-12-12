@@ -191,7 +191,13 @@ def compare(source, merged, table, dest, desk):
         after.append("rowid")
     if desk:
         expected.add("desk")
-    require(set(columns(merged, dest)) == expected, f"{dest} 字段不一致")
+    actual = set(columns(merged, dest))
+    added = actual - expected
+    if table in {"submissions", "goldbach_leases", "posted_reward_shares"} and added == schema.TELEMETRY_COLUMNS:
+        before.extend("NULL" for _ in added)
+        after.extend(q(c) for c in sorted(added))
+        expected.update(added)
+    require(actual == expected, f"{dest} 字段不一致")
     rows = Counter()
     old_count = new_count = extra = 0
     for row in source.execute(f"SELECT {','.join(before)} FROM {source_from}"):

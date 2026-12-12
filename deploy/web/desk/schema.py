@@ -174,6 +174,15 @@ def init_moderation_db(moderation_db):
             _mark_schema_ready(_AUX_SCHEMA_READY, "moderation", moderation_db, mconn)
 
 
+def ensure_submission_telemetry_columns(conn, table):
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    for column, data_type in (("reasoning_effort", "TEXT"), ("token_usage", "BIGINT"), ("task_time_ms", "BIGINT")):
+        if column not in columns:
+            if not isinstance(conn, sqlite3.Connection):
+                raise RuntimeError("PostgreSQL core requires the submission telemetry migration")
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {data_type}")
+
+
 def init_desk_db(desk, openings):
     """Initialize and migrate the desk SQLite database, returning the gap openings dict."""
     if _is_schema_ready(_DESK_SCHEMA_READY, "desk", desk.db_path):
@@ -226,6 +235,7 @@ def init_desk_db(desk, openings):
                 conn.execute(f"ALTER TABLE goldbach_leases ADD COLUMN {column} TEXT NOT NULL DEFAULT 'unknown'")
         if "agent_reported" not in columns:
             conn.execute("ALTER TABLE goldbach_leases ADD COLUMN agent_reported INTEGER NOT NULL DEFAULT 0")
+        ensure_submission_telemetry_columns(conn, "goldbach_leases")
 
         conn.execute("CREATE INDEX IF NOT EXISTS lease_target_module ON goldbach_leases(target_module)")
         conn.execute("CREATE INDEX IF NOT EXISTS lease_pr_head ON goldbach_leases(pr, head) WHERE pr>0")

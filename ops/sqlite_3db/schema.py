@@ -76,9 +76,20 @@ def _history(name):
     return ["dynamic", "baseline"]
 
 
+TELEMETRY_COLUMNS = frozenset({"reasoning_effort", "token_usage", "task_time_ms"})
+
+
+def has_telemetry(conn, table):
+    cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    present = cols & TELEMETRY_COLUMNS
+    if present and present != TELEMETRY_COLUMNS:
+        raise ValueError(f"{table} 提交统计字段不完整")
+    return bool(present)
+
+
 def create_empty(conn, name, *, include_recovery=False, include_click_targets=False,
                  include_mirrored_logos=False, include_desk_profiles=False, include_hard_flags=False,
-                 include_open_gap=False):
+                 include_open_gap=False, include_telemetry=False):
     """Create a schema-only fixture matching the 2026-12-08 source or its dev upgrade."""
     if name not in ALL_SOURCES:
         raise ValueError(f"未知源库 {name}")
@@ -92,6 +103,8 @@ def create_empty(conn, name, *, include_recovery=False, include_click_targets=Fa
             conn.executescript(_sections()["desk-profiles"])
         if name == "platform" and include_hard_flags:
             conn.executescript(_sections()["hard-flags"])
+        if name == "platform" and include_telemetry:
+            conn.executescript(_sections()["submission-telemetry"])
         return
     sections = ["desk", *_history(name)]
     if name != "hash-collision-lab":
@@ -100,6 +113,8 @@ def create_empty(conn, name, *, include_recovery=False, include_click_targets=Fa
         sections.append("recovery")
     if include_open_gap:
         sections.append("open-gap")
+    if include_telemetry:
+        sections.append("lease-telemetry")
     conn.executescript("\n".join(_sections()[section] for section in sections))
 
 
@@ -161,12 +176,12 @@ def _expected(sections):
         return _catalog(db)
 
 
-@lru_cache(maxsize=1)
-def _empty_desk_catalog():
+@lru_cache(maxsize=2)
+def _empty_desk_catalog(telemetry=False):
     # The auxiliary files found on 2026-12-10 contain the entire desk schema
     # except verdicts and its indexes. Match declarations, not just table names.
-    return {key: entry for key, entry in _expected(("desk", "recovery")).items()
-            if entry[0] != "verdicts"}
+    sections = ("desk", "recovery") + (("lease-telemetry",) if telemetry else ())
+    return {key: entry for key, entry in _expected(sections).items() if entry[0] != "verdicts"}
 
 
 def _check_empty_desk(conn, name, business):
@@ -181,7 +196,7 @@ def _check_empty_desk(conn, name, business):
 
 
 def validate_empty_control_plane(conn):
-    if _catalog(conn) != _empty_desk_catalog():
+    if _catalog(conn) != _empty_desk_catalog(has_telemetry(conn, "goldbach_leases")):
         raise ValueError("control_plane.sqlite3 占位库结构不符")
     _check_empty_desk(conn, "control_plane.sqlite3", {})
     if (conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
@@ -212,9 +227,13 @@ def validate(conn, name):
         sections.append("desk-profiles")
     if name == "platform" and has_hard_flags(t for kind, t in actual if kind == "table"):
         sections.append("hard-flags")
+    if name == "platform" and has_telemetry(conn, "submissions"):
+        sections.append("submission-telemetry")
     unopened = False
     if name in ALL_DESKS:
         sections = ["desk"]
+        if has_telemetry(conn, "goldbach_leases"):
+            sections.append("lease-telemetry")
         if ("index", "goldbach_leases_open_gap") in actual:
             sections.append("open-gap")
         # Existing desks keep their exact historical inventory. Fresh dev creates
@@ -239,7 +258,8 @@ def validate(conn, name):
     if unopened:
         business = {key: entry for key, entry in business.items() if entry[0] != "verdicts"}
     incidental = name in SHARED_STORES and ("table", "goldbach_leases") in actual
-    expected = {**business, **_empty_desk_catalog()} if incidental else business
+    expected = ({**business, **_empty_desk_catalog(has_telemetry(conn, "goldbach_leases"))}
+                if incidental else business)
     missing = sorted(expected.keys() - actual.keys())
     extra = sorted(actual.keys() - expected.keys())
     changed = sorted(key for key in actual.keys() & expected.keys() if actual[key] != expected[key])

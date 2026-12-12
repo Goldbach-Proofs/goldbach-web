@@ -113,6 +113,25 @@ health
 
 应见 `core_database=postgresql` 和 `writes_enabled=true`。开闸后即可能有用户写入。
 
+### 已绑定 PostgreSQL 的工作区升级提交统计
+
+已有 PostgreSQL 核心库应在启动新版 Web 前完成附加字段迁移；新导入的核心库由导入工具自动补列。先进入维护状态、停止写入并备份，再用前述 `op` 的方式运行**包含本次改动的版本**。第二个参数必须是待升级工作区中 `workspace.json` 旁的 `goldbach.sqlite3`，不能用其他环境的工作区。
+
+```bash
+op -c 'import sys
+from deploy.web.core_postgres import binding
+from ops.postgres_core.transfer import migrate_submission_telemetry
+from ops.postgres_core.workspace import operator_connections
+binding_info = binding(sys.argv[2])
+if not binding_info:
+    raise SystemExit("Workspace is not bound to PostgreSQL")
+schema, _ = binding_info
+with operator_connections(sys.argv[1]) as (_, owner):
+    migrate_submission_telemetry(owner, schema)' staging "$core_template_in_container"
+```
+
+迁移可以重复执行，不需要给 Web 应用账号授予 DDL 权限。命令成功后再启动新版并核对提交链路。
+
 ## 3. 从公网领题、提交、上传并核对入库
 
 在验收机的干净题库工作区执行，`CLI` 为官方 CLI 的绝对路径，`GAP` 为 Goldbach 桌本次题号。`PROOF` 为预先验证过的单文件证明，`ENTRY` 为领题返回的目标文件路径。`MODEL` 和 `HARNESS` 使用真实标识。CLI 的站点地址须为 staging，使用该站账号。执行 SSH 的主机变量应指向本次预发主机。

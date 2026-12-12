@@ -56,6 +56,9 @@ CREATE TABLE goldbach_leases (
     received_at INTEGER,
     receipt_id TEXT,
     direct_submission INTEGER NOT NULL DEFAULT 0,
+    reasoning_effort TEXT,
+    token_usage BIGINT,
+    task_time_ms BIGINT,
     PRIMARY KEY (desk, token_hash),
     UNIQUE (desk, lease_seq),
     UNIQUE (desk, run_id)
