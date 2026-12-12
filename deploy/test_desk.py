@@ -1572,6 +1572,57 @@ class DeskTests(unittest.TestCase):
             row = conn.execute("SELECT state, reason FROM reductions WHERE run=504").fetchone()
             self.assertEqual((row["state"], row["reason"]), ("surplus", "parent_removed"))
 
+    def test_verdict_head_sha_may_match_published_sha_of_non_first_lease(self):
+        # One merge commit can publish several accepted proofs: only the first lease
+        # takes the commit as its head, the others keep their registered head and
+        # record the publication in published_sha. A verdict declaring the published
+        # commit must be accepted for those leases too; comparing only against head
+        # raised ValueError out of the verdict store, past the sqlite3.Error guard,
+        # dropping the connection with no status line.
+        registered = "a" * 40
+        published = "b" * 40
+        with self.desk.transaction(write=True) as conn:
+            conn.execute(
+                """INSERT INTO goldbach_leases
+                   (token_hash, gap, statement_sha256, handle, ip_key, claimed_at, expires_at,
+                    absolute_expires_at, pr, head, submitted_at, run_id, kind, target_module,
+                    reward_pool_id, published_sha)
+                   VALUES (?, ?, ?, 'alice', 'ip', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    self.desk.token_hash("p" * 43),
+                    "L-goldbach-p160",
+                    "s" * 64,
+                    START,
+                    START + 3600,
+                    START + 3600,
+                    registered,
+                    START,
+                    5160,
+                    "prove",
+                    None,
+                    None,
+                    published,
+                ),
+            )
+            record = {
+                "run_id": 5160,
+                "run_attempt": 1,
+                "lemma_id": "L-goldbach-p160",
+                "verdict": "ACCEPTED",
+                "kind": "prove",
+                "head_sha": published,
+            }
+            self.desk.record_verdict(record, conn)
+            row = conn.execute(
+                "SELECT verdict, finished_at FROM goldbach_leases WHERE run_id = 5160"
+            ).fetchone()
+            self.assertEqual(row["verdict"], "ACCEPTED")
+        # The widened comparison is not a blanket accept: a head_sha matching neither
+        # the registered head nor the published sha must still be rejected.
+        with self.desk.transaction(write=True) as conn:
+            with self.assertRaises(ValueError):
+                self.desk.record_verdict({**record, "head_sha": "c" * 40}, conn)
+
     def test_static_reduction_unlocks_when_all_premises_proved_including_multi_path(self):
         gaps = [
             {"id": "L-goldbach-i1", "statement": "True 1", "role": "lemma"},

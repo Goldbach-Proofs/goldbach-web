@@ -542,7 +542,11 @@ class VerdictsMixin:
             ).fetchone()
             kind = record.get("kind", "prove")
             if lease and (
-                lease["kind"] != kind or (record.get("head_sha") and lease["head"] != record["head_sha"])
+                lease["kind"] != kind
+                or (
+                    record.get("head_sha")
+                    and record["head_sha"] not in (lease["head"], lease["published_sha"])
+                )
             ):
                 raise ValueError("Verdict differs from the authorized lease")
             if kind == "cut":
