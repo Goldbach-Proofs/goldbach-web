@@ -61,14 +61,18 @@ def bundle_limits_for_scopes(scopes: Iterable[str] | None) -> BundleLimits:
 
 
 COMPILE_PROFILES = (
-    "8j2t",
     "8j1t",
-    "4j2t",
     "4j1t",
-    "2j2t",
     "2j1t",
     "1j1t",
 )
+
+# Legacy 2t profiles from older CLI checkouts gracefully normalize to the 1t job-level tier.
+LEGACY_COMPILE_PROFILE_ALIASES = {
+    "8j2t": "8j1t",
+    "4j2t": "4j1t",
+    "2j2t": "2j1t",
+}
 
 
 def normalize_compile_profile(raw: Any) -> str:
@@ -78,6 +82,7 @@ def normalize_compile_profile(raw: Any) -> str:
     val = str(raw).strip().lower()
     if not val or val == "auto":
         return ""
+    val = LEGACY_COMPILE_PROFILE_ALIASES.get(val, val)
     if val not in COMPILE_PROFILES:
         allowed = ", ".join(["auto", *COMPILE_PROFILES])
         raise ValueError(f"invalid compile_profile {raw!r}; allowed: {allowed}")

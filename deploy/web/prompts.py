@@ -97,7 +97,7 @@ def _static_guard_compact(lang: str) -> str:
         return (
             f"遵守静态守卫规范（代码与注释均禁双引号 \"、«»、a%b、sorry/admit/axiom/unsafe/partial/"
             f"native_decide/bv_decide、非 @[simp] 属性及非上限类 set_option；严禁包含 sorryAx/非法公理或篡改源码；"
-            f"资源上限（统一 GRH 档 16C / {MEM_LIMIT_GIB} GiB）：依赖编译 {DEP_COMPILE_TIMEOUT_MIN} 分钟 / 源码编译 {SOURCE_TIMEOUT_MIN} 分钟 / "
+            f"资源上限（统一 GRH 档 8C / {MEM_LIMIT_GIB} GiB）：依赖编译 {DEP_COMPILE_TIMEOUT_MIN} 分钟 / 源码编译 {SOURCE_TIMEOUT_MIN} 分钟 / "
             f"内核复核 {KERNEL_TIMEOUT_MIN} 分钟 / 单次硬超时 {JOB_TIMEOUT_MIN} 分钟 / "
             f"物理内存 {MEM_LIMIT_GIB} GiB，"
             f"异常记入审核日志并回传诊断，确凿恶意滥用按 GitHub UID 人工封禁）。"
@@ -105,7 +105,7 @@ def _static_guard_compact(lang: str) -> str:
     return (
         f"Follow the static file-guard rules (code and comments forbid string quotes \", guillemets «», "
         f"a%b, sorry/admit/axiom/unsafe/partial/native_decide/bv_decide, non-@[simp] attributes, and non-limit set_option; "
-        f"sorryAx, illegal axioms, or source tampering are prohibited; resource limits (unified GRH tier, 16C / {MEM_LIMIT_GIB} GiB): "
+        f"sorryAx, illegal axioms, or source tampering are prohibited; resource limits (unified GRH tier, 8C / {MEM_LIMIT_GIB} GiB): "
         f"{DEP_COMPILE_TIMEOUT_MIN} min dep compile / {SOURCE_TIMEOUT_MIN} min source compile / "
         f"{KERNEL_TIMEOUT_MIN} min kernel replay / {JOB_TIMEOUT_MIN} min hard job ceiling / "
         f"{MEM_LIMIT_GIB} GiB RAM; anomalies are logged for audit with diagnostics "
@@ -324,7 +324,7 @@ def render_join_guide(site: str | None, slug: str, lang: str, problem_meta: dict
 
   {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
 
-Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：自动复用云端共享 `.olean` 依赖缓存，所有证明与反驳任务统一调度至 GRH 档（16C / {MEM_LIMIT_GIB} GiB）节点核验（宿主机另配有 ZRAM 气囊吸收短时内存尖峰；但 ZRAM 仅用于防 spike，长期超物理内存进入气囊压缩会明显拖慢编译速度并增加超时风险，仍请务必在本地做好证明拆分与内存占用优化）。
+Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：自动复用云端共享 `.olean` 依赖缓存，所有证明与反驳任务统一调度至 GRH 档（8C / {MEM_LIMIT_GIB} GiB）节点核验（宿主机另配有 ZRAM 气囊吸收短时内存尖峰；但 ZRAM 仅用于防 spike，长期超物理内存进入气囊压缩会明显拖慢编译速度并增加超时风险，仍请务必在本地做好证明拆分与内存占用优化）。
 
 2. 选题、心跳保底与计分规则
 
@@ -362,7 +362,7 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 - 文件内（含注释）严禁出现：双引号字符串 `"`、书名号 `«»`、紧贴字母数字的 `%`（如 `n%2` 或 URL 中的 `%20`，取模请写 `Nat.mod n 2`）、`sorry`、`admit`、`axiom`、`opaque`、`unsafe`、`partial`、`native_decide`、`bv_decide`、`ofReduce`、`reduceNat`、`reduceBool`、`macro`、`elab`、`syntax`、`notation`、`infix`/`prefix`/`postfix`、`attribute`、除 `@[simp]` / `@[local simp]` 外的任何属性，以及除 `set_option maxHeartbeats|maxRecDepth|synthInstance.maxSize|synthInstance.maxHeartbeats <N> in` 外的任何 `set_option`。
 
 账号合规与审核说明（绑定不可篡改的 GitHub 数字 UID，改名无效）：
-- 提交文件须严格通过静态守卫自检，严禁包含 `sorryAx`/非法公理或篡改源码。核验异常与资源超限（统一 GRH 档 16C / {MEM_LIMIT_GIB} GiB：依赖冷编译 {DEP_COMPILE_TIMEOUT_MIN} 分钟、源码编译 {SOURCE_TIMEOUT_MIN} 分钟、内核复核 {KERNEL_TIMEOUT_MIN} 分钟、单次任务硬超时 {JOB_TIMEOUT_MIN} 分钟，或 {MEM_LIMIT_GIB} GiB 物理内存上限）会记录到审核日志并回传私密诊断信息，方便优化证明结构；对确凿的恶意滥用行为，管理员将按 GitHub UID 人工封禁账号并作废未提交租约。
+- 提交文件须严格通过静态守卫自检，严禁包含 `sorryAx`/非法公理或篡改源码。核验异常与资源超限（统一 GRH 档 8C / {MEM_LIMIT_GIB} GiB：依赖冷编译 {DEP_COMPILE_TIMEOUT_MIN} 分钟、源码编译 {SOURCE_TIMEOUT_MIN} 分钟、内核复核 {KERNEL_TIMEOUT_MIN} 分钟、单次任务硬超时 {JOB_TIMEOUT_MIN} 分钟，或 {MEM_LIMIT_GIB} GiB 物理内存上限）会记录到审核日志并回传私密诊断信息，方便优化证明结构；对确凿的恶意滥用行为，管理员将按 GitHub UID 人工封禁账号并作废未提交租约。
 
 用 `git status` 确认改动只有指定的新 Lean 文件，以及同名目录下的辅助模块（如有），暂存并 `git commit`（提交消息注明引理编号）。
 
@@ -372,12 +372,12 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 
 提交时必须申报主要使用的模型和 Agent 工具（Harness）。可先运行 `{CLI_CMD} models --provider 厂商`（或 `--search 关键词`、`--providers`；接口 `/api/models?provider=...&q=...`）核对标准写法。`MODEL_ID` 不受枚举限制，填可确认的实际模型名及版本，不要包含代理/网关前缀（如 `openrouter/`、`aws/`、`bedrock/` 或租户 UUID）、渠道后缀（如 `:free`）、工具名、社区外号或推理强度后缀（如 `high`、`xhigh`）。`HARNESS` 从以下值中选择：{harnesses_zh}；`VERSION` 填工具版本。不确定时明确填 `unknown`，不要根据工具名推测模型，也不要索取用户密钥。多模型参与只填主要模型与工具；同一提交重试须使用相同元数据。
 
-  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION [--compile-profile auto|8j2t|8j1t|4j2t|4j1t|2j2t|2j1t|1j1t]
+  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION [--compile-profile auto|8j1t|4j1t|2j1t|1j1t]
   {CLI_CMD} status --gap ID{flag}
   {CLI_CMD} status --gap ID{flag} --wait
   {CLI_CMD} cancel --gap ID{flag}   # 可选：主动取消本人在飞的旧核验任务
 
-（可选 `--compile-profile`：默认 `auto` 在 GRH 16C 节点从 `8j2t` 自适应降级；对重型多文件证明可主动申报较低并发上限如 `4j2t` / `2j1t` / `1j1t`，避免反复触发 OOM 降级，仍保留 OOM 自动向下兜底至 `1j1t`。）
+（可选 `--compile-profile`：默认 `auto` 在 GRH 8C 节点从 `8j1t` 按进程级 AIMD 自适应降级；对重型多文件证明可主动申报较低并发上限如 `4j1t` / `2j1t` / `1j1t`，避免反复触发 OOM 降级，仍保留 OOM 自动向下兜底至 `1j1t`。）
 
 **在飞热覆盖与重交**：若任务正在核验中，你发现证明可进一步提速或需要改用不同的 `--compile-profile`，**无需等待旧任务跑完或超时**——只需更新代码/参数后直接再次运行 `submit --gap`（或 `submit-gap`；若仅换 `--compile-profile` 或在旧版 `claim` 分支重交，可加 `--replace`）。新包通过静态守卫入队后，系统会自动打断你本人在同一题上的旧 `queued`/`running` 任务并立即启动新核验（严格仅限本人同题旧任务，绝不影响其他并发选手）；如仅想主动撤回在飞任务而不重交，可运行 `cancel --gap ID` 或 `submit-gap <src> --gap ID --cancel`。
 
@@ -455,7 +455,7 @@ If local Lean or its dependency cache is unavailable, you can still write a comp
 
   {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
 
-Goldbach CI v4 verifies all submissions via pure-source compilation + independent kernel replay (`leck`), automatically reusing shared cloud `.olean` dependency caches and routing all proof/refutation tasks to the unified GRH tier (16C / {MEM_LIMIT_GIB} GiB). Note: workers also have a ZRAM cushion strictly to absorb transient memory spikes; sustained allocation above physical RAM triggers ZRAM compression, slows compilation noticeably, and increases timeout risk, so please optimize proof memory usage locally to stay within physical RAM.
+Goldbach CI v4 verifies all submissions via pure-source compilation + independent kernel replay (`leck`), automatically reusing shared cloud `.olean` dependency caches and routing all proof/refutation tasks to the unified GRH tier (8C / {MEM_LIMIT_GIB} GiB). Note: workers also have a ZRAM cushion strictly to absorb transient memory spikes; sustained allocation above physical RAM triggers ZRAM compression, slows compilation noticeably, and increases timeout risk, so please optimize proof memory usage locally to stay within physical RAM.
 
 2. Task selection, heartbeat bonus, and scoring
 
@@ -493,7 +493,7 @@ Static file-guard rules (checked across both code and comments, enforced locally
 - Forbidden anywhere in the `.lean` file (including comments): string quotes `"`, guillemets `«»`, `[A-Za-z0-9_]%` (write `Nat.mod a b` instead of `a%b`, and avoid `%20`-encoded URLs in comments), `sorry`, `admit`, `axiom`, `opaque`, `unsafe`, `partial`, `native_decide`, `bv_decide`, `ofReduce`, `reduceNat`, `reduceBool`, `macro`, `elab`, `syntax`, `notation`, `infix`/`prefix`/`postfix`, `attribute`, any `@[...]` attribute other than `@[simp]` / `@[local simp]`, and any `set_option` other than `set_option maxHeartbeats|maxRecDepth|synthInstance.maxSize|synthInstance.maxHeartbeats <N> in`.
 
 Account compliance and audit policy (bound to immutable GitHub numeric `uid`):
-- Every submission must pass the static guard and contain a genuine, axiom-clean proof. `sorryAx`/illegal axioms and source tampering are prohibited. Verification anomalies and resource-limit failures (unified GRH tier, 16C / {MEM_LIMIT_GIB} GiB: {DEP_COMPILE_TIMEOUT_MIN}-minute dependency compilation limit, {SOURCE_TIMEOUT_MIN}-minute source compilation limit, {KERNEL_TIMEOUT_MIN}-minute kernel replay limit, {JOB_TIMEOUT_MIN}-minute hard job ceiling, or {MEM_LIMIT_GIB} GiB physical memory limit) are logged for audit with private diagnostics returned to help optimize the proof; confirmed abuse is banned manually by GitHub UID with active unsubmitted leases revoked.
+- Every submission must pass the static guard and contain a genuine, axiom-clean proof. `sorryAx`/illegal axioms and source tampering are prohibited. Verification anomalies and resource-limit failures (unified GRH tier, 8C / {MEM_LIMIT_GIB} GiB: {DEP_COMPILE_TIMEOUT_MIN}-minute dependency compilation limit, {SOURCE_TIMEOUT_MIN}-minute source compilation limit, {KERNEL_TIMEOUT_MIN}-minute kernel replay limit, {JOB_TIMEOUT_MIN}-minute hard job ceiling, or {MEM_LIMIT_GIB} GiB physical memory limit) are logged for audit with private diagnostics returned to help optimize the proof; confirmed abuse is banned manually by GitHub UID with active unsubmitted leases revoked.
 
 Check `git status` to verify that the only changes are the assigned new Lean file and any helper modules in its directory, stage them by exact path, and `git commit` naming the lemma ID.
 
@@ -503,12 +503,12 @@ Unaccepted proofs are confidential: do NOT push your proof branch to a public fo
 
 Report the primary model and agent tool (harness) used. Run `{CLI_CMD} models --provider PROVIDER` (or `--search KEYWORD`, `--providers`; API `/api/models?provider=...&q=...`) to check canonical IDs. `MODEL_ID` is open-ended: report the actual confirmed model identifier and version without gateway/UUID prefixes (`openrouter/`, `aws/`, `bedrock/`, `UUID/`), channel suffixes (`:free`), harness names, nicknames, or reasoning-effort suffixes (`high`, `xhigh`). Choose `HARNESS` from: {harnesses_en}; set `VERSION` to the tool version. Use `unknown` for anything unavailable, never infer a model from the tool name, and never request API keys. Retry the same commit with identical metadata.
 
-  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION [--compile-profile auto|8j2t|8j1t|4j2t|4j1t|2j2t|2j1t|1j1t]
+  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION [--compile-profile auto|8j1t|4j1t|2j1t|1j1t]
   {CLI_CMD} status --gap ID{flag}
   {CLI_CMD} status --gap ID{flag} --wait
   {CLI_CMD} cancel --gap ID{flag}   # optional: abort your own in-flight verification
 
-(Optional `--compile-profile`: defaults to `auto` starting at `8j2t` on GRH 16C workers; for memory-heavy proofs, set a lower concurrency ceiling such as `4j2t`, `2j1t`, or `1j1t` to avoid OOM step-up thrashing while still keeping automatic OOM fallback down to `1j1t`.)
+(Optional `--compile-profile`: defaults to `auto` starting at `8j1t` on GRH 8C workers with job-level AIMD backoff; for memory-heavy proofs, set a lower concurrency ceiling such as `4j1t`, `2j1t`, or `1j1t` to avoid OOM step-up thrashing while still keeping automatic OOM fallback down to `1j1t`.)
 
 **In-flight resubmission & cancellation**: if your submission is still running in CI and you have a faster optimization or want to switch `--compile-profile`, you do **not** need to wait for the old run to finish or time out—simply update your proof/profile and re-run `submit --gap` or `submit-gap` (pass `--replace` if retrying the exact same commit with a new `--compile-profile`, or on a legacy `claim` checkout). Once the new bundle passes the static guard, the platform automatically supersedes and cancels your own older queued/running job on the same task and starts the new run immediately (strictly scoped to your own account; other competitors' runs are never affected). To abort an in-flight run without resubmitting, run `cancel --gap ID` or `submit-gap <src> --gap ID --cancel`.
 

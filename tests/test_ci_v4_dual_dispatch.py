@@ -1084,6 +1084,18 @@ class TestCiV4DualDispatch(unittest.TestCase):
                 )
             self.assertEqual(cm.exception.code, "invalid_compile_profile")
 
+            sub_legacy = self.store.create_submission(
+                task_id="L-goldbach-dual-a",
+                kind="prove",
+                files={"lean/Conjectures/Goldbach/DualA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := rfl\n"},
+                actor=self.alice,
+                compile_profile="4j2t",
+            )
+            self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 1)
+            pushed_meta, _ = self.fake_client.submitted[-1]
+            self.assertEqual(pushed_meta["job_id"], sub_legacy["job_id"])
+            self.assertEqual(pushed_meta["compile_profile"], "4j1t")
+
             sub = self.store.create_submission(
                 task_id="L-goldbach-dual-a",
                 kind="prove",
@@ -1178,14 +1190,14 @@ class TestCiV4DualDispatch(unittest.TestCase):
         with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
             # 1. Submit #1 via Desk + upload -> running on CI v4
             tok1 = "a" * 43
-            rec1 = _submit_direct(tok1, sha1, profile="8j2t")
+            rec1 = _submit_direct(tok1, sha1, profile="8j1t")
             sub1 = self.store.create_submission(
                 task_id="L-goldbach-dual-a",
                 kind="prove",
                 files={"lean/Conjectures/Goldbach/DualA.lean": src1},
                 actor=self.alice,
                 desk_submission_id=rec1["submission_id"],
-                compile_profile="8j2t",
+                compile_profile="8j1t",
             )
             self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 1)
             self._post_v4_webhook(
