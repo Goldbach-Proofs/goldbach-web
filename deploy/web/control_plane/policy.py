@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Iterable
+from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
@@ -17,6 +20,8 @@ LEAN_TOOLCHAIN = "leanprover/lean4:v4.36.0"
 MAX_FILE_BYTES = 128 * 1024            # 128 KiB per Lean file (split larger proofs into structured bundles)
 MAX_BUNDLE_BYTES = 16 * 1024 * 1024    # 16 MiB total for folder/archive submissions
 MAX_BUNDLE_FILES = 128                 # Up to 128 .lean files per submission
+MAX_DECOMPRESSED_BYTES = 18 * 1024 * 1024
+EXTENDED_DECOMPRESSED_BYTES = 20 * 1024 * 1024
 MAX_SUBDIR_DEPTH = 3                   # Up to 3 subdirectory levels under entry[:-5]/
 MAX_OUTSIDE_CLOSURE = 1024             # Transitive external Conjectures.* closure cap
 MAX_STATEMENT_CHARS = 8000
@@ -24,6 +29,36 @@ MAX_CUT_PREMISES = 4
 MIN_CUT_PREMISES = 2
 MAX_CUT_DEPTH = 8
 MAX_LIVE_CUTS_PER_PARENT = 3
+
+
+@dataclass(frozen=True)
+class BundleLimits:
+    profile: str
+    max_files: int | None
+    max_file_bytes: int | None
+    max_source_bytes: int
+    max_decompressed_bytes: int
+
+
+STANDARD_BUNDLE_LIMITS = BundleLimits(
+    "standard", MAX_BUNDLE_FILES, MAX_FILE_BYTES, MAX_BUNDLE_BYTES, MAX_DECOMPRESSED_BYTES,
+)
+EXTENDED_BUNDLE_LIMITS = BundleLimits(
+    "extended", None, MAX_FILE_BYTES, EXTENDED_DECOMPRESSED_BYTES, EXTENDED_DECOMPRESSED_BYTES,
+)
+ADMIN_BUNDLE_LIMITS = BundleLimits(
+    "admin", None, None, EXTENDED_DECOMPRESSED_BYTES, EXTENDED_DECOMPRESSED_BYTES,
+)
+
+
+def bundle_limits_for_scopes(scopes: Iterable[str] | None) -> BundleLimits:
+    permissions = set(scopes or ())
+    if permissions & {"admin", "super_admin"}:
+        return ADMIN_BUNDLE_LIMITS
+    if permissions & {"publish", "priority_queue"}:
+        return EXTENDED_BUNDLE_LIMITS
+    return STANDARD_BUNDLE_LIMITS
+
 
 COMPILE_PROFILES = (
     "8j2t",
@@ -321,6 +356,7 @@ def static_guard_files(
     kind: str,
     task_imports: list[str] | set[str],
     verified_modules: set[str],
+    limits: BundleLimits = STANDARD_BUNDLE_LIMITS,
 ) -> dict[str, Any]:
     """Run deterministic static guardrails across a single-file or folder submission.
 
@@ -329,8 +365,8 @@ def static_guard_files(
     errors: list[str] = []
     if not files:
         return {"ok": False, "errors": ["submission contains no files"], "imports": [], "uses_grh": False, "total_bytes": 0}
-    if len(files) > MAX_BUNDLE_FILES:
-        errors.append(f"too many files ({len(files)} > {MAX_BUNDLE_FILES})")
+    if limits.max_files is not None and len(files) > limits.max_files:
+        errors.append(f"too many files ({len(files)} > {limits.max_files})")
     if kind not in ("prove", "refute") and len(files) > 1:
         errors.append(f"kind={kind!r} supports only a single Lean file")
     if entry_file not in files:
@@ -347,9 +383,9 @@ def static_guard_files(
         total_bytes += size
         if size == 0:
             errors.append(f"{relpath}: file is empty")
-        if size > MAX_FILE_BYTES:
+        if limits.max_file_bytes is not None and size > limits.max_file_bytes:
             errors.append(
-                f"{relpath}: exceeds {MAX_FILE_BYTES} bytes (128 KiB) ({size} bytes); "
+                f"{relpath}: exceeds {limits.max_file_bytes} bytes (128 KiB) ({size} bytes); "
                 f"split into helper modules under {entry_prefix or '<entry>/'} and upload as a structured archive"
             )
         if relpath != entry_file:
@@ -366,8 +402,8 @@ def static_guard_files(
         except ValueError as exc:
             errors.append(str(exc))
 
-    if total_bytes > MAX_BUNDLE_BYTES:
-        errors.append(f"total bundle size {total_bytes} exceeds {MAX_BUNDLE_BYTES} bytes")
+    if total_bytes > limits.max_source_bytes:
+        errors.append(f"total bundle size {total_bytes} exceeds {limits.max_source_bytes} bytes")
 
     allowed_task_imports = set(task_imports)
     all_external_imports: set[str] = set()
@@ -419,23 +455,18 @@ def static_guard_files(
         except ValueError:
             entry_mod = ""
         if entry_mod and entry_mod in bundle_modules:
-            visiting: set[str] = set()
-            done: set[str] = set()
-
-            def _visit_local(node: str) -> None:
-                if node in visiting:
-                    errors.append(f"import cycle involving {node}")
-                    return
-                if node in done:
-                    return
-                visiting.add(node)
-                for dep in bundle_imports.get(node, ()):
-                    _visit_local(dep)
-                visiting.remove(node)
-                done.add(node)
-
-            _visit_local(entry_mod)
-            unreachable = sorted(bundle_modules - done)
+            reachable: dict[str, list[str]] = {}
+            pending = [entry_mod]
+            while pending:
+                node = pending.pop()
+                if node not in reachable:
+                    reachable[node] = bundle_imports.get(node, [])
+                    pending.extend(reachable[node])
+            try:
+                TopologicalSorter(reachable).prepare()
+            except CycleError as exc:
+                errors.append(f"import cycle involving {exc.args[1][0]}")
+            unreachable = sorted(bundle_modules - reachable.keys())
             if unreachable:
                 errors.append(f"unreachable helper modules not imported from {entry_mod}: {unreachable}")
 
@@ -640,13 +671,24 @@ def normalize_hard_flag_model(raw: Any) -> str:
     return low
 
 
-def export_policy_document(verified_imports_sha256: str) -> dict[str, Any]:
+def export_policy_document(
+    verified_imports_sha256: str,
+    *,
+    limits: BundleLimits = STANDARD_BUNDLE_LIMITS,
+) -> dict[str, Any]:
+    # Preserve numeric bounds for existing clients. Each file in the CI tar
+    # occupies at least one 512-byte header and one 512-byte data block.
+    max_files = limits.max_files
+    if max_files is None:
+        max_files = (limits.max_decompressed_bytes - 1024) // 1024
     return {
         "policy_version": POLICY_VERSION,
         "lean_toolchain": LEAN_TOOLCHAIN,
-        "max_file_bytes": MAX_FILE_BYTES,
-        "max_bundle_bytes": MAX_BUNDLE_BYTES,
-        "max_bundle_files": MAX_BUNDLE_FILES,
+        "bundle_profile": limits.profile,
+        "max_file_bytes": limits.max_file_bytes or limits.max_source_bytes,
+        "max_bundle_bytes": limits.max_source_bytes,
+        "max_bundle_files": max_files,
+        "max_bundle_decompressed_bytes": limits.max_decompressed_bytes,
         "max_subdir_depth": MAX_SUBDIR_DEPTH,
         "max_outside_closure": MAX_OUTSIDE_CLOSURE,
         "max_statement_chars": MAX_STATEMENT_CHARS,
