@@ -339,6 +339,32 @@ class DeskVisibilityTests(ThreeDatabaseHTTPFixture):
         self.call(sub_path)
         self.call(job_path)
 
+    def test_token_submission_persists_validated_telemetry(self):
+        path = "/api/v1/submissions"
+        encoded = base64.b64encode(b"theorem solved_demo : True := by trivial").decode("ascii")
+        proof = dict(task_id=self.tid, files=[{"path": "Proof.lean", "content_b64": encoded}], model="test-model")
+        first = json.loads(self.call(path, 201, method="POST", scope="submit", **proof))
+        for fields in ({"reasoning_effort": "private reasoning text"}, {"token_usage": -1},
+                       {"token_usage": False}, {"token_usage": "1"}, {"task_time_ms": 1.5},
+                       {"task_time_ms": 2**63}):
+            with self.subTest(fields=fields):
+                self.call(path, 400, method="POST", scope="submit", **proof, **fields)
+        with self.store._lock:
+            row = self.store._conn.execute("SELECT state FROM submissions WHERE id=?",
+                                           (first["submission_id"],)).fetchone()
+        self.assertEqual(row["state"], first["state"])
+        for fields, expected in (({}, (None, None, None)),
+                                 ({"reasoning_effort": "none", "token_usage": None, "task_time_ms": 0},
+                                  ("none", None, 0))):
+            sub = json.loads(self.call(path, 201, method="POST", scope="submit", **proof, **fields))
+            with self.store._lock:
+                row = self.store._conn.execute(
+                    "SELECT model, reasoning_effort, token_usage, task_time_ms FROM submissions WHERE id=?",
+                    (sub["submission_id"],),
+                ).fetchone()
+            self.assertEqual(tuple(row), ("test-model", *expected))
+            self.assertTrue({"reasoning_effort", "token_usage", "task_time_ms"}.isdisjoint(sub))
+
     def test_submission_accepts_a_hidden_task_by_id(self):
         desk_path = "/api/v1/desks/erdos/visibility"
         task_path = "/api/v1/tasks/" + self.tid + "/visibility"

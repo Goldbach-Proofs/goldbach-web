@@ -25,6 +25,8 @@ def split_database(target, db_path, path, name, desk, totals):
         out.execute('PRAGMA foreign_keys=ON')
         known = name in schema.ALL_SOURCES
         mapping_name = name if known else 'verdicts'
+        telemetry = (schema.has_telemetry(target, 'goldbach_leases') if desk else
+                     name == 'platform' and schema.has_telemetry(target, 'submissions'))
         if known:
             # Rebuild a complete usable desk even if the original lazy schema
             # lacked verdicts. It may have received its first verdict since.
@@ -34,6 +36,7 @@ def split_database(target, db_path, path, name, desk, totals):
                 include_mirrored_logos=name == 'contributor-links' and 'mirrored_cdn_logos' in c.tables(target),
                 include_desk_profiles=name == 'platform' and 'desk_profiles' in c.tables(target),
                 include_hard_flags=name == 'platform' and schema.has_hard_flags(c.tables(target)),
+                include_telemetry=telemetry,
             )
         else:
             # A desk introduced after cutover has no retired legacy-only tables.
@@ -41,6 +44,8 @@ def split_database(target, db_path, path, name, desk, totals):
             sections = schema._sections()
             for section in ('desk', 'accepted_lemma', 'recovery'):
                 out.executescript(sections[section])
+            if telemetry:
+                out.executescript(sections['lease-telemetry'])
         water = (dict(target.execute('SELECT entity,last_id FROM desk_sequences WHERE desk=?', (desk,)))
                  if desk else c.sequences(target))
         if desk:

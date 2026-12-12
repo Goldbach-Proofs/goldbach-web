@@ -557,27 +557,37 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         lease_token = "t" * 43
         auth_pass = contributor_pass(self.rt.current_app.SECRET, 12345, "matthew-test", int(time.time()) + 3600)
 
-        st, _, raw = self._req(
-            "POST",
-            "/api/desk/submit-direct",
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {lease_token}",
-                "X-Goldbach-Auth": auth_pass,
-            },
-            body=json.dumps({
-                "gap": tid,
-                "kind": "prove",
-                "module": gap["module"],
-                "statement_sha256": hashlib.sha256(stmt.encode("utf-8")).hexdigest(),
-                "source_sha256": source_sha,
-                "kproof_sha256": None,
-                "agent": {"model": "gpt-5", "harness": "codex", "harness_version": "1.0"},
-            }).encode("utf-8"),
-        )
-        self.assertEqual(st, 200, raw.decode("utf-8", "replace"))
+        agent = {"model": "gpt-5", "harness": "codex", "harness_version": "1.0",
+                 "reasoning_effort": "xhigh", "token_usage": 0, "task_time_ms": 4321}
+
+        def submit_direct(**overrides):
+            return self._req(
+                "POST", "/api/desk/submit-direct",
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {lease_token}",
+                         "X-Goldbach-Auth": auth_pass},
+                body=json.dumps({
+                    "gap": tid, "kind": "prove", "module": gap["module"],
+                    "statement_sha256": hashlib.sha256(stmt.encode("utf-8")).hexdigest(),
+                    "source_sha256": source_sha, "kproof_sha256": None,
+                    "agent": {**agent, **overrides},
+                }).encode("utf-8"),
+            )
+
+        st, _, raw = submit_direct(task_time_ms=-1)
+        self.assertEqual(st, 400, raw)
+        st, _, raw = submit_direct()
+        self.assertEqual(st, 200, raw)
         receipt = json.loads(raw)
+        st, _, raw = submit_direct(token_usage=1)
+        self.assertEqual(st, 409, raw)
+        st, _, raw = submit_direct()
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(json.loads(raw)["submission_id"], receipt["submission_id"])
         self.assertTrue(receipt["upload_url"].endswith("/api/v1/desk-upload"), receipt)
+        with self.rt.current_app.DESKS["goldbach"].transaction(write=False) as conn:
+            row = conn.execute("SELECT model, reasoning_effort, token_usage, task_time_ms "
+                               "FROM goldbach_leases WHERE head=?", (receipt["submission_id"],)).fetchone()
+        self.assertEqual(tuple(row), ("gpt-5", "xhigh", 0, 4321))
 
         # 4) Legacy CLI PUTs GBDL v1 gzip bundle with signed X-Goldbach-Upload-Ticket
         gbdl_v1 = b"GBDL\x01" + struct.pack("<I", len(proof_bytes)) + proof_bytes + struct.pack("<I", 0)
@@ -594,6 +604,19 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         self.assertEqual(st, 200, raw.decode("utf-8", "replace"))
         upload_res = json.loads(raw)
         self.assertTrue(upload_res["received"])
+        sub_id = upload_res["control_plane_submission_id"]
+        with cp.store._lock:
+            row = cp.store._conn.execute(
+                "SELECT model, reasoning_effort, token_usage, task_time_ms FROM submissions WHERE id=?",
+                (sub_id,),
+            ).fetchone()
+            payload, = cp.store._conn.execute("SELECT payload_json FROM jobs WHERE id=?", (upload_res["job_id"],)).fetchone()
+        self.assertEqual(tuple(row), ("gpt-5", "xhigh", 0, 4321))
+        fields = {"reasoning_effort", "token_usage", "task_time_ms"}
+        self.assertTrue(fields.isdisjoint(json.loads(payload)))
+        st, _, raw = self._req("GET", f"/api/v1/submissions/{sub_id}")
+        self.assertEqual(st, 200, raw)
+        self.assertTrue(fields.isdisjoint(json.loads(raw)))
 
         # 5) CI v4 webhook accepts & archives job -> legacy `goldbach.py status` shows accepted + published_sha!
         job_id = upload_res["job_id"]

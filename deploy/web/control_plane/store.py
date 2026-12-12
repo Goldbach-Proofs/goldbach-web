@@ -20,6 +20,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from ..desk.models import submission_telemetry
+from ..desk.schema import ensure_submission_telemetry_columns
 from . import ci_v4, policy
 
 DEFAULT_DESKS = (
@@ -423,6 +425,13 @@ class PlatformStore:
             try:
                 with self._lock:
                     self._ensure_submission_priority_column_locked()
+                    if isinstance(self._conn, sqlite3.Connection):
+                        with self._tx():
+                            ensure_submission_telemetry_columns(self._conn, "submissions")
+                            ensure_submission_telemetry_columns(self._conn, "goldbach_leases")
+                    else:
+                        ensure_submission_telemetry_columns(self._conn, "submissions")
+                        ensure_submission_telemetry_columns(self._conn, "goldbach_leases")
                     self._migrate_token_scopes_locked()
                 self._rebuild_verified_index()
             except BaseException:
@@ -565,6 +574,8 @@ class PlatformStore:
             self._conn.execute("ALTER TABLE verified_proofs ADD COLUMN ci_backend TEXT NOT NULL DEFAULT 'v3'")
 
         self._ensure_submission_priority_column_locked()
+        with self._tx():
+            ensure_submission_telemetry_columns(self._conn, "submissions")
 
         self._conn.execute(
             """
@@ -2737,6 +2748,9 @@ class PlatformStore:
         model: str = "",
         harness: str = "",
         harness_version: str = "",
+        reasoning_effort: str | None = None,
+        token_usage: int | None = None,
+        task_time_ms: int | None = None,
         target_module: str | None = None,
         target_file: str | None = None,
         desk_submission_id: str = "",
@@ -2749,6 +2763,11 @@ class PlatformStore:
             norm_compile_profile = policy.normalize_compile_profile(compile_profile)
         except ValueError as exc:
             raise StoreError("invalid_compile_profile", str(exc), status=422)
+        try:
+            telemetry = submission_telemetry(reasoning_effort=reasoning_effort, token_usage=token_usage,
+                                             task_time_ms=task_time_ms)
+        except ValueError as exc:
+            raise StoreError(str(exc), str(exc)) from exc
         eff_priority = max(0, min(MAX_SUBMISSION_PRIORITY, int(priority or 0)))
         limits = policy.bundle_limits_for_scopes(actor.get("scopes"))
 
@@ -2951,14 +2970,16 @@ class PlatformStore:
                     INSERT INTO submissions(
                         id, desk, task_id, kind, module, entry_file, actor_id, handle,
                         model, harness, harness_version, bundle_sha256, file_count, total_bytes,
-                        files_json, uses_grh, priority, state, created_at
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        files_json, uses_grh, priority, state, created_at,
+                        reasoning_effort, token_usage, task_time_ms
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         sub_id, desk, task_id, kind, module, entry_file, actor["actor_id"], actor["handle"],
                         model.strip(), harness.strip(), harness_version.strip(), bundle_sha,
                         len(file_records), guard["total_bytes"], json.dumps(file_records),
                         1 if guard["uses_grh"] else 0, eff_priority, "queued", now,
+                        telemetry["reasoning_effort"], telemetry["token_usage"], telemetry["task_time_ms"],
                     ),
                 )
                 capability = "grh" if guard["uses_grh"] else "standard"

@@ -303,6 +303,23 @@ class DeskTests(unittest.TestCase):
     def submit(self, token, *, pr=8, head="a" * 40):
         return self.request("submit", {"pr": pr, "head": head, "agent": {"model": "test-model", "harness": "codex"}}, token=token)
 
+    def test_pr_submission_persists_and_freezes_private_telemetry(self):
+        token = self.claim()
+        agent = {"model": "test-model", "harness": "codex", "reasoning_effort": "low",
+                 "token_usage": 0, "task_time_ms": None}
+        body = {"pr": 8, "head": "a" * 40, "agent": agent}
+        self.assertEqual(self.request("submit", {**body, "agent": {**agent, "token_usage": -1}}, token=token),
+                         (400, {"error": "invalid_token_usage"}))
+        self.assertEqual(self.request("submit", body, token=token)[0], 200)
+        self.assertEqual(self.request("submit", {**body, "agent": {**agent, "token_usage": 1}}, token=token),
+                         (409, {"error": "submission_metadata_frozen"}))
+        self.assertEqual(self.request("submit", body, token=token)[0], 200)
+        self.assertEqual(self.request("submit", {"pr": 8, "head": "a" * 40}, token=token)[0], 200)
+        with self.desk.transaction(write=False) as conn:
+            row = conn.execute("SELECT model, reasoning_effort, token_usage, task_time_ms "
+                               "FROM goldbach_leases WHERE pr=8").fetchone()
+        self.assertEqual(tuple(row), ("test-model", "low", 0, None))
+
     def test_missing_gist_spam_cannot_lock_out_the_global_auth_quota(self):
         # #138 part 1: a missing gist is noise, not credential guessing, so
         # 404-derived failures from many networks must not trip the global

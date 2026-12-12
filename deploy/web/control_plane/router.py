@@ -1065,6 +1065,9 @@ class ControlPlane:
                         model=str(meta.get("model", "")),
                         harness=str(meta.get("harness", "")),
                         harness_version=str(meta.get("harness_version", "")),
+                        reasoning_effort=meta.get("reasoning_effort"),
+                        token_usage=meta.get("token_usage"),
+                        task_time_ms=meta.get("task_time_ms"),
                         compile_profile=str(meta.get("compile_profile", "")),
                         priority=eff_priority,
                     )
@@ -1454,12 +1457,13 @@ class ControlPlane:
         desks = getattr(self.app_view, "DESKS", None) or {}
         desk_obj = desks.get(desk_slug)
         model, harness, harness_version = "", "goldbach.py", ""
+        telemetry = {}
         has_desk_lease = False
         if desk_obj is not None and desk_sub_id:
             with desk_obj.transaction(write=False) as dconn:
                 lrow = dconn.execute(
-                    "SELECT model, harness, harness_version, received_at, run_id, verdict "
-                    "FROM goldbach_leases WHERE pr = 0 AND head = ?",
+                    "SELECT model, harness, harness_version, received_at, run_id, verdict, "
+                    "reasoning_effort, token_usage, task_time_ms FROM goldbach_leases WHERE pr = 0 AND head = ?",
                     (desk_sub_id,),
                 ).fetchone()
                 if lrow is not None:
@@ -1478,6 +1482,7 @@ class ControlPlane:
                     model = str(lrow["model"] or "")
                     harness = str(lrow["harness"] or "goldbach.py")
                     harness_version = str(lrow["harness_version"] or "")
+                    telemetry = {key: lrow[key] for key in ("reasoning_effort", "token_usage", "task_time_ms")}
 
         if desk_obj is not None and not self.store.task_exists(task_id):
             bridge.ensure_legacy_cut_task_seeded(self.store, desk_slug, desk_obj, task_id)
@@ -1513,6 +1518,7 @@ class ControlPlane:
             desk_submission_id=desk_sub_id,
             compile_profile=str(ticket.get("compile_profile") or ""),
             priority=eff_priority,
+            **telemetry,
         )
         if (desk_obj is not None and desk_sub_id and has_desk_lease
                 and self.store.three_db_lifecycle is None):

@@ -165,7 +165,10 @@ def import_one(target, path, name, info):
                 dest, old, new = mapping(source, name, table)
                 without_rowid = [col for col in new if col != "rowid"]
                 required = set(without_rowid) | ({"desk"} if desk else set())
-                require(set(columns(target, dest)) == required, f"{name}.{table} 目标字段不匹配")
+                actual = set(columns(target, dest))
+                if desk and table == "goldbach_leases":
+                    required.update(schema.TELEMETRY_COLUMNS)
+                require(actual == required, f"{name}.{table} 目标字段不匹配")
                 # Legacy cuts were enumerated in insertion order. Preserve it across desks.
                 order = " ORDER BY rowid" if desk and table == "cut_tasks" else ""
                 target.execute(
@@ -188,6 +191,8 @@ def build(paths, directory, records):
         require(db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",),
                 "核心目标库无法切换到单文件模式")
         db.execute("PRAGMA foreign_keys=ON")
+        if not schema.has_telemetry(db, "submissions"):
+            db.executescript(schema._sections()["submission-telemetry"])
         db.executescript(Path(__file__).with_name("desks.sql").read_text(encoding="utf-8"))
         db.executescript(OUTBOX.format(name="core_outbox"))
         with db:
