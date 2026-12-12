@@ -129,7 +129,14 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
             cache.snapshots[desk] = (time.monotonic() + 10, {}, {"by_id": {}})
         return cache
 
+    def test_first_public_task_evicts_only_the_empty_board(self):
+        cache = self._warm_task_boards()
+        self._create_admin_task("L-goldbach-board-first", "∀ n : Nat, n + 1 = n + 1")
+        self.assertNotIn(self.goldbach_desk, cache.snapshots)
+        self.assertIn(self.erdos_desk, cache.snapshots)
+
     def test_new_public_task_keeps_boards_but_hide_and_republish_evict(self):
+        self._create_admin_task("L-goldbach-board-existing", "∀ n : Nat, n + 2 = n + 2")
         cache = self._warm_task_boards()
         tid = "L-goldbach-board-add"
         self._create_admin_task(tid, "∀ n : Nat, n + 1 = n + 1")
@@ -896,6 +903,7 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertEqual(st, 202, queued)
         job_id = queued["job_id"]
         wh_secret = "gov-test-ci-v4-secret"
+        self._create_admin_task("L-goldbach-board-before-async", "∀ n : Nat, n + 23 = n + 23")
         cache = self._warm_task_boards()
         with patch.dict(os.environ, {"GOLDBACH_CI_V4_TOKEN": wh_secret}):
             wh_body = {

@@ -2038,6 +2038,7 @@ def sync_dynamic_tasks_to_desks(
     projected = None
     restored = set()
     membership_changed = False
+    initially_empty = {slug for slug, desk in desks.items() if not desk.gaps} if newly_created else set()
     # Only insert receipts can use stale public boards. Recheck the rows in case
     # a visibility change or move raced the post-commit projection.
     additions_only = (
@@ -2303,7 +2304,9 @@ def sync_dynamic_tasks_to_desks(
         # Invalidation already soft-expires dependent desks. Only prewarm the
         # affected desks, without dropping every other desk's cached verdicts.
         for slug in touched_desks:
-            _invalidate_desk_cache(app, desks[slug], verdicts=True, soft=True, trigger_refresh=True)
+            # A newly launched desk must show its first task immediately.
+            _invalidate_desk_cache(app, desks[slug], verdicts=True,
+                                   soft=slug not in initially_empty, trigger_refresh=True)
         return synced
 
     if service is not None and membership_changed:
