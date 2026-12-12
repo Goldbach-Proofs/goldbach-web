@@ -3688,6 +3688,54 @@ class PlatformStore:
             self._check_ready_assemblies_locked(created[0]["id"], now)
         return created
 
+    def _assembly_target_blocked_locked(self, target_id: str, *, max_unmerged_retries: int = 5) -> bool:
+        """Return True if an assembly target is already active, accepted, or genuinely rejected.
+
+        Historical/transient rejections caused solely by CI v4 Merge Train lag
+        (`is not merged in main branch`) remain eligible for re-enqueueing once premises merge.
+        """
+        rows = self._conn.execute(
+            "SELECT state, stage, result_json FROM jobs WHERE kind='assembly' AND target_id=?",
+            (target_id,),
+        ).fetchall()
+        unmerged_rejections = 0
+        for row in rows:
+            st = str(row["state"] or "")
+            if st in ("queued", "running"):
+                return True
+            if st == "completed":
+                stage = str(row["stage"] or "")
+                res_raw = str(row["result_json"] or "")
+                if stage == "rejected" and "is not merged in main branch" in res_raw.lower():
+                    unmerged_rejections += 1
+                    continue
+                return True
+        return unmerged_rejections >= max_unmerged_retries
+
+    def unarchived_verified_modules(self, modules: list[str], *, max_age_s: int = 1800) -> set[str]:
+        """Return subset of `modules` recently verified in `verified_proofs` without an archived commit SHA.
+
+        Only considers proofs verified within `max_age_s` seconds so historical rows missing
+        `archived_commit_sha` (e.g. from archive conflicts or older migrations) never permanently
+        block assembly; CI v4's `main` branch remains the authoritative check on dispatch.
+        """
+        clean = sorted({str(m).strip() for m in modules if str(m).strip()})
+        if not clean:
+            return set()
+        placeholders = ",".join("?" for _ in clean)
+        cutoff = int(time.time()) - max(0, int(max_age_s))
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT module FROM verified_proofs
+                WHERE module IN ({placeholders})
+                  AND (archived_commit_sha IS NULL OR archived_commit_sha = '')
+                  AND verified_at >= ?
+                """,
+                (*clean, cutoff),
+            ).fetchall()
+        return {str(r["module"]) for r in rows}
+
     def _check_ready_assemblies_locked(self, solved_task_id: str, now: int) -> None:
         reds = self._conn.execute(
             """
@@ -3710,11 +3758,7 @@ class PlatformStore:
             ).fetchall()
             if not premises or not all(p["status"] == "proved" for p in premises):
                 continue
-            existing = self._conn.execute(
-                "SELECT 1 FROM jobs WHERE kind='assembly' AND target_id=? AND state IN ('queued','running','completed')",
-                (red["id"],),
-            ).fetchone()
-            if existing:
+            if self._assembly_target_blocked_locked(red["id"]):
                 continue
 
             parent = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (red["parent_id"],)).fetchone()
@@ -3815,11 +3859,7 @@ class PlatformStore:
             parent = self._conn.execute("SELECT status, imports_json FROM tasks WHERE id = ?", (parent_id,)).fetchone()
             if not parent or parent["status"] != "open":
                 return None
-            existing = self._conn.execute(
-                "SELECT 1 FROM jobs WHERE kind='assembly' AND target_id=? AND state IN ('queued','running','completed')",
-                (target_key,),
-            ).fetchone()
-            if existing:
+            if self._assembly_target_blocked_locked(target_key):
                 return None
             parent_stmt_imports = [
                 str(m).strip() for m in json.loads(parent["imports_json"] or "[]") if str(m).strip()
@@ -4168,6 +4208,7 @@ class PlatformStore:
                     "target_id": r["target_id"],
                     "capability": r["capability"],
                     "created_at": int(r["created_at"]),
+                    "ci_v4_attempts": int(r["ci_v4_attempts"] or 0),
                     "payload": json.loads(r["payload_json"] or "{}"),
                     "submitter": r["sub_handle"] or r["draft_handle"] or "contributor",
                     "model": r["sub_model"] or "",
@@ -4208,6 +4249,22 @@ class PlatformStore:
                 """,
                 (attempts, now + backoff, str(error)[:1000], job_id),
             )
+
+    def nudge_waiting_ci_v4_assemblies(self) -> int:
+        """Reset retry backoff on queued CI v4 assembly jobs waiting for premise merges."""
+        with self._tx():
+            cur = self._conn.execute(
+                """
+                UPDATE jobs
+                SET ci_v4_next_retry_at = 0
+                WHERE ci_backend = 'v4'
+                  AND kind = 'assembly'
+                  AND state = 'queued'
+                  AND ci_v4_dispatched_at IS NULL
+                  AND ci_v4_next_retry_at > 0
+                """
+            )
+            return int(cur.rowcount or 0)
 
     def reject_ci_v4_dispatch(self, job_id: str, diagnostic: str) -> dict[str, Any] | None:
         now = int(time.time())
