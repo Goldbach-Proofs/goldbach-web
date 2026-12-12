@@ -297,6 +297,13 @@ class PostgresHTTPTests(PostgresFixture, http.ThreeDatabaseHTTPTests):
 
 @unittest.skipUnless(TEST_DSN, "requires a disposable PostgreSQL test database")
 class PostgresVisibilityTests(PostgresFixture, http.DeskVisibilityTests):
+    def test_handoff_public_projection_is_stable_and_tracks_visibility(self):
+        from ops.phase1_handoff import public_scope
+        before = public_scope(self.work)
+        self.assertEqual(public_scope(self.work), before)
+        self.call("/api/v1/desks/erdos/visibility", method="POST", scope="admin", visibility="public")
+        self.assertNotEqual(public_scope(self.work), before)
+
     def test_scoped_verdict_index_keeps_types_and_prior_proofs(self):
         desk = self.app.DESKS["goldbach"]
         with desk.transaction(write=True) as db:

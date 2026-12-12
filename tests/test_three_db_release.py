@@ -130,7 +130,8 @@ class ThreeDatabaseReleaseTests(ApprovalFixture):
         temp.symlink_to(slot + '/site.sock')
         os.replace(temp, self.active)
 
-    def request(self, path, *, target=None, method='GET', data=None, status=200, authenticated=True):
+    def request(self, path, *, target=None, method='GET', data=None, status=200, authenticated=True,
+                handoff=False):
         target = target or self.active
         with closing(HTTPConnection('localhost', timeout=12)) as conn:
             conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -143,6 +144,9 @@ class ThreeDatabaseReleaseTests(ApprovalFixture):
             response = conn.getresponse()
             body = response.read()
             self.assertEqual(response.status, status, (path, body[:220]))
+            if handoff:
+                self.assertEqual(response.getheader('X-Goldbach-Mode'), 'three-db-handoff')
+                self.assertIn('no-store', response.getheader('Cache-Control'))
             return json.loads(body) if path == '/health' else body
 
     def healthy_home(self, target):
@@ -166,18 +170,29 @@ class ThreeDatabaseReleaseTests(ApprovalFixture):
             self.request('/health', target=new, authenticated=False, status=401)
         # One old POST remains in flight as the next requests reach the new slot.
         (old.parent/'pause-request').touch()
-        with ThreadPoolExecutor(3) as clients:
+        with ThreadPoolExecutor(4) as clients:
             outgoing = clients.submit(self.request, '/api/track', method='POST', data=CLICK)
             self.wait_for((old.parent/'admitted').exists)
             self.switch('green')
             incoming = clients.submit(self.request, '/api/track', method='POST', data=CLICK)
-            home = clients.submit(self.healthy_home, self.active)
-            time.sleep(.12)
+            home = clients.submit(self.request, '/?lang=zh', handoff=True)
+            health = clients.submit(self.request, '/health')
+            self.assertIn(b'site.css', home.result(timeout=3))
+            self.assertTrue(self.request('/site.css', handoff=True))
+            self.assertTrue(self.request('/site.js', handoff=True))
+            for path, field in [('/api/overview?lang=zh', 'counts'), ('/api/task-page', 'gaps'),
+                                ('/api/task-page?lang=zh&page=1&q=&state=all&program=', 'gaps'),
+                                ('/api/tasks?view=compact', 'tasks')]:
+                self.assertIn(field, json.loads(self.request(path, handoff=True)))
+            self.assertEqual(self.request('/', method='HEAD', handoff=True), b'')
+            if self.env == 'staging':
+                self.request('/', authenticated=False, status=401)
+            self.assertFalse(health.done(), 'handoff advertised writable health prematurely')
             self.assertFalse(incoming.done(), 'new writer overlapped the outgoing request')
             (old.parent/'finish-request').touch()
             outgoing.result()
             incoming.result()
-            home.result()
+            self.assertTrue(health.result()['writes_enabled'])
         self.assertTrue(self.request('/health')['writes_enabled'])
         self.assertEqual(self.request('/health')['site_revision'], NEXT)
         self.assertIsInstance(json.loads(self.request('/api/tasks?view=compact'))['tasks'], list)

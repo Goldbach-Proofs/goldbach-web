@@ -9,8 +9,10 @@ import time
 
 if __package__:
     from . import phase1_writer as writer
+    from .phase1_handoff import public_scope, public_responses
 else:
     import phase1_writer as writer
+    from phase1_handoff import public_scope, public_responses
 
 
 @contextmanager
@@ -62,10 +64,14 @@ def preview(state, root, doc, scratch, origin, load_app):
             # namespace. Enforce read-only SQL even for shared service helpers used by a candidate.
             receipt.write_text(json.dumps(dict(metadata, postgres_preview=True)))
         with unchanged_databases(work):
-            writer.validate_work(state, doc, target)
-            app = load_app(target, origin)
-            for desk in app.DESKS.values():
-                app.board_snapshot(desk)
+            with writer.timed('preview_validation'):
+                writer.validate_work(state, doc, target)
+            with writer.timed('preview_render'):
+                scope = public_scope(work)
+                app = load_app(target, origin)
+                for desk in app.DESKS.values():
+                    app.board_snapshot(desk)
+                responses = public_responses(app)
             hosts = ('localhost', 'staging.goldbach.tech', 'www.goldbach.tech', 'www.movan.tech')
             pages = {host: render_homepage(app, 'goldbach', 'zh', {'Host': host}).encode() for host in hosts}
-        return app.RELEASE_SHA, pages
+        return app.RELEASE_SHA, pages, responses, scope
