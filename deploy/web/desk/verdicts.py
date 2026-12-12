@@ -299,16 +299,22 @@ class VerdictsMixin:
             not isinstance(gap, str)
             or not isinstance(head, str)
             or not HEAD.fullmatch(head)
-            or (run_id is not None and not positive_id(run_id))
+            or not positive_id(run_id)
             or not isinstance(diagnostic, str)
         ):
             return error(400, "invalid_diagnostic")
         text = diagnostic[:8000]
         with self.transaction(write=True) as conn:
-            conn.execute(
-                "UPDATE goldbach_leases SET private_diagnostic = ? WHERE gap = ? AND head = ? AND (? IS NULL OR run_id = ?)",
-                (text, gap, head, run_id, run_id),
-            )
+            # Run identity is mandatory (same contract as kernel_verified): an absent or
+            # stale run must not write onto some other lease of the same gap+head, and a
+            # miss is reported instead of answering stored=true.
+            row = conn.execute(
+                "UPDATE goldbach_leases SET private_diagnostic = ? WHERE gap = ? AND head = ? AND run_id = ?"
+                " RETURNING run_id",
+                (text, gap, head, run_id),
+            ).fetchone()
+            if row is None:
+                return error(409, "no_matching_run")
         return 200, {"stored": True}
 
     def record_superseded(self, body, supplied, raw_body, now):

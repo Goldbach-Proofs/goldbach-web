@@ -511,7 +511,10 @@ class SubmissionsMixin:
         uid, handle = identity
         token = TOKEN.fullmatch(authorization)
         ip_key = self.network_key(client_ip)
-        if not token or not ip_key or "source_sha256" not in body or body.get("pr") is not None:
+        # pr=0 is the private direct-submission storage marker used by /api/desk/submit,
+        # update_lease and the status surface, so accept it here too; a non-zero pr names
+        # a public PR and stays rejected on this path.
+        if not token or not ip_key or "source_sha256" not in body or body.get("pr") not in (None, 0):
             return error(400, "invalid_submission")
         digest = self.token_hash(token[1])
         req_gap = body.get("gap")
