@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import io
 import json
 import os
 import sys
+import struct
 import tarfile
 import tempfile
 import time
@@ -19,7 +22,7 @@ if str(DEPLOY_DIR) not in sys.path:
     sys.path.insert(0, str(DEPLOY_DIR))
 
 from web.control_plane import ci_v4, policy  # noqa: E402
-from web.control_plane.router import ControlPlane  # noqa: E402
+from web.control_plane.router import ControlPlane, _bounded_gzip_decompress  # noqa: E402
 from web.control_plane.store import PlatformStore, StoreError  # noqa: E402
 
 
@@ -166,6 +169,90 @@ class TestCiV4DualDispatch(unittest.TestCase):
         with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": str(creds_dir)}, clear=True):
             self.assertEqual(ci_v4.get_ci_v4_token(), "file-token-abc")
             self.assertEqual(ci_v4.effective_ci_dispatch_mode(), "v4")
+
+    def test_bundle_profiles_follow_authenticated_scopes(self) -> None:
+        task_id = "L-goldbach-dual-a"
+        module = "Conjectures.Goldbach.DualA"
+        entry = policy.module_to_relpath(module)
+        theorem = f"theorem {module} : 1 + 1 = 2 := rfl\n"
+        files = {
+            policy.module_to_relpath(f"{module}.Part{i}"): f"def part{i} : Nat := {i}\n".encode()
+            for i in range(128)
+        }
+        files[entry] = ("".join(f"import {module}.Part{i}\n" for i in range(128)) + theorem).encode()
+        many_json = json.dumps({
+            "task_id": task_id,
+            "bundle_profile": "admin",
+            "files": [{"path": path, "content": data.decode()} for path, data in files.items()],
+        }).encode()
+        gbdl = bytearray(b"GBDL\x02" + struct.pack("<I", len(files)))
+        for path, data in files.items():
+            name = path.encode()
+            gbdl.extend(struct.pack("<I", len(name)) + name + hashlib.sha256(data).digest())
+            gbdl.extend(struct.pack("<I", len(data)) + data)
+        tar, _ = ci_v4.build_tar_gz(files)
+        bodies = (("application/json", many_json), ("application/gzip", gzip.compress(gbdl)), ("application/gzip", tar))
+        padded_theorem = theorem.encode().ljust(policy.MAX_FILE_BYTES + 1, b" ")
+        big_body = gzip.compress(b"GBDL\x01" + struct.pack("<I", len(padded_theorem)) + padded_theorem)
+
+        for scopes, profile in (
+            (["submit"], "standard"),
+            (["submit", "publish"], "extended"),
+            (["submit", "priority_queue"], "extended"),
+            (["admin"], "admin"),
+            (["super_admin"], "admin"),
+        ):
+            with self.subTest(scopes=scopes):
+                token = self.store.issue_token(f"quota-{scopes[-1]}", scopes)["token"]
+                auth = {"Authorization": f"Bearer {token}"}
+                policy_request = _FakeHandler("GET", "/api/v1/policy", headers=auth)
+                self.cp.handle_request(policy_request, "GET")
+                self.assertEqual(policy_request.json()["bundle_profile"], profile)
+                self.assertEqual(
+                    policy_request.json()["max_bundle_decompressed_bytes"],
+                    policy.MAX_DECOMPRESSED_BYTES if profile == "standard" else policy.EXTENDED_DECOMPRESSED_BYTES,
+                )
+                for content_type, body in bodies:
+                    request = _FakeHandler(
+                        "POST",
+                        f"/api/v1/submissions?task_id={task_id}&bundle_profile=admin&priority=0",
+                        body=body,
+                        headers={**auth, "Content-Type": content_type, "X-Goldbach-Bundle-Profile": "admin"},
+                    )
+                    self.cp.handle_request(request, "POST")
+                    self.assertEqual(request.status, 413 if profile == "standard" else 201, request.json())
+                    if request.status == 201:
+                        self.cp.ci_v4_dispatcher.dispatch_pending_once()
+                        meta, archive = self.fake_client.submitted[-1]
+                        self.assertEqual(meta["bundle_profile"], profile)
+                        if content_type == "application/gzip":
+                            self.assertNotIn("priority", meta)
+                        self.assertEqual(len(gzip.decompress(archive)), ci_v4.submission_tar_size(files))
+                    else:
+                        self.assertEqual(request.json()["error"], "too_many_files")
+
+                big = _FakeHandler(
+                    "POST", f"/api/v1/submissions?task_id={task_id}", body=big_body,
+                    headers={**auth, "Content-Type": "application/gzip"},
+                )
+                self.cp.handle_request(big, "POST")
+                self.assertEqual(big.status, 201 if profile == "admin" else 413, big.json())
+                if big.status == 201:
+                    self.cp.ci_v4_dispatcher.dispatch_pending_once()
+                    self.assertEqual(self.fake_client.submitted[-1][0]["bundle_profile"], "admin")
+
+        public = _FakeHandler("GET", "/api/v1/policy")
+        self.cp.handle_request(public, "GET")
+        self.assertEqual(public.json()["bundle_profile"], "standard")
+        self.assertEqual(public.json()["max_bundle_files"], 128)
+
+    def test_decompression_budget_counts_all_gzip_data(self) -> None:
+        budget = policy.EXTENDED_DECOMPRESSED_BYTES
+        data = gzip.compress(b"x" * budget)
+        self.assertEqual(len(_bounded_gzip_decompress(data, budget)), budget)
+        with self.assertRaises(StoreError) as over_budget:
+            _bounded_gzip_decompress(data + gzip.compress(b"x"), budget)
+        self.assertEqual(over_budget.exception.code, "decompressed_payload_too_large")
 
     def test_dual_track_isolation_v3_drain_and_v4_webhook_lifecycle(self) -> None:
         # 1. Verify legacy /api/v1/worker/* endpoints are retired (404)

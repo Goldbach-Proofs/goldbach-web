@@ -119,6 +119,25 @@ def verify_ci_v4_webhook(
     return hmac.compare_digest(expected, sig)
 
 
+def _tar_info(relpath: str, size: int) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name=relpath)
+    info.size = size
+    info.mtime = 0
+    info.mode = 0o644
+    return info
+
+
+def submission_tar_size(files: dict[str, bytes]) -> int:
+    """Size of the uncompressed tar, including PAX headers and record padding."""
+    block = tarfile.BLOCKSIZE
+    size = 2 * block  # End-of-archive blocks.
+    for relpath, data in files.items():
+        size += len(_tar_info(relpath, len(data)).tobuf())
+        size += (len(data) + block - 1) // block * block
+    record = tarfile.RECORDSIZE
+    return (size + record - 1) // record * record
+
+
 def build_tar_gz(files: dict[str, bytes]) -> tuple[bytes, str]:
     """Pack relative .lean paths into a deterministic .tar.gz and return (bytes, sha256_hex)."""
     buf = io.BytesIO()
@@ -126,11 +145,7 @@ def build_tar_gz(files: dict[str, bytes]) -> tuple[bytes, str]:
         with tarfile.open(fileobj=gz, mode="w:") as tf:
             for relpath in sorted(files.keys()):
                 data = files[relpath]
-                info = tarfile.TarInfo(name=relpath)
-                info.size = len(data)
-                info.mtime = 0
-                info.mode = 0o644
-                tf.addfile(info, io.BytesIO(data))
+                tf.addfile(_tar_info(relpath, len(data)), io.BytesIO(data))
     raw = buf.getvalue()
     return raw, hashlib.sha256(raw).hexdigest()
 
@@ -464,6 +479,7 @@ class CiV4Dispatcher:
                     "statement_sha256": str(payload["statement_sha256"]),
                     **({"statement_imports": stmt_imports} if stmt_imports else {}),
                     "bundle_sha256": archive_sha,
+                    **({"bundle_profile": payload["bundle_profile"]} if payload.get("bundle_profile") else {}),
                     "submitter": str(item.get("submitter") or "contributor"),
                     "submitted_at": _iso_utc(item["created_at"]),
                     "model": str(item.get("model") or ""),
