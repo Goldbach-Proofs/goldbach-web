@@ -292,6 +292,24 @@ class DeskVisibilityTests(ThreeDatabaseHTTPFixture):
         self.call(path, method="POST", scope="admin", visibility="public")
         self.assertEqual(self.app.DESKS["erdos"].gaps[self.tid]["depends_on"], [])
 
+    def test_assembly_batch_on_scoped_desk(self):
+        from deploy import reductions
+
+        desk = self.app.DESKS["goldbach"]
+        gaps = {"parent": {"statement": "True"}, "left": {}, "right": {}}
+        with desk.transaction(write=True) as db:
+            db.execute("INSERT INTO reductions VALUES (501,'parent','Cut','live',NULL)")
+            db.execute("INSERT INTO cut_premises VALUES (501,1,'right')")
+            db.execute("INSERT INTO cut_premises VALUES (501,0,'left')")
+            for run, gap, kind in ((501, "parent", "cut"), (502, "right", "prove"), (503, "left", "prove")):
+                body = dict(lemma_id=gap, run_id=run, kind=kind, verdict="ACCEPTED", module=gap,
+                            manifest={"rests_on": [{"module": gap, "sha256": "a" * 64}]})
+                db.execute("INSERT INTO verdicts VALUES(?,1,?)", (run, json.dumps(body).encode()))
+        with desk.transaction() as db:
+            plan, = reductions.assembly_plans(db, gaps, after=500)
+            self.assertEqual(plan["run"], 501)
+            self.assertEqual([p["run"] for p in plan["proof"]["premises"]], [503, 502])
+
     def test_public_records_keep_retired_ids_and_filter_moved_tasks_before_paging(self):
         desk = self.app.DESKS["goldbach"]
         with desk.transaction(write=True) as db:
