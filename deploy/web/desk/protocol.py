@@ -39,6 +39,10 @@ NETWORK_HOURLY_LIMIT = 12
 RECOVER_FAILURE_IP_LIMIT = NETWORK_HOURLY_LIMIT
 RECOVER_FAILURE_GLOBAL_LIMIT = 30
 _RECOVER_LOCK = Lock()
+# Failure records are (now, ip_key, guessing): `guessing` is False for
+# missing-gist (GitHub 404) failures, which only count against the source
+# network — a missing gist is not credential guessing, so free challenges
+# cannot spend the global bucket and lock every user out (#138).
 _RECOVER_FAILURES = []
 FLEET_ACTIVE_LIMIT = 128
 QUEUE_BATCH = 16

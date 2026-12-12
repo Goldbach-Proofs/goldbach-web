@@ -5,7 +5,7 @@
 
 【核心实现】
 - 贡献者长期通行证流程：`auth_challenge()` 签发挑战、`auth_verify()` 校验 Gist 并签发 90 天 `contributor_pass`。
-- 丢失本地工作目录后的租约找回：`recover_challenge()`、`recover()`，配合 `_check_recover_rate_limit()` 实施单 IP 与全局防刷限流。
+- 丢失本地工作目录后的租约找回：`recover_challenge()`、`recover()`，配合 `_check_recover_rate_limit()` 实施单 IP、单 handle 与全局防刷限流（缺失 gist 只记单 IP）。
 """
 
 import base64
@@ -42,17 +42,23 @@ from .protocol import (
 def _check_recover_rate_limit(ip_key, now):
     with _RECOVER_LOCK:
         _RECOVER_FAILURES[:] = [item for item in _RECOVER_FAILURES if item[0] > now - 3600]
+        # Missing-gist failures are not credential guessing: they count only
+        # against the source network, so an attacker spending free challenges
+        # on nonexistent gists cannot fill the global bucket and 429 every
+        # other user for an hour (#138). The global bucket keeps guarding the
+        # unauthenticated GitHub egress quota from guessing storms.
+        guessing = [item for item in _RECOVER_FAILURES if item[2]]
         if (
-            len(_RECOVER_FAILURES) >= RECOVER_FAILURE_GLOBAL_LIMIT
-            or sum(ip == ip_key for _, ip in _RECOVER_FAILURES) >= RECOVER_FAILURE_IP_LIMIT
+            len(guessing) >= RECOVER_FAILURE_GLOBAL_LIMIT
+            or sum(ip == ip_key for _, ip, _ in _RECOVER_FAILURES) >= RECOVER_FAILURE_IP_LIMIT
         ):
             return error(429, "recover_rate_limit")
     return None
 
 
-def _record_recover_failure(ip_key, now):
+def _record_recover_failure(ip_key, now, guessing):
     with _RECOVER_LOCK:
-        _RECOVER_FAILURES.append((now, ip_key))
+        _RECOVER_FAILURES.append((now, ip_key, guessing))
 
 
 class AuthRecoverMixin:
@@ -197,7 +203,7 @@ class AuthRecoverMixin:
             github_identity.verify_gist(gist, supplied_challenge, handle, purpose="lease_recover")
         except github_identity.GithubProofError as exc:
             if exc.status == 422:
-                _record_recover_failure(ip_key, now)
+                _record_recover_failure(ip_key, now, not exc.gist_missing)
             return error(exc.status, exc.code)
 
         with self.transaction(write=True) as conn:
@@ -294,7 +300,7 @@ class AuthRecoverMixin:
             identity = github_identity.verify_gist(gist, expected_challenge, handle, purpose="contributor_auth")
         except github_identity.GithubProofError as exc:
             if exc.status == 422:
-                _record_recover_failure(ip_key, now)
+                _record_recover_failure(ip_key, now, not exc.gist_missing)
             return error(exc.status, exc.code)
 
         github_uid, _login = identity

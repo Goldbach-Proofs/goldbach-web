@@ -356,10 +356,22 @@ class ClaimMixin:
                     return error(409, reason)
 
             active = conn.execute("""
-                SELECT gap, handle, ip_key, submitted_at FROM goldbach_leases
+                SELECT gap, handle, ip_key, submitted_at, github_uid FROM goldbach_leases
                 WHERE expires_at > ? AND released_at IS NULL AND finished_at IS NULL
             """, (now,)).fetchall()
-            owned = [lease for lease in active if lease["handle"] == handle]
+            # Ownership is scoped to (handle, uid): a verified caller is blocked
+            # only by its own uid's leases or by unbound leases from its own
+            # network, so an unauthenticated self-reported handle cannot lock a
+            # verified handle out of claiming (#138). Unbound leases from the
+            # caller's own network still cap repeat anonymous claims.
+            owned = [
+                lease for lease in active
+                if lease["handle"] == handle
+                and (
+                    (github_uid is not None and lease["github_uid"] == github_uid)
+                    or (lease["github_uid"] is None and lease["ip_key"] == ip_key)
+                )
+            ]
             # One extra checkout while a registered PR waits for a verdict.
             if fleet is None and (len(owned) >= 2 or any(row["submitted_at"] is None for row in owned)):
                 return error(409, "handle_already_active")

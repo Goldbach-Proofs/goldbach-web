@@ -47,10 +47,13 @@ MAX_BYTES = 64 * 1024
 
 
 class GithubProofError(ValueError):
-    def __init__(self, code, status):
+    def __init__(self, code, status, gist_missing=False):
         super().__init__(code)
         self.code = code
         self.status = status
+        # True only when GitHub answered 404 for the gist id: nothing guessable
+        # existed there, so callers must not spend anti-guessing quota on it.
+        self.gist_missing = gist_missing
 
 
 def new_challenge():
@@ -245,7 +248,7 @@ def verify_gist(gist, challenge, handle, *, purpose="zhihu_link"):
         data = json.loads(raw)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            raise GithubProofError("github_proof_mismatch", 422) from exc
+            raise GithubProofError("github_proof_mismatch", 422, gist_missing=True) from exc
         raise GithubProofError("github_unavailable", 503) from exc
     except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeError, RecursionError) as exc:
         raise GithubProofError("github_unavailable", 503) from exc
