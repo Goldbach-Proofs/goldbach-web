@@ -374,6 +374,36 @@ class BoardResponseTests(unittest.TestCase):
             self.assertEqual(board.catalogue_status(desk, payload, query, cache=cache),
                              board.catalogue_status(desk, payload, query))
 
+    def test_catalogue_settlement_changes_without_a_new_manifest(self):
+        desk, cache = self.desk, self.cache
+        rows = [gap("proved", proved=True, resolved=True), gap("contrary", resolved=True),
+                gap("cut", claims_closed=True), gap("pending", refutation={"status": "pending"})]
+        desk.gaps = {g["id"]: g for g in rows if g["id"] != "cut"}
+        data = self.install(rows)
+        full = board.catalogue_status(desk, data, {}, cache=cache)["gaps"]
+        first = board.catalogue_status(desk, data, {"view": "compact"}, cache=cache)
+        expected = {"proved": [0], "resolved": [0, 1], "refuted": [], "claims_closed": [2]}
+        self.assertTrue(full[2]["generated"])
+        for field, indexes in expected.items():
+            self.assertEqual(first[field], indexes)
+            for i, item in enumerate(full):
+                self.assertIs(item[field], i in indexes)
+            first[field].append(99)
+
+        query = {"view": "compact", "known_manifest": first["manifest_sha256"]}
+        warm = board.catalogue_status(desk, data, query, cache=cache)
+        self.assertNotIn("manifest", warm)
+        self.assertEqual({key: warm[key] for key in expected}, expected)
+
+        cache.invalidate(desk, verdicts=True)
+        updated = self.install(rows[:3] + [gap("pending", resolved=True, refutation={"status": "verified"})])
+        current = board.catalogue_status(desk, updated, query, cache=cache)
+        self.assertNotIn("manifest", current)
+        self.assertEqual(current["manifest_sha256"], first["manifest_sha256"])
+        self.assertEqual(current["resolved"], [0, 1, 3])
+        self.assertEqual(current["refuted"], [3])
+        self.assertTrue(board.catalogue_status(desk, updated, {}, cache=cache)["gaps"][3]["refuted"])
+
     def test_slow_manifest_build_cannot_block_or_overwrite_replacement_snapshot(self):
         desk, cache = self.desk, self.cache
         old = self.install([gap("a")])

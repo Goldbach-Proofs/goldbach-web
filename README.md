@@ -16,6 +16,10 @@ The independent data timer fetches branch refs into a bare Git store. It publish
 
 Use `GET /api/v1/tasks?summary=1&limit=100` for polling. The envelope, filters, permissions and order are the same as the full list. Each task contains `id`, `desk`, `status`, `statement_sha256`, `updated_at`, `points` and `readiness`. Fetch `GET /api/v1/tasks/{id}` for the statement, metadata and flags. Omitting `summary` preserves the full list response.
 
+`GET /api/catalogue-status` reports `proved`, `resolved`, `refuted` and `claims_closed` for each gap. A proof of the contrary statement can resolve a gap with `proved: false`. Only a verified refutation sets `refuted`. A task can be closed to claims while still unresolved.
+
+With `?view=compact`, each flag lists the zero-based positions where it is true in `manifest`. Pass `known_manifest=<manifest_sha256>` to omit an unchanged manifest. Read all four lists on every response, since verdicts can change while the manifest stays the same.
+
 ## Community donations
 
 The home page discloses community donations collected through [Afdian](https://ifdian.net/a/lifesize): all-time, monthly and daily totals, today's and this month's records, and the full supporter list with nickname search. Totals are public; individual amounts and order notes stay private unless the donor writes `公开金额` or `公开留言` in the order note, and `匿名` hides the nickname.
