@@ -424,6 +424,8 @@ def _iso_utc(ts: int | float) -> str:
 class CiV4Dispatcher:
     """Background daemon that reliably pushes `ci_backend='v4'` jobs to CI v4 Master."""
 
+    DEFAULT_CANCEL_RETRY_DELAYS: tuple[float, ...] = (0.0, 2.0, 5.0, 15.0, 30.0, 60.0)
+
     def __init__(
         self,
         store: Any,
@@ -432,15 +434,19 @@ class CiV4Dispatcher:
         client: CiV4Client | None = None,
         on_job_rejected: Callable[[str, dict[str, Any]], None] | None = None,
         poll_interval_s: float = 5.0,
+        cancel_retry_delays: tuple[float, ...] = DEFAULT_CANCEL_RETRY_DELAYS,
     ):
         self.store = store
         self.public_origin = public_origin
         self.client = client or CiV4Client()
         self.on_job_rejected = on_job_rejected
         self.poll_interval_s = poll_interval_s
+        self.cancel_retry_delays = tuple(float(d) for d in cancel_retry_delays) or (0.0,)
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
+        self._cancel_lock = threading.Lock()
+        self._inflight_cancels: set[str] = set()
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -459,14 +465,56 @@ class CiV4Dispatcher:
         self._wake.set()
 
     def cancel_remote_async(self, job_id: str, reason: str = "cancelled") -> None:
-        if not self.client.token:
+        if not self.client.token or not job_id:
             return
+        with self._cancel_lock:
+            if job_id in self._inflight_cancels:
+                return
+            self._inflight_cancels.add(job_id)
 
         def _do_cancel() -> None:
             try:
-                self.client.cancel_job(job_id, reason=reason)
-            except Exception as exc:
-                LOG.warning("CI v4 remote cancel failed for %s: %s", job_id, exc)
+                delays = self.cancel_retry_delays
+                for attempt, delay in enumerate(delays, start=1):
+                    if delay > 0 and self._stop.wait(timeout=delay):
+                        return
+                    try:
+                        self.client.cancel_job(job_id, reason=reason)
+                        if attempt > 1:
+                            LOG.info("CI v4 remote cancel succeeded for %s on retry #%d", job_id, attempt)
+                        return
+                    except CiV4HttpError as exc:
+                        if exc.status == 404:
+                            return
+                        if 400 <= exc.status < 500 and exc.status != 429:
+                            LOG.warning("CI v4 remote cancel rejected for %s (HTTP %d): %s", job_id, exc.status, exc.body)
+                            return
+                        if attempt < len(delays):
+                            LOG.warning(
+                                "CI v4 remote cancel transient HTTP %d for %s (attempt %d/%d); retrying in %.0fs",
+                                exc.status,
+                                job_id,
+                                attempt,
+                                len(delays),
+                                delays[attempt],
+                            )
+                        else:
+                            LOG.warning("CI v4 remote cancel failed for %s after %d attempts: %s", job_id, attempt, exc)
+                    except Exception as exc:
+                        if attempt < len(delays):
+                            LOG.warning(
+                                "CI v4 remote cancel failed for %s (attempt %d/%d): %s; retrying in %.0fs",
+                                job_id,
+                                attempt,
+                                len(delays),
+                                exc,
+                                delays[attempt],
+                            )
+                        else:
+                            LOG.warning("CI v4 remote cancel failed for %s after %d attempts: %s", job_id, attempt, exc)
+            finally:
+                with self._cancel_lock:
+                    self._inflight_cancels.discard(job_id)
 
         threading.Thread(target=_do_cancel, name=f"ci-v4-cancel-{job_id[:12]}", daemon=True).start()
 
@@ -588,7 +636,10 @@ class CiV4Dispatcher:
                 LOG.warning("Unknown job kind %r for CI v4 dispatch (%s)", kind, job_id)
                 return False
             if sent:
-                self.store.mark_ci_v4_dispatched(job_id)
+                cur_state = self.store.mark_ci_v4_dispatched(job_id)
+                if cur_state == "cancelled":
+                    # Job was cancelled locally while submit_job() was in flight; cancel remotely immediately.
+                    self.cancel_remote_async(job_id, reason="cancelled_by_user")
             return sent
         except CiV4HttpError as exc:
             if exc.status in (400, 413, 422):

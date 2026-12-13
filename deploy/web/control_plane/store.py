@@ -4310,7 +4310,7 @@ class PlatformStore:
             rows = _queue_reads.pending_jobs(self._conn, now=int(time.time()), limit=max(1, min(64, int(limit))))
         return [_queue_reads.dispatch_item(row) for row in rows]
 
-    def mark_ci_v4_dispatched(self, job_id: str) -> None:
+    def mark_ci_v4_dispatched(self, job_id: str) -> str:
         now = int(time.time())
         with self._tx():
             self._conn.execute(
@@ -4324,6 +4324,8 @@ class PlatformStore:
                 """,
                 (now, job_id),
             )
+            row = self._conn.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            return str(row["state"]) if row else ""
 
     def record_ci_v4_dispatch_error(self, job_id: str, error: str) -> None:
         now = int(time.time())
@@ -4459,7 +4461,16 @@ class PlatformStore:
                         )
                         job = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (parent_job_id,)).fetchone()
                 if not allow_requeued_recovery:
-                    return {"ok": True, "ignored": True, "reason": "already_terminal", "job_id": parent_job_id}
+                    out: dict[str, Any] = {
+                        "ok": True,
+                        "ignored": True,
+                        "reason": "already_terminal",
+                        "job_id": parent_job_id,
+                    }
+                    if job["state"] == "cancelled" and event_type in ("running", "phase"):
+                        out["needs_remote_cancel"] = True
+                        out["remote_job_id"] = raw_job_id
+                    return out
 
             worker_id = str(payload.get("worker_id") or "").strip() or None
 

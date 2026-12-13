@@ -994,6 +994,10 @@ class ControlPlane:
                     if not isinstance(body, dict):
                         raise StoreError("invalid_json", "JSON body must be an object")
                     res = self.store.apply_ci_v4_event(body)
+                    if res.get("needs_remote_cancel"):
+                        remote_cancel_id = str(res.get("remote_job_id") or body.get("job_id") or "").strip()
+                        if remote_cancel_id:
+                            self.ci_v4_dispatcher.cancel_remote_async(remote_cancel_id, reason="cancelled_by_user")
                     if (res.get("duplicate") or res.get("ignored")) and res.get("reason") != "unknown_job":
                         target_job_id = str(res.get("job_id") or body.get("job_id") or "").strip()
                         if target_job_id:

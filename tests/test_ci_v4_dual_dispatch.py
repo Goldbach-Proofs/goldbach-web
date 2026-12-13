@@ -1608,6 +1608,96 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertEqual(len(asm_metas), 1)
             self.assertEqual(asm_metas[0].get("statement_imports"), ["Conjectures.Goldbach.InMain"])
 
+    def test_cancel_remote_async_retries_transient_connection_reset(self) -> None:
+        attempts = 0
+        done = []
+
+        class _FlakyCancelClient(_FakeCiV4Client):
+            def cancel_job(self, job_id: str, reason: str = "cancelled"):
+                nonlocal attempts
+                attempts += 1
+                if attempts <= 2:
+                    raise ConnectionResetError(104, "Connection reset by peer")
+                done.append((job_id, reason))
+                return 200, {"job_id": job_id, "cancelled": True}
+
+        flaky = _FlakyCancelClient(token=self.token)
+        dispatcher = ci_v4.CiV4Dispatcher(
+            self.store,
+            client=flaky,
+            cancel_retry_delays=(0.0, 0.01, 0.01, 0.01),
+        )
+        dispatcher.cancel_remote_async("job_retry_cancel_1", reason="cancelled_by_user")
+        deadline = time.monotonic() + 2.0
+        while not done and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(attempts, 3)
+        self.assertEqual(done, [("job_retry_cancel_1", "cancelled_by_user")])
+
+    def test_cancel_during_dispatch_triggers_remote_cancel(self) -> None:
+        with patch.dict(os.environ, {"GOLDBACH_CI_BACKEND": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+            sub_res = self.store.create_submission(
+                task_id="L-goldbach-dual-a",
+                kind="prove",
+                files={"lean/Conjectures/Goldbach/DualA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := rfl\n"},
+                actor=self.alice,
+            )
+            sub_id = sub_res["submission_id"]
+            job_id = sub_res["job_id"]
+            store_ref = self.store
+            alice_ref = self.alice
+
+            class _CancelMidSubmitClient(_FakeCiV4Client):
+                def submit_job(self, meta: dict, bundle_tar_gz: bytes | None = None):
+                    # Simulate user cancelling submission while submit_job() is in flight
+                    store_ref.cancel_submission(sub_id, actor=alice_ref)
+                    return super().submit_job(meta, bundle_tar_gz)
+
+            racy_client = _CancelMidSubmitClient(token=self.token)
+            dispatcher = ci_v4.CiV4Dispatcher(
+                self.store,
+                client=racy_client,
+                cancel_retry_delays=(0.0, 0.01),
+            )
+            self.assertEqual(dispatcher.dispatch_pending_once(), 1)
+            deadline = time.monotonic() + 2.0
+            while not racy_client.cancelled and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(racy_client.cancelled, [(job_id, "cancelled_by_user")])
+
+    def test_running_webhook_for_cancelled_job_triggers_self_heal_remote_cancel(self) -> None:
+        with patch.dict(os.environ, {"GOLDBACH_CI_BACKEND": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+            sub_res = self.store.create_submission(
+                task_id="L-goldbach-dual-a",
+                kind="prove",
+                files={"lean/Conjectures/Goldbach/DualA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := rfl\n"},
+                actor=self.alice,
+            )
+            sub_id = sub_res["submission_id"]
+            job_id = sub_res["job_id"]
+            self.cp.ci_v4_dispatcher.dispatch_pending_once()
+            # Cancel locally on Desk (simulating dropped remote cancel before CI Master started it)
+            self.store.cancel_submission(sub_id, actor=self.alice)
+            self.fake_client.cancelled.clear()
+
+            # CI Master leases job and posts a `running` webhook callback
+            payload = {
+                "event_id": "evt-self-heal-1",
+                "event_type": "running",
+                "job_id": job_id,
+                "phase": "compiling",
+                "worker_id": "side3-grh-2",
+            }
+            h = self._post_v4_webhook("/api/v1/ci-v4/events", payload)
+            self.assertEqual(h.status, 200, h.resp_body)
+            resp = h.json()
+            self.assertTrue(resp.get("ignored"))
+            self.assertTrue(resp.get("needs_remote_cancel"))
+            deadline = time.monotonic() + 2.0
+            while not self.fake_client.cancelled and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(self.fake_client.cancelled, [(job_id, "cancelled_by_user")])
+
 
 if __name__ == "__main__":
     unittest.main()
