@@ -13,7 +13,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy.web.desk.three_db_lifecycle import initialize_working_copy, Lifecycle
 from ops import verify_sqlite_3db as verify
-from ops.sqlite_3db import convert, files
+from ops.sqlite_3db import convert, files, schema
 
 NAMES = (convert.CORE, convert.ACTIVITY, convert.GRAPH)
 
@@ -26,7 +26,9 @@ def snapshot(directory):
         raise ValueError('迁移批次存在额外文件、日志或缺失库')
     metadata = json.loads(report.read_text(encoding='utf-8'))
     hashes = {'report.json': files.digest(report)}
-    expected = convert.expected_counts(metadata['sources'])
+    with verify.readonly(directory / convert.CORE) as db:
+        points = schema.validate_points(db)
+    expected = convert.expected_counts(metadata['sources'], points=points)
     for name in NAMES:
         path = directory / name
         if not path.is_file() or path.is_symlink():
@@ -77,6 +79,7 @@ def prepare(merged, destination):
             shutil.copyfile(merged / name, stage / name)
             if files.digest(stage / name) != before[name]:
                 raise ValueError('副本摘要不一致')
+        convert.migrate_points(stage / convert.CORE)
         result = initialize_working_copy(stage, confirm_working_copy=True)
         result['original_columns'] = compare_original_columns(merged, stage)
         result['source_sha256'] = before

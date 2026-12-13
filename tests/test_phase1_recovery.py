@@ -1,12 +1,14 @@
 """Exercise stopped recovery, rollback guards and atomic offline changes on synthetic data."""
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from io import StringIO
 import json
+import os
 import shutil
 import sqlite3
 from unittest.mock import patch
 
 from ops import migrate_sqlite_3db as migrate
-from ops import phase1_recovery as recovery, phase1_writer as writer
+from ops import phase1_recovery as recovery, phase1_writer as writer, switch_core_database as switch
 from ops.sqlite_3db import convert, schema
 
 if __package__:
@@ -77,11 +79,36 @@ class RecoveryTests(release.ApprovalFixture):
         self.assertFalse(self.output.exists())
         self.assertFalse(self.active()[1]['enabled'])
 
+    def test_switch_points_upgrades_held_sqlite_without_reopening(self):
+        self.command('open', *self.options)
+        root, _ = self.active()
+        core = root / 'work' / convert.CORE
+        with closing(sqlite3.connect(core)) as db, db:
+            for table in schema.POINT_TABLES:
+                db.execute(f'DROP TABLE {table}')
+        self.write(root)
+        self.command('hold')
+        args = ['switch', '--state-dir', str(self.control), '--environment', self.env, '--to', 'migrate-points']
+        with patch.dict(os.environ, WEB_ENV=self.env, SITE_SHA=release.SHA, STATE_DIRECTORY=str(self.control)), \
+                patch('sys.argv', args), redirect_stdout(StringIO()):
+            switch.main()
+        upgraded, doc = self.active()
+        self.assertNotEqual(upgraded, root)
+        writer.verify_hold(upgraded, doc)
+        with convert.reader(upgraded / 'work' / convert.CORE) as db:
+            self.assertTrue(schema.validate_points(db))
+            self.assertEqual(db.execute("SELECT handle FROM actors WHERE id=923").fetchone(), ('trial',))
+        with convert.reader(core) as db:
+            self.assertFalse(schema.validate_points(db))
+
     def test_round_trip_includes_new_writes_and_checks_all_attachments(self):
         self.command('open', *self.options)
         with self.assertRaises(ValueError):
             recovery.backup(self.control, self.env, self.output)
         self.write(self.active()[0])
+        with closing(sqlite3.connect(self.active()[0] / 'work' / convert.CORE)) as db, db:
+            db.execute("INSERT INTO point_redemptions VALUES('goldbach',7,'priority','t',20,1)")
+            db.execute("INSERT INTO point_claim_priority VALUES('goldbach','g','s',7,2)")
         blob = 'control-plane/proofs/trial/file.lean'
         (self.control / blob).parent.mkdir(parents=True)
         (self.control / blob).write_bytes(b'trial')
@@ -107,7 +134,9 @@ class RecoveryTests(release.ApprovalFixture):
         migrate.migrate(src, src / 'control-plane/platform.sqlite3', legacy / 'content/current/fact-graph.sqlite',
                         merged, legacy)
         for file, query, expected in [('activity.sqlite3', 'SELECT total FROM link_clicks', 42),
-                                      ('goldbach.sqlite3', "SELECT id FROM actors WHERE handle='trial'", 923)]:
+                                      ('goldbach.sqlite3', "SELECT id FROM actors WHERE handle='trial'", 923),
+                                      (convert.CORE, 'SELECT cost FROM point_redemptions', 20),
+                                      (convert.CORE, 'SELECT queued_at FROM point_claim_priority', 2)]:
             with closing(sqlite3.connect(merged / file)) as db:
                 self.assertEqual(db.execute(query).fetchone()[0], expected)
         (self.output / 'state' / blob).write_bytes(b'changed')

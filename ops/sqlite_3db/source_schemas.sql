@@ -1,6 +1,26 @@
 -- 21 或 23 个离线源库的无数据 DDL 白名单，按来源分组，不能整文件执行。
 -- 2026-12-08 结构和 dev ef4200b 的找回票据。此处不包含目标辅助表。
 
+-- [points]
+CREATE TABLE IF NOT EXISTS point_redemptions (
+    desk TEXT NOT NULL,
+    github_uid BIGINT NOT NULL CHECK (github_uid > 0),
+    kind TEXT NOT NULL,
+    target TEXT NOT NULL,
+    cost BIGINT NOT NULL CHECK (cost > 0),
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (desk, kind, target)
+);
+CREATE INDEX IF NOT EXISTS point_redemptions_uid ON point_redemptions (github_uid);
+CREATE TABLE IF NOT EXISTS point_claim_priority (
+    desk TEXT NOT NULL,
+    gap TEXT NOT NULL,
+    statement_sha256 TEXT NOT NULL,
+    github_uid BIGINT NOT NULL CHECK (github_uid > 0),
+    queued_at BIGINT NOT NULL,
+    PRIMARY KEY (desk, gap, statement_sha256, github_uid)
+);
+
 -- [platform]
 CREATE TABLE actors (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

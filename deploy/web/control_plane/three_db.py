@@ -258,7 +258,7 @@ def sync_task_fences(db, service):
             AND processed_at IS NULL""", [(now, row[0], TASK_EVENT) for row in entries])
 
 
-def bind_submission(db, task, revision, head, handle, kind, module, files, now):
+def bind_submission(db, task, revision, head, handle, kind, module, files, now, *, github_uid=None):
     """Bind the signed upload and its job under the same BEGIN IMMEDIATE."""
     from ..desk.protocol import submission_files_digest
     from .store import StoreError
@@ -284,8 +284,10 @@ def bind_submission(db, task, revision, head, handle, kind, module, files, now):
         AND handle=? COLLATE NOCASE AND kind=? AND target_module=? AND source_sha256=?
         AND pr=0 AND head=? AND submitted_at IS NOT NULL AND finished_at IS NULL AND released_at IS NULL
         AND verdict IS NULL AND run_id IS NULL AND (receipt_id=head OR
-            (receipt_id IS NULL AND reward_pool_id IS NULL))""",
-        (now,now,task['desk'],task['id'],revision,task['statement_sha256'],handle,kind,module,digest,head))
+            (receipt_id IS NULL AND reward_pool_id IS NULL))
+        AND (CAST(? AS BIGINT) IS NULL OR github_uid=?)""",
+        (now,now,task['desk'],task['id'],revision,task['statement_sha256'],handle,kind,module,digest,head,
+         github_uid,github_uid))
     if bound.rowcount != 1:
         raise StoreError('invalid_receipt', 'upload does not match a unique current desk lease', status=409)
 

@@ -69,6 +69,24 @@ class TelemetrySchemaTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Unsupported Goldbach schema"):
                         read_schema(sl)
 
+    def test_sealed_schema_accepts_only_reviewed_points_pair(self):
+        from deploy.web.desk.wallet import POINTS_DDL
+
+        for ddl, accepted in ((POINTS_DDL, True), (POINTS_DDL[:2], False),
+                              ((POINTS_DDL[0], POINTS_DDL[2]), False),
+                              ((*POINTS_DDL[:2], POINTS_DDL[2].replace('github_uid > 0', 'github_uid >= 0')), False)):
+            with self.subTest(ddl=ddl), closing(sqlite3.connect(':memory:')) as sl:
+                sl.executescript(LEGACY_DDL.read_text(encoding='utf-8'))
+                read_schema(sl)
+                for statement in ddl:
+                    sl.execute(statement)
+                if accepted:
+                    _, tables = read_schema(sl)
+                    self.assertTrue({'point_claim_priority', 'point_redemptions'} <= {t.name for t in tables})
+                    sl.execute('ALTER TABLE actors ADD COLUMN unreviewed TEXT')
+                with self.assertRaisesRegex(ValueError, 'Unsupported Goldbach schema'):
+                    read_schema(sl)
+
     def test_standby_validation_rejects_unmigrated_postgres_telemetry(self):
         from ops.phase1_writer import _validate_postgres_telemetry
 
@@ -190,6 +208,43 @@ class PostgresTelemetryTests(unittest.TestCase):
             self.pg.execute(f"SET LOCAL ROLE {ident(self.role)}")
             self.pg.execute("SET LOCAL goldbach.desk TO 'other'")
             self.assertEqual(self.pg.execute(f"SELECT rowid FROM {scope}.goldbach_leases").fetchall(), [])
+
+    def test_owner_points_migration_fences_writes_and_exports_with_old_template(self):
+        import psycopg
+        from ops.postgres_core.transfer import migrate_points
+
+        schema, _ = self.import_core(self.template)
+        for table in ('point_redemptions', 'point_claim_priority'):
+            self.assertEqual(self.pg.execute(f'SELECT count(*) FROM {schema}.{table}').fetchone(), (0,))
+        self.pg.execute(f'DROP TABLE {schema}.point_redemptions, {schema}.point_claim_priority')
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege), self.pg.transaction():
+            self.pg.execute(f'SET LOCAL ROLE {ident(self.role)}')
+            migrate_points(self.pg, schema, self.role, generation=0)
+        with self.assertRaisesRegex(ValueError, 'changed after the maintenance seal'):
+            migrate_points(self.pg, schema, self.role, generation=1)
+        self.assertIsNone(self.pg.execute('SELECT to_regclass(%s)', (f'{schema}.point_redemptions',)).fetchone()[0])
+        migrate_points(self.pg, schema, self.role, generation=0)
+        with self.pg.transaction():
+            self.pg.execute(f'SET LOCAL ROLE {ident(self.role)}')
+            self.pg.execute(f"INSERT INTO {schema}.point_redemptions VALUES('desk',7,'priority','t',20,1)")
+            self.pg.execute(f"INSERT INTO {schema}.point_claim_priority VALUES('desk','g','s',7,2)")
+        migrate_points(self.pg, schema, self.role, generation=2)
+        self.pg.execute(f'UPDATE {schema}.core_authority SET writable=false')
+        for table in ('point_redemptions', 'point_claim_priority'):
+            with self.assertRaises(psycopg.errors.ReadOnlySqlTransaction), self.pg.transaction():
+                self.pg.execute(f'SET LOCAL ROLE {ident(self.role)}')
+                self.pg.execute(f'DELETE FROM {schema}.{table}')
+        output = self.template.with_name('points.sqlite3')
+        counts = export_sqlite(self.template, output, self.pg, schema)
+        with closing(sqlite3.connect(output)) as sl:
+            read_schema(sl)
+            self.assertEqual(sl.execute('SELECT cost FROM point_redemptions').fetchall(), [(20,)])
+            self.assertEqual(sl.execute('SELECT queued_at FROM point_claim_priority').fetchall(), [(2,)])
+        self.assertEqual({t: counts[t] for t in ('point_redemptions', 'point_claim_priority')},
+                         {'point_redemptions': 1, 'point_claim_priority': 1})
+        imported, _ = self.import_core(output)
+        self.assertEqual(self.pg.execute(f'SELECT cost FROM {imported}.point_redemptions').fetchall(), [(20,)])
+        self.assertEqual(self.pg.execute(f'SELECT queued_at FROM {imported}.point_claim_priority').fetchall(), [(2,)])
 
     def write_telemetry(self, schema, expected):
         with self.pg.transaction():

@@ -47,6 +47,11 @@ else:
     from web.desk import submissions as _submissions
     from web.desk import verdicts as _verdicts
 
+if __package__:
+    from .web.desk import wallet as _wallet
+else:
+    from web.desk import wallet as _wallet
+
 # Re-export protocol constants and pure helpers for backward compatibility.
 NO_RESEARCH_DEADLINE = _protocol.NO_RESEARCH_DEADLINE
 WORKBENCH_WINDOW = _protocol.WORKBENCH_WINDOW
@@ -143,6 +148,7 @@ class Desk(
     _submissions.SubmissionsMixin,
     _verdicts.VerdictsMixin,
     _scoring.ScoringMixin,
+    _wallet.WalletMixin,
 ):
     _DESK_MOD = _DESK_MOD
 
@@ -171,7 +177,7 @@ class Desk(
         self.slug = slug
         self.db_path = db_path
         self.upload_url = upload_url or os.environ.get("GOLDBACH_UPLOAD_URL", DEFAULT_UPLOAD_URL)
-        self.gaps = {gap["id"]: {**gap, "parallel": True} for gap in gaps}
+        self.gaps = {gap["id"]: {**gap, "parallel": gap.get("parallel") is not False} for gap in gaps}
         self.statement_hashes = {
             gap_id: hashlib.sha256(gap["statement"].encode("utf-8")).hexdigest()
             for gap_id, gap in self.gaps.items()
@@ -297,6 +303,8 @@ class Desk(
         now = int(time.time())
         if path == "/api/desk/claim":
             return self.claim(body, client_ip, now, headers.get("X-Goldbach-Fleet"), headers.get("X-Goldbach-Auth"))
+        if path == "/api/desk/points-wallet":
+            return self.wallet_status(headers.get("X-Goldbach-Auth"), now)
         if path == "/api/desk/reward-receipt":
             return self.reward_receipt(body, headers.get("X-Goldbach-Signature", ""), raw_body, now)
         if path == "/api/desk/publication-window":

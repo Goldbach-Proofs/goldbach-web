@@ -388,6 +388,10 @@ def init_desk_db(desk, openings):
             created_at INTEGER NOT NULL
         )""")
         conn.execute("CREATE INDEX IF NOT EXISTS point_adjustments_handle ON point_adjustments(handle)")
+        # Legacy per-desk databases have no separate migration runner.
+        from .wallet import POINTS_DDL
+        for statement in POINTS_DDL:
+            conn.execute(statement)
         conn.execute("""CREATE TABLE IF NOT EXISTS additional_proofs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             gap TEXT NOT NULL,

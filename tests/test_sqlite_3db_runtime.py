@@ -45,6 +45,25 @@ class RuntimeTests(SnapshotFixture):
         return desk.claim({'handle':handle, 'gap':self.gaps[desk.slug][0]['id'], 'token':token},
                           '192.0.2.1', 10000)
 
+    def test_wallet_uses_one_sitewide_balance(self):
+        from deploy.web.desk.wallet import raw_core
+
+        with self.b.transaction(write=True) as conn:
+            conn.execute("""INSERT INTO point_adjustments
+                (handle, github_uid, points, reason, effective_at, created_at)
+                VALUES ('alice', 11, 18, 'test', 10000, 10000)""")
+            raw_core(conn).execute("""INSERT INTO main.goldbach_leases
+                (desk, lease_seq, token_hash, gap, statement_sha256, handle, github_uid, ip_key,
+                 claimed_at, expires_at, absolute_expires_at, run_id, finished_at, verdict, points, task_rev)
+                VALUES ('erdos', 1, 'seed', 'h', ?, 'alice', 11, 'net', 1, 2, 2, 1, 2, 'ACCEPTED', 7, 1)""",
+                (reductions.digest('h'),))
+        with self.a.transaction(write=True) as conn:
+            self.assertEqual(self.a.points_wallet(conn, 11, 10000)["available_points"], 25)
+            self.a.record_redemption(conn, 11, "verification_extension", "submission-1", 10, 10000)
+        with self.b.transaction() as conn:
+            self.assertEqual(self.b.points_wallet(conn, 11, 10000)["available_points"], 15)
+            self.assertEqual(self.b.points_wallet(conn, 22, 10000)["available_points"], 0)
+
     def test_legacy_startup_cannot_touch_either_batch(self):
         from deploy.web.control_plane.store import PlatformStore
         for root in (self.out, self.work):

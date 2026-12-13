@@ -46,6 +46,8 @@ def split_database(target, db_path, path, name, desk, totals):
                 out.executescript(sections[section])
             if telemetry:
                 out.executescript(sections['lease-telemetry'])
+        if desk and schema.has_points(c.tables(target)):
+            schema.create_points(out)
         water = (dict(target.execute('SELECT entity,last_id FROM desk_sequences WHERE desk=?', (desk,)))
                  if desk else c.sequences(target))
         if desk:
@@ -93,6 +95,7 @@ def export(work, state):
     """Legacy business columns only. The matched full backup retains the entire protocol journal."""
     summary = {}
     with c.reader(work / c.CORE) as core:
+        schema.validate_points(core)
         slugs = {row[0] for row in core.execute('SELECT slug FROM desks')}
         c.require('goldbach' in slugs, '主桌缺失')
         reserved = (set(schema.ALL_SOURCES) - set(schema.ALL_DESKS)) | {'verdicts', 'control-plane', 'activity'}

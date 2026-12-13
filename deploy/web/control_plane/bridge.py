@@ -1065,7 +1065,7 @@ def _apply_bound_job(app, store, job_id, outcome, result=None):
                 _require_binding(result.get(key, expected) == expected)
         key = (desk.slug, lease["token_hash"], lease["task_rev"])
         when = job["job_finished"]
-        diag = job["diagnostic"][:4000]
+        diag = (job["diagnostic"] or "")[:4000]
         if outcome in ("cancelled", "error"):
             _require_binding(lease["verdict"] is None and lease["finished_at"] is None)
             _require_binding(_valid_bound_lease_release(lease))

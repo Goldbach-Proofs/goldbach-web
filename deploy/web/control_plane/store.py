@@ -2813,6 +2813,8 @@ class PlatformStore:
         desk_submission_id: str = "",
         compile_profile: str = "",
         priority: int = 0,
+        verification_owner: tuple[Any, int] | None = None,
+        verification_purchases: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
         if kind not in ("prove", "refute", "cut"):
             raise StoreError("invalid_kind", "kind must be prove, refute, or cut")
@@ -2832,6 +2834,24 @@ class PlatformStore:
         job_id = "job_" + secrets.token_hex(12)
         now = int(time.time())
         ci_backend = self.current_dispatch_mode()
+        paid_fields = {}
+        costs = {}
+        if verification_purchases:
+            from ..desk.wallet import VERIFICATION_EXTENSION_COST, VERIFICATION_EXTENSION_SECONDS, VERIFICATION_PRIORITY_COST
+
+            paid_priority = "verification_priority" in verification_purchases
+            feature = "verification_priority" if paid_priority else "verification_extension"
+            wallet_desk, owner_uid = verification_owner or (None, None)
+            if (self.three_db_lifecycle is None or ci_backend != "v4" or not desk_submission_id
+                    or kind not in ("prove", "refute") or wallet_desk is None
+                    or type(owner_uid) is not int or owner_uid <= 0):
+                raise StoreError(f"{feature}_unavailable", "paid verification requires a shared core and a Desk receipt", status=503)
+            if "verification_extension" in verification_purchases:
+                paid_fields["verification_extension_seconds"] = VERIFICATION_EXTENSION_SECONDS
+                costs["verification_extension"] = VERIFICATION_EXTENSION_COST
+            if paid_priority:
+                paid_fields["verification_priority"] = True
+                costs["verification_priority"] = VERIFICATION_PRIORITY_COST
         if kind == "cut":
             raise StoreError(
                 "cut_disabled",
@@ -2982,8 +3002,21 @@ class PlatformStore:
 
                 if self.three_db_lifecycle is not None:
                     from .three_db import bind_submission
+                    if costs and wallet_desk.slug != desk:
+                        raise StoreError("invalid_receipt", "upload does not match the wallet desk", status=409)
                     bind_submission(self._conn, row, task_rev, desk_submission_id, actor["handle"],
-                                    kind, module, file_records, now)
+                                    kind, module, file_records, now,
+                                    github_uid=owner_uid if costs else None)
+                if costs:
+                    from ..desk.wallet import points_ready, points_wallet, record_redemption
+
+                    if not points_ready(self._conn):
+                        raise StoreError(f"{feature}_unavailable", "points wallet schema is not ready", status=503)
+                    total = sum(costs.values())
+                    if points_wallet(self._conn, wallet_desk, owner_uid, now)["available_points"] < total:
+                        raise StoreError("insufficient_points", f"requested verification options cost {total} points", status=409)
+                    for redemption, cost in costs.items():
+                        record_redemption(self._conn, wallet_desk, owner_uid, redemption, job_id, cost, now)
                 old_active = self._conn.execute(
                     "SELECT id FROM submissions WHERE actor_id=? AND task_id=? AND kind=? AND state IN ('queued', 'running')",
                     (actor["actor_id"], task_id, kind),
@@ -3054,6 +3087,8 @@ class PlatformStore:
                     **({"desk_submission_id": desk_submission_id} if desk_submission_id else {}),
                     **({"task_rev": task_rev} if task_rev is not None else {}),
                     **({"compile_profile": norm_compile_profile} if norm_compile_profile else {}),
+                    **paid_fields,
+                    **({"_paid_post_attempts": 0} if costs else {}),
                 }
                 self._conn.execute(
                     """
@@ -3081,9 +3116,10 @@ class PlatformStore:
                     "capability": capability,
                     "ci_backend": ci_backend,
                     "priority": eff_priority,
-                    "queue": "priority" if eff_priority > 0 else "normal",
+                    "queue": "priority" if eff_priority > 0 or paid_fields.get("verification_priority") else "normal",
                     "state": "queued",
                     "superseded": superseded_ids,
+                    **paid_fields,
                     **({"_superseded_job_ids": superseded_job_ids} if superseded_job_ids else {}),
                     **({"_cancelled_v4_job_ids": cancelled_v4_job_ids} if cancelled_v4_job_ids else {}),
                 }
@@ -3117,6 +3153,47 @@ class PlatformStore:
                 (desk_submission_id,),
             ).fetchone()
             return row is not None
+
+    def has_verification_redemption(self, desk: str, job_id: str, kind: str) -> bool:
+        from ..desk.wallet import VERIFICATION_EXTENSION_COST, VERIFICATION_PRIORITY_COST
+
+        # Existing extension purchases remain valid at their original price.
+        costs = {"verification_extension": (10, VERIFICATION_EXTENSION_COST),
+                 "verification_priority": (VERIFICATION_PRIORITY_COST, VERIFICATION_PRIORITY_COST)}
+        with self._lock:
+            return self._conn.execute("""
+                SELECT 1 FROM main.point_redemptions
+                WHERE desk=? AND kind=? AND target=? AND cost IN (?, ?)
+            """, (desk, kind, job_id, *costs[kind])).fetchone() is not None
+
+    def paid_verification_job(self, desk: str, receipt: str, github_uid: int,
+                              purchases: frozenset[str]) -> dict[str, Any] | None:
+        from ..desk.wallet import VERIFICATION_EXTENSION_COST, VERIFICATION_EXTENSION_SECONDS, VERIFICATION_PRIORITY_COST, points_ready
+
+        with self._lock:
+            if not points_ready(self._conn):
+                feature = "verification_priority" if "verification_priority" in purchases else "verification_extension"
+                raise StoreError(f"{feature}_unavailable", "points wallet schema is not ready", status=503)
+            rows = self._conn.execute("""
+                SELECT j.id, j.payload_json, r.kind
+                FROM jobs j JOIN main.point_redemptions r ON r.desk=j.desk AND r.target=j.id
+                WHERE j.kind='verify' AND j.ci_backend='v4' AND j.desk=?
+                  AND json_extract(j.payload_json, '$.desk_submission_id')=? AND r.github_uid=?
+                  AND ((r.kind='verification_extension' AND r.cost IN (10, ?))
+                       OR (r.kind='verification_priority' AND r.cost=?))
+            """, (desk, receipt, github_uid, VERIFICATION_EXTENSION_COST, VERIFICATION_PRIORITY_COST)).fetchall()
+        if not rows or not purchases.issubset({r["kind"] for r in rows if r["id"] == rows[0]["id"]}):
+            return None
+        kinds = {r["kind"] for r in rows if r["id"] == rows[0]["id"]}
+        priority = int(json.loads(rows[0]["payload_json"]).get("priority") or 0)
+        paid_priority = "verification_priority" in kinds
+        return {
+            "received": True, "already_received": True, "submission_id": receipt,
+            "job_id": rows[0]["id"], "fast_track": False, "priority": priority,
+            "queue": "priority" if paid_priority or priority else "normal",
+            **({"verification_priority": True} if paid_priority else {}),
+            **({"verification_extension_seconds": VERIFICATION_EXTENSION_SECONDS} if "verification_extension" in kinds else {}),
+        }
 
     def get_ci_v4_job_for_submission(self, submission_id: str) -> dict[str, Any] | None:
         """Return the latest CI v4 job metadata for a control-plane submission, or None."""
@@ -4338,7 +4415,8 @@ class PlatformStore:
                 SET ci_v4_attempts = ci_v4_attempts + 1,
                     ci_v4_next_retry_at = ? + CASE ci_v4_attempts
                         WHEN 0 THEN 5 WHEN 1 THEN 10 WHEN 2 THEN 20 WHEN 3 THEN 40 ELSE 60 END,
-                    ci_v4_last_error = ?
+                    ci_v4_last_error = CASE WHEN ci_v4_last_error LIKE '[paid dispatch uncertain] %'
+                        THEN ci_v4_last_error ELSE ? END
                 WHERE id = ? AND {_queue_reads.DISPATCHABLE_V4}
                 """,
                 (now, str(error)[:1000], job_id),
@@ -4360,7 +4438,8 @@ class PlatformStore:
             )
             return int(cur.rowcount or 0)
 
-    def reject_ci_v4_dispatch(self, job_id: str, diagnostic: str) -> dict[str, Any] | None:
+    def reject_ci_v4_dispatch(self, job_id: str, diagnostic: str, *, refund_verification: bool = False,
+                              paid_conflict: bool = False) -> dict[str, Any] | None:
         now = int(time.time())
         post_commit_writes: list[tuple[Path, bytes]] = []
         rebuild_index = False
@@ -4368,6 +4447,14 @@ class PlatformStore:
             job = self._conn.execute("SELECT * FROM jobs WHERE id = ? AND ci_backend = 'v4'", (job_id,)).fetchone()
             if not job or job["state"] not in ("queued", "running"):
                 return None
+            if refund_verification:
+                if (job["kind"] != "verify" or job["state"] != "queued" or job["ci_v4_dispatched_at"] is not None
+                        or (not paid_conflict and (job["ci_v4_last_error"] or "").startswith("[paid dispatch uncertain] "))):
+                    return None
+                self._conn.execute("""
+                    DELETE FROM main.point_redemptions
+                    WHERE desk=? AND kind IN ('verification_extension', 'verification_priority') AND target=?
+                """, (job["desk"], job_id))
             body = {"verdict": "rejected", "diagnostic": diagnostic, "manifest": {}, "elapsed_ms": 0}
             outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
         if post_commit_writes or rebuild_index:
@@ -4498,7 +4585,7 @@ class PlatformStore:
                 return {"ok": True, "job_id": parent_job_id, "event_type": event_type, "stage": phase}
 
             if event_type == "cancelled":
-                diag = str(payload.get("diagnostic") or "").strip()[:4000]
+                diag = str(payload.get("diagnostic") or payload.get("phase_detail") or "").strip()[:4000]
                 is_superseded = ("superseded" in diag) or ("task_already_resolved" in diag)
                 target_stage = "superseded" if is_superseded else "cancelled"
                 target_sub_state = "superseded" if is_superseded else "cancelled"

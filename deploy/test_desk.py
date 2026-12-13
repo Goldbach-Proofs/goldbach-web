@@ -34,6 +34,124 @@ BASE = "/api/desk/"
 START = 1_000_000
 
 
+class ClaimPriorityTests(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": folder}))
+        self.gap = GAPS[0]["id"]
+        self.desk = Desk(Path(folder) / "desk.sqlite3", [GAPS[0] | {"parallel": False}], SECRET)
+        self.assertIs(self.desk.gaps[self.gap]["parallel"], False)
+        self.earnings = {8: 30, 3: 30}
+        self.enterContext(patch.object(self.desk, "wallet_earnings",
+                                      side_effect=lambda conn, uid, now: self.earnings.get(uid, 0)))
+
+    def claim(self, handle, uid=None, *, now=START, priority=False, **body):
+        auth = contributor_pass(SECRET, uid, handle, START + 3600) if uid is not None else None
+        if "gap" not in body and "candidates" not in body:
+            body["gap"] = self.gap
+        headers = {"X-Goldbach-Auth": auth} if auth else {}
+        with patch("deploy.desk.time.time", return_value=now):
+            return self.desk.dispatch(BASE + "claim", {"handle": handle, "priority": priority, **body},
+                                      headers, "192.0.2.1", b"")
+
+    def release(self, token):
+        with patch("deploy.desk.time.time", return_value=START):
+            self.assertEqual(self.desk.dispatch(BASE + "release", {}, {"Authorization": "Bearer " + token},
+                                               "192.0.2.1", b"")[0], 200)
+
+    def redemptions(self):
+        with self.desk.transaction() as conn:
+            return [tuple(row) for row in conn.execute(
+                "SELECT desk, github_uid, kind, target, cost FROM point_redemptions ORDER BY created_at, github_uid"
+            )]
+
+    def test_fifo_reservation_does_not_preempt_and_cannot_be_bypassed(self):
+        status, holder = self.claim("holder")
+        self.assertEqual(status, 201)
+        first = self.claim("first", 8, priority=True)
+        self.assertEqual(first, (409, {"error": "claim_priority_queued", "expires_at": START + 120}))
+        self.assertEqual(self.claim("renamed", 8, priority=True, now=START + 20), first)
+        self.assertEqual(self.claim("second", 3, priority=True), first)
+        self.assertEqual(self.claim("holder", token=holder["lease"]["token"])[0], 201)
+        self.assertEqual(self.redemptions(), [])
+        self.release(holder["lease"]["token"])
+        self.assertEqual(self.claim("other"), (409, {"error": "claim_priority_reserved", "expires_at": START + 120}))
+        self.assertEqual(self.claim("other", gap=None), (409, {"error": "no_available_gap"}))
+        self.assertEqual(self.claim("other", candidates=[self.gap]),
+                         (409, {"error": "no_available_gap", "reasons": {self.gap: "claim_priority_reserved"}}))
+        self.assertEqual(self.claim("second", 3, priority=True), first)
+        status, won = self.claim("renamed", 8, priority=True)
+        self.assertEqual(status, 201, won)
+        lease = won["lease"]
+        self.assertEqual(self.claim("renamed", 8, priority=True, token=lease["token"])[1]["lease"], lease)
+        self.assertEqual(self.claim("renamed", 3, priority=True, token=lease["token"]),
+                         (409, {"error": "lease_token_reused"}))
+        self.assertEqual(self.redemptions(), [(self.desk.slug, 8, "claim_priority", self.desk.token_hash(lease["token"]), 30)])
+        self.release(lease["token"])
+        self.assertEqual(self.claim("second", 3, priority=True)[0], 201)
+
+    def test_expired_or_insolvent_entries_do_not_block_ordinary_claims(self):
+        holder = self.claim("holder")[1]["lease"]["token"]
+        self.assertEqual(self.claim("first", 8, priority=True)[0], 409)
+        self.earnings[8] = 29
+        self.assertEqual(self.claim("first", 8, priority=True), (409, {"error": "insufficient_points"}))
+        self.assertEqual(self.claim("second", 3, priority=True, now=START + 1)[0], 409)
+        self.release(holder)
+        self.assertEqual(self.claim("other"), (409, {"error": "claim_priority_reserved", "expires_at": START + 121}))
+        self.assertEqual(self.claim("other", now=START + 121)[0], 201)
+        self.assertEqual(self.redemptions(), [])
+
+    def test_only_insolvent_waiter_does_not_reserve_free_task(self):
+        holder = self.claim("holder")[1]["lease"]["token"]
+        self.assertEqual(self.claim("first", 8, priority=True)[0], 409)
+        self.earnings[8] = 0
+        self.release(holder)
+        self.assertEqual(self.claim("other")[0], 201)
+        self.assertEqual(self.redemptions(), [])
+
+    def test_queue_does_not_follow_changed_statement(self):
+        holder = self.claim("holder")[1]["lease"]["token"]
+        self.assertEqual(self.claim("first", 8, priority=True)[0], 409)
+        self.release(holder)
+        self.desk.gaps[self.gap]["statement"] = "True"
+        self.assertEqual(self.claim("other")[0], 201)
+        self.assertEqual(self.redemptions(), [])
+
+    def test_same_uid_concurrent_retries_with_token_only_spend_once(self):
+        body = {"handle": "alice", "gap": self.gap, "priority": True, "token": secrets.token_urlsafe(32)}
+        auth = contributor_pass(SECRET, 8, "alice", START + 3600)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(lambda _: self.desk.claim(body, "192.0.2.1", START, auth=auth), range(2)))
+        self.assertEqual([status for status, _ in results], [201, 201])
+        self.assertEqual(results[0][1]["lease"], results[1][1]["lease"])
+        self.assertEqual(self.redemptions(), [(self.desk.slug, 8, "claim_priority", self.desk.token_hash(body["token"]), 30)])
+
+    def test_opt_in_checks_authentication_selection_and_canonical_state(self):
+        self.assertEqual(self.claim("alice", priority=True), (401, {"error": "invalid_contributor_pass"}))
+        for kwargs in ({"gap": None}, {"candidates": [self.gap]}):
+            self.assertEqual(self.claim("alice", 8, priority=True, **kwargs), (400, {"error": "claim_priority_requires_gap"}))
+        self.assertEqual(self.claim("alice", 8, priority="true"), (400, {"error": "invalid_priority"}))
+        self.desk.gaps[self.gap]["parallel"] = True
+        self.assertEqual(self.claim("alice", 8, priority=True), (409, {"error": "claim_priority_unavailable"}))
+        self.desk.gaps[self.gap].update(parallel=False, claims_closed=True)
+        self.assertEqual(self.claim("alice", 8, priority=True), (409, {"error": "claims_closed"}))
+        self.assertEqual(self.redemptions(), [])
+
+    def test_unmigrated_database_still_allows_ordinary_nonparallel_claims(self):
+        with self.desk.transaction(write=True) as conn:
+            conn.execute("DROP TABLE point_claim_priority")
+            conn.execute("DROP TABLE point_redemptions")
+        self.assertEqual(self.claim("alice", 8, priority=True), (503, {"error": "claim_priority_not_ready"}))
+        self.assertEqual(self.claim("other")[0], 201)
+
+    def test_failed_redemption_rolls_back_new_lease(self):
+        with patch.object(self.desk, "record_redemption", side_effect=RuntimeError("ledger write failed")):
+            with self.assertRaisesRegex(RuntimeError, "ledger write failed"):
+                self.claim("alice", 8, priority=True)
+        self.assertEqual(self.redemptions(), [])
+        self.assertEqual(self.claim("other")[0], 201)
+
+
 class DeskTests(unittest.TestCase):
     def setUp(self):
         _RECOVER_FAILURES.clear()
@@ -665,7 +783,7 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(allocated, ["foundation", "coverage", "exceptions"])
 
     def test_parallel_leases_preserve_checking_and_release_unstarted_after_acceptance(self):
-        self.desk = Desk(self.db, [GAPS[0] | {"parallel": False}], SECRET)
+        self.desk = Desk(self.db, [GAPS[0] | {"parallel": True}], SECRET)
         tokens = [self.claim(handle) for handle in ("Alice", "Bob", "Carol")]
         for i, token in enumerate(tokens):
             self.assertEqual(self.submit(token, pr=8+i)[0], 200)

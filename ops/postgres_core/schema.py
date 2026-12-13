@@ -2,6 +2,13 @@
 from dataclasses import dataclass
 import hashlib
 import re
+import sqlite3
+from contextlib import closing
+
+if __package__.startswith('ops.'):
+    from ..sqlite_3db import schema as sqlite_schema
+else:
+    from sqlite_3db import schema as sqlite_schema
 
 
 SCHEMA_SIGNATURES = {
@@ -70,6 +77,16 @@ class Table:
         return ",".join(map(ident, names))
 
 
+def points_layout():
+    with closing(sqlite3.connect(':memory:')) as db:
+        sqlite_schema.create_points(db)
+        objects = {'index': {name: ddl for name, ddl in db.execute(
+            "SELECT name,sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL")}}
+        tables = [Table(name, ddl, [r[1] for r in db.execute(f'PRAGMA table_info({ident(name)})')], None, False)
+                  for name, ddl in db.execute("SELECT name,sql FROM sqlite_schema WHERE type='table' ORDER BY name")]
+    return objects, tables
+
+
 def read_schema(db):
     from collections import defaultdict
     schema = defaultdict(dict)
@@ -78,7 +95,15 @@ def read_schema(db):
     ):
         schema[kind][name] = ddl
     signature = schema_signature(schema)
-    if signature not in SCHEMA_SIGNATURES and schema_signature(schema, preceding=True) not in SCHEMA_SIGNATURES:
+    historical = {kind: {name: ddl for name, ddl in objects.items()
+                         if (kind, name) not in sqlite_schema.POINT_OBJECTS}
+                  for kind, objects in schema.items()}
+    try:
+        sqlite_schema.validate_points(db)
+    except ValueError as exc:
+        raise ValueError(f"Unsupported Goldbach schema {signature}") from exc
+    if (schema_signature(historical) not in SCHEMA_SIGNATURES
+            and schema_signature(historical, preceding=True) not in SCHEMA_SIGNATURES):
         raise ValueError(f"Unsupported Goldbach schema {signature}")
     parents = {t: {r[2] for r in db.execute(f'PRAGMA foreign_key_list({ident(t)})') if r[2] != t}
                for t in schema["table"]}

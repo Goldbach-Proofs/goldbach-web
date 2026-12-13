@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 
-from .schema import TELEMETRY_COLUMNS, TELEMETRY_TABLES, ident, index_ddl, read_schema, table_ddl
+from .schema import TELEMETRY_COLUMNS, TELEMETRY_TABLES, ident, index_ddl, points_layout, read_schema, table_ddl
 
 SQL = Path(__file__).resolve().parent
 
@@ -82,6 +82,54 @@ def migrate_submission_telemetry(pg, schema):
                        "WHERE desk=current_setting('goldbach.desk')")
 
 
+def pg_has_points(pg, schema, tables):
+    present = []
+    for table in tables:
+        relation = pg.execute(
+            'SELECT relkind FROM pg_class JOIN pg_namespace n ON relnamespace=n.oid '
+            'WHERE n.nspname=%s AND relname=%s', (schema, table.name)).fetchone()
+        if relation is None:
+            continue
+        if relation != ('r',) or pg_columns(pg, schema, table.name) != table.columns:
+            raise ValueError(f'Unreviewed PostgreSQL points table {schema}.{table.name}')
+        present.append(table.name)
+    if present and len(present) != len(tables):
+        raise ValueError('Incomplete PostgreSQL points tables')
+    return bool(present)
+
+
+def add_points_tables(pg, schema):
+    objects, tables = points_layout()
+    if not pg_has_points(pg, schema, tables):
+        for table in tables:
+            pg.execute(table_ddl(table))
+        for ddl in objects['index'].values():
+            pg.execute(index_ddl(ddl))
+    return tables
+
+
+def fence_table(pg, table):
+    pg.execute(f'CREATE OR REPLACE TRIGGER core_writer_guard BEFORE INSERT OR UPDATE OR DELETE ON {ident(table)} '
+               'FOR EACH STATEMENT EXECUTE FUNCTION core_writer_fence()')
+
+
+def migrate_points(pg, schema, web_role, *, generation):
+    """Install the points tables as core owner without changing the writer generation."""
+    if not re.fullmatch(r'[a-z][a-z_0-9]{0,62}', web_role):
+        raise ValueError('Invalid application role')
+    with pg.transaction():
+        select_schema(pg, schema)
+        if not pg.execute('SELECT nspowner = (current_user::regrole)::oid FROM pg_namespace WHERE nspname=%s',
+                          (schema,)).fetchone() == (True,):
+            from psycopg.errors import InsufficientPrivilege
+            raise InsufficientPrivilege('Points migration requires the core schema owner')
+        for table in add_points_tables(pg, schema):
+            fence_table(pg, table.name)
+            pg.execute(f'GRANT SELECT, INSERT, UPDATE, DELETE ON {ident(table.name)} TO {ident(web_role)}')
+        if pg.execute('SELECT generation FROM core_authority WHERE singleton FOR UPDATE').fetchone() != (generation,):
+            raise ValueError('PostgreSQL core changed after the maintenance seal')
+
+
 def create_desk_views(pg, schema, role):
     if __package__.startswith("ops."):
         from deploy.web.desk.three_db import _TABLES, _VIEWS, _physical
@@ -146,18 +194,25 @@ def import_sqlite(source, pg, schema, web_role):
             FROM pg_catalog.pg_class WHERE relnamespace='{schema}'::regnamespace AND relkind IN ('r','v','i')""")
         create_desk_views(pg, schema, web_role)
         pg.execute((SQL / "authority.sql").read_text())
-        for t in tables:
-            pg.execute(f"CREATE TRIGGER core_writer_guard BEFORE INSERT OR UPDATE OR DELETE ON {ident(t.name)} "
-                       "FOR EACH STATEMENT EXECUTE FUNCTION core_writer_fence()")
-        grants = ",".join(ident(t.name) for t in tables)
+        points = add_points_tables(pg, schema)
+        names = sorted({t.name for t in (*tables, *points)})
+        for name in names:
+            fence_table(pg, name)
+        grants = ','.join(map(ident, names))
         role = ident(web_role)
         pg.execute(f"GRANT USAGE ON SCHEMA {ident(schema)} TO {role}")
         pg.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON {grants} TO {role}")
         pg.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA {ident(schema)} TO {role}")
         pg.execute(f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {ident(schema)} TO {role}")
-        for t in tables:
-            pg.execute(f"ANALYZE {ident(t.name)}")
-        return verify_rows(sl, pg, tables)
+        for name in names:
+            pg.execute(f'ANALYZE {ident(name)}')
+        counts = verify_rows(sl, pg, tables)
+        for name in set(names) - counts.keys():
+            count, = pg.execute(f'SELECT count(*) FROM {ident(name)}').fetchone()
+            if count:
+                raise ValueError(f'Unexpected rows in {name}')
+            counts[name] = count
+        return counts
 
 
 def export_sqlite(template, output, pg, schema):
@@ -173,6 +228,14 @@ def export_sqlite(template, output, pg, schema):
             select_schema(pg, schema)
             sl.execute("PRAGMA foreign_keys=ON")
             sl.execute("BEGIN IMMEDIATE")
+            point_objects, point_tables = points_layout()
+            template_has_points = any(t.name == point_tables[0].name for t in tables)
+            if pg_has_points(pg, schema, point_tables):
+                if not template_has_points:
+                    tables.extend(point_tables)
+                    objects['index'].update(point_objects['index'])
+            elif template_has_points:
+                raise ValueError('PostgreSQL core is missing the points tables in the template')
             for t in tables:
                 sl.execute(t.ddl)
                 if t.name in TELEMETRY_TABLES:

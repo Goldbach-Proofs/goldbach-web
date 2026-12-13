@@ -75,7 +75,7 @@ const strings = {
     noHourContributors: '最近一小时暂无首次通过的引理。',
     rankingsUnavailable: '暂时无法获取贡献榜。',
     rankingsCount: n => '共 ' + n + ' 位贡献者。',
-    rankingsSummary: (people, proofs) => people + ' 位贡献者共通过 ' + proofs + ' 条引理，榜单按贡献积分排列。',
+    rankingsSummary: (people, proofs) => people + ' 位贡献者共通过 ' + proofs + ' 条引理，榜单按历史贡献积分排列，兑换不影响排名。',
     rankingPeriods: { hour: '最近一小时', all_time: '累计' },
     justNow: '刚刚',
     participant: '参与者',
@@ -119,7 +119,8 @@ const strings = {
     rankingsUnavailable: 'The leaderboard is temporarily unavailable.',
     rankingsCount: n => n + (n === 1 ? ' contributor.' : ' contributors.'),
     rankingsSummary: (people, proofs) => people + (people === '1' ? ' contributor has ' : ' contributors have ') +
-      proofs + (proofs === '1' ? ' accepted proof, ranked by points.' : ' accepted proofs, ranked by points.'),
+      proofs + (proofs === '1' ? ' accepted proof.' : ' accepted proofs.') +
+      ' Rankings use historical contribution points, unaffected by redemptions.',
     rankingPeriods: { hour: 'This hour', all_time: 'All time' },
     justNow: 'Just now',
     participant: 'Participant',

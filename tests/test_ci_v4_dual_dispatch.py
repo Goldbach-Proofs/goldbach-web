@@ -94,6 +94,47 @@ class _FakeHandler:
         return json.loads(self.resp_body.decode("utf-8"))
 
 
+class TestCiV4ExtensionCapability(unittest.TestCase):
+    def test_capability_requires_exact_authenticated_response(self):
+        client = ci_v4.CiV4Client(base_url='https://ci.example', token='test')
+        with patch.object(client, '_open', return_value=(200, {'verification_extension_seconds': 1800})) as opened:
+            self.assertTrue(client.supports_verification_extension('alice'))
+            request = opened.call_args.args[0]
+            self.assertEqual(request.get_method(), 'GET')
+            self.assertEqual(request.full_url, 'https://ci.example/ci/v4/capabilities?submitter=alice')
+            self.assertEqual(request.get_header('Authorization'), 'Bearer test')
+        for status, value in [(200, True), (200, 1800.0), (200, '1800'), (200, 0), (404, 1800)]:
+            with self.subTest(status=status, value=value), patch.object(
+                client, '_open', return_value=(status, {'verification_extension_seconds': value})
+            ):
+                self.assertFalse(client.supports_verification_extension('alice'))
+        with patch.object(client, '_open', side_effect=ci_v4.CiV4HttpError(404, {})):
+            self.assertFalse(client.supports_verification_extension('alice'))
+
+
+class TestCiV4PriorityCapability(unittest.TestCase):
+    def test_capability_requires_exact_authenticated_boolean(self):
+        client = ci_v4.CiV4Client(base_url='https://ci.example', token='test')
+        with patch.object(client, '_open', return_value=(200, {'verification_priority': True})) as opened:
+            self.assertTrue(client.supports_verification_priority('alice'))
+            request = opened.call_args.args[0]
+            self.assertEqual(request.get_method(), 'GET')
+            self.assertEqual(request.full_url, 'https://ci.example/ci/v4/capabilities?submitter=alice')
+            self.assertEqual(request.get_header('Authorization'), 'Bearer test')
+        for status, data in [(200, {}), (200, {'verification_priority': False}),
+                             (200, {'verification_priority': 1}), (200, {'verification_priority': 'true'}),
+                             (302, {'verification_priority': True}), (404, {'verification_priority': True})]:
+            with self.subTest(status=status, data=data), patch.object(client, '_open', return_value=(status, data)):
+                self.assertFalse(client.supports_verification_priority('alice'))
+        for exc in [ci_v4.CiV4HttpError(404, {}), TimeoutError(), ValueError()]:
+            with patch.object(client, '_open', side_effect=exc):
+                self.assertFalse(client.supports_verification_priority('alice'))
+        anonymous = ci_v4.CiV4Client(base_url='https://ci.example', token='')
+        with patch.object(anonymous, '_open') as opened:
+            self.assertFalse(anonymous.supports_verification_priority('alice'))
+            opened.assert_not_called()
+
+
 class TestCiV4DualDispatch(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -285,6 +326,7 @@ class TestCiV4DualDispatch(unittest.TestCase):
             self.assertEqual(meta["job_id"], sub_b["job_id"])
             self.assertEqual(meta["kind"], "verify_proof")
             self.assertEqual(meta["tier"], "grh")
+            self.assertNotIn("verification_extension_seconds", meta)
             self.assertEqual(meta["callback_url"], "https://staging.goldbach.tech/api/v1/ci-v4")
             assert archive is not None
             with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tf:
@@ -1697,6 +1739,63 @@ class TestCiV4DualDispatch(unittest.TestCase):
             while not self.fake_client.cancelled and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertEqual(self.fake_client.cancelled, [(job_id, "cancelled_by_user")])
+
+    def test_admin_cancel_webhook_propagates_diagnostic_and_phase_detail_fallback(self) -> None:
+        with patch.dict(os.environ, {"GOLDBACH_CI_BACKEND": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+            sub_res = self.store.create_submission(
+                task_id="L-goldbach-dual-a",
+                kind="prove",
+                files={"lean/Conjectures/Goldbach/DualA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := rfl\n"},
+                actor=self.alice,
+            )
+            sub_id = sub_res["submission_id"]
+            job_id = sub_res["job_id"]
+            self.cp.ci_v4_dispatcher.dispatch_pending_once()
+
+            guidance = "管理员取消：未优化超大证明，请改用 decide +kernel 并压缩依赖深度后重试。"
+            h = self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {
+                    "event_id": "evt-admin-cancel-guidance-1",
+                    "event_type": "cancelled",
+                    "job_id": job_id,
+                    "phase": "cancelled",
+                    "phase_detail": guidance,
+                    "diagnostic": guidance,
+                },
+            )
+            self.assertEqual(h.status, 200, h.resp_body)
+            sub = self.store.get_submission(sub_id, viewer=self.alice)
+            self.assertEqual(sub["state"], "cancelled")
+            self.assertEqual(sub["diagnostic"], guidance)
+
+            # Fallback when only phase_detail is populated
+            sub_res2 = self.store.create_submission(
+                task_id="L-goldbach-dual-a",
+                kind="prove",
+                files={"lean/Conjectures/Goldbach/DualA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := by decide\n"},
+                actor=self.alice,
+            )
+            sub_id2 = sub_res2["submission_id"]
+            job_id2 = sub_res2["job_id"]
+            self.cp.ci_v4_dispatcher.dispatch_pending_once()
+
+            fallback_msg = "cancelled by admin: phase_detail fallback"
+            h2 = self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {
+                    "event_id": "evt-admin-cancel-guidance-2",
+                    "event_type": "cancelled",
+                    "job_id": job_id2,
+                    "phase": "cancelled",
+                    "phase_detail": fallback_msg,
+                    "diagnostic": "",
+                },
+            )
+            self.assertEqual(h2.status, 200, h2.resp_body)
+            sub2 = self.store.get_submission(sub_id2, viewer=self.alice)
+            self.assertEqual(sub2["state"], "cancelled")
+            self.assertEqual(sub2["diagnostic"], fallback_msg)
 
 
 if __name__ == "__main__":

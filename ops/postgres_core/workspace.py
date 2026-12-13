@@ -11,7 +11,7 @@ if __package__.startswith("ops."):
     from deploy.web import core_postgres
 else:
     from web import core_postgres
-from .schema import ident, read_schema
+from .schema import ident, read_schema, sqlite_schema
 from .transfer import export_sqlite, import_sqlite, sqlite_source
 
 
@@ -122,6 +122,7 @@ def promote(work, env):
             for kind in ("index","view","trigger"):
                 for ddl in objects[kind].values():
                     empty.execute(ddl)
+            sqlite_schema.create_points(empty)
             empty.execute("PRAGMA journal_mode=WAL")
         os.replace(template,core)
         change_receipt(core,schema)

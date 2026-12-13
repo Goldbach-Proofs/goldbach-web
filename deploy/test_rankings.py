@@ -12,6 +12,65 @@ from deploy.desk import Desk
 
 
 class RankingTests(unittest.TestCase):
+    def test_wallet_earnings_follow_github_uid_not_handle(self):
+        now = 1_800_000_000
+        with tempfile.TemporaryDirectory() as directory:
+            desk = Desk(Path(directory) / "rankings.sqlite", [], b"test-secret")
+            with desk.transaction(write=True) as conn:
+                conn.execute("""
+                    INSERT INTO goldbach_leases (
+                        token_hash, gap, statement_sha256, handle, github_uid, ip_key, claimed_at,
+                        expires_at, absolute_expires_at, run_id, finished_at, verdict, points
+                    ) VALUES ('first', 'lemma', 'hash', 'old-name', 11, 'net', 0, 0, 0, 1, ?, 'ACCEPTED', 12)
+                """, (now - 10,))
+                conn.executemany("""
+                    INSERT INTO point_adjustments (handle, github_uid, points, reason, effective_at, created_at)
+                    VALUES (?, ?, ?, 'test', ?, ?)
+                """, [
+                    ('new-name', 11, -2, now, now),
+                    ('old-name', 22, 8, now, now),
+                    ('new-name', None, 99, now, now),
+                    ('new-name', 11, 99, now + 1, now),
+                ])
+            with desk.transaction() as conn:
+                self.assertEqual(desk.wallet_earnings(conn, 11, now), 10)
+                self.assertEqual(desk.wallet_earnings(conn, 22, now), 8)
+                self.assertEqual(desk.wallet_earnings(conn, 33, now), 0)
+
+    def test_wallet_redemption_changes_available_but_not_rankings(self):
+        from deploy.web.desk.protocol import contributor_pass
+
+        now = 1_800_000_000
+        with tempfile.TemporaryDirectory() as directory:
+            desk = Desk(Path(directory) / "rankings.sqlite", [], b"test-secret")
+            with desk.transaction(write=True) as conn:
+                conn.execute("""INSERT INTO point_adjustments
+                    (handle, github_uid, points, reason, effective_at, created_at)
+                    VALUES ('alice', 11, 25, 'test', ?, ?)""", (now, now))
+            with patch("deploy.desk.time.time", return_value=now):
+                before = desk.public_status()["rankings"]
+                status, _ = desk.dispatch("/api/desk/points-wallet", {"github_uid": 11}, {}, "", b"")
+                self.assertEqual(status, 401)
+                with desk.transaction(write=True) as conn:
+                    desk.record_redemption(conn, 11, "verification_extension", "submission-1", 10, now)
+                headers = {"X-Goldbach-Auth": contributor_pass(desk.secret, 11, "alice", now + 60)}
+                status, wallet = desk.dispatch("/api/desk/points-wallet", {"github_uid": 22}, headers, "", b"")
+                self.assertEqual(status, 200)
+                self.assertEqual(wallet["available_points"], 15)
+                self.assertEqual(wallet["spent_points"], 10)
+                self.assertEqual(desk.public_status()["rankings"], before)
+
+    def test_wallet_redemption_rolls_back_with_effect(self):
+        now = 1_800_000_000
+        with tempfile.TemporaryDirectory() as directory:
+            desk = Desk(Path(directory) / "rankings.sqlite", [], b"test-secret")
+            with self.assertRaises(RuntimeError):
+                with desk.transaction(write=True) as conn:
+                    desk.record_redemption(conn, 11, "badge", "badge-1", 1, now)
+                    raise RuntimeError("effect failed")
+            with desk.transaction() as conn:
+                self.assertEqual(desk.points_wallet(conn, 11, now)["spent_points"], 0)
+
     def test_first_acceptance_per_lemma_and_rolling_hour(self):
         now = 1_800_000_000
         with tempfile.TemporaryDirectory() as directory:

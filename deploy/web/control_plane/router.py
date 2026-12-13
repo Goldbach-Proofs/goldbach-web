@@ -1018,12 +1018,13 @@ class ControlPlane:
                         if res.get("verdict") in ("accepted", "rejected", "error"):
                             self._sync_completed_job_outcome(str(res.get("job_id") or body.get("job_id") or ""), res)
                         elif res.get("event_type") == "cancelled":
+                            cancel_diag = str(body.get("diagnostic") or body.get("phase_detail") or "").strip()
                             bridge.sync_cancelled_to_desk(
                                 self.app_view,
                                 self.store,
                                 str(res.get("job_id") or body.get("job_id") or ""),
-                                reason=str(body.get("diagnostic") or "cancelled"),
-                                diagnostic=str(body.get("diagnostic") or ""),
+                                reason=cancel_diag or "cancelled",
+                                diagnostic=cancel_diag,
                             )
                         if res.get("verdict") == "accepted":
                             # Wake dispatcher in case an accepted child proof unlocked a ready legacy assembly job
@@ -1289,9 +1290,9 @@ class ControlPlane:
         if self.app_view is None:
             raise StoreError("desk_unavailable", "desk bridge unavailable", status=503)
         try:
-            from ..desk.protocol import verify_upload_ticket
+            from ..desk.protocol import submission_files_digest, verify_contributor_pass, verify_upload_ticket
         except ImportError:
-            from web.desk.protocol import verify_upload_ticket  # type: ignore[no-redef]
+            from web.desk.protocol import submission_files_digest, verify_contributor_pass, verify_upload_ticket  # type: ignore[no-redef]
 
         raw_body = self._read_body(handler)
         ticket_tok = (handler.headers.get("X-Goldbach-Upload-Ticket") or "").strip()
@@ -1309,6 +1310,33 @@ class ControlPlane:
         task_id = str(ticket["gap"])
         desks = getattr(self.app_view, "DESKS", None) or {}
         desk_obj = desks.get(desk_slug)
+        paid_owner = None
+        purchases = set()
+        for suffix in ("Extension", "Priority"):
+            header = f"X-Goldbach-Verification-{suffix}"
+            feature = f"verification_{suffix.lower()}"
+            opt_in = handler.headers.get(header)
+            if opt_in is not None:
+                if opt_in.strip() != "1":
+                    raise StoreError(f"invalid_{feature}", f"use {header}: 1 to opt in")
+                purchases.add(feature)
+        if purchases:
+            feature = "verification_priority" if "verification_priority" in purchases else "verification_extension"
+            owner = verify_contributor_pass(self.app_view.SECRET, handler.headers.get("X-Goldbach-Auth"), now)
+            if not owner:
+                raise StoreError("contributor_auth_required", "paid verification requires a contributor pass", status=401)
+            if (type(ticket.get("github_uid")) is not int or ticket["github_uid"] != owner[0]
+                    or str(ticket.get("handle") or "").lower() != owner[1]):
+                raise StoreError("invalid_verification_owner", "contributor does not own this signed upload", status=403)
+            if (self.store.three_db_lifecycle is None or desk_obj is None or not desk_sub_id
+                    or ticket.get("kind") not in ("prove", "refute")):
+                raise StoreError(f"{feature}_unavailable", "paid verification is unavailable for this upload", status=503)
+            replay = self.store.paid_verification_job(desk_slug, desk_sub_id, owner[0], frozenset(purchases))
+            if replay:
+                self._send_json(handler, 200, replay)
+                return
+            paid_owner = (desk_obj, owner[0])
+
         model, harness, harness_version = "", "goldbach.py", ""
         telemetry = {}
         has_desk_lease = False
@@ -1326,6 +1354,12 @@ class ControlPlane:
                         or lrow["verdict"] is not None
                         or self.store.has_desk_submission(desk_sub_id)
                     ):
+                        if paid_owner is not None:
+                            replay = self.store.paid_verification_job(desk_slug, desk_sub_id, paid_owner[1], frozenset(purchases))
+                            if replay:
+                                self._send_json(handler, 200, replay)
+                                return
+                            raise StoreError("submission_already_received", "cannot add a purchase to an already received upload", status=409)
                         self._send_json(
                             handler,
                             200,
@@ -1360,6 +1394,10 @@ class ControlPlane:
             if (cp_actor and has_priority_queue_scope(cp_actor.get("scopes")) and not no_prio_hdr)
             else 0
         )
+        client = self.ci_v4_dispatcher.client
+        for feature in sorted(purchases):
+            if not getattr(client, f"supports_{feature}")(actor["handle"]):
+                raise StoreError(f"{feature}_unavailable", "CI v4 does not confirm paid verification support", status=503)
         sub = self.store.create_submission(
             task_id=task_id,
             kind=str(ticket.get("kind") or "prove"),
@@ -1373,8 +1411,13 @@ class ControlPlane:
             desk_submission_id=desk_sub_id,
             compile_profile=str(ticket.get("compile_profile") or ""),
             priority=eff_priority,
+            verification_owner=paid_owner,
+            verification_purchases=frozenset(purchases),
             **telemetry,
         )
+        if sub.get("already_received"):
+            self._send_json(handler, 200, sub)
+            return
         if (desk_obj is not None and desk_sub_id and has_desk_lease
                 and self.store.three_db_lifecycle is None):
             with desk_obj.transaction(write=True) as dconn:
@@ -1406,6 +1449,7 @@ class ControlPlane:
                 "ci_backend": sub.get("ci_backend", "v3"),
                 "priority": sub.get("priority", 0),
                 "queue": sub.get("queue", "normal"),
+                **{key: sub[key] for key in ("verification_extension_seconds", "verification_priority") if key in sub},
                 "superseded": sub.get("superseded") or [],
                 "fast_track": False,
             },

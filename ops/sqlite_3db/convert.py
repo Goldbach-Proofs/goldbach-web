@@ -110,8 +110,13 @@ def sequences(db):
     return result
 
 
-def expected_counts(records):
+def expected_counts(records, *, points):
     counts = EXPECTED.copy()
+    if points:
+        counts[CORE] += len(schema.POINT_TABLES)
+    else:
+        require(not any(schema.has_points(records[name]['tables']) for name in schema.desk_names(records)),
+                '目标库缺少积分表')
     if "mirrored_cdn_logos" in records["contributor-links"]["tables"]:
         counts[CORE] += 1
     if "desk_profiles" in records["platform"]["tables"]:
@@ -166,15 +171,16 @@ def import_one(target, path, name, info):
                 without_rowid = [col for col in new if col != "rowid"]
                 required = set(without_rowid) | ({"desk"} if desk else set())
                 actual = set(columns(target, dest))
+                prefix_desk = desk is not None and table not in schema.POINT_TABLES
                 if desk and table == "goldbach_leases":
                     required.update(schema.TELEMETRY_COLUMNS)
                 require(actual == required, f"{name}.{table} 目标字段不匹配")
                 # Legacy cuts were enumerated in insertion order. Preserve it across desks.
                 order = " ORDER BY rowid" if desk and table == "cut_tasks" else ""
                 target.execute(
-                    f"INSERT INTO main.{quote(dest)} ({'desk,' if desk else ''}{fields(new)}) "
-                    f"SELECT {'?,' if desk else ''}{fields(old)} FROM old.{quote(table)}{order}",
-                    (desk,) if desk else ())
+                    f"INSERT INTO main.{quote(dest)} ({'desk,' if prefix_desk else ''}{fields(new)}) "
+                    f"SELECT {'?,' if prefix_desk else ''}{fields(old)} FROM old.{quote(table)}{order}",
+                    (desk,) if prefix_desk else ())
             for entity, record in info["sequences"].items():
                 if desk:
                     target.execute("INSERT INTO desk_sequences(desk,entity,last_id) VALUES(?,?,?)",
@@ -182,6 +188,18 @@ def import_one(target, path, name, info):
                 else:
                     set_sequence(target, entity, record["last_id"])
         target.execute("DETACH DATABASE old")
+
+
+def migrate_points(path):
+    """Atomically upgrade an existing offline merged core, never a legacy desk."""
+    path = Path(path).resolve(strict=True)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        require({'desks', 'desk_sequences', 'core_outbox'} <= set(tables(db)), '不是合并核心库')
+        if schema.validate_points(db):
+            return False
+        schema.create_points(db)
+        return True
 
 
 def build(paths, directory, records):
@@ -196,6 +214,7 @@ def build(paths, directory, records):
         db.executescript(Path(__file__).with_name("desks.sql").read_text(encoding="utf-8"))
         db.executescript(OUTBOX.format(name="core_outbox"))
         with db:
+            schema.create_points(db)
             for table, info in records["platform"]["sequences"].items():
                 set_sequence(db, table, info["last_id"])
         for name in (*EXTRA_CORE, *schema.desk_names(paths)):

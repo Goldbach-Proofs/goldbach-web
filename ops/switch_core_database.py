@@ -13,13 +13,15 @@ sys.path[:0] = [str(ROOT), str(ROOT / "deploy")]
 
 from ops import phase1_recovery, phase1_writer
 from ops.postgres_core import workspace
+from ops.sqlite_3db.convert import migrate_points
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--environment", required=True, choices=("production", "staging", "local"))
-    parser.add_argument("--to", required=True, choices=["sqlite","postgresql","resume-current-postgresql"])
+    parser.add_argument("--to", required=True, choices=["sqlite","postgresql","resume-current-postgresql",
+                                                        "migrate-points"])
     args = parser.parse_args()
     state = args.state_dir.resolve(strict=True)
     environment = os.environ.get("WEB_ENV")
@@ -40,7 +42,19 @@ def main():
                     or json.loads(hold.read_bytes()) != {"environment": args.environment, "site_revision": sha}):
                 raise ValueError("Run hold on the active release and use its SITE_SHA in the operator")
         prev = workspace.core_postgres.binding(root / "work/goldbach.sqlite3")
-        if args.to == "resume-current-postgresql":
+        if args.to == "migrate-points":
+            phase1_writer.verify_hold(root, doc)
+            if prev:
+                from ops.postgres_core.transfer import migrate_points as migrate_postgres_points
+                schema, generation = doc['held_hashes']['postgres'].split(':')
+                if prev[0] != schema:
+                    raise ValueError('Maintenance receipt mismatch')
+                with workspace.operator_connections(args.environment) as (web, owner):
+                    migrate_postgres_points(owner, schema, web.info.user, generation=int(generation))
+            else:
+                with phase1_recovery.candidate(state, root, doc) as stage:
+                    migrate_points(stage / 'work/goldbach.sqlite3')
+        elif args.to == "resume-current-postgresql":
             if not prev:
                 raise ValueError("Current batch is not a PostgreSQL batch")
             schema, generation = doc["held_hashes"]["postgres"].split(":")

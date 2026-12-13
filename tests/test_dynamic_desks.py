@@ -456,6 +456,172 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
         mod.CONTROL_PLANE.ci_v4_dispatcher.stop()
         return mod
 
+    def test_paid_desk_upload_is_owner_bound_and_atomic_with_ci_queue(self):
+        self._exercise_paid_desk_upload()
+
+    def test_paid_desk_upload_refunds_definitive_preflight_rejection(self):
+        for status, code in [(422, 'verification_extension_exceeds_limit'), (409, 'verification_extension_conflict')]:
+            with self.subTest(status=status):
+                self._exercise_paid_desk_upload(rejection=(status, code))
+
+    def test_paid_priority_upload_is_owner_bound_and_atomic_with_ci_queue(self):
+        self._exercise_paid_desk_upload(priority=True, extension=False)
+
+    def test_combined_paid_upload_requires_full_balance_and_replays_without_charging(self):
+        self._exercise_paid_desk_upload(priority=True)
+
+    def test_combined_paid_upload_refunds_both_on_definitive_rejection(self):
+        for rejection in [(409, 'verification_priority_conflict'),
+                          (409, 'verification_extension_conflict'), (422, 'invalid_job')]:
+            with self.subTest(rejection=rejection):
+                self._exercise_paid_desk_upload(priority=True, rejection=rejection)
+
+    def _exercise_paid_desk_upload(self, rejection=None, *, priority=False, extension=True):
+        import gzip
+        import struct
+        import time
+
+        from deploy.desk import Desk
+        from deploy.web.control_plane.ci_v4 import CiV4Client, CiV4HttpError
+        from deploy.web.desk.protocol import contributor_pass, sign_upload_ticket
+
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            work, snapshot, _ = self._build_three_db_fixture(parent)
+            task = json.loads((snapshot / 'gaps.json').read_bytes())['gaps'][0]
+            secret = b'test-upload-signing-key'
+            desk = Desk.from_three_db(work, [task], secret)
+            store = PlatformStore(parent / 'cp-attach', three_db_dir=work)
+            self.addCleanup(store.close)
+            client = CiV4Client(base_url='http://127.0.0.1:1', token='test')
+            cp = ControlPlane(store, public_origin='http://127.0.0.1', ci_v4_client=client,
+                              app_view=SimpleNamespace(SECRET=secret, DESKS={'goldbach': desk}),
+                              start_ci_v4_dispatcher=False)
+            now = int(time.time())
+            receipt = 'b' * 40
+            source = b'import Mathlib\ntheorem paid_upload_fixture : True := trivial\n'
+            digest = hashlib.sha256(source).hexdigest()
+            with desk.transaction(write=True) as db:
+                db.execute('''INSERT INTO goldbach_leases(token_hash,gap,statement_sha256,handle,github_uid,
+                    ip_key,claimed_at,expires_at,absolute_expires_at,pr,head,kind,target_module,submitted_at,source_sha256)
+                    VALUES(?,?,?,'alice',41,'test',?,?,?,0,?,'prove',?,?,?)''',
+                    ('paid', task['id'], hashlib.sha256(task['statement'].encode()).hexdigest(),
+                     now, now + 300, now + 300, receipt, task['module'], now, digest))
+            ticket = sign_upload_ticket(secret, {
+                'problem': 'goldbach', 'submission_id': receipt, 'kind': 'prove', 'github_uid': 41,
+                'gap': task['id'], 'module': task['module'], 'file': task['file'], 'handle': 'alice',
+                'source_sha256': digest, 'expires_at': now + 300,
+            })
+            bundle = gzip.compress(b'GBDL\x01' + struct.pack('<I', len(source)) + source)
+
+            def upload(uid=41, *, buy_priority=priority, buy_extension=extension, priority_value='1'):
+                h = _FakeHandler('PUT', '/api/v1/desk-upload')
+                h.rfile = io.BytesIO(bundle)
+                h.headers.update({'Content-Length': str(len(bundle)), 'X-Goldbach-Upload-Ticket': ticket})
+                if uid is not None:
+                    h.headers['X-Goldbach-Auth'] = contributor_pass(secret, uid, 'alice', now + 300)
+                if buy_extension:
+                    h.headers['X-Goldbach-Verification-Extension'] = '1'
+                if buy_priority:
+                    h.headers['X-Goldbach-Verification-Priority'] = priority_value
+                cp.handle_request(h, 'PUT')
+                return h.status, h.json()
+
+            def state():
+                with closing(sqlite3.connect(work / convert.CORE)) as db:
+                    return (db.execute('SELECT target,kind,cost FROM point_redemptions ORDER BY kind').fetchall(),
+                            db.execute("SELECT id,payload_json FROM jobs WHERE kind='verify'").fetchall(),
+                            db.execute("SELECT received_at FROM goldbach_leases WHERE token_hash='paid'").fetchone()[0])
+
+            def assert_paid_fields(data):
+                if priority:
+                    self.assertIs(data['verification_priority'], True)
+                else:
+                    self.assertNotIn('verification_priority', data)
+                if extension:
+                    self.assertEqual(data['verification_extension_seconds'], 1800)
+                else:
+                    self.assertNotIn('verification_extension_seconds', data)
+
+            if priority:
+                self.assertEqual(upload(priority_value='true')[0], 400)
+                self.assertEqual(upload(None)[0], 401)
+            self.assertEqual(upload(42)[0], 403)
+            feature = 'verification_priority' if priority else 'verification_extension'
+            with patch('deploy.web.desk.wallet.points_ready', return_value=False):
+                self.assertEqual(upload(), (503, {'error': f'{feature}_unavailable',
+                                                 'message': 'points wallet schema is not ready'}))
+            balance = 30 * priority + 50 * extension
+            with patch.object(type(desk), 'site_wallet_earnings', return_value=balance):
+                self.assertEqual(upload()[0], 503)
+                self.assertEqual(state(), ([], [], None))
+
+            def capabilities(request, **_kwargs):
+                self.assertEqual(request.get_header('Authorization'), 'Bearer test')
+                return 200, {'verification_priority': True, 'verification_extension_seconds': 1800}
+
+            with patch.object(client, '_open', side_effect=capabilities):
+                with patch.object(type(desk), 'site_wallet_earnings', return_value=balance - 1):
+                    status, error = upload()
+                    self.assertEqual((status, error['error']), (409, 'insufficient_points'))
+                    self.assertEqual(state(), ([], [], None))
+                with patch.object(type(desk), 'site_wallet_earnings', return_value=balance):
+                    status, result = upload()
+                    self.assertEqual(status, 200, result)
+                assert_paid_fields(result)
+                self.assertEqual(result['priority'], 0)
+                self.assertEqual(result['queue'], 'priority' if priority else 'normal')
+                expected = ([(result['job_id'], 'verification_extension', 50)] if extension else [])
+                if priority:
+                    expected.append((result['job_id'], 'verification_priority', 30))
+                item, = store.list_pending_ci_v4_jobs()
+                with patch.object(client, 'submit_job', return_value=(201, {})) as sent:
+                    self.assertFalse(cp.ci_v4_dispatcher._dispatch_one({**item, 'id': 'job_unpaid'}))
+                    sent.assert_not_called()
+                    with patch.object(client, f'supports_{feature}', return_value=False):
+                        self.assertFalse(cp.ci_v4_dispatcher._dispatch_one(item))
+                        sent.assert_not_called()
+                        self.assertEqual(state()[0], expected)
+                    if not rejection or rejection[0] == 409:
+                        for exc in [TimeoutError(), CiV4HttpError(422, {'code': 'invalid_job'}),
+                                    CiV4HttpError(409, {'code': 'other_conflict'})]:
+                            sent.side_effect = exc
+                            self.assertFalse(cp.ci_v4_dispatcher._dispatch_one(item))
+                            self.assertEqual(state()[0], expected)
+                            self.assertEqual(sent.call_args.args[0]['job_id'], result['job_id'])
+                            assert_paid_fields(sent.call_args.args[0])
+                        sent.side_effect = None
+                    if rejection:
+                        http_status, code = rejection
+                        sent.side_effect = CiV4HttpError(http_status, {'code': code})
+                        self.assertFalse(cp.ci_v4_dispatcher._dispatch_one(item))
+                        self.assertEqual(state()[0], [])
+                        self.assertEqual(store.list_pending_ci_v4_jobs(), [])
+                        self.assertEqual(upload()[0], 409)
+                        return
+                    self.assertTrue(cp.ci_v4_dispatcher._dispatch_one(item))
+                    assert_paid_fields(sent.call_args.args[0])
+                    self.assertNotIn('priority', sent.call_args.args[0])
+            status, replay = upload()
+            self.assertEqual(status, 200, replay)
+            self.assertTrue(replay['already_received'])
+            self.assertEqual(replay['job_id'], result['job_id'])
+            assert_paid_fields(replay)
+            self.assertEqual(replay['queue'], result['queue'])
+            self.assertEqual(replay['priority'], result['priority'])
+            status, ordinary = upload(uid=None, buy_priority=False, buy_extension=False)
+            self.assertEqual(status, 200, ordinary)
+            self.assertTrue(ordinary['already_received'])
+            self.assertNotIn('verification_priority', ordinary)
+            self.assertNotIn('verification_extension_seconds', ordinary)
+            if not (priority and extension):
+                self.assertEqual(upload(buy_priority=True, buy_extension=True)[0], 409)
+            ledger, jobs, received = state()
+            self.assertEqual(ledger, expected)
+            self.assertEqual(len(jobs), 1)
+            assert_paid_fields(json.loads(jobs[0][1]))
+            self.assertIsNotNone(received)
+
     def test_dynamic_desk_three_db_sequences_catalogue_and_reverse_export(self):
         with tempfile.TemporaryDirectory() as tmp:
             parent = Path(tmp).resolve()

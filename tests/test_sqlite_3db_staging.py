@@ -43,7 +43,7 @@ class StagingMigrationTests(SnapshotFixture):
         self.assertEqual(report["summary"]["source_databases"], 23)
         self.assertEqual(report["summary"]["uninitialized_verdicts_desks"],
                          ["legendre", "planar-jacobian", "sieve-parity", "tfc"])
-        self.assertEqual(report["outputs"][convert.CORE]["business_tables"], 51)
+        self.assertEqual(report["outputs"][convert.CORE]["business_tables"], 53)
         logos = report["sources"]["contributor-links"]["checks"]["mirrored_cdn_logos"]
         self.assertEqual(logos["rows"], 2)
         self.assertEqual(logos["source_sha256"], logos["target_sha256"])

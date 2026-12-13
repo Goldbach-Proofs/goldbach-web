@@ -91,6 +91,64 @@ class MigrationTests(SnapshotFixture):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM desks").fetchone(), (len(schema.DESKS),))
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
 
+    def test_points_round_trip_and_independent_audit(self):
+        from deploy.web.desk.wallet import POINTS_DDL
+        from ops import verify_sqlite_3db as independent
+
+        for name in ("verdicts", "erdos"):
+            desk = convert.slug(name)
+            self.edit(name, ";\n".join((*POINTS_DDL,
+                f"INSERT INTO point_redemptions VALUES('{desk}',7,'priority','target',20,1)",
+                f"INSERT INTO point_claim_priority VALUES('{desk}','gap','sha',7,2)")))
+        before = self.snapshot()
+        report = self.migrate()
+        independent.verify(self.root, self.out, dict(sources={}, targets={}, integrity={}))
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(report["sources"]["verdicts"]["checks"]["point_redemptions"]["rows"], 1)
+        with convert.reader(self.out / convert.CORE) as db:
+            self.assertEqual(db.execute("SELECT desk,cost FROM point_redemptions ORDER BY desk").fetchall(),
+                             [("erdos", 20), ("goldbach", 20)])
+            self.assertEqual(db.execute("SELECT desk,queued_at FROM point_claim_priority ORDER BY desk").fetchall(),
+                             [("erdos", 2), ("goldbach", 2)])
+
+    def test_existing_core_upgrade_preserves_rows_and_refuses_partial_schema(self):
+        from ops.sqlite_3db.convert import migrate_points
+
+        self.migrate()
+        path = self.out / convert.CORE
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('DROP TABLE point_redemptions')
+        with self.assertRaisesRegex(ValueError, '积分表结构不符'):
+            migrate_points(path)
+        with closing(sqlite3.connect(path)) as db, db:
+            self.assertNotIn('point_redemptions', convert.tables(db))
+            db.execute('DROP TABLE point_claim_priority')
+            db.execute("INSERT INTO actors(id,handle,created_at) VALUES (9,'saved',1)")
+        self.assertTrue(migrate_points(path))
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("INSERT INTO point_redemptions VALUES('goldbach',1,'priority','test',20,1)")
+        self.assertFalse(migrate_points(path))
+        with convert.reader(path) as db:
+            self.assertEqual(db.execute('SELECT handle FROM actors').fetchall(), [('saved',)])
+            self.assertEqual(db.execute('SELECT cost FROM point_redemptions').fetchall(), [(20,)])
+
+    def test_reject_partial_changed_or_foreign_namespace_points(self):
+        from deploy.web.desk.wallet import POINTS_DDL
+
+        points = ";\n".join(POINTS_DDL)
+        path = self.paths["verdicts"]
+        original = path.read_bytes()
+        for sql in (POINTS_DDL[0], points.replace("cost > 0", "cost >= 0"),
+                    points + "; INSERT INTO point_claim_priority VALUES('erdos','g','s',1,0)"):
+            with self.subTest(sql=sql):
+                self.edit("verdicts", sql)
+                before = self.snapshot()
+                with self.assertRaises(ValueError):
+                    self.migrate()
+                self.assert_clean()
+                self.assertEqual(self.snapshot(), before)
+                path.write_bytes(original)
+
     def add_incidental_tables(self, path):
         with closing(sqlite3.connect(path)) as db:
             db.executescript(schema._sections()["desk"] + schema._sections()["recovery"])
@@ -227,7 +285,7 @@ class MigrationTests(SnapshotFixture):
         self.assertEqual(files.digest(self.graph), files.digest(self.out / convert.GRAPH))
         self.assertEqual(json.loads((self.out / "report.json").read_text()), report)
         with convert.reader(self.out / convert.CORE) as db:
-            self.assertEqual(len(convert.tables(db)), 52)
+            self.assertEqual(len(convert.tables(db)), 54)
             self.assertEqual(db.execute("SELECT desk,lease_seq,model,target_module FROM goldbach_leases "
                                         "ORDER BY desk").fetchall(),
                              [("erdos", 72, "model", "module"), ("goldbach", 72, "model", "module")])

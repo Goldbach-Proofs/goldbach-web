@@ -164,7 +164,9 @@ def verify_statistics(db, counts):
 
 def verify(paths, directory, records):
     outputs = {}
-    expected = expected_counts(records)
+    with reader(directory / CORE) as db:
+        points = schema.validate_points(db)
+    expected = expected_counts(records, points=points)
     desk_count = len(schema.desk_names(paths))
     totals = {filename: Counter() for filename in expected}
     with ExitStack() as stack:

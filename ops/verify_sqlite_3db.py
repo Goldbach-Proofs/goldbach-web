@@ -288,6 +288,8 @@ def verify(root, merged, report):
         dbs = {name: stack.enter_context(readonly(inputs[name])) for name in AUX}
         for name, db in dbs.items():
             tables, views = inventory(db, name, report)
+            if name == CORE and schema.validate_points(db):
+                expected[CORE].update(schema.POINT_TABLES)
             require(tables == expected[name] | AUX[name], f"{name} 业务表或辅助表清单不符")
             require(views == (VIEWS if name == CORE else set()), f"{name} 视图清单不符")
             require(sequence_map(db).keys() == (GLOBAL_IDS.keys() & tables), f"{name} 全局序列清单异常")
@@ -302,18 +304,24 @@ def verify(root, merged, report):
             with readonly(path) as source:
                 tables, views = inventory(source, name, report)
                 incidental = []
-                if desk and "verdicts" not in tables:
-                    schema.validate(source, name)
+                if desk:
+                    if "verdicts" not in tables or tables & schema.POINT_TABLES:
+                        schema.validate(source, name)
+                    if schema.has_points(tables):
+                        require(schema.POINT_TABLES <= expected[CORE], "目标库缺少积分表")
                 if name in schema.SHARED_STORES:
                     incidental = schema.validate(source, name)
                     if incidental:
                         require_no_sidecars(path)
-                        require(set(incidental) == (DESK_TABLES | RECOVERY) - {"verdicts"},
+                        expected_incidental = (DESK_TABLES | RECOVERY) - {"verdicts"}
+                        if schema.has_points(tables):
+                            expected_incidental |= schema.POINT_TABLES
+                        require(set(incidental) == expected_incidental,
                                 f"{name} 附带研究桌表清单不符")
                         require(views == VIEWS, f"{name} 附带研究桌视图清单不符")
                         tables -= set(incidental)
                         views -= VIEWS
-                require(desk_inventory(desk, tables) if desk else tables == global_tables[name],
+                require(desk_inventory(desk, tables - schema.POINT_TABLES) if desk else tables == global_tables[name],
                         f"{name} 来源表清单不符")
                 require(views == (VIEWS if desk else set()), f"{name} 来源视图清单不符")
                 seq = sequences(source, db, tables, desk)

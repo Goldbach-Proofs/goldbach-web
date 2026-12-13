@@ -9,7 +9,9 @@
 - `claim_summary_for()`、`additional_proofs_for()`、`public_status()`：生成主站概览、共享平分排行榜、活跃动态与单题认领/待核验统计。
 """
 
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
+from fractions import Fraction
+import sqlite3
 import time
 
 if __package__ and __package__.startswith("deploy."):
@@ -40,29 +42,35 @@ class ScoringMixin:
 
     # Approval order is unique within each target. Reuse its position when
     # choosing each actor's earliest eligible proof, including handle aliases.
-    _QUALIFIED_ACCEPTANCES_CTE = """
+    @staticmethod
+    def qualified_acceptances_cte(*, sitewide=False):
+        source = ("main.goldbach_leases l LEFT JOIN main.goldbach_resolution_targets USING (desk, gap)"
+                  if sitewide else "goldbach_leases l LEFT JOIN goldbach_resolution_targets USING (gap)")
+        desk_column = "l.desk, " if sitewide else ""
+        desk_partition = "desk, " if sitewide else ""
+        return f"""
         WITH accepted_raw AS (
-            SELECT COALESCE(target, l.gap) AS target_key,
+            SELECT {desk_column}COALESCE(target, l.gap) AS target_key,
                    gap, handle, github_uid, model, harness, pr, head, finished_at,
                    COALESCE(submitted_at, received_at) AS submitted,
                    ROW_NUMBER() OVER approval AS position,
                    FIRST_VALUE(COALESCE(kernel_verified_at, finished_at)) OVER approval AS first_approved_at,
                    FIRST_VALUE(COALESCE(points, 1)) OVER approval AS locked_points
-            FROM goldbach_leases l LEFT JOIN goldbach_resolution_targets USING (gap)
+            FROM {source}
             WHERE reward_pool_id IS NULL AND kind != 'cut' AND verdict = 'ACCEPTED'
               AND run_id IS NOT NULL AND finished_at <= ?
             WINDOW approval AS (
-                PARTITION BY COALESCE(target, l.gap)
+                PARTITION BY {desk_column}COALESCE(target, l.gap)
                 ORDER BY COALESCE(kernel_verified_at, finished_at), finished_at, run_id
                 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
             )
         ), qualified AS (
-            SELECT target_key, gap, handle, model, harness, pr, head, finished_at,
+            SELECT target_key, gap, handle, github_uid, model, harness, pr, head, finished_at,
                    CASE WHEN position=1 THEN locked_points
                         ELSE MAX(1, CAST(locked_points AS INTEGER) / 2) END AS points,
                    position,
                    ROW_NUMBER() OVER (
-                       PARTITION BY target_key, CASE WHEN github_uid > 0
+                       PARTITION BY {desk_partition}target_key, CASE WHEN github_uid > 0
                            THEN 'u:' || CAST(github_uid AS TEXT) ELSE 'h:' || lower(handle) END
                        ORDER BY position
                    ) AS actor_pos
@@ -71,7 +79,7 @@ class ScoringMixin:
         )
     """
 
-    _CREDITED_CTE = _QUALIFIED_ACCEPTANCES_CTE + f"""
+    _CREDITED_CTE = qualified_acceptances_cte() + f"""
         , credited AS (
             SELECT model, harness, points, pr, head, 1 AS accepted, 0 AS cuts,
                    NULL AS pool, target_key, handle, finished_at
@@ -91,6 +99,57 @@ class ScoringMixin:
             FROM credited WHERE model != 'unknown' OR harness != 'unknown'
         )
     """
+
+    def wallet_earnings(self, conn, github_uid, now):
+        rows = conn.execute(f"""
+            {self.qualified_acceptances_cte()}
+            SELECT points, 1 FROM qualified WHERE actor_pos = 1 AND github_uid = ?
+            UNION ALL
+            SELECT numerator, denominator FROM posted_reward_shares
+            WHERE github_uid = ? AND credited_at <= ?
+            UNION ALL
+            SELECT {reductions.CREDIT_POINTS}, 1
+            {reductions.AWARDED_CUTS} AND l.github_uid = ? AND l.finished_at <= ?
+            UNION ALL
+            SELECT points, 1 FROM point_adjustments WHERE github_uid = ? AND effective_at <= ?
+        """, (now, github_uid, github_uid, now, github_uid, now, github_uid, now))
+        earned = sum(Fraction(points, denominator) for points, denominator in rows)
+        lifecycle = getattr(self, "three_db_lifecycle", None)
+        reader = (lifecycle.activity_reader() if lifecycle is not None
+                  else closing(sqlite3.connect(self.display_db.as_uri() + "?mode=ro", uri=True)))
+        with reader as db:
+            heartbeat, = db.execute("""
+                SELECT COALESCE(SUM(points), 0) FROM display_heartbeat_credits
+                WHERE desk = ? AND github_uid = ? AND credited_at <= ?
+            """, (self.slug, github_uid, now)).fetchone()
+        return earned + heartbeat
+
+    def site_wallet_earnings(self, core, github_uid, now):
+        # Rank each desk's acceptances independently, including anonymous first
+        # solvers, before filtering the credits to the authenticated GitHub UID.
+        rows = core.execute(f"""
+            {self.qualified_acceptances_cte(sitewide=True)}
+            SELECT points, 1 FROM qualified WHERE actor_pos = 1 AND github_uid = ?
+            UNION ALL
+            SELECT numerator, denominator FROM main.posted_reward_shares
+            WHERE github_uid = ? AND credited_at <= ?
+            UNION ALL
+            SELECT {reductions.CREDIT_POINTS}, 1
+            FROM main.desk_reductions AS r
+            JOIN main.goldbach_leases AS l ON l.desk = r.desk AND l.run_id = r.run
+            WHERE l.kind = 'cut' AND l.verdict = 'ACCEPTED' AND r.reason IS NULL
+              AND EXISTS (SELECT 1 FROM main.cut_premises AS p WHERE p.desk = r.desk AND p.run = r.run)
+              AND l.github_uid = ? AND l.finished_at <= ?
+            UNION ALL
+            SELECT points, 1 FROM main.point_adjustments WHERE github_uid = ? AND effective_at <= ?
+        """, (now, github_uid, github_uid, now, github_uid, now, github_uid, now))
+        earned = sum(Fraction(points, denominator) for points, denominator in rows)
+        with self.three_db_lifecycle.activity_reader() as db:
+            heartbeat, = db.execute("""
+                SELECT COALESCE(SUM(points), 0) FROM display_heartbeat_credits
+                WHERE github_uid = ? AND credited_at <= ?
+            """, (github_uid, now)).fetchone()
+        return earned + heartbeat
 
     @classmethod
     def agent_rankings(cls, conn, now):

@@ -39,6 +39,24 @@ def source_names(state):
     return SOURCES
 
 
+POINT_TABLES = frozenset({"point_redemptions", "point_claim_priority"})
+POINT_OBJECTS = frozenset({*(('table', table) for table in POINT_TABLES),
+                           ('index', 'point_redemptions_uid')})
+
+
+def has_points(tables):
+    present = POINT_TABLES.intersection(tables)
+    if present and present != POINT_TABLES:
+        raise ValueError("积分表不完整")
+    return bool(present)
+
+
+def create_points(conn):
+    for statement in _sections()["points"].split(";"):
+        if statement.strip():
+            conn.execute(statement)
+
+
 CLICK_TARGETS = frozenset({"link_click_targets", "link_click_targets_daily"})
 HARD_FLAG_TABLES = frozenset({"task_hard_flags", "actor_hard_flag_permissions"})
 SHARED_STORES = frozenset({"actor-moderation", "github-device", "contributor-links",
@@ -153,7 +171,7 @@ def _signature(kind, sql):
     raise ValueError("建表语句未闭合")
 
 
-def _catalog(conn):
+def _catalog(conn, *, points_only=False):
     result = {}
     # Implicit autoindexes (SQL NULL) follow from the checked UNIQUE/PK clauses.
     for kind, name, owner, sql in conn.execute(
@@ -162,6 +180,8 @@ def _catalog(conn):
         if kind == "table" and name in ("sqlite_stat1", "sqlite_stat4"):
             continue  # SQLite ANALYZE statistics are not business objects.
         key = (kind, name)
+        if points_only and key not in POINT_OBJECTS and owner not in POINT_TABLES and name not in POINT_TABLES:
+            continue
         if key in result:
             raise ValueError(f"重复结构对象 {kind} {name}")
         result[key] = (owner, _signature(kind, sql))
@@ -176,16 +196,31 @@ def _expected(sections):
         return _catalog(db)
 
 
-@lru_cache(maxsize=2)
-def _empty_desk_catalog(telemetry=False):
+def validate_points(conn, *, desk=None):
+    actual = _catalog(conn, points_only=True)
+    if not actual:
+        return False
+    if actual != _expected(("points",)):
+        raise ValueError("积分表结构不符")
+    if desk is not None:
+        for table in POINT_TABLES:
+            if conn.execute(f"SELECT 1 FROM {table} WHERE desk COLLATE BINARY IS NOT ? LIMIT 1", (desk,)).fetchone():
+                raise ValueError(f"{table} 积分记录的研究桌不符")
+    return True
+
+
+@lru_cache(maxsize=4)
+def _empty_desk_catalog(telemetry=False, points=False):
     # The auxiliary files found on 2026-12-10 contain the entire desk schema
     # except verdicts and its indexes. Match declarations, not just table names.
     sections = ("desk", "recovery") + (("lease-telemetry",) if telemetry else ())
+    if points:
+        sections += ("points",)
     return {key: entry for key, entry in _expected(sections).items() if entry[0] != "verdicts"}
 
 
-def _check_empty_desk(conn, name, business):
-    extra = sorted(t for kind, t in _empty_desk_catalog() if kind == "table" and t != "sqlite_sequence")
+def _check_empty_desk(conn, name, business, points=False):
+    extra = sorted(t for kind, t in _empty_desk_catalog(points=points) if kind == "table" and t != "sqlite_sequence")
     for table in extra:
         if conn.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone():
             raise ValueError(f"{name}.{table} 附带研究桌表非空，无法确定归属")
@@ -196,9 +231,10 @@ def _check_empty_desk(conn, name, business):
 
 
 def validate_empty_control_plane(conn):
-    if _catalog(conn) != _empty_desk_catalog(has_telemetry(conn, "goldbach_leases")):
+    points = validate_points(conn)
+    if _catalog(conn) != _empty_desk_catalog(has_telemetry(conn, "goldbach_leases"), points):
         raise ValueError("control_plane.sqlite3 占位库结构不符")
-    _check_empty_desk(conn, "control_plane.sqlite3", {})
+    _check_empty_desk(conn, "control_plane.sqlite3", {}, points)
     if (conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
             or conn.execute("PRAGMA foreign_key_check").fetchone()):
         raise ValueError("control_plane.sqlite3 占位库完整性异常")
@@ -232,6 +268,8 @@ def validate(conn, name):
     unopened = False
     if name in ALL_DESKS:
         sections = ["desk"]
+        if validate_points(conn, desk="goldbach" if name == "verdicts" else name):
+            sections.append("points")
         if has_telemetry(conn, "goldbach_leases"):
             sections.append("lease-telemetry")
         if ("index", "goldbach_leases_open_gap") in actual:
@@ -258,7 +296,8 @@ def validate(conn, name):
     if unopened:
         business = {key: entry for key, entry in business.items() if entry[0] != "verdicts"}
     incidental = name in SHARED_STORES and ("table", "goldbach_leases") in actual
-    expected = ({**business, **_empty_desk_catalog(has_telemetry(conn, "goldbach_leases"))}
+    incidental_points = incidental and validate_points(conn)
+    expected = ({**business, **_empty_desk_catalog(has_telemetry(conn, "goldbach_leases"), incidental_points)}
                 if incidental else business)
     missing = sorted(expected.keys() - actual.keys())
     extra = sorted(actual.keys() - expected.keys())
@@ -272,4 +311,4 @@ def validate(conn, name):
             if kind == "table" and table != "goldbach_task_openings":
                 if conn.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone():
                     raise ValueError(f"{name} 缺少 verdicts 但 {table} 非空，不能认定未初始化")
-    return _check_empty_desk(conn, name, business) if incidental else []
+    return _check_empty_desk(conn, name, business, incidental_points) if incidental else []

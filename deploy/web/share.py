@@ -265,7 +265,7 @@ def share_recent_lemmas(desk, handle, lang, limit=3):
     now = int(time.time())
     with desk.transaction() as conn:
         rows = conn.execute(f"""
-            {desk._QUALIFIED_ACCEPTANCES_CTE},
+            {desk.qualified_acceptances_cte()},
             combined AS (
                 SELECT gap, finished_at, points FROM qualified WHERE actor_pos = 1 AND lower(handle)=lower(?)
                 UNION ALL
