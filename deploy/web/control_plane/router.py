@@ -1018,12 +1018,13 @@ class ControlPlane:
                         if res.get("verdict") in ("accepted", "rejected", "error"):
                             self._sync_completed_job_outcome(str(res.get("job_id") or body.get("job_id") or ""), res)
                         elif res.get("event_type") == "cancelled":
+                            cancel_diag = str(body.get("diagnostic") or body.get("phase_detail") or "").strip()
                             bridge.sync_cancelled_to_desk(
                                 self.app_view,
                                 self.store,
                                 str(res.get("job_id") or body.get("job_id") or ""),
-                                reason=str(body.get("diagnostic") or "cancelled"),
-                                diagnostic=str(body.get("diagnostic") or ""),
+                                reason=cancel_diag or "cancelled",
+                                diagnostic=cancel_diag,
                             )
                         if res.get("verdict") == "accepted":
                             # Wake dispatcher in case an accepted child proof unlocked a ready legacy assembly job

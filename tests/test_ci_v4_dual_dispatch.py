@@ -1740,6 +1740,63 @@ class TestCiV4DualDispatch(unittest.TestCase):
                 time.sleep(0.01)
             self.assertEqual(self.fake_client.cancelled, [(job_id, "cancelled_by_user")])
 
+    def test_admin_cancel_webhook_propagates_diagnostic_and_phase_detail_fallback(self) -> None:
+        with patch.dict(os.environ, {"GOLDBACH_CI_BACKEND": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+            sub_res = self.store.create_submission(
+                task_id="L-goldbach-dual-a",
+                kind="prove",
+                files={"lean/Conjectures/Goldbach/DualA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := rfl\n"},
+                actor=self.alice,
+            )
+            sub_id = sub_res["submission_id"]
+            job_id = sub_res["job_id"]
+            self.cp.ci_v4_dispatcher.dispatch_pending_once()
+
+            guidance = "管理员取消：未优化超大证明，请改用 decide +kernel 并压缩依赖深度后重试。"
+            h = self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {
+                    "event_id": "evt-admin-cancel-guidance-1",
+                    "event_type": "cancelled",
+                    "job_id": job_id,
+                    "phase": "cancelled",
+                    "phase_detail": guidance,
+                    "diagnostic": guidance,
+                },
+            )
+            self.assertEqual(h.status, 200, h.resp_body)
+            sub = self.store.get_submission(sub_id, viewer=self.alice)
+            self.assertEqual(sub["state"], "cancelled")
+            self.assertEqual(sub["diagnostic"], guidance)
+
+            # Fallback when only phase_detail is populated
+            sub_res2 = self.store.create_submission(
+                task_id="L-goldbach-dual-a",
+                kind="prove",
+                files={"lean/Conjectures/Goldbach/DualA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := by decide\n"},
+                actor=self.alice,
+            )
+            sub_id2 = sub_res2["submission_id"]
+            job_id2 = sub_res2["job_id"]
+            self.cp.ci_v4_dispatcher.dispatch_pending_once()
+
+            fallback_msg = "cancelled by admin: phase_detail fallback"
+            h2 = self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {
+                    "event_id": "evt-admin-cancel-guidance-2",
+                    "event_type": "cancelled",
+                    "job_id": job_id2,
+                    "phase": "cancelled",
+                    "phase_detail": fallback_msg,
+                    "diagnostic": "",
+                },
+            )
+            self.assertEqual(h2.status, 200, h2.resp_body)
+            sub2 = self.store.get_submission(sub_id2, viewer=self.alice)
+            self.assertEqual(sub2["state"], "cancelled")
+            self.assertEqual(sub2["diagnostic"], fallback_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

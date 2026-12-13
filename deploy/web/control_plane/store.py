@@ -4585,7 +4585,7 @@ class PlatformStore:
                 return {"ok": True, "job_id": parent_job_id, "event_type": event_type, "stage": phase}
 
             if event_type == "cancelled":
-                diag = str(payload.get("diagnostic") or "").strip()[:4000]
+                diag = str(payload.get("diagnostic") or payload.get("phase_detail") or "").strip()[:4000]
                 is_superseded = ("superseded" in diag) or ("task_already_resolved" in diag)
                 target_stage = "superseded" if is_superseded else "cancelled"
                 target_sub_state = "superseded" if is_superseded else "cancelled"

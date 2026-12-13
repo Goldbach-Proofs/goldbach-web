@@ -590,10 +590,17 @@ class Lifecycle:
 
         with self._db(self.core_path) as db:
             ts = _now(now)
-            if db.execute("""SELECT 1 FROM actor_bans WHERE
-                (actor_key IN (?,?) OR github_uid=? OR handle=?) AND (expires_at IS NULL OR expires_at>?)""",
-                (f"uid:{uid}",f"handle:{handle}",uid,handle,ts)).fetchone():
-                return error(403, "account_banned")
+            ban_row = db.execute("""SELECT reason, expires_at FROM actor_bans WHERE
+                (actor_key IN (?,?) OR github_uid=? OR handle=?) AND (expires_at IS NULL OR expires_at>?)
+                ORDER BY CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END DESC, created_at DESC LIMIT 1""",
+                (f"uid:{uid}",f"handle:{handle}",uid,handle,ts)).fetchone()
+            if ban_row:
+                return 403, {
+                    "error": "account_banned",
+                    "reason": ban_row["reason"] or "",
+                    "expires_at": ban_row["expires_at"],
+                    "permanent": ban_row["expires_at"] is None,
+                }
             try:
                 task = self._task(db,desk,gap)
             except LifecycleError:
