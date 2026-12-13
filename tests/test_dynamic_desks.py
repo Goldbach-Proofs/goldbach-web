@@ -13,6 +13,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -354,6 +355,114 @@ class DynamicDeskGovernanceTests(unittest.TestCase):
                 row = self.store._conn.execute("SELECT 1 FROM desk_profiles WHERE slug = 'erdos'").fetchone()
                 self.assertIsNone(row)
 
+    def test_reserve_to_public_resets_opened_at_across_desk_and_task_paths(self):
+        st, created = self._call(
+            "POST", "/api/v1/desks", _sample_desk(slug="oeis-lab", visibility="reserve"), token=self.publish_tok
+        )
+        self.assertEqual(st, 201, created)
+
+        task_specs = [
+            ("L-oeis-lab-open-pub", "public", "∀ n : Nat, n + 0 = n"),
+            ("L-oeis-lab-open-res", "reserve", "∀ n : Nat, 0 + n = n"),
+            ("L-oeis-lab-closed", "public", "∀ n : Nat, n = n"),
+            ("L-oeis-lab-move-me", "public", "∀ n : Nat, n + 1 = Nat.succ n"),
+        ]
+        for tid, vis, stmt in task_specs:
+            st, res = self._call(
+                "POST",
+                "/api/v1/tasks",
+                {
+                    "desk": "oeis-lab",
+                    "skip_lean_check": True,
+                    "id": tid,
+                    "visibility": vis,
+                    "points_base": 25,
+                    "statement": stmt,
+                    "plain_statement": {"zh": tid, "en": tid},
+                },
+                token=self.admin_tok,
+            )
+            self.assertEqual(st, 201, res)
+
+        st, closed = self._call(
+            "POST",
+            "/api/v1/tasks/L-oeis-lab-closed/close",
+            {"reason": "hold"},
+            token=self.admin_tok,
+        )
+        self.assertEqual(st, 200, closed)
+
+        stale_ts = int(time.time()) - 7200
+        with self.store._tx():
+            self.store._conn.execute(
+                "UPDATE tasks SET opened_at = ? WHERE desk = 'oeis-lab'",
+                (stale_ts,),
+            )
+
+        # 1. Moving an open public task from a reserve desk to a public desk resets opened_at
+        st, moved = self._call(
+            "POST",
+            "/api/v1/tasks/L-oeis-lab-move-me/move",
+            {"desk": "erdos", "reason": "promote"},
+            token=self.admin_tok,
+        )
+        self.assertEqual(st, 200, moved)
+        self.assertGreaterEqual(moved["opened_at"], stale_ts + 7190)
+        self.assertEqual(moved["points"], 25)
+
+        # 2. Promoting the reserve desk to public resets open public tasks only (not reserve or closed tasks)
+        st, promoted = self._call(
+            "POST",
+            "/api/v1/desks/oeis-lab/visibility",
+            {"visibility": "public", "reason": "launch"},
+            token=self.publish_tok,
+        )
+        self.assertEqual(st, 200, promoted)
+
+        t_pub = self.store.get_task("L-oeis-lab-open-pub", can_view_reserve=True)
+        t_res = self.store.get_task("L-oeis-lab-open-res", can_view_reserve=True)
+        t_cls = self.store.get_task("L-oeis-lab-closed", can_view_reserve=True)
+        self.assertGreaterEqual(t_pub["opened_at"], stale_ts + 7190)
+        self.assertEqual(t_pub["points"], 25)
+        self.assertEqual(t_res["opened_at"], stale_ts)
+        self.assertEqual(t_cls["opened_at"], stale_ts)
+
+        # 3. Promoting a reserve task to public via task visibility endpoint resets opened_at
+        st, vis_res = self._call(
+            "POST",
+            "/api/v1/tasks/L-oeis-lab-open-res/visibility",
+            {"visibility": "public", "reason": "release"},
+            token=self.admin_tok,
+        )
+        self.assertEqual(st, 200, vis_res)
+        t_res_after = self.store.get_task("L-oeis-lab-open-res", can_view_reserve=True)
+        self.assertGreaterEqual(t_res_after["opened_at"], stale_ts + 7190)
+        self.assertEqual(t_res_after["points"], 25)
+
+        # 4. Desk reserve -> public via PATCH with metadata (update_desk path) also resets opened_at
+        st, _ = self._call(
+            "POST",
+            "/api/v1/desks/oeis-lab/visibility",
+            {"visibility": "reserve", "reason": "pause"},
+            token=self.publish_tok,
+        )
+        self.assertEqual(st, 200)
+        with self.store._tx():
+            self.store._conn.execute(
+                "UPDATE tasks SET opened_at = ? WHERE id = 'L-oeis-lab-open-pub'",
+                (stale_ts,),
+            )
+        st, patched = self._call(
+            "PATCH",
+            "/api/v1/desks/oeis-lab",
+            {"visibility": "public", "title_zh": "OEIS 研究台"},
+            token=self.publish_tok,
+        )
+        self.assertEqual(st, 200, patched)
+        t_pub_after = self.store.get_task("L-oeis-lab-open-pub", can_view_reserve=True)
+        self.assertGreaterEqual(t_pub_after["opened_at"], stale_ts + 7190)
+        self.assertEqual(t_pub_after["points"], 25)
+
 
 class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
     """Verify dynamic desk creation under real three-db workspace + catalogue reload + lossless reverse export."""
@@ -665,6 +774,106 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
             with closing(sqlite3.connect(restored / "control-plane" / "platform.sqlite3")) as rdb:
                 prow = rdb.execute("SELECT formula, origin FROM desk_profiles WHERE slug='collatz-lab'").fetchone()
                 self.assertEqual(prow, ("T(n) = n/2 or 3n+1", "dynamic"))
+
+    def test_three_db_reserve_to_public_resets_openings_and_points(self):
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        parent = Path(tmp_dir.name).resolve()
+        work, snapshot_dir, _ = self._build_three_db_fixture(parent)
+        mod = self._boot_three_db_server(parent, work, snapshot_dir, "goldbach_server_3db_reserve_openings_test")
+
+        from http.server import ThreadingHTTPServer
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), mod.Handler)
+        port = httpd.server_port
+        self.addCleanup(httpd.server_close)
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.shutdown)
+
+        def call(method: str, path: str, *, body: dict | None = None, token: str = "") -> tuple[int, dict]:
+            headers = {}
+            data = None
+            if body is not None:
+                data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            req = Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+            try:
+                with urlopen(req, timeout=15) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except HTTPError as exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+
+        admin_tok = mod.CONTROL_PLANE.store.issue_token("admin-3db-res", ["submit", "publish", "admin"])["token"]
+        st, created = call(
+            "POST", "/api/v1/desks", body=_sample_desk(slug="oeis-lab", visibility="reserve"), token=admin_tok
+        )
+        self.assertEqual(st, 201, created)
+
+        for tid, vis, pts, stmt in (
+            ("L-oeis-lab-t1", "public", 20, "∀ n : Nat, n + 0 = n"),
+            ("L-oeis-lab-t2", "reserve", 30, "∀ n : Nat, 0 + n = n"),
+        ):
+            st, res = call(
+                "POST",
+                "/api/v1/tasks",
+                body={
+                    "desk": "oeis-lab",
+                    "skip_lean_check": True,
+                    "id": tid,
+                    "visibility": vis,
+                    "points_base": pts,
+                    "statement": stmt,
+                    "plain_statement": {"zh": tid, "en": tid},
+                },
+                token=admin_tok,
+            )
+            self.assertEqual(st, 201, res)
+
+        stale_ts = int(time.time()) - 7200
+        with mod.CONTROL_PLANE.store._tx():
+            mod.CONTROL_PLANE.store._conn.execute(
+                "UPDATE tasks SET opened_at = ? WHERE desk = 'oeis-lab'",
+                (stale_ts,),
+            )
+
+        # Promote desk reserve -> public: t1's tasks.opened_at, goldbach_task_openings.opened_at, and desk.points() must reset
+        st, res = call(
+            "POST",
+            "/api/v1/desks/oeis-lab/visibility",
+            body={"visibility": "public", "reason": "launch"},
+            token=admin_tok,
+        )
+        self.assertEqual(st, 200, res)
+        now = int(time.time())
+        with mod.CONTROL_PLANE.store._lock:
+            t1_opening = mod.CONTROL_PLANE.store._conn.execute(
+                "SELECT opened_at FROM goldbach_task_openings WHERE desk='oeis-lab' AND gap='L-oeis-lab-t1'"
+            ).fetchone()[0]
+            t2_opening = mod.CONTROL_PLANE.store._conn.execute(
+                "SELECT opened_at FROM goldbach_task_openings WHERE desk='oeis-lab' AND gap='L-oeis-lab-t2'"
+            ).fetchone()[0]
+        self.assertGreaterEqual(t1_opening, stale_ts + 7190)
+        self.assertEqual(t2_opening, stale_ts)
+        self.assertEqual(mod.DESKS["oeis-lab"].points("L-oeis-lab-t1", now), 20)
+
+        # Promote task t2 reserve -> public: its opening timestamp and live points must also reset
+        st, res = call(
+            "POST",
+            "/api/v1/tasks/L-oeis-lab-t2/visibility",
+            body={"visibility": "public", "reason": "release"},
+            token=admin_tok,
+        )
+        self.assertEqual(st, 200, res)
+        now2 = int(time.time())
+        with mod.CONTROL_PLANE.store._lock:
+            t2_opening_after = mod.CONTROL_PLANE.store._conn.execute(
+                "SELECT opened_at FROM goldbach_task_openings WHERE desk='oeis-lab' AND gap='L-oeis-lab-t2'"
+            ).fetchone()[0]
+        self.assertGreaterEqual(t2_opening_after, stale_ts + 7190)
+        self.assertEqual(mod.DESKS["oeis-lab"].points("L-oeis-lab-t2", now2), 30)
 
     def test_three_db_live_server_create_public_and_metadata_patch_preserves_board_cache(self):
         tmp_dir = tempfile.TemporaryDirectory()

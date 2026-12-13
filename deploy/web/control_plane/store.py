@@ -1554,6 +1554,11 @@ class PlatformStore:
                     """,
                     (title_zh, title_en, summary_zh, summary_en, new_vis, now, slug),
                 )
+                reset_opened_count = (
+                    self._reset_desk_open_tasks_opened_at_locked(slug, now)
+                    if old_vis == "reserve" and new_vis == "public"
+                    else 0
+                )
                 if profile_touched:
                     self._ensure_desk_profiles_locked()
                     self._conn.execute(
@@ -1588,16 +1593,19 @@ class PlatformStore:
                             now,
                         ),
                     )
+                audit_detail: dict[str, Any] = {
+                    "old_visibility": old_vis,
+                    "visibility": new_vis,
+                    "fields": sorted(patch.keys()),
+                    "reason": str(patch.get("reason", "")),
+                }
+                if reset_opened_count:
+                    audit_detail["reset_opened_at_count"] = reset_opened_count
                 self._audit_locked(
                     "desk.update",
                     actor_handle,
                     slug,
-                    {
-                        "old_visibility": old_vis,
-                        "visibility": new_vis,
-                        "fields": sorted(patch.keys()),
-                        "reason": str(patch.get("reason", "")),
-                    },
+                    audit_detail,
                 )
             return self.get_desk(slug, can_view_reserve=True, can_view_deleted=True)
 
@@ -1666,6 +1674,40 @@ class PlatformStore:
                 self._audit_locked("desk.upsert", actor_handle, slug, {"visibility": visibility, "title_en": title_en})
             return dict(self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone())
 
+    def _reset_desk_open_tasks_opened_at_locked(self, slug: str, now: int) -> int:
+        """Reset opened_at on open public tasks when a reserved desk goes public."""
+        cur = self._conn.execute(
+            """
+            UPDATE tasks
+            SET opened_at = ?, updated_at = ?
+            WHERE desk = ? AND visibility = 'public' AND status = 'open'
+            """,
+            (now, now, slug),
+        )
+        if self.three_db_lifecycle is not None and cur.rowcount > 0:
+            # Explicit upsert keeps already-migrated PostgreSQL core schemas in sync without a DDL migration.
+            self._conn.execute(
+                """
+                INSERT INTO goldbach_task_openings(desk, gap, opened_at)
+                SELECT desk, id, opened_at FROM tasks
+                WHERE desk = ? AND visibility = 'public' AND status = 'open'
+                ON CONFLICT(desk, gap) DO UPDATE SET opened_at = excluded.opened_at
+                """,
+                (slug,),
+            )
+        return cur.rowcount
+
+    def _sync_task_opening_locked(self, desk: str, task_id: str, opened_at: int) -> None:
+        if self.three_db_lifecycle is not None:
+            self._conn.execute(
+                """
+                INSERT INTO goldbach_task_openings(desk, gap, opened_at)
+                VALUES(?, ?, ?)
+                ON CONFLICT(desk, gap) DO UPDATE SET opened_at = excluded.opened_at
+                """,
+                (desk, task_id, opened_at),
+            )
+
     def set_desk_visibility(
         self,
         slug: str,
@@ -1700,11 +1742,23 @@ class PlatformStore:
                     "UPDATE desks SET visibility = ?, updated_at = ? WHERE slug = ?",
                     (visibility, now, slug),
                 )
+                reset_opened_count = (
+                    self._reset_desk_open_tasks_opened_at_locked(slug, now)
+                    if old_vis == "reserve" and visibility == "public"
+                    else 0
+                )
+                audit_detail: dict[str, Any] = {
+                    "old_visibility": old_vis,
+                    "visibility": visibility,
+                    "reason": reason,
+                }
+                if reset_opened_count:
+                    audit_detail["reset_opened_at_count"] = reset_opened_count
                 self._audit_locked(
                     "desk.visibility",
                     actor_handle,
                     slug,
-                    {"old_visibility": old_vis, "visibility": visibility, "reason": reason},
+                    audit_detail,
                 )
                 return self._select_desk_with_profile_locked(slug) or dict(
                     self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone()
@@ -2376,7 +2430,10 @@ class PlatformStore:
                 raise StoreError("forbidden", "editing seed tasks requires admin scope", status=403)
 
             old_desk = row["desk"]
+            old_desk_row = self._conn.execute("SELECT visibility FROM desks WHERE slug = ?", (old_desk,)).fetchone()
+            old_desk_vis = str(old_desk_row["visibility"]) if old_desk_row else "public"
             new_desk = old_desk
+            new_desk_vis = old_desk_vis
             if "desk" in patch:
                 cand_desk = str(patch["desk"]).strip()
                 if cand_desk and cand_desk != old_desk:
@@ -2386,6 +2443,7 @@ class PlatformStore:
                     if drow["visibility"] == "deleted":
                         raise StoreError("desk_deleted", f"target desk {cand_desk!r} has been removed", status=409)
                     new_desk = cand_desk
+                    new_desk_vis = str(drow["visibility"])
 
             meta = json.loads(row["metadata_json"] or "{}")
             route_id = row["route_id"]
@@ -2456,16 +2514,29 @@ class PlatformStore:
                 if "depends_on" in patch and row["origin"] == "seed":
                     meta["deps_overridden"] = True
             now = int(time.time())
+            reset_opened = (
+                row["status"] == "open"
+                and visibility == "public"
+                and (
+                    row["visibility"] == "reserve"
+                    or (old_desk_vis == "reserve" and new_desk_vis == "public")
+                )
+            )
+            new_opened_at = now if reset_opened else row["opened_at"]
             self._conn.execute(
                 """
                 UPDATE tasks
-                SET desk=?, route_id=?, visibility=?, points_base=?, imports_json=?, depends_on_json=?, metadata_json=?, updated_at=?
+                SET desk=?, route_id=?, visibility=?, points_base=?, opened_at=?, imports_json=?, depends_on_json=?, metadata_json=?, updated_at=?
                 WHERE id=?
                 """,
-                (new_desk, route_id, visibility, points_base, json.dumps(imports), json.dumps(deps), json.dumps(meta, ensure_ascii=False), now, task_id),
+                (new_desk, route_id, visibility, points_base, new_opened_at, json.dumps(imports), json.dumps(deps), json.dumps(meta, ensure_ascii=False), now, task_id),
             )
+            if reset_opened:
+                self._sync_task_opening_locked(new_desk, task_id, new_opened_at)
             action = "task.move" if new_desk != old_desk else "task.update"
             detail = dict(patch)
+            if reset_opened:
+                detail["opened_at_reset"] = True
             if new_desk != old_desk:
                 if self._has_hard_flag_tables_locked():
                     self._conn.execute("UPDATE task_hard_flags SET desk = ? WHERE task_id = ?", (new_desk, task_id))
@@ -2552,17 +2623,42 @@ class PlatformStore:
         updated: list[dict[str, str]] = []
         with self._tx():
             for tid in clean_ids:
-                row = self._conn.execute("SELECT id, desk, visibility FROM tasks WHERE id = ?", (tid,)).fetchone()
+                row = self._conn.execute(
+                    "SELECT id, desk, visibility, status FROM tasks WHERE id = ?", (tid,)
+                ).fetchone()
                 if not row:
                     raise StoreError("task_not_found", f"task {tid!r} not found", status=404)
                 if self.three_db_lifecycle is not None and row["visibility"] != vis:
                     self._check_task_idle_locked(tid)
-                self._conn.execute("UPDATE tasks SET visibility = ?, updated_at = ? WHERE id = ?", (vis, now, tid))
+                reset_opened = (
+                    row["visibility"] == "reserve"
+                    and vis == "public"
+                    and row["status"] == "open"
+                )
+                if reset_opened:
+                    self._conn.execute(
+                        "UPDATE tasks SET visibility = ?, opened_at = ?, updated_at = ? WHERE id = ?",
+                        (vis, now, now, tid),
+                    )
+                    self._sync_task_opening_locked(row["desk"], tid, now)
+                else:
+                    self._conn.execute(
+                        "UPDATE tasks SET visibility = ?, updated_at = ? WHERE id = ?",
+                        (vis, now, tid),
+                    )
+                audit_detail: dict[str, Any] = {
+                    "old_visibility": row["visibility"],
+                    "visibility": vis,
+                    "desk": row["desk"],
+                    "reason": reason,
+                }
+                if reset_opened:
+                    audit_detail["opened_at_reset"] = True
                 self._audit_locked(
                     "task.visibility",
                     actor_handle,
                     tid,
-                    {"old_visibility": row["visibility"], "visibility": vis, "desk": row["desk"], "reason": reason},
+                    audit_detail,
                 )
                 updated.append({"id": tid, "desk": row["desk"], "visibility": vis})
         return {"visibility": vis, "count": len(updated), "tasks": updated}
