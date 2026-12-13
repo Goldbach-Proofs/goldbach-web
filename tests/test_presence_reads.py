@@ -46,16 +46,24 @@ class PresenceReadTests(unittest.TestCase):
                 self.assertEqual(result, shared.snapshot())
                 self.assertEqual(opened.call_args_list, [call(core.core_path), call(core.activity_path)])
             self.assertEqual(result, separate.snapshot())
-            self.assertEqual(result["agents"], 5)
+            self.assertEqual(result["agents"], 3)
             self.assertEqual(result["reported_agents"], 3)
-            # Only mounted desks contribute legacy leases. Display heartbeats
-            # have always been counted once across the entire activity store.
-            self.assertEqual(SitePresence(desks[:1]).snapshot()["agents"], 4)
-            self.assertEqual(SitePresence(desks * 2).snapshot()["agents"], 7)
+            self.assertEqual(result["legacy_agents"], 2)
+            # Only mounted desks contribute legacy leases, exposed separately from
+            # live heartbeats (`agents` == `reported_agents`, counted once site-wide).
+            self.assertEqual(SitePresence(desks[:1]).snapshot()["agents"], 3)
+            self.assertEqual(SitePresence(desks[:1]).snapshot()["legacy_agents"], 1)
+            self.assertEqual(SitePresence(desks * 2).snapshot()["agents"], 3)
+            self.assertEqual(SitePresence(desks * 2).snapshot()["legacy_agents"], 4)
         with patch("deploy.presence.time.time", return_value=3720):
-            self.assertEqual(SitePresence(desks).snapshot()["agents"], 2)
+            snap = SitePresence(desks).snapshot()
+            self.assertEqual(snap["agents"], 0)
+            self.assertEqual(snap["reported_agents"], 0)
+            self.assertEqual(snap["legacy_agents"], 2)
         with patch("deploy.presence.time.time", return_value=8000):
-            self.assertEqual(SitePresence(desks).snapshot()["agents"], 0)
+            snap = SitePresence(desks).snapshot()
+            self.assertEqual(snap["agents"], 0)
+            self.assertEqual(snap["legacy_agents"], 0)
 
     def test_shared_binding_keeps_visibility_expiry_and_ten_second_cache(self):
         self.check_counts()

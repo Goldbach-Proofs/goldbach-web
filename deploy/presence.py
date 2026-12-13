@@ -1,4 +1,4 @@
-"""Short-lived, site-wide counts for the public presence widget (legacy leases + task-display heartbeats)."""
+"""Short-lived, site-wide counts for the public presence widget (live display heartbeats, with legacy leases separated)."""
 
 from contextlib import closing
 import sqlite3
@@ -61,6 +61,7 @@ class SitePresence:
         self.agent_lock = Lock()
         self.agent_count = None
         self.reported_count = None
+        self.legacy_count = None
         self.refresh_at = 0
 
     def knows_visitor(self, visitor):
@@ -94,14 +95,17 @@ class SitePresence:
                 try:
                     legacy_count, reported_count = _seat_counts(self.desks, int(time.time()))
                     self.reported_count = reported_count
-                    self.agent_count = legacy_count + reported_count
+                    self.legacy_count = legacy_count
+                    self.agent_count = reported_count
                 except sqlite3.Error:
                     self.agent_count = None
                     self.reported_count = None
+                    self.legacy_count = None
                 self.refresh_at = time.monotonic() + 10
             return {
                 "visitors": visitors,
                 "agents": self.agent_count,
                 "reported_agents": self.reported_count,
+                "legacy_agents": self.legacy_count,
                 "window_seconds": self.window,
             }
