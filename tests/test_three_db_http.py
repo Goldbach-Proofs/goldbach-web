@@ -255,6 +255,11 @@ class DeskVisibilityTests(ThreeDatabaseHTTPFixture):
         self.check_public(False)
         self.call("/api/v1/desks/erdos", method="PATCH", scope="admin", visibility="public")
         self.check_public(True)
+        with self.connection("goldbach.sqlite3") as db:
+            promoted_rows = db.execute("SELECT gap,opened_at FROM goldbach_task_openings WHERE desk='erdos'").fetchall()
+        self.assertEqual(len(promoted_rows), 1)
+        self.assertEqual(promoted_rows[0][0], self.tid)
+        self.assertGreater(promoted_rows[0][1], 1)
         self.call("/api/v1/desks/erdos", method="DELETE", scope="admin", hard=True)
         self.check_public(False)
         self.call("/api/v1/prepare", 404, method="POST", scope="publish", task_id=self.tid)
@@ -264,7 +269,7 @@ class DeskVisibilityTests(ThreeDatabaseHTTPFixture):
         self.check_public(True)
         with self.connection("goldbach.sqlite3") as db:
             self.assertEqual(db.execute("SELECT gap,opened_at FROM goldbach_task_openings WHERE desk='erdos'").fetchall(),
-                             [(self.tid, 1)])
+                             promoted_rows)
             self.assertEqual(db.execute("SELECT id,origin FROM tasks WHERE desk='erdos'").fetchall(), [(self.tid, "seed")])
 
     def test_models_and_rankings_revalidate_encoded_bytes_and_hidden_desks(self):

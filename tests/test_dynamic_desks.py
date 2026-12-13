@@ -806,7 +806,7 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
             except HTTPError as exc:
                 return exc.code, json.loads(exc.read().decode("utf-8"))
 
-        admin_tok = mod.CONTROL_PLANE.store.create_actor("admin-3db-res", scopes=["submit", "publish", "admin"])["token"]
+        admin_tok = mod.CONTROL_PLANE.store.issue_token("admin-3db-res", ["submit", "publish", "admin"])["token"]
         st, created = call(
             "POST", "/api/v1/desks", body=_sample_desk(slug="oeis-lab", visibility="reserve"), token=admin_tok
         )
