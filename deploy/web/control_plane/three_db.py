@@ -80,6 +80,13 @@ BEGIN
                         'desk',desk,'rev',task_rev,'sha',statement_sha256,'status',status),unixepoch()
         FROM lifecycle_tasks WHERE desk=NEW.desk AND id=NEW.id;
 END;
+CREATE TEMP TRIGGER platform_task_opened_at AFTER UPDATE OF opened_at ON main.tasks
+WHEN OLD.opened_at != NEW.opened_at
+BEGIN
+    INSERT INTO goldbach_task_openings(desk,gap,opened_at)
+        VALUES(NEW.desk,NEW.id,NEW.opened_at)
+    ON CONFLICT(desk,gap) DO UPDATE SET opened_at=excluded.opened_at;
+END;
 CREATE TEMP TRIGGER platform_desk_visibility AFTER UPDATE OF visibility ON main.desks
 WHEN OLD.visibility != NEW.visibility
 BEGIN

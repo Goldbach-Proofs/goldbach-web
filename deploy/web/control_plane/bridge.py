@@ -1956,6 +1956,10 @@ def invalidate_desk_views(app: Any, desk_slugs: set[str] | list[str]) -> None:
         desk_obj = desks.get(slug)
         if desk_obj is None:
             continue
+        if getattr(desk_obj, "three_db_lifecycle", None) is not None:
+            openings_cache = getattr(desk_obj, "openings", None)
+            if isinstance(openings_cache, dict):
+                openings_cache.clear()
         if hasattr(app, "invalidate_desk_cache"):
             try:
                 app.invalidate_desk_cache(desk_obj, verdicts=True)
@@ -1986,6 +1990,9 @@ def remove_task_from_desk(app: Any, slug: str, tid: str, *, reason: str = "remov
     existed = tid in desk_obj.gaps
     desk_obj.gaps.pop(tid, None)
     desk_obj.statement_hashes.pop(tid, None)
+    openings_cache = getattr(desk_obj, "openings", None)
+    if isinstance(openings_cache, dict):
+        openings_cache.pop(tid, None)
     still_on_other_desk = any(
         other_slug != slug and tid in other_desk.gaps
         for other_slug, other_desk in desks.items()
@@ -2360,6 +2367,10 @@ def sync_dynamic_tasks_to_desks(
                 gap.pop("points_base", None)
             desk_obj.gaps[tid] = gap
             desk_obj.statement_hashes[tid] = hashlib.sha256(gap["statement"].encode("utf-8")).hexdigest()
+            if service is not None:
+                openings_cache = getattr(desk_obj, "openings", None)
+                if isinstance(openings_cache, dict):
+                    openings_cache.pop(tid, None)
             if isinstance(gap_desks, dict):
                 gap_desks[tid] = slug
             if slug == "goldbach":
@@ -2419,6 +2430,7 @@ def sync_dynamic_tasks_to_desks(
             _upsert_gap_list(goldbach_gaps, tid, gap, indexes=gap_indexes)
         elif isinstance(problems, dict) and slug in problems:
             _upsert_gap_list(problems[slug].get("gaps"), tid, gap, indexes=gap_indexes)
+        opened_at = int(row["opened_at"] or row["created_at"] or time.time())
         if service is None:
             try:
                 with desk_obj.transaction(write=True) as dconn:
@@ -2426,11 +2438,21 @@ def sync_dynamic_tasks_to_desks(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goldbach_task_openings'"
                     ).fetchone():
                         dconn.execute(
-                            "INSERT OR IGNORE INTO goldbach_task_openings(gap, opened_at) VALUES (?, ?)",
-                            (tid, int(row["opened_at"] or row["created_at"] or time.time())),
+                            """
+                            INSERT INTO goldbach_task_openings(gap, opened_at) VALUES (?, ?)
+                            ON CONFLICT(gap) DO UPDATE SET opened_at = excluded.opened_at
+                            """,
+                            (tid, opened_at),
                         )
             except sqlite3.Error:
                 pass
+            openings_cache = getattr(desk_obj, "openings", None)
+            if isinstance(openings_cache, dict):
+                openings_cache[tid] = opened_at
+        else:
+            openings_cache = getattr(desk_obj, "openings", None)
+            if isinstance(openings_cache, dict):
+                openings_cache.pop(tid, None)
         if status == "closed":
             _release_closed_task_leases(desk_obj, tid, closed_reason)
         touched_desks.add(slug)
