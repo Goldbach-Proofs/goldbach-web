@@ -104,6 +104,8 @@ function buildHarness(fetchImpl) {
     ['map-reset', makeNode('button', 'map-reset')],
     ['lemma-dialog', makeNode('dialog', 'lemma-dialog')],
     ['detail-content', makeNode('div', 'detail-content')],
+    ['lemma-detail', Object.assign(makeNode('dialog', 'lemma-detail'), { showModal() { this.open = true; } })],
+    ['lemma-detail-content', makeNode('div', 'lemma-detail-content')],
     ['rankings-list', makeNode('ol', 'rankings-list')],
     ['rankings-announcement', makeNode('span', 'rankings-announcement')],
     ['activity-list', makeNode('ol', 'activity-list')],
@@ -211,6 +213,7 @@ test('bundled site.js research-map enters track, paginates >24 search, and handl
     id: `L-goldbach-core-${i + 1}`,
     role: i === 0 ? 'target' : 'lemma',
     proved: i > 10,
+    challenge_only: i === 0,
     plain_statement: { zh: `核心引理 ${i + 1}`, en: `Core lemma ${i + 1}` },
     depends_on: [],
     reported_users: i === 0 ? 2 : 0,
@@ -264,6 +267,15 @@ test('bundled site.js research-map enters track, paginates >24 search, and handl
   assert.match(env.mapRouteView.innerHTML, /L-goldbach-core-1/);
   assert.match(env.mapRouteView.innerHTML, /L-goldbach-core-14/);
   assert.match(env.mapRouteView.innerHTML, /2 working/);
+  assert.match(env.mapRouteView.innerHTML, /challenge-only-chip/);
+
+  // 2b. Clicking a data-open-gap button inside the expanded inline detail opens the lemma detail dialog.
+  const openBtn = makeNode('button');
+  openBtn.dataset.openGap = 'L-goldbach-core-1';
+  openBtn.closest = () => openBtn;
+  env.root.dispatch('click', { target: openBtn });
+  assert.equal(env.appState.selectedGap, 'L-goldbach-core-1');
+  assert.equal(env.dom.lemmaDialog.open, true);
 
   // 3. Global search returning 25 total (>24 shown) renders "See all matches" without ReferenceError: lemmaDisclosure is not defined.
   env.root.dispatch('input', { target: { id: 'rm-search', value: 'prime' } });

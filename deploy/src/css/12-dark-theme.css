@@ -166,6 +166,8 @@ dialog[open]::backdrop, .stage-news::backdrop { background: var(--backdrop); }
 .research-map-v4 .role { background: var(--map-role-bg); border-color: var(--map-role-border); color: var(--ink); }
 .research-map-v4 .detail-inline { background: var(--map-detail-bg); border-color: var(--map-detail-border); }
 .research-map-v4 .detail-inline pre { background: var(--map-detail-pre); color: var(--ink); }
+.research-map-v4 .open-detail-btn { background: var(--sheet); border-color: var(--line-strong); color: var(--ink); }
+.research-map-v4 .open-detail-btn:hover { background: var(--map-seg-active-bg); border-color: var(--map-seg-active-bg); color: var(--map-seg-active-ink); }
 .research-map-v4 .index-chip { background: var(--sheet); border-color: var(--line); color: var(--ink); }
 .research-map-v4 .index-chip.verified { background: var(--map-chip-v-bg); border-color: var(--map-chip-v-border); color: var(--map-chip-v-ink); }
 .research-map-v4 .index-chip.progress { background: var(--map-chip-p-bg); border-color: var(--map-chip-p-border); color: var(--map-chip-p-ink); }
@@ -242,6 +244,9 @@ dialog[open]::backdrop, .stage-news::backdrop { background: var(--backdrop); }
   --table-head-bg: #25332a;
   --progress-bg: #382e18;
   --progress-ink: #f2d58a;
+  --challenge-bg: #2d2139;
+  --challenge-ink: #d6baf0;
+  --challenge-border: #563e6c;
   --open-pill-bg: #2b271a;
   --open-pill-border: #635330;
   --open-pill-ink: #e8cf91;
@@ -371,6 +376,9 @@ dialog[open]::backdrop, .stage-news::backdrop { background: var(--backdrop); }
     --table-head-bg: #25332a;
     --progress-bg: #382e18;
     --progress-ink: #f2d58a;
+    --challenge-bg: #2d2139;
+    --challenge-ink: #d6baf0;
+    --challenge-border: #563e6c;
     --open-pill-bg: #2b271a;
     --open-pill-border: #635330;
     --open-pill-ink: #e8cf91;
