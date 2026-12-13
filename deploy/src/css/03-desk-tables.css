@@ -441,7 +441,7 @@
   gap: .3rem;
   margin-inline-start: .35rem;
 }
-.hard-flag-chip, .hard-flag-pending {
+.challenge-only-chip, .hard-flag-chip, .hard-flag-pending {
   display: inline-flex;
   align-items: center;
   padding: .1rem .42rem;
@@ -450,6 +450,11 @@
   font-weight: 620;
   line-height: 1.35;
   white-space: nowrap;
+}
+.challenge-only-chip {
+  color: var(--challenge-ink, #5b327a);
+  background: var(--challenge-bg, #f2e9f8);
+  border: 1px solid var(--challenge-border, #d9c4ea);
 }
 .hard-flag-chip {
   color: var(--orange);

@@ -50,6 +50,14 @@ export function canClaim(gap) {
   return !gap.refutation && !gap.proved && !gap.resolved && (!assigned(gap) || gap.parallel === true);
 }
 
+export function challengeOnlySummary(gap) {
+  if (!gap?.challenge_only || gap.claims_closed) return null;
+  return {
+    badge: lang === 'zh' ? '核心挑战' : 'Challenge',
+    title: lang === 'zh' ? '核心开放难题 · 仅按 ID 主动挑战' : 'Open research challenge · claim explicitly by ID',
+  };
+}
+
 export function hardFlagSummary(gap) {
   const hf = gap?.hard_flag;
   if (!hf || typeof hf !== 'object') return null;
@@ -300,6 +308,12 @@ export function drawGapDetail(gap) {
     const status = gapStatus(gap);
     const identity = element('div', undefined, 'detail-identity');
     identity.append(element('code', gap.id), verdictTag(status.label, status.style));
+    const challengeSummary = challengeOnlySummary(gap);
+    if (challengeSummary) {
+      const chBadge = element('span', challengeSummary.badge, 'challenge-only-chip');
+      chBadge.title = challengeSummary.title;
+      identity.append(chBadge);
+    }
     const hfSummary = hardFlagSummary(gap);
     if (hfSummary) {
       identity.append(verdictTag(hfSummary.badge, 'rejected'));
@@ -310,7 +324,7 @@ export function drawGapDetail(gap) {
       target: lang === 'zh' ? '待突破的解析估计' : 'Open analytic target',
       conditional: lang === 'zh' ? '需使用命题中所列假设' : 'Conditional on the stated hypotheses'
     }[gap.role];
-    const challenge = gap.challenge_only && !gap.claims_closed && (lang === 'zh' ? '核心开放难题 · 仅按 ID 主动挑战' : 'Open research challenge · claim explicitly by ID');
+    const challenge = challengeSummary ? challengeSummary.title : '';
     const context = [programName(programOf(gap)), role, challenge].filter(Boolean).join(' · ');
     const detailChildren = [
       identity,
@@ -394,15 +408,23 @@ export function lemmaRow(gap) {
   button.type = 'button';
   button.addEventListener('click', () => openGap(gap.id));
   claim.append(element('code', gap.id, 'statement-id'), button);
+  const challengeSummary = challengeOnlySummary(gap);
   const hfSummary = hardFlagSummary(gap);
-  if (hfSummary) {
+  if (challengeSummary || hfSummary) {
     const flagsWrap = element('span', undefined, 'hard-flag-inline');
-    flagsWrap.append(element('span', hfSummary.badge, 'hard-flag-chip'));
-    if (hfSummary.pendingBadge) {
-      flagsWrap.append(element('span', hfSummary.pendingBadge, 'hard-flag-pending'));
+    if (challengeSummary) {
+      const chChip = element('span', challengeSummary.badge, 'challenge-only-chip');
+      chChip.title = challengeSummary.title;
+      flagsWrap.append(chChip);
     }
-    if (hfSummary.metaText) {
-      flagsWrap.append(element('span', hfSummary.metaText, 'row-context hard-flag-row-meta'));
+    if (hfSummary) {
+      flagsWrap.append(element('span', hfSummary.badge, 'hard-flag-chip'));
+      if (hfSummary.pendingBadge) {
+        flagsWrap.append(element('span', hfSummary.pendingBadge, 'hard-flag-pending'));
+      }
+      if (hfSummary.metaText) {
+        flagsWrap.append(element('span', hfSummary.metaText, 'row-context hard-flag-row-meta'));
+      }
     }
     claim.append(flagsWrap);
   }

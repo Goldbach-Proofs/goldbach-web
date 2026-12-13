@@ -81,10 +81,13 @@
 .research-map-v4 .state{white-space:nowrap;font-size:12px}
 .research-map-v4 .role{display:inline-block;justify-self:start;background:#f2ecdf;border:1px solid #ded6c4;border-radius:var(--r-xs);padding:2px 5px;font-size:11px;white-space:nowrap;color:#776343}
 .research-map-v4 .statement{min-width:0;overflow-wrap:anywhere}
+.research-map-v4 .row-badges{display:inline-flex;flex-wrap:wrap;align-items:center;gap:5px;margin-inline-end:6px;vertical-align:middle}
 .research-map-v4 .expand{white-space:nowrap;color:#2e614d;font-size:12px}
 .research-map-v4 .detail-inline{padding:18px 20px;background:#f8f3e7;border:1px solid #ddcda9;border-radius:var(--r-sm);line-height:1.6;overflow-wrap:anywhere}
 .research-map-v4 .detail-title{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .research-map-v4 .detail-title b{font:600 12px ui-monospace,monospace;overflow-wrap:anywhere}
+.research-map-v4 .open-detail-btn{margin-left:auto;padding:4px 10px;border:1px solid #2e614d;border-radius:var(--r-xs);background:#fff;color:#1b3a2c;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
+.research-map-v4 .open-detail-btn:hover{background:#1b3a2c;color:#fff}
 .research-map-v4 .detail-inline p{margin:8px 0}
 .research-map-v4 .muted{color:var(--muted)}
 .research-map-v4 .related{font-size:12px;line-height:2}
