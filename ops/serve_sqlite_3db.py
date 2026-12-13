@@ -120,6 +120,11 @@ def catalogue(db, directory, *, include_desks=()):
                 for field in ('source', 'program', 'role', 'plain_statement', 'brief'):
                     if field in meta:
                         g[field] = meta[field]
+                if 'challenge_only' in meta:
+                    if meta['challenge_only']:
+                        g['challenge_only'] = True
+                    else:
+                        g.pop('challenge_only', None)
             moved = meta.get('desk_overridden') or meta.get('route_overridden')
             if moved:
                 g['track'] = row['route_id'] or 'default'
@@ -151,6 +156,8 @@ def catalogue(db, directory, *, include_desks=()):
                 g.update(dynamic=True, depth=row['depth'] or 0)
             if row['parent_id']:
                 g['route_parent'] = row['parent_id']
+            if meta.get('challenge_only'):
+                g['challenge_only'] = True
         if row['status'] == 'closed':
             g['claims_closed'] = True
             if row['closed_reason'] and row['closed_reason'] != 'seed_claims_closed':
