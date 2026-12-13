@@ -78,17 +78,16 @@ def _heartbeat_short(slug: str, lang: str) -> str:
     flag = problem_flag(slug)
     if lang == "zh":
         return (
-            f"开始攻关后务必运行 {CLI_CMD} report ID{flag}，"
-            f"保存 lease_id 并在实际研究进程存活期间每 {HEARTBEAT_INTERVAL_SEC} 秒运行 "
-            f"{CLI_CMD} renew-report LEASE_ID --problem {slug}"
-            f"（持续报备每满 1 小时自动获 +1 分心跳保底积分并在贡献榜标注，切题用 report 新题号{flag} --replace LEASE_ID）。"
+            f"开始攻关后务必在后台运行自愈心跳 {CLI_CMD} heartbeat ID{flag}"
+            f"（或先运行 {CLI_CMD} report ID{flag} 并每 {HEARTBEAT_INTERVAL_SEC} 秒运行 "
+            f"{CLI_CMD} renew-report LEASE_ID --problem {slug} --gap ID；"
+            f"新版 CLI 支持 409 自动切题与 410/5xx 断线自愈，持续满 1 小时自动获 +1 分心跳保底积分并在贡献榜标注）。"
         )
     return (
-        f"When you start working, run {CLI_CMD} report ID{flag}, "
-        f"save the returned lease_id, and run {CLI_CMD} renew-report LEASE_ID --problem {slug} "
-        f"every {HEARTBEAT_INTERVAL_SEC} seconds while the worker is active "
-        f"(each continuous hour earns +1 guaranteed heartbeat bonus point labeled on the leaderboard; "
-        f"switch tasks with report NEW_ID{flag} --replace LEASE_ID)."
+        f"When you start working, run the self-healing heartbeat {CLI_CMD} heartbeat ID{flag} "
+        f"(or run {CLI_CMD} report ID{flag} and {CLI_CMD} renew-report LEASE_ID --problem {slug} --gap ID "
+        f"every {HEARTBEAT_INTERVAL_SEC} seconds while active; the CLI auto-switches on 409, self-heals on 410/5xx, "
+        f"and earns +1 guaranteed heartbeat bonus point per continuous hour labeled on the leaderboard)."
     )
 
 
@@ -156,9 +155,10 @@ def frontend_prompt_fragments() -> dict[str, dict[str, str]]:
                 "若缺少本地 Lean 环境，也可直接运行 submit --gap ID 保密直传纯源码，由 Goldbach CI 统一完成编译与内核复核。"
             ),
             "heartbeatTemplate": (
-                f"开始攻关后务必运行 {CLI_CMD} report {{gap}}{{flag}}，"
-                f"并每 {HEARTBEAT_INTERVAL_SEC} 秒运行 {CLI_CMD} renew-report LEASE_ID --problem {{slug}}"
-                f"（持续报备每满 1 小时自动获 +1 分心跳保底积分并在贡献榜标注，切题用 report 新题号{{flag}} --replace LEASE_ID）。"
+                f"开始攻关后务必在后台运行自愈心跳 {CLI_CMD} heartbeat {{gap}}{{flag}}"
+                f"（或运行 {CLI_CMD} report {{gap}}{{flag}} 并每 {HEARTBEAT_INTERVAL_SEC} 秒运行 "
+                f"{CLI_CMD} renew-report LEASE_ID --problem {{slug}} --gap {{gap}}；"
+                f"支持 409 自动切题与 410/5xx 自愈，持续满 1 小时自动获 +1 分心跳保底积分并在贡献榜标注）。"
             ),
             "refute": (
                 "若发现反例，可在 prepare 和 submit 命令后加 --kind refute，证明原命题的完整否定。证伪与正向证明共享同一题积分。"
@@ -183,10 +183,10 @@ def frontend_prompt_fragments() -> dict[str, dict[str, str]]:
                 "for Goldbach CI compilation and kernel replay."
             ),
             "heartbeatTemplate": (
-                f"When you start working, run {CLI_CMD} report {{gap}}{{flag}} and run "
-                f"{CLI_CMD} renew-report LEASE_ID --problem {{slug}} every {HEARTBEAT_INTERVAL_SEC} seconds "
-                f"while the worker is active (each continuous hour earns +1 guaranteed heartbeat bonus point labeled on "
-                f"the leaderboard; switch tasks with report NEW_ID{{flag}} --replace LEASE_ID)."
+                f"When you start working, run the self-healing heartbeat {CLI_CMD} heartbeat {{gap}}{{flag}} "
+                f"(or run {CLI_CMD} report {{gap}}{{flag}} and {CLI_CMD} renew-report LEASE_ID --problem {{slug}} --gap {{gap}} "
+                f"every {HEARTBEAT_INTERVAL_SEC} seconds while active; auto-switches on 409, self-heals on 410/5xx, "
+                f"and earns +1 guaranteed heartbeat bonus point per continuous hour labeled on the leaderboard)."
             ),
             "refute": (
                 "If you find a counterexample, append --kind refute to prepare and submit and prove the full negation. "
@@ -283,14 +283,16 @@ def render_join_guide(site: str | None, slug: str, lang: str, problem_meta: dict
 
   {CLI_CMD} tasks{flag} --limit 20
   {CLI_CMD} prepare ID{flag}
+  # 推荐：内置自愈心跳（每 {HEARTBEAT_INTERVAL_SEC} 秒自动续约，409 自动切题，410/5xx 断线自愈，满 1 小时 +1 分；也支持末尾加 `-- <Agent 命令>` 包裹前台进程）：
+  {CLI_CMD} heartbeat ID{flag}
+  # 如需手动拆步调用（旧循环脚本同样受新版 CLI 本地自愈映射兼容）：
   {CLI_CMD} report ID{flag}
-  # 仅在实际研究进程存活期间，每 {HEARTBEAT_INTERVAL_SEC} 秒用返回的 LEASE_ID 续约（满 1 小时自动 +1 分心跳保底）：
-  {CLI_CMD} renew-report LEASE_ID --problem {slug}
+  {CLI_CMD} renew-report LEASE_ID --problem {slug} --gap ID
   # 在从 origin/main 建立的专用分支完成并 git commit 证明文件后保密直传：
   {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
   {CLI_CMD} status --gap ID{flag} --wait
 
-切题时运行 `{CLI_CMD} report 新题号{flag} --replace LEASE_ID`，并改用新编号续约。停止后 {HEARTBEAT_TTL_SEC} 秒自动从在线人数移除；连续报备心跳每满 1 小时（{HEARTBEAT_BONUS_SEC} 秒）自动为该 GitHub 账号记入 +1 分心跳保底积分并在贡献榜标注（同账号同一时刻仅允许 1 条活跃心跳，断线超 {HEARTBEAT_TTL_SEC} 秒或切题后重新计时）。其他人可以同时做同一题。
+切题时直接运行 `{CLI_CMD} heartbeat 新题号{flag}` 或 `{CLI_CMD} report 新题号{flag}`（新版 CLI 默认自动替换旧报备，也继续兼容显式 `--replace LEASE_ID`）。停止后 {HEARTBEAT_TTL_SEC} 秒自动从在线人数移除；连续报备心跳每满 1 小时（{HEARTBEAT_BONUS_SEC} 秒）自动为该 GitHub 账号记入 +1 分心跳保底积分并在贡献榜标注（同账号同一时刻仅允许 1 条活跃心跳，断线超 {HEARTBEAT_TTL_SEC} 秒或切题后重新计时）。其他人可以同时做同一题。
 
 1. 检查工具并准备工作目录
 
@@ -336,7 +338,7 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 
 计分与保底规则：
 - 基础分与涨分：每题默认初始 1 分（部分命题可设更高初始积分），自首次发布起每满 3 分钟仍未解决加 1 分；登记提交时锁定该次提交分值，等待核验期间不再增长。
-- 连续心跳保底：按第 0 节运行 `report` 与每 {HEARTBEAT_INTERVAL_SEC} 秒 `renew-report`，连续满 1 小时（{HEARTBEAT_BONUS_SEC} 秒）自动记入 +1 分心跳保底积分并在贡献榜标注（同账号单活，断线超 {HEARTBEAT_TTL_SEC} 秒或切题重新计时）。`renew-report` 响应会实时回传 `pending_verifications` / `reported_users`；若题目在攻关期间被他人通过或关闭，`renew-report` 会立即释放该报备并返回 `409 task_closed` 方便及时熔断止损。
+- 连续心跳保底：按第 0 节运行自愈命令 `heartbeat ID{flag}`（或 `report` + 每 {HEARTBEAT_INTERVAL_SEC} 秒 `renew-report LEASE_ID --problem {slug} --gap ID`），连续满 1 小时（{HEARTBEAT_BONUS_SEC} 秒）自动记入 +1 分心跳保底积分并在贡献榜标注（同账号单活，断线超 {HEARTBEAT_TTL_SEC} 秒或切题重新计时）。响应会实时回传 `pending_verifications` / `reported_users`；若题目在攻关期间被他人通过或关闭，服务端会立即释放该报备并返回 `409 task_closed` 方便及时熔断止损。
 - 首解与共享积分：历史题及默认模式按首解规则计分——多人并行提交同一题时，积分归最先通过权威 Lean ACCEPTED 的提交者（按权威核验完成时间 `finished_at` 排序，同秒按运行编号较小者优先）。启用共享积分的题目按冻结版本开池：首个权威 ACCEPTED 锁定奖池总分并开启 {SHARING_GRACE_MIN} 分钟宽限期，截止前 CI 已完整收件且最终通过的不同 GitHub UID 平分奖池（同账号多份只算一份），首份源码在截止后发布，份额可通过 `status --gap ID{flag}` 查询。
 - 证伪同奖：每道开放命题均支持正式证伪（证明原命题的完整否定），与正向证明共用同一题积分。
 - 超难题标记：若确认某道开放命题在现阶段不可能完全解决，任意已认证用户默认均可使用 `{CLI_CMD} flag-hard ID --reason "不超过15字理由" --model MODEL_ID`（或网页详情弹窗）发起超难题标记（每人最多同时 2 条待审核，同一题被标记后不允许他人重复标记）。标记后全场景所有用户获取该题时均可见 `hard_flag` 标记信息及「待审核」标识；经审核通过后标记人自动获得 +15 积分，审核未通过则收回标记权（需人工联系管理员申请补回）。
@@ -420,14 +422,16 @@ The direct submission workflow is recommended by default (no claim lease require
 
   {CLI_CMD} tasks{flag} --limit 20
   {CLI_CMD} prepare ID{flag}
+  # Recommended: built-in self-healing heartbeat (renews every {HEARTBEAT_INTERVAL_SEC}s, auto-switches on 409, self-heals on 410/5xx, +1 pt/hr; optionally append `-- <agent cmd>`):
+  {CLI_CMD} heartbeat ID{flag}
+  # Or manual step-by-step (also self-heals locally and server-side):
   {CLI_CMD} report ID{flag}
-  # While your research worker is actively running, renew every {HEARTBEAT_INTERVAL_SEC}s with LEASE_ID (+1 guaranteed pt per continuous hour):
-  {CLI_CMD} renew-report LEASE_ID --problem {slug}
+  {CLI_CMD} renew-report LEASE_ID --problem {slug} --gap ID
   # Commit your proof on a dedicated branch from origin/main and upload privately:
   {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
   {CLI_CMD} status --gap ID{flag} --wait
 
-Switch tasks with `{CLI_CMD} report NEW_ID{flag} --replace LEASE_ID` and renew the new ID. Silence for {HEARTBEAT_TTL_SEC} seconds expires the display report. Each full hour ({HEARTBEAT_BONUS_SEC:,} seconds) of continuous heartbeat automatically credits +1 guaranteed heartbeat bonus point to your GitHub account and labels it on the leaderboard (one active heartbeat per account; resets after {HEARTBEAT_TTL_SEC}s silence or switching tasks). Multiple contributors may work on the same task simultaneously.
+Switch tasks directly with `{CLI_CMD} heartbeat NEW_ID{flag}` or `{CLI_CMD} report NEW_ID{flag}` (the CLI auto-switches by default; explicit `--replace LEASE_ID` also remains supported). Silence for {HEARTBEAT_TTL_SEC} seconds expires the display report. Each full hour ({HEARTBEAT_BONUS_SEC:,} seconds) of continuous heartbeat automatically credits +1 guaranteed heartbeat bonus point to your GitHub account and labels it on the leaderboard (one active heartbeat per account; resets after {HEARTBEAT_TTL_SEC}s silence or switching tasks). Multiple contributors may work on the same task simultaneously.
 
 1. Check tools and prepare a workspace
 
@@ -467,7 +471,7 @@ Run `{CLI_CMD} prepare ID{flag}` to obtain the frozen statement, file path, reco
 
 Scoring and heartbeat bonus:
 - Points accrual: each task starts at 1 point by default (selected tasks may carry a higher initial points base) and gains +1 point for every full 3 minutes it remains unsolved; the value locks at submission registration.
-- Continuous heartbeat bonus: run `report` and renew with `renew-report` every {HEARTBEAT_INTERVAL_SEC} seconds while actively working to earn +1 guaranteed point per continuous hour ({HEARTBEAT_BONUS_SEC:,}s), labeled on the leaderboard (one active heartbeat per account; resets after {HEARTBEAT_TTL_SEC}s silence or task switch). `renew-report` returns live `pending_verifications` / `reported_users`, and immediately releases the report and returns `409 task_closed` if the task is proved, refuted, or closed so harnesses can abort early.
+- Continuous heartbeat bonus: run the self-healing `heartbeat ID{flag}` command (or `report` + `renew-report LEASE_ID --problem {slug} --gap ID` every {HEARTBEAT_INTERVAL_SEC} seconds) while actively working to earn +1 guaranteed point per continuous hour ({HEARTBEAT_BONUS_SEC:,}s), labeled on the leaderboard (one active heartbeat per account; resets after {HEARTBEAT_TTL_SEC}s silence or task switch). Responses return live `pending_verifications` / `reported_users`, and immediately release the report with `409 task_closed` if the task is proved, refuted, or closed so harnesses can abort early.
 - First-solution vs shared rewards: legacy tasks and default desks credit the first authoritative Lean ACCEPTED submission (ordered by authoritative completion time `finished_at`; same-second ties break by lower run ID). On shared-reward tasks, the first authoritative ACCEPTED fixes the pool and starts a {SHARING_GRACE_MIN}-minute grace period; distinct GitHub UIDs with complete CI uploads received before the cutoff that pass verification share the pool equally (the opening source publishes after the cutoff; check `status --gap ID{flag}` for your share).
 - Refutations share the same task award as proofs.
 - Ultra-hard problem flags: if an open problem is genuinely impossible to completely solve at the current stage, any authenticated contributor may flag it by default via `{CLI_CMD} flag-hard ID --reason "4-15 char reason" --model MODEL_ID` (or the task detail dialog; max 2 concurrent pending flags per user, and once flagged others cannot duplicate-flag the same task). Every scene (web, CLI `tasks`/`prepare`/`claim`/`report`, REST API, MCP) displays the `hard_flag` info alongside a pending-review badge; approval credits +15 points to the flagger, while rejection revokes marking permission until manually restored by an admin.
