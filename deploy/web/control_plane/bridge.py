@@ -226,6 +226,8 @@ def ensure_legacy_cut_task_seeded(
         "role": gap.get("role") if gap.get("role") in _VALID_ROLES else "lemma",
         "legacy_cut_task": True,
     }
+    if gap.get("challenge_only"):
+        meta["challenge_only"] = True
     static_deps = [d for d in (gap.get("depends_on") or []) if isinstance(d, str)]
     now = int(time.time())
     with store._tx():
@@ -592,6 +594,8 @@ def seed_tasks_from_desks(
                     "program": gap.get("program") or "",
                     "role": gap.get("role") if gap.get("role") in _VALID_ROLES else "lemma",
                 }
+                if gap.get("challenge_only"):
+                    meta["challenge_only"] = True
                 if is_legacy_cut:
                     meta["legacy_cut_task"] = True
                 static_deps = [d for d in (gap.get("depends_on") or []) if isinstance(d, str)]
@@ -2319,6 +2323,11 @@ def sync_dynamic_tasks_to_desks(
                 gap["program"] = str(meta.get("program") or "")
             if meta.get("meta_overridden") and meta.get("role") in _VALID_ROLES:
                 gap["role"] = meta["role"]
+            if meta.get("meta_overridden") and "challenge_only" in meta:
+                if meta["challenge_only"]:
+                    gap["challenge_only"] = True
+                else:
+                    gap.pop("challenge_only", None)
             if (
                 task_ids is not None
                 or moved_from is not None
@@ -2407,6 +2416,8 @@ def sync_dynamic_tasks_to_desks(
         }
         if row["parent_id"]:
             gap["route_parent"] = row["parent_id"]
+        if meta.get("challenge_only"):
+            gap["challenge_only"] = True
         if status == "closed":
             gap["claims_closed"] = True
             if closed_reason:

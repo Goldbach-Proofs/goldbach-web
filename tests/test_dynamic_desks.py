@@ -463,6 +463,85 @@ class DynamicDeskGovernanceTests(unittest.TestCase):
         self.assertGreaterEqual(t_pub_after["opened_at"], stale_ts + 7190)
         self.assertEqual(t_pub_after["points"], 25)
 
+    def test_dynamic_task_challenge_only_create_patch_and_validation(self):
+        st, created = self._call(
+            "POST", "/api/v1/desks", _sample_desk(slug="oeis-chall", visibility="public"), token=self.publish_tok
+        )
+        self.assertEqual(st, 201, created)
+
+        # Invalid non-boolean challenge_only rejected on create
+        st, bad = self._call(
+            "POST",
+            "/api/v1/tasks",
+            {
+                "desk": "oeis-chall",
+                "skip_lean_check": True,
+                "id": "L-oeis-chall-bad",
+                "challenge_only": "yes",
+                "statement": "∀ n : Nat, n = n",
+                "plain_statement": {"zh": "坏参数", "en": "bad"},
+            },
+            token=self.admin_tok,
+        )
+        self.assertEqual(st, 400, bad)
+        self.assertEqual(bad["error"], "invalid_challenge_only")
+
+        # Create one challenge_only=True task and one normal task
+        for tid, is_chall, stmt in (
+            ("L-oeis-chall-hard", True, "∀ n : Nat, n + 0 = n"),
+            ("L-oeis-chall-norm", False, "∀ n : Nat, 0 + n = n"),
+        ):
+            st, res = self._call(
+                "POST",
+                "/api/v1/tasks",
+                {
+                    "desk": "oeis-chall",
+                    "skip_lean_check": True,
+                    "id": tid,
+                    "role": "target",
+                    "challenge_only": is_chall,
+                    "points_base": 450 if is_chall else 20,
+                    "statement": stmt,
+                    "plain_statement": {"zh": tid, "en": tid},
+                },
+                token=self.admin_tok,
+            )
+            self.assertEqual(st, 201, res)
+
+        t_hard = self.store.get_task("L-oeis-chall-hard")
+        t_norm = self.store.get_task("L-oeis-chall-norm")
+        self.assertIs(t_hard["challenge_only"], True)
+        self.assertIs(t_norm["challenge_only"], False)
+
+        # Invalid non-boolean rejected on PATCH
+        st, bad_patch = self._call(
+            "PATCH",
+            "/api/v1/tasks/L-oeis-chall-hard",
+            {"challenge_only": 1},
+            token=self.admin_tok,
+        )
+        self.assertEqual(st, 400, bad_patch)
+        self.assertEqual(bad_patch["error"], "invalid_challenge_only")
+
+        # PATCH toggles challenge_only False -> True -> False
+        st, patched = self._call(
+            "PATCH",
+            "/api/v1/tasks/L-oeis-chall-hard",
+            {"challenge_only": False},
+            token=self.admin_tok,
+        )
+        self.assertEqual(st, 200, patched)
+        self.assertIs(patched["challenge_only"], False)
+
+        st, patched2 = self._call(
+            "PATCH",
+            "/api/v1/tasks/L-oeis-chall-norm",
+            {"challenge_only": True},
+            token=self.admin_tok,
+        )
+        self.assertEqual(st, 200, patched2)
+        self.assertIs(patched2["challenge_only"], True)
+
 
 class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
     """Verify dynamic desk creation under real three-db workspace + catalogue reload + lossless reverse export."""
@@ -1237,17 +1316,30 @@ class DynamicDeskLiveHttpTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertIn("collatz-lab", body.decode("utf-8"))
 
-        # 3. Publish a task onto the new desk and verify it shows up on the new desk's tasks API
+        # 3. Publish a normal task + a challenge_only=True task in one batch and verify shortlist filtering
         st, _, raw = self._http(
             "POST",
             "/api/v1/tasks",
             body={
                 "desk": "collatz-lab",
                 "skip_lean_check": True,
-                "id": "L-collatz-lab-base",
-                "route_id": "stopping-time",
-                "statement": "∀ n : Nat, n = n",
-                "plain_statement": {"zh": "基础恒等式", "en": "Base identity"},
+                "tasks": [
+                    {
+                        "id": "L-collatz-lab-base",
+                        "route_id": "stopping-time",
+                        "statement": "∀ n : Nat, n = n",
+                        "plain_statement": {"zh": "基础恒等式", "en": "Base identity"},
+                    },
+                    {
+                        "id": "L-collatz-lab-barrier",
+                        "route_id": "stopping-time",
+                        "role": "target",
+                        "challenge_only": True,
+                        "points_base": 460,
+                        "statement": "∀ n : Nat, n + 0 = n",
+                        "plain_statement": {"zh": "核心壁垒", "en": "Core barrier"},
+                    },
+                ],
             },
             token=admin_tok,
         )
@@ -1255,6 +1347,11 @@ class DynamicDeskLiveHttpTests(unittest.TestCase):
         st, _, body = self._http("GET", "/problems/collatz-lab/api/tasks?view=compact&limit=5")
         self.assertEqual(st, 200)
         self.assertEqual([t["id"] for t in json.loads(body)["tasks"]], ["L-collatz-lab-base"])
+        st, _, body = self._http("GET", "/problems/collatz-lab/api/tasks?view=compact&limit=10&include_challenges=1")
+        self.assertEqual(st, 200)
+        tasks_with_chall = {t["id"]: t for t in json.loads(body)["tasks"]}
+        self.assertIn("L-collatz-lab-barrier", tasks_with_chall)
+        self.assertIs(tasks_with_chall["L-collatz-lab-barrier"]["challenge_only"], True)
 
         # 4. PATCH metadata via publish token refreshes live HTML immediately (including LaTeX backslashes)
         st, _, raw = self._http(
@@ -1305,6 +1402,7 @@ class DynamicDeskLiveHttpTests(unittest.TestCase):
         self.assertIn("collatz-lab", mod2.PROBLEMS)
         self.assertEqual(mod2.PROBLEMS["collatz-lab"]["title"]["zh"], r"考拉兹研究台（新版 \zeta(s) \1）")
         self.assertIn("L-collatz-lab-base", mod2.DESKS["collatz-lab"].gaps)
+        self.assertIs(mod2.DESKS["collatz-lab"].gaps["L-collatz-lab-barrier"].get("challenge_only"), True)
 
 
 if __name__ == "__main__":

@@ -2033,6 +2033,7 @@ class PlatformStore:
             "source": meta.get("source", ""),
             "program": meta.get("program", ""),
             "role": meta.get("role", "lemma"),
+            "challenge_only": bool(meta.get("challenge_only", False)),
             "author_handle": row["author_handle"],
             "lean_checked_at": row["lean_checked_at"],
             "resolved_module": row["resolved_module"],
@@ -2238,6 +2239,10 @@ class PlatformStore:
             item_role = str(raw_role or "lemma").strip().lower()
             if item_role not in ("lemma", "target", "conditional", "endpoint"):
                 raise StoreError("invalid_role", f"{tid}: role must be lemma, target, conditional, or endpoint")
+            raw_challenge = raw.get("challenge_only") if "challenge_only" in raw else raw_meta.get("challenge_only")
+            if raw_challenge is not None and not isinstance(raw_challenge, bool):
+                raise StoreError("invalid_challenge_only", f"{tid}: challenge_only must be a boolean")
+            item_challenge_only = bool(raw_challenge) if raw_challenge is not None else False
             plain_stmt = raw.get("plain_statement")
             if not isinstance(plain_stmt, dict) or not (plain_stmt.get("zh") or plain_stmt.get("en")):
                 meta_plain = raw_meta.get("plain_statement")
@@ -2255,6 +2260,15 @@ class PlatformStore:
             batch_ids.add(tid)
             batch_mods.add(module.casefold())
             batch_stmts.add(stmt_sha)
+            item_meta: dict[str, Any] = {
+                "plain_statement": plain_stmt,
+                "brief": brief_val,
+                "source": str(source_val or "").strip(),
+                "program": str(program_val or "").strip(),
+                "role": item_role,
+            }
+            if item_challenge_only:
+                item_meta["challenge_only"] = True
             prepared.append(
                 {
                     "id": tid,
@@ -2268,13 +2282,7 @@ class PlatformStore:
                     "depends_on": deps,
                     "imports": imports,
                     "points_base": points_base,
-                    "metadata": {
-                        "plain_statement": plain_stmt,
-                        "brief": brief_val,
-                        "source": str(source_val or "").strip(),
-                        "program": str(program_val or "").strip(),
-                        "role": item_role,
-                    },
+                    "metadata": item_meta,
                 }
             )
 
@@ -2496,6 +2504,13 @@ class PlatformStore:
                 if new_role not in ("lemma", "target", "conditional", "endpoint"):
                     raise StoreError("invalid_role", "role must be lemma, target, conditional, or endpoint")
                 meta["role"] = new_role
+                if row["origin"] == "seed":
+                    meta["meta_overridden"] = True
+            if "challenge_only" in patch:
+                new_challenge = patch["challenge_only"]
+                if not isinstance(new_challenge, bool):
+                    raise StoreError("invalid_challenge_only", "challenge_only must be a boolean")
+                meta["challenge_only"] = new_challenge
                 if row["origin"] == "seed":
                     meta["meta_overridden"] = True
             if "imports" in patch:

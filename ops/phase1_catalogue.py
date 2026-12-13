@@ -211,6 +211,7 @@ def _insert_task(db, slug, gap, route, opened, verified, now):
     require(isinstance(imports, list) and all(isinstance(s, str) and s.strip() for s in imports),
             '任务 imports 无效: ' + key)
     require(type(gap.get('claims_closed', False)) is bool
+            and type(gap.get('challenge_only', False)) is bool
             and type(gap.get('depth', 0)) is int and gap.get('depth', 0) >= 0
             and gap.get('role') in (None, 'lemma', 'target', 'conditional', 'endpoint'),
             '任务状态或角色无效: ' + key)
@@ -222,6 +223,8 @@ def _insert_task(db, slug, gap, route, opened, verified, now):
     require(not gap.get('refutation'), '新增题库不接受直接导入反证: ' + key)
     status = 'proved' if module in verified else 'closed' if gap.get('claims_closed') else 'open'
     meta = {k: gap[k] for k in ('plain_statement', 'brief', 'source', 'program', 'role') if k in gap}
+    if gap.get('challenge_only'):
+        meta['challenge_only'] = True
     resolution = (module, verified[module], 'seed') if status == 'proved' else (None, None, None)
     db.execute("""INSERT INTO tasks(
         id,desk,route_id,module,file,statement,statement_sha256,origin,depth,status,closed_reason,
