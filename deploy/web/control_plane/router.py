@@ -1151,8 +1151,22 @@ class ControlPlane:
                     if not isinstance(body, dict):
                         raise StoreError("invalid_json", "JSON body must be an object")
                     res = self.store.apply_ci_v4_event(body)
-                    if res.get("duplicate") or res.get("ignored"):
-                        bridge.recover_bound_jobs(self.app_view, self.store)
+                    if (res.get("duplicate") or res.get("ignored")) and res.get("reason") != "unknown_job":
+                        target_job_id = str(res.get("job_id") or body.get("job_id") or "").strip()
+                        if target_job_id:
+                            try:
+                                bridge.recover_bound_jobs(
+                                    self.app_view,
+                                    self.store,
+                                    job_id=target_job_id,
+                                    lock_timeout=5.0,
+                                )
+                            except TimeoutError:
+                                raise StoreError(
+                                    "recovery_in_progress",
+                                    f"outbox recovery already running for job {target_job_id}",
+                                    status=503,
+                                )
                     if not res.get("duplicate") and not res.get("ignored") and not res.get("partial"):
                         if res.get("verdict") in ("accepted", "rejected", "error"):
                             self._sync_completed_job_outcome(str(res.get("job_id") or body.get("job_id") or ""), res)

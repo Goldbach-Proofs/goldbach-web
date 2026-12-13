@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import time
 from typing import Any
 
@@ -35,6 +36,53 @@ except ImportError:
 
 _VALID_ROLES = frozenset({"lemma", "target", "conditional", "endpoint"})
 _RELEASED_LEASE_REASONS = frozenset(RELEASE_REASONS | {"refused"})
+_RECOVER_LOCK_GUARD = threading.Lock()
+_FALLBACK_RECOVER_LOCK = threading.Lock()
+_RECOVER_JOB_LOCKS: dict[tuple[int, str], list[Any]] = {}
+
+
+def _full_recovery_lock(store: Any) -> threading.Lock:
+    lock = getattr(store, "_recover_lock", None)
+    if lock is None:
+        with _RECOVER_LOCK_GUARD:
+            lock = getattr(store, "_recover_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                try:
+                    setattr(store, "_recover_lock", lock)
+                except AttributeError:
+                    return _FALLBACK_RECOVER_LOCK
+    return lock
+
+
+def _acquire_job_recovery_lock(store: Any, job_id: str, timeout: float | None) -> threading.Lock:
+    key = (id(store), job_id)
+    with _RECOVER_LOCK_GUARD:
+        entry = _RECOVER_JOB_LOCKS.get(key)
+        if entry is None:
+            entry = [threading.Lock(), 0]
+            _RECOVER_JOB_LOCKS[key] = entry
+        entry[1] += 1
+        lock: threading.Lock = entry[0]
+    acquired = lock.acquire(timeout=timeout) if timeout is not None else lock.acquire()
+    if not acquired:
+        with _RECOVER_LOCK_GUARD:
+            entry[1] -= 1
+            if entry[1] == 0 and _RECOVER_JOB_LOCKS.get(key) is entry:
+                _RECOVER_JOB_LOCKS.pop(key, None)
+        raise TimeoutError(f"Recovery already in progress for job {job_id}")
+    return lock
+
+
+def _release_job_recovery_lock(store: Any, job_id: str, lock: threading.Lock) -> None:
+    key = (id(store), job_id)
+    lock.release()
+    with _RECOVER_LOCK_GUARD:
+        entry = _RECOVER_JOB_LOCKS.get(key)
+        if entry is not None and entry[0] is lock:
+            entry[1] -= 1
+            if entry[1] == 0:
+                _RECOVER_JOB_LOCKS.pop(key, None)
 
 
 def _valid_bound_lease_release(lease) -> bool:
@@ -771,19 +819,23 @@ def queue_bound_job(db, job, outcome, now, *, files=()):
         (RECEIPT_EVENT, json.dumps(payload, separators=(",", ":")), now))
 
 
-def _restore_proofs(store, payload):
+def _restore_proofs(store, payload, *, verified_map: dict[str, str] | None = None) -> bool:
     from .store import atomic_write_bytes
 
     if not payload["files"]:
-        return
+        return False
     job = store.get_job(payload["job_id"], viewer={"actor_id": 0, "scopes": ["admin"]})
     _require_binding(job["state"] == "completed" and job["result"].get("verdict") == "accepted")
+    needs_index = False
     for rel, expected in payload["files"]:
+        module = policy.relpath_to_module(rel)
         dest = policy.safe_join(store.proofs_dir, rel)
         with store._lock:
             proof = store._conn.execute("""SELECT entry_sha256,desk FROM verified_proofs
-                WHERE entry_file=? AND module=?""", (rel, policy.relpath_to_module(rel))).fetchone()
+                WHERE entry_file=? AND module=?""", (rel, module)).fetchone()
         _require_binding(proof and tuple(proof) == (expected, job["desk"]))
+        if verified_map is None or verified_map.get(module) != expected:
+            needs_index = True
         if dest.exists() and policy.sha256_bytes(dest.read_bytes()) == expected:
             continue
         if job["kind"] == "assembly":
@@ -793,27 +845,73 @@ def _restore_proofs(store, payload):
             data = policy.safe_join(root, rel).read_bytes()
         _require_binding(policy.sha256_bytes(data) == expected, "缺失的证明与原始提交不一致")
         atomic_write_bytes(dest, data)
-    store._rebuild_verified_index()
+    if needs_index:
+        store._rebuild_verified_index()
+    return needs_index
 
 
-def recover_bound_jobs(app, store):
-    if app is None or getattr(store, "three_db_lifecycle", None) is None:
-        return
-    _merged_workspace(app, store)
+def _pending_receipt_rows(store, target_job: str | None) -> list[Any]:
     with store._lock:
-        pending = store._conn.execute("""SELECT payload_json FROM core_outbox
-            WHERE kind=? AND processed_at IS NULL ORDER BY seq""", (RECEIPT_EVENT,)).fetchall()
-    for row in pending:
-        payload = json.loads(row[0])
-        _restore_proofs(store, payload)
-        job_id, outcome = payload["job_id"], payload["outcome"]
-        if payload["bound"]:
-            _sync_bound_job(app, store, job_id, outcome)
-        elif outcome == "rejected":
-            job = store.get_job(job_id, viewer={"actor_id": 0, "scopes": ["admin"]})
-            sync_rejected_to_desk(app, store, job_id, job["result"])
+        if target_job:
+            return store._conn.execute(
+                """SELECT payload_json FROM core_outbox
+                   WHERE kind=? AND processed_at IS NULL
+                     AND json_extract(payload_json,'$.job_id')=?
+                   ORDER BY seq""",
+                (RECEIPT_EVENT, target_job),
+            ).fetchall()
+        return store._conn.execute(
+            """SELECT payload_json FROM core_outbox
+               WHERE kind=? AND processed_at IS NULL
+               ORDER BY seq""",
+            (RECEIPT_EVENT,),
+        ).fetchall()
+
+
+def recover_bound_jobs(app, store, *, job_id: str | None = None, lock_timeout: float | None = None) -> int:
+    if app is None or getattr(store, "three_db_lifecycle", None) is None:
+        return 0
+    _merged_workspace(app, store)
+    target_job = str(job_id or "").strip() or None
+    # Fast-path check: avoid lock contention and index parsing when nothing is pending.
+    if not _pending_receipt_rows(store, target_job):
+        return 0
+
+    if target_job:
+        lock = _acquire_job_recovery_lock(store, target_job, lock_timeout)
+    else:
+        lock = _full_recovery_lock(store)
+        acquired = lock.acquire(timeout=lock_timeout) if lock_timeout is not None else lock.acquire()
+        if not acquired:
+            return 0
+    try:
+        pending = _pending_receipt_rows(store, target_job)
+        if not pending:
+            return 0
+        payloads = [json.loads(row[0]) for row in pending]
+        verified_map: dict[str, str] | None = None
+        if any(p.get("files") for p in payloads) and hasattr(store, "get_verified_imports_map"):
+            verified_map = store.get_verified_imports_map()
+        processed = 0
+        for payload in payloads:
+            if _restore_proofs(store, payload, verified_map=verified_map):
+                if hasattr(store, "get_verified_imports_map"):
+                    verified_map = store.get_verified_imports_map()
+            jid, outcome = payload["job_id"], payload["outcome"]
+            if payload["bound"]:
+                _sync_bound_job(app, store, jid, outcome)
+            elif outcome == "rejected":
+                job = store.get_job(jid, viewer={"actor_id": 0, "scopes": ["admin"]})
+                sync_rejected_to_desk(app, store, jid, job["result"])
+            else:
+                sync_verified_to_desk(app, store, jid, {"verdict": outcome})
+            processed += 1
+        return processed
+    finally:
+        if target_job:
+            _release_job_recovery_lock(store, target_job, lock)
         else:
-            sync_verified_to_desk(app, store, job_id, {"verdict": outcome})
+            lock.release()
 
 
 def reconcile_unsettled_bound_proofs(app, store):
@@ -1114,6 +1212,8 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
     # Concurrent ACCEPTED proofs with a Desk lease MUST still sync into goldbach_leases +
     # record_verdict so the 1-hour shared reward pool can split points across all qualifiers.
     if is_concurrent_accepted and not desk_sub_id:
+        if service is not None:
+            _ack_job(store, job_id, "accepted")
         return False
     task_id = str(payload.get("task_id") or payload.get("parent_id") or "")
     if not task_id:
@@ -1126,6 +1226,9 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
     desks = getattr(app, "DESKS", None) or {}
     desk_obj = desks.get(task["desk"])
     if desk_obj is None or not _desk_has_task(desk_obj, task_id):
+        if service is not None:
+            _require_binding(not desk_sub_id)
+            _ack_job(store, job_id, "accepted")
         return False
 
     if service is not None:
@@ -1345,11 +1448,14 @@ def sync_rejected_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
     if not job or job.get("kind") not in ("verify", "assembly"):
         return False
     payload = job.get("payload") or {}
-    task_id = str(payload.get("task_id") or "")
+    task_id = str(payload.get("task_id") or payload.get("parent_id") or "")
     task = store.get_task(task_id) if task_id else None
     desks = getattr(app, "DESKS", None) or {}
     desk_obj = desks.get(task["desk"]) if task else None
     if desk_obj is None:
+        if service is not None and job_result.get("verdict") == "rejected":
+            _require_binding(not str(payload.get("desk_submission_id") or "").strip())
+            _ack_job(store, job_id, "rejected")
         return False
     desk_sub_id = str(payload.get("desk_submission_id") or "").strip()
     diag = str(job_result.get("diagnostic") or "REJECTED: verification failed")[:4000]

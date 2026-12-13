@@ -203,3 +203,95 @@ class CallbackRecoveryTests(unittest.TestCase):
         # Conflicting SHA from another event is still rejected with 409
         with self.assertRaises(StoreError):
             self.store.apply_ci_v4_archived(dict(payload, event_id="race-ev-2", commit_sha="e" * 40))
+
+    def test_non_legacy_desk_accepted_and_rejected_outbox_rows_ack_without_rebuilding_clean_index(self):
+        desk_slug = "ember-edison-number-theory"
+        entry_rel = "lean/Conjectures/EmberEdisonNumberTheory/Sample.lean"
+        module = "Conjectures.EmberEdisonNumberTheory.Sample"
+        content = b"theorem sample : True := trivial\n"
+        digest = hashlib.sha256(content).hexdigest()
+        src = self.store.submissions_dir / "s_non_desk_acc" / entry_rel
+        dest = self.store.proofs_dir / entry_rel
+        src.parent.mkdir(parents=True)
+        src.write_bytes(content)
+
+        with self.store._tx():
+            db = self.store._conn
+            db.execute(
+                """INSERT INTO desks(slug,title_zh,title_en,visibility,created_at)
+                   VALUES(?,'Ember','Ember','public',1)""",
+                (desk_slug,),
+            )
+            db.execute(
+                """INSERT INTO tasks(id,desk,module,file,statement,statement_sha256,status,origin,
+                   opened_at,created_at,updated_at,resolved_module,resolved_sha256,canonical_submission_id)
+                   VALUES('t_nd_acc',?,?,?, 'True', ?, 'proved', 'dynamic', 1, 1, 1, ?, ?, 's_non_desk_acc')""",
+                (desk_slug, module, entry_rel, "1" * 64, module, digest),
+            )
+            db.execute(
+                """INSERT INTO tasks(id,desk,module,file,statement,statement_sha256,status,origin,
+                   opened_at,created_at,updated_at)
+                   VALUES('t_nd_rej',?,'Conjectures.EmberEdisonNumberTheory.Rej',
+                   'lean/Conjectures/EmberEdisonNumberTheory/Rej.lean','True',?,'open','dynamic',1,1,1)""",
+                (desk_slug, "2" * 64),
+            )
+            db.execute(
+                """INSERT INTO submissions(id,desk,task_id,kind,module,entry_file,actor_id,
+                   handle,bundle_sha256,file_count,total_bytes,files_json,state,diagnostic,created_at,finished_at)
+                   VALUES('s_non_desk_acc',?,'t_nd_acc','prove',?,?,1,'a','d1',1,?,?,'accepted','',1,?)""",
+                (desk_slug, module, entry_rel, len(content),
+                 json.dumps([{"path": entry_rel, "sha256": digest, "bytes": len(content)}]), synthetic.FINISHED),
+            )
+            db.execute(
+                """INSERT INTO submissions(id,desk,task_id,kind,module,entry_file,actor_id,
+                   handle,bundle_sha256,file_count,total_bytes,files_json,state,diagnostic,created_at,finished_at)
+                   VALUES('s_non_desk_rej',?,'t_nd_rej','prove','Conjectures.EmberEdisonNumberTheory.Rej',
+                   'lean/Conjectures/EmberEdisonNumberTheory/Rej.lean',1,'a','d2',1,1,'[]','rejected','nope',1,?)""",
+                (desk_slug, synthetic.FINISHED),
+            )
+            db.execute(
+                """INSERT INTO verified_proofs(module,desk,task_id,submission_id,entry_file,entry_sha256,
+                   files_json,verified_at) VALUES(?,?,?,?,?,?,?,1)""",
+                (module, desk_slug, "t_nd_acc", "s_non_desk_acc", entry_rel, digest,
+                 json.dumps([{"path": entry_rel, "sha256": digest, "bytes": len(content)}])),
+            )
+            acc_payload = json.dumps({"desk": desk_slug, "task_id": "t_nd_acc", "kind": "prove",
+                                      "module": module, "entry_file": entry_rel})
+            rej_payload = json.dumps({"desk": desk_slug, "task_id": "t_nd_rej", "kind": "prove",
+                                      "module": "Conjectures.EmberEdisonNumberTheory.Rej"})
+            db.execute(
+                """INSERT INTO jobs(id,kind,desk,target_id,owner_actor_id,payload_json,state,stage,
+                   result_json,created_at,finished_at)
+                   VALUES('j_nd_acc','verify',?,'s_non_desk_acc',1,?,'completed','accepted',?,1,?)""",
+                (desk_slug, acc_payload, json.dumps({"verdict": "accepted"}), synthetic.FINISHED),
+            )
+            db.execute(
+                """INSERT INTO jobs(id,kind,desk,target_id,owner_actor_id,payload_json,state,stage,
+                   result_json,created_at,finished_at)
+                   VALUES('j_nd_rej','verify',?,'s_non_desk_rej',1,?,'completed','rejected',?,1,?)""",
+                (desk_slug, rej_payload, json.dumps({"verdict": "rejected", "diagnostic": "nope"}), synthetic.FINISHED),
+            )
+            acc_job = db.execute("SELECT * FROM jobs WHERE id='j_nd_acc'").fetchone()
+            rej_job = db.execute("SELECT * FROM jobs WHERE id='j_nd_rej'").fetchone()
+            bridge.queue_bound_job(db, acc_job, "accepted", synthetic.FINISHED, files=[(entry_rel, digest)])
+            bridge.queue_bound_job(db, rej_job, "rejected", synthetic.FINISHED)
+
+        # Targeted recovery for j_nd_rej only drains j_nd_rej and leaves j_nd_acc untouched.
+        self.assertEqual(bridge.recover_bound_jobs(self.app, self.store, job_id="j_nd_rej"), 1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM core_outbox WHERE processed_at IS NULL").fetchone()[0], 1)
+
+        # Full recovery restores missing proof file, rebuilds index once, and ACKs j_nd_acc.
+        with patch.object(self.store, "_rebuild_verified_index", wraps=self.store._rebuild_verified_index) as rebuild:
+            self.assertEqual(bridge.recover_bound_jobs(self.app, self.store), 1)
+            self.assertEqual(rebuild.call_count, 1)
+        self.assertEqual(dest.read_bytes(), content)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM core_outbox WHERE processed_at IS NULL").fetchone()[0], 0)
+
+        # Re-queuing when file & verified-imports.json are already up to date performs ZERO index rebuilds.
+        with self.store._tx():
+            acc_job = self.store._conn.execute("SELECT * FROM jobs WHERE id='j_nd_acc'").fetchone()
+            bridge.queue_bound_job(self.store._conn, acc_job, "accepted", synthetic.FINISHED, files=[(entry_rel, digest)])
+        with patch.object(self.store, "_rebuild_verified_index", wraps=self.store._rebuild_verified_index) as rebuild:
+            self.assertEqual(bridge.recover_bound_jobs(self.app, self.store, job_id="j_nd_acc"), 1)
+            self.assertEqual(rebuild.call_count, 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM core_outbox WHERE processed_at IS NULL").fetchone()[0], 0)
