@@ -54,6 +54,17 @@ END $$;
 CREATE TRIGGER platform_task_changed AFTER INSERT OR DELETE OR UPDATE OF desk,visibility,status ON tasks
     FOR EACH ROW WHEN (current_setting('goldbach.platform_writer',true)='on') EXECUTE FUNCTION platform_task_event();
 
+CREATE FUNCTION platform_task_opened_at_event() RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+BEGIN
+    INSERT INTO goldbach_task_openings(desk,gap,opened_at) VALUES(NEW.desk,NEW.id,NEW.opened_at)
+        ON CONFLICT(desk,gap) DO UPDATE SET opened_at=excluded.opened_at;
+    RETURN NULL;
+END $$;
+
+CREATE TRIGGER platform_task_opened_at AFTER UPDATE OF opened_at ON tasks
+    FOR EACH ROW WHEN (OLD.opened_at IS DISTINCT FROM NEW.opened_at AND current_setting('goldbach.platform_writer',true)='on')
+    EXECUTE FUNCTION platform_task_opened_at_event();
+
 CREATE FUNCTION platform_desk_event() RETURNS trigger LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
 DECLARE t record;
 BEGIN

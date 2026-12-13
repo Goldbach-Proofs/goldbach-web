@@ -1684,7 +1684,29 @@ class PlatformStore:
             """,
             (now, now, slug),
         )
+        if self.three_db_lifecycle is not None and cur.rowcount > 0:
+            # Explicit upsert keeps already-migrated PostgreSQL core schemas in sync without a DDL migration.
+            self._conn.execute(
+                """
+                INSERT INTO goldbach_task_openings(desk, gap, opened_at)
+                SELECT desk, id, opened_at FROM tasks
+                WHERE desk = ? AND visibility = 'public' AND status = 'open'
+                ON CONFLICT(desk, gap) DO UPDATE SET opened_at = excluded.opened_at
+                """,
+                (slug,),
+            )
         return cur.rowcount
+
+    def _sync_task_opening_locked(self, desk: str, task_id: str, opened_at: int) -> None:
+        if self.three_db_lifecycle is not None:
+            self._conn.execute(
+                """
+                INSERT INTO goldbach_task_openings(desk, gap, opened_at)
+                VALUES(?, ?, ?)
+                ON CONFLICT(desk, gap) DO UPDATE SET opened_at = excluded.opened_at
+                """,
+                (desk, task_id, opened_at),
+            )
 
     def set_desk_visibility(
         self,
@@ -2509,6 +2531,8 @@ class PlatformStore:
                 """,
                 (new_desk, route_id, visibility, points_base, new_opened_at, json.dumps(imports), json.dumps(deps), json.dumps(meta, ensure_ascii=False), now, task_id),
             )
+            if reset_opened:
+                self._sync_task_opening_locked(new_desk, task_id, new_opened_at)
             action = "task.move" if new_desk != old_desk else "task.update"
             detail = dict(patch)
             if reset_opened:
@@ -2616,6 +2640,7 @@ class PlatformStore:
                         "UPDATE tasks SET visibility = ?, opened_at = ?, updated_at = ? WHERE id = ?",
                         (vis, now, now, tid),
                     )
+                    self._sync_task_opening_locked(row["desk"], tid, now)
                 else:
                     self._conn.execute(
                         "UPDATE tasks SET visibility = ?, updated_at = ? WHERE id = ?",
