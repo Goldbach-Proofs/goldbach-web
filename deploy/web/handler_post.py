@@ -287,10 +287,14 @@ class PostRoutesMixin:
                     cp = getattr(app, "CONTROL_PLANE", None)
                     if cp is not None:
                         try:
+                            is_terminal = result.get("state") in {
+                                "accepted", "rejected", "error", "released", "expired",
+                            }
                             result.update(
                                 cp.fetch_ci_v4_log_fields(
                                     desk_submission_id=str(result["submission_id"]),
                                     include_stage=True,
+                                    use_cache=not is_terminal,
                                 )
                             )
                         except Exception:

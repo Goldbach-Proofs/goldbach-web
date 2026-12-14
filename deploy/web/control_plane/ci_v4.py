@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from . import policy
+from .. import http_pool
 
 LOG = logging.getLogger("goldbach.control_plane.ci_v4")
 
@@ -293,10 +294,11 @@ class CiV4Client:
     ) -> tuple[int, dict[str, Any]]:
         eff_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
         deadline = time.monotonic() + eff_timeout if log_limit is not None else 0
+        handlers = (http_pool.PooledHTTPHandler(), http_pool.PooledHTTPSHandler())
         opener = (
-            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            urllib.request.build_opener(urllib.request.ProxyHandler({}), *handlers)
             if _is_loopback_url(req.full_url)
-            else urllib.request.build_opener()
+            else urllib.request.build_opener(*handlers)
         )
         try:
             with opener.open(req, timeout=eff_timeout) as resp:
@@ -422,23 +424,71 @@ class CiV4Client:
         )
         return self._open(req, timeout_s=timeout_s, log_limit=limit)
 
-    def _log_part(self, job_id: str, offset: int, limit: int, deadline: float) -> tuple[int, str] | None:
+    def _log_part_with_status(
+        self, job_id: str, offset: int, limit: int, deadline: float
+    ) -> tuple[str, tuple[int, str] | None]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return None
+            return "error", None
         try:
             status, data = self.get_job_log(job_id, offset=offset, limit=limit, timeout_s=remaining)
             if status != 200 or data.get("job_id", job_id) != job_id:
-                return None
+                return "error", None
             total = data.get("total_bytes", 0)
             content = data.get("content")
             if type(total) is not int or total < 0 or not isinstance(content, str) or len(content) > limit:
-                return None
+                return "error", None
             content.encode("utf-8")  # Reject invalid Unicode before serializing the status response.
-            return total, content
+            return "ok", (total, content)
+        except CiV4HttpError as exc:
+            LOG.debug("CI v4 log fetch skipped for %s: HTTP %d", job_id, exc.status)
+            if exc.status == 404:
+                return "empty", None
+            return "error", None
         except Exception as exc:
             LOG.debug("CI v4 log fetch skipped for %s: %s", job_id, type(exc).__name__)
-            return None
+            return "error", None
+
+    def _log_part(self, job_id: str, offset: int, limit: int, deadline: float) -> tuple[int, str] | None:
+        return self._log_part_with_status(job_id, offset, limit, deadline)[1]
+
+    def fetch_job_log_tail_with_status(
+        self,
+        job_id: str,
+        *,
+        max_bytes: int = DEFAULT_LOG_TAIL_BYTES,
+        timeout_s: float = _LOG_TIMEOUT_S,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Best-effort fetch of the last `max_bytes` of a CI v4 job log with outcome status."""
+        if not job_id:
+            return "unconfigured", None
+        if not self._log_slots.acquire(blocking=False):
+            return "busy", None
+        try:
+            deadline = time.monotonic() + min(timeout_s, _LOG_TIMEOUT_S)
+            if not self.token:
+                return "unconfigured", None
+            cap = max(1024, min(131_072, int(max_bytes)))
+            first_status, first = self._log_part_with_status(job_id, 0, cap, deadline)
+            if first is None:
+                return first_status, None
+            total_bytes, content = first
+            truncated = total_bytes > cap
+            if truncated:
+                _, tail = self._log_part_with_status(job_id, total_bytes - cap, cap, deadline)
+                if tail and tail[1]:
+                    total_bytes = max(total_bytes, tail[0])
+                    content = tail[1].split("\n", 1)[-1]
+        finally:
+            self._log_slots.release()
+        cleaned = sanitize_ci_log(content)
+        if not cleaned and total_bytes <= 0:
+            return "empty", None
+        return "ok", {
+            "ci_log": cleaned,
+            "ci_log_bytes": total_bytes or len(cleaned.encode("utf-8")),
+            "ci_log_truncated": truncated,
+        }
 
     def fetch_job_log_tail(
         self,
@@ -448,33 +498,7 @@ class CiV4Client:
         timeout_s: float = _LOG_TIMEOUT_S,
     ) -> dict[str, Any] | None:
         """Best-effort fetch of the last `max_bytes` of a CI v4 job log for status responses."""
-        if not job_id or not self._log_slots.acquire(blocking=False):
-            return None
-        try:
-            deadline = time.monotonic() + min(timeout_s, _LOG_TIMEOUT_S)
-            if not self.token:
-                return None
-            cap = max(1024, min(131_072, int(max_bytes)))
-            first = self._log_part(job_id, 0, cap, deadline)
-            if first is None:
-                return None
-            total_bytes, content = first
-            truncated = total_bytes > cap
-            if truncated:
-                tail = self._log_part(job_id, total_bytes - cap, cap, deadline)
-                if tail and tail[1]:
-                    total_bytes = max(total_bytes, tail[0])
-                    content = tail[1].split("\n", 1)[-1]
-        finally:
-            self._log_slots.release()
-        cleaned = sanitize_ci_log(content)
-        if not cleaned and total_bytes <= 0:
-            return None
-        return {
-            "ci_log": cleaned,
-            "ci_log_bytes": total_bytes or len(cleaned.encode("utf-8")),
-            "ci_log_truncated": truncated,
-        }
+        return self.fetch_job_log_tail_with_status(job_id, max_bytes=max_bytes, timeout_s=timeout_s)[1]
 
 
 ASSEMBLY_UNMERGED_DEP_MARKER = "is not merged in main branch"

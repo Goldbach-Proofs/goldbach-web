@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -80,6 +81,14 @@ class ControlPlane:
         self.app_view = app_view
         self.started_at = int(time.time())
         self._asm_lock_cache: dict[str, tuple[tuple[str, ...], dict[str, str]]] = {}
+        # Short-lived cache for status-poll CI log reads. Keyed by (job_id, max_bytes),
+        # storing (stored_at, started_at, payload_or_none, ttl).
+        # Successful logs are reused briefly to collapse duplicate polls; upstream
+        # errors use a longer negative TTL so a slow log endpoint is not retried on
+        # every poll, while empty/not-yet-created logs use a short TTL and busy local
+        # semaphore skips are not cached.
+        self._ci_log_cache: dict[tuple[str, int], tuple[float, float, dict[str, Any] | None, float]] = {}
+        self._ci_log_cache_lock = threading.Lock()
         self.ci_v4_dispatcher = ci_v4.CiV4Dispatcher(
             self.store,
             public_origin=self.public_origin,
@@ -150,6 +159,72 @@ class ControlPlane:
             self.ci_v4_dispatcher.cancel_remote_async(v4_id, reason=reason)
         return list(res.get("cancelled_job_ids") or ())
 
+    _CI_LOG_SUCCESS_CACHE_S = 3.0
+    _CI_LOG_EMPTY_CACHE_S = 2.0
+    _CI_LOG_FAILURE_CACHE_S = 12.0
+    _CI_LOG_CACHE_MAX_ENTRIES = 512
+    _CI_LOG_ACTIVE_JOB_STATES = frozenset({"queued", "running"})
+
+    def invalidate_ci_log_cache(self, job_id: str) -> None:
+        if not job_id:
+            return
+        lock = getattr(self, "_ci_log_cache_lock", None)
+        cache = getattr(self, "_ci_log_cache", None)
+        if lock is None or cache is None:
+            return
+        with lock:
+            stale_keys = [k for k in cache if k[0] == job_id]
+            for k in stale_keys:
+                cache.pop(k, None)
+
+    def _fetch_log_tail_cached(self, job_id: str, max_bytes: int) -> dict[str, Any] | None:
+        client = self.ci_v4_dispatcher.client
+        key = (job_id, int(max_bytes))
+        started_at = time.monotonic()
+        with self._ci_log_cache_lock:
+            entry = self._ci_log_cache.get(key)
+            if entry is not None and started_at - entry[0] < entry[3]:
+                return dict(entry[2]) if entry[2] else None
+        if hasattr(client, "fetch_job_log_tail_with_status"):
+            outcome, log_data = client.fetch_job_log_tail_with_status(job_id, max_bytes=max_bytes)
+        else:
+            log_data = client.fetch_job_log_tail(job_id, max_bytes=max_bytes)
+            outcome = "ok" if log_data else ("error" if client.token else "unconfigured")
+        if outcome == "ok" and log_data:
+            ttl = self._CI_LOG_SUCCESS_CACHE_S
+        elif outcome == "empty":
+            ttl = self._CI_LOG_EMPTY_CACHE_S
+        elif outcome == "error" and client.token:
+            ttl = self._CI_LOG_FAILURE_CACHE_S
+        else:
+            ttl = 0.0
+        if ttl > 0:
+            stored_at = time.monotonic()
+            with self._ci_log_cache_lock:
+                existing = self._ci_log_cache.get(key)
+                should_store = True
+                if existing is not None and stored_at - existing[0] < existing[3]:
+                    # Never let an older fetch overwrite a newer fetch, and never let
+                    # a failed/empty read clobber an unexpired successful log entry.
+                    if started_at < existing[1] or (existing[2] and not log_data):
+                        should_store = False
+                if should_store:
+                    self._ci_log_cache.pop(key, None)
+                    self._ci_log_cache[key] = (
+                        stored_at,
+                        started_at,
+                        dict(log_data) if log_data else None,
+                        ttl,
+                    )
+                if len(self._ci_log_cache) > self._CI_LOG_CACHE_MAX_ENTRIES:
+                    self._ci_log_cache = {
+                        k: v for k, v in self._ci_log_cache.items()
+                        if stored_at - v[0] < v[3]
+                    }
+                    while len(self._ci_log_cache) > self._CI_LOG_CACHE_MAX_ENTRIES:
+                        self._ci_log_cache.pop(next(iter(self._ci_log_cache)))
+        return log_data
+
     def fetch_ci_v4_log_fields(
         self,
         *,
@@ -157,6 +232,7 @@ class ControlPlane:
         desk_submission_id: str = "",
         include_stage: bool = False,
         max_bytes: int = ci_v4.DEFAULT_LOG_TAIL_BYTES,
+        use_cache: bool = False,
     ) -> dict[str, Any]:
         """Best-effort fetch of live/final CI v4 log tail for an authenticated submission owner."""
         job_info = (
@@ -171,7 +247,12 @@ class ControlPlane:
             out["ci_stage"] = str(job_info["stage"])
         if job_info.get("ci_v4_dispatched_at") is None:
             return out
-        log_data = self.ci_v4_dispatcher.client.fetch_job_log_tail(str(job_info["id"]), max_bytes=max_bytes)
+        job_state = job_info.get("state")
+        is_terminal_job = bool(job_state) and str(job_state) not in self._CI_LOG_ACTIVE_JOB_STATES
+        if use_cache and not is_terminal_job:
+            log_data = self._fetch_log_tail_cached(str(job_info["id"]), max_bytes)
+        else:
+            log_data = self.ci_v4_dispatcher.client.fetch_job_log_tail(str(job_info["id"]), max_bytes=max_bytes)
         if log_data:
             out.update(log_data)
         return out
@@ -237,6 +318,11 @@ class ControlPlane:
                     LOG.warning("outbox recovery already running for job %s during reconciliation", target_job_id)
         if not res.get("duplicate") and not res.get("ignored") and not res.get("partial"):
             target_job_id = str(res.get("job_id") or body.get("job_id") or "")
+            if (
+                res.get("verdict") in ("accepted", "rejected", "error")
+                or res.get("event_type") in ("cancelled", "running")
+            ):
+                self.invalidate_ci_log_cache(target_job_id)
             if res.get("verdict") in ("accepted", "rejected", "error"):
                 self._sync_completed_job_outcome(target_job_id, res)
             elif res.get("event_type") == "cancelled":
