@@ -3065,21 +3065,18 @@ class PlatformStore:
         paid_fields = {}
         costs = {}
         if verification_purchases:
-            from ..desk.wallet import VERIFICATION_EXTENSION_COST, VERIFICATION_EXTENSION_SECONDS, VERIFICATION_PRIORITY_COST
+            from ..desk.wallet import VERIFICATION_EXTENSION_COST, VERIFICATION_EXTENSION_SECONDS
 
-            paid_priority = "verification_priority" in verification_purchases
-            feature = "verification_priority" if paid_priority else "verification_extension"
+            if verification_purchases != {"verification_extension"}:
+                raise StoreError("verification_priority_unavailable", "only verification extension can be redeemed", status=409)
+            feature = "verification_extension"
             wallet_desk, owner_uid = verification_owner or (None, None)
             if (self.three_db_lifecycle is None or ci_backend != "v4" or not desk_submission_id
                     or kind not in ("prove", "refute") or wallet_desk is None
                     or type(owner_uid) is not int or owner_uid <= 0):
                 raise StoreError(f"{feature}_unavailable", "paid verification requires a shared core and a Desk receipt", status=503)
-            if "verification_extension" in verification_purchases:
-                paid_fields["verification_extension_seconds"] = VERIFICATION_EXTENSION_SECONDS
-                costs["verification_extension"] = VERIFICATION_EXTENSION_COST
-            if paid_priority:
-                paid_fields["verification_priority"] = True
-                costs["verification_priority"] = VERIFICATION_PRIORITY_COST
+            paid_fields["verification_extension_seconds"] = VERIFICATION_EXTENSION_SECONDS
+            costs["verification_extension"] = VERIFICATION_EXTENSION_COST
         if kind == "cut":
             raise StoreError(
                 "cut_disabled",
@@ -4615,6 +4612,23 @@ class PlatformStore:
             rows = _queue_reads.pending_jobs(self._conn, now=int(time.time()), limit=max(1, min(64, int(limit))))
         return [_queue_reads.dispatch_item(row) for row in rows]
 
+    def claim_paid_ci_v4_post(self, job_id: str, *, lease_s: int) -> int:
+        """Reserve a paid POST across processes; persist its attempt before network I/O."""
+        with self._tx():
+            now = int(time.time())
+            row = self._conn.execute(f"""
+                SELECT payload_json, ci_v4_attempts FROM jobs
+                WHERE id=? AND {_queue_reads.DISPATCHABLE_V4} AND ci_v4_next_retry_at <= ?
+            """, (job_id, now)).fetchone()
+            if not row:
+                return 0
+            payload = json.loads(row["payload_json"])
+            attempt = int(payload.get("_paid_post_attempts", row["ci_v4_attempts"]) or 0) + 1
+            payload["_paid_post_attempts"] = attempt
+            self._conn.execute("UPDATE jobs SET payload_json=?, ci_v4_next_retry_at=? WHERE id=?",
+                               (json.dumps(payload, ensure_ascii=False), now + lease_s, job_id))
+            return attempt
+
     def mark_ci_v4_dispatched(self, job_id: str) -> str:
         now = int(time.time())
         with self._tx():
@@ -4632,9 +4646,13 @@ class PlatformStore:
             row = self._conn.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()
             return str(row["state"]) if row else ""
 
-    def record_ci_v4_dispatch_error(self, job_id: str, error: str) -> None:
+    def record_ci_v4_dispatch_error(self, job_id: str, error: str, *, paid_attempt: int = 0) -> None:
         now = int(time.time())
         with self._tx():
+            if paid_attempt:
+                row = self._conn.execute("SELECT payload_json FROM jobs WHERE id=?", (job_id,)).fetchone()
+                if not row or json.loads(row["payload_json"]).get("_paid_post_attempts") != paid_attempt:
+                    return
             # Compute the 5, 10, 20, 40, 60 second backoff against the same
             # row that is still eligible, even if a callback arrived first.
             self._conn.execute(
@@ -4667,7 +4685,7 @@ class PlatformStore:
             return int(cur.rowcount or 0)
 
     def reject_ci_v4_dispatch(self, job_id: str, diagnostic: str, *, refund_verification: bool = False,
-                              paid_conflict: bool = False) -> dict[str, Any] | None:
+                              paid_attempt: int = 0) -> dict[str, Any] | None:
         now = int(time.time())
         post_commit_writes: list[tuple[Path, bytes]] = []
         rebuild_index = False
@@ -4677,7 +4695,8 @@ class PlatformStore:
                 return None
             if refund_verification:
                 if (job["kind"] != "verify" or job["state"] != "queued" or job["ci_v4_dispatched_at"] is not None
-                        or (not paid_conflict and (job["ci_v4_last_error"] or "").startswith("[paid dispatch uncertain] "))):
+                        or paid_attempt != 1 or json.loads(job["payload_json"]).get("_paid_post_attempts") != paid_attempt
+                        or (job["ci_v4_last_error"] or "").startswith("[paid dispatch uncertain] ")):
                     return None
                 self._conn.execute("""
                     DELETE FROM main.point_redemptions
@@ -4911,6 +4930,16 @@ class PlatformStore:
                     "error_code": error_code or None,
                 }
 
+            if job["kind"] == "verify" and self.three_db_lifecycle is not None:
+                requested_seconds = json.loads(job["payload_json"]).get("verification_extension_seconds")
+                delivered_seconds = payload.get("extra_replay_timeout_s")
+                if (type(requested_seconds) is int and type(delivered_seconds) is int
+                        and delivered_seconds < requested_seconds):
+                    # Keep the actual verdict; only the undelivered add-on is refunded.
+                    self._conn.execute("""
+                        DELETE FROM main.point_redemptions
+                        WHERE desk=? AND kind='verification_extension' AND target=?
+                    """, (job["desk"], parent_job_id))
             outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
 
         if post_commit_writes or rebuild_index:

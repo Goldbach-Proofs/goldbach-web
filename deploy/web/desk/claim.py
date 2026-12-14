@@ -35,11 +35,6 @@ from .protocol import (
     positive_id,
     verify_contributor_pass,
 )
-from .wallet import CLAIM_PRIORITY_COST, points_ready, raw_core
-
-CLAIM_PRIORITY_SECONDS = 120
-# Keep transaction order even for arrivals in the same API clock second.
-_QUEUE_TICKS_PER_SECOND = 1_000_000
 
 
 def _allows_parallel_claims(gap):
@@ -118,6 +113,11 @@ class ClaimMixin:
             or (supplied_token is not None and (not isinstance(supplied_token, str) or not LEASE_TOKEN.fullmatch(supplied_token)))
         ):
             return None, error(400, "invalid_claim")
+        priority = body.get("priority", False)
+        if not isinstance(priority, bool):
+            return None, error(400, "invalid_priority")
+        if priority:
+            return None, error(409, "claim_priority_unavailable")
         kind = body.get("kind", "prove")
         if kind not in reductions.KINDS:
             return None, error(400, "invalid_kind")
@@ -133,14 +133,6 @@ class ClaimMixin:
             if verified is None or verified[1] != handle:
                 return None, error(401, "invalid_contributor_pass")
             github_uid = verified[0]
-        priority = body.get("priority", False)
-        if not isinstance(priority, bool):
-            return None, error(400, "invalid_priority")
-        if priority:
-            if not positive_id(github_uid):
-                return None, error(401, "invalid_contributor_pass")
-            if requested_gap is None:
-                return None, error(400, "claim_priority_requires_gap")
         if fleet is not None:
             match = re.fullmatch(r"v1\.([0-9]{1,12})\.[a-f0-9]{64}", fleet)
             if (
@@ -183,7 +175,7 @@ class ClaimMixin:
 
     def _resume_existing_claim(
         self, conn, gaps, supplied_token, handle, requested_gap, shortlist, kind, now, *,
-        external_state=None, priority=False, github_uid=None,
+        external_state=None,
     ):
         existing = conn.execute(
             "SELECT * FROM goldbach_leases WHERE token_hash = ?",
@@ -194,7 +186,6 @@ class ClaimMixin:
         selected = existing["gap"]
         if (
             existing["handle"] != handle
-            or (priority and existing["github_uid"] != github_uid)
             or (shortlist is not None and selected not in shortlist)
             or existing["kind"] != kind
             or (requested_gap is not None and selected != requested_gap)
@@ -329,67 +320,11 @@ class ClaimMixin:
         module = previous[0] if previous else "Conjectures.Cuts." + kind.title() + suffix
         return module, reductions.target(gap, module), None
 
-    def _priority_entries(self, conn, gap_id, gap, now):
-        key = (self.slug, gap_id, reductions.digest(gap["statement"]))
-        core = raw_core(conn)
-        cutoff = (now - CLAIM_PRIORITY_SECONDS) * _QUEUE_TICKS_PER_SECOND + _QUEUE_TICKS_PER_SECOND - 1
-        rows = core.execute("""
-            SELECT github_uid, queued_at FROM main.point_claim_priority
-            WHERE desk=? AND gap=? AND statement_sha256=? AND queued_at>?
-            ORDER BY queued_at, github_uid
-        """, (*key, cutoff)).fetchall()
-        return key, cutoff, rows
-
-    def _claim_priority(self, conn, gap_id, gap, github_uid, now, occupied):
-        key, cutoff, rows = self._priority_entries(conn, gap_id, gap, now)
-        if self.points_wallet(conn, github_uid, now)["available_points"] < CLAIM_PRIORITY_COST:
-            return error(409, "insufficient_points")
-        if not occupied:
-            head = self._priority_head(conn, rows, now, github_uid)
-            if head is None or head[0] == github_uid:
-                return None
-        core = raw_core(conn)
-        queued_at = next((at for uid, at in rows if uid == github_uid), None)
-        if queued_at is None:
-            tick = now * _QUEUE_TICKS_PER_SECOND
-            queued_at = max(tick, rows[-1][1] + 1) if rows else tick
-            core.execute("""
-                DELETE FROM main.point_claim_priority WHERE desk=? AND gap=?
-                  AND (statement_sha256<>? OR queued_at<=?)
-            """, (*key, cutoff))
-            core.execute("""
-                INSERT INTO main.point_claim_priority (desk, gap, statement_sha256, github_uid, queued_at)
-                VALUES (?, ?, ?, ?, ?)
-            """, (*key, github_uid, queued_at))
-        return 409, {"error": "claim_priority_queued", "expires_at": self._priority_expiry(queued_at)}
-
-    def _priority_head(self, conn, rows, now, funded_uid=None):
-        for uid, queued_at in rows:
-            if uid == funded_uid or (
-                self.points_wallet(conn, uid, now)["available_points"] >= CLAIM_PRIORITY_COST
-                and not self._priority_uid_banned(conn, uid, now)
-            ):
-                return uid, queued_at
-        return None
-
-    def _priority_uid_banned(self, conn, uid, now):
-        if getattr(conn, "desk_slug", None):
-            return raw_core(conn).execute("""
-                SELECT 1 FROM main.actor_bans WHERE (actor_key=? OR github_uid=?)
-                  AND (expires_at IS NULL OR expires_at>?) LIMIT 1
-            """, (f"uid:{uid}", uid, now)).fetchone() is not None
-        return self.ban_status(uid, None, now) is not None
-
-    @staticmethod
-    def _priority_expiry(queued_at):
-        return queued_at // _QUEUE_TICKS_PER_SECOND + CLAIM_PRIORITY_SECONDS
-
     def claim(self, body, client_ip, now, fleet=None, auth=None):
         parsed, failure = self._validate_claim_request(body, client_ip, now, fleet, auth)
         if failure is not None:
             return failure
         handle, ip_key, requested_gap, shortlist, supplied_token, kind, github_uid = parsed
-        priority = body.get("priority", False)
 
         external_state = self.prefetch_external_state()
         with self.transaction(write=True) as conn:
@@ -397,7 +332,7 @@ class ClaimMixin:
             if supplied_token is not None:
                 resumed = self._resume_existing_claim(
                     conn, gaps, supplied_token, handle, requested_gap, shortlist, kind, now,
-                    external_state=external_state, priority=priority, github_uid=github_uid,
+                    external_state=external_state,
                 )
                 if resumed is not None:
                     return resumed
@@ -479,41 +414,12 @@ class ClaimMixin:
             ).fetchone()[0] >= (4 * FLEET_ACTIVE_LIMIT if fleet else NETWORK_HOURLY_LIMIT):
                 return error(429, "network_claim_limit")
 
-            occupied = {row["gap"] for row in active}
-            priority_ready = None
-
-            def reservation(gap_id):
-                nonlocal priority_ready
-                if gaps[gap_id].get("parallel") is not False or gap_id in occupied or gap_id in proved:
-                    return None
-                if priority_ready is None:
-                    priority_ready = points_ready(conn)
-                if not priority_ready:
-                    return None
-                _, _, rows = self._priority_entries(conn, gap_id, gaps[gap_id], now)
-                return self._priority_head(conn, rows, now)
-
-            if priority and requested_gap not in proved:
-                if gaps[requested_gap].get("parallel") is not False:
-                    return error(409, "claim_priority_unavailable")
-                if not points_ready(conn):
-                    return error(503, "claim_priority_not_ready")
-                if any(row["gap"] == requested_gap and row["github_uid"] == github_uid for row in active):
-                    return error(409, "handle_already_active")
-                selected = requested_gap
-            else:
-                if requested_gap is not None and (head := reservation(requested_gap)) is not None:
-                    return 409, {"error": "claim_priority_reserved", "expires_at": self._priority_expiry(head[1])}
-
-                def unavailable_or_reserved(gap_id):
-                    return unavailable(gap_id) or ("claim_priority_reserved" if reservation(gap_id) else None)
-
-                selected, err = self._select_claim_candidate(
-                    conn, gaps, requested_gap, shortlist, active, owned, fleet,
-                    unavailable_or_reserved, now, kind, proved, metrics,
-                )
-                if err is not None:
-                    return err
+            selected, err = self._select_claim_candidate(
+                conn, gaps, requested_gap, shortlist, active, owned, fleet,
+                unavailable, now, kind, proved, metrics,
+            )
+            if err is not None:
+                return err
 
             token = supplied_token or secrets.token_urlsafe(32)
             token_hash = self.token_hash(token)
@@ -524,10 +430,6 @@ class ClaimMixin:
                 module, gap, mod_err = self._resolve_nonprove_module(conn, body, handle, selected, kind, gap)
                 if mod_err is not None:
                     return mod_err
-            if priority:
-                failure = self._claim_priority(conn, selected, gap, github_uid, now, selected in occupied)
-                if failure is not None:
-                    return failure
             pool = self.reward_pool(conn, gap, allocate=True) if kind != "cut" and not gap.get("answer_review") else None
             conn.execute("""
                 INSERT INTO goldbach_leases
@@ -547,10 +449,4 @@ class ClaimMixin:
                 github_uid,
                 pool["id"] if pool else None,
             ))
-            if priority:
-                self.record_redemption(conn, github_uid, "claim_priority", token_hash, CLAIM_PRIORITY_COST, now)
-                raw_core(conn).execute("""
-                    DELETE FROM main.point_claim_priority WHERE desk=? AND gap=?
-                      AND statement_sha256=? AND github_uid=?
-                """, (self.slug, selected, reductions.digest(gap["statement"]), github_uid))
             return 201, self._claim_receipt(selected, gap, kind, token, expires, absolute, now, conn)

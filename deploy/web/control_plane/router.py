@@ -1590,6 +1590,8 @@ class ControlPlane:
             if replay:
                 self._send_json(handler, 200, replay)
                 return
+            if "verification_priority" in purchases:
+                raise StoreError("verification_priority_unavailable", "priority verification redemption is suspended", status=409)
             paid_owner = (desk_obj, owner[0])
 
         model, harness, harness_version = "", "goldbach.py", ""
@@ -1650,26 +1652,37 @@ class ControlPlane:
             else 0
         )
         client = self.ci_v4_dispatcher.client
-        for feature in sorted(purchases):
-            if not getattr(client, f"supports_{feature}")(actor["handle"]):
-                raise StoreError(f"{feature}_unavailable", "CI v4 does not confirm paid verification support", status=503)
-        sub = self.store.create_submission(
-            task_id=task_id,
-            kind=str(ticket.get("kind") or "prove"),
-            files=files,
-            actor=actor,
-            model=model,
-            harness=harness,
-            harness_version=harness_version,
-            target_module=str(ticket.get("module") or "") or None,
-            target_file=entry_file or None,
-            desk_submission_id=desk_sub_id,
-            compile_profile=str(ticket.get("compile_profile") or ""),
-            priority=eff_priority,
-            verification_owner=paid_owner,
-            verification_purchases=frozenset(purchases),
-            **telemetry,
-        )
+        if purchases and not client.supports_verification_extension():
+            raise StoreError("verification_extension_unavailable", "CI v4 does not confirm paid verification support", status=503)
+        try:
+            sub = self.store.create_submission(
+                task_id=task_id,
+                kind=str(ticket.get("kind") or "prove"),
+                files=files,
+                actor=actor,
+                model=model,
+                harness=harness,
+                harness_version=harness_version,
+                target_module=str(ticket.get("module") or "") or None,
+                target_file=entry_file or None,
+                desk_submission_id=desk_sub_id,
+                compile_profile=str(ticket.get("compile_profile") or ""),
+                priority=eff_priority,
+                verification_owner=paid_owner,
+                verification_purchases=frozenset(purchases),
+                **telemetry,
+            )
+        except StoreError as exc:
+            if exc.code != "duplicate_submission":
+                raise
+            if paid_owner is not None:
+                replay = self.store.paid_verification_job(desk_slug, desk_sub_id, paid_owner[1], frozenset(purchases))
+                if not replay:
+                    raise StoreError("submission_already_received", "cannot add a purchase to an already received upload", status=409) from exc
+            else:
+                replay = {"received": True, "already_received": True, "submission_id": desk_sub_id, "fast_track": False}
+            self._send_json(handler, 200, replay)
+            return
         if sub.get("already_received"):
             self._send_json(handler, 200, sub)
             return

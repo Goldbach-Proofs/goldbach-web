@@ -486,6 +486,29 @@ class PostgresQueueTests(unittest.TestCase):
             with self.assertRaisesRegex(sqlite3.OperationalError, "25006"):
                 store.authenticate_token(token)
 
+    def test_paid_dispatch_reservation_is_shared_across_postgres_sessions(self):
+        store = self.store
+        with store._tx():
+            store._conn.execute("""INSERT INTO jobs(id,kind,desk,target_id,ci_backend,payload_json,created_at)
+                                   VALUES('paid','verify','goldbach','g','v4','{}',1)""")
+        with closing(PlatformStore(self.parent / "vault2", three_db_dir=self.work)) as other:
+            ready = threading.Barrier(2, timeout=5)
+
+            def reserve(owner):
+                ready.wait()
+                return owner.claim_paid_ci_v4_post('paid', lease_s=60)
+
+            with ThreadPoolExecutor(2) as pool:
+                attempts = list(pool.map(reserve, (store, other)))
+            self.assertEqual(sorted(attempts), [0, 1])
+            with store._tx():
+                store._conn.execute("UPDATE jobs SET ci_v4_next_retry_at=0 WHERE id='paid'")
+            self.assertEqual(other.claim_paid_ci_v4_post('paid', lease_s=60), 2)
+            store.record_ci_v4_dispatch_error('paid', 'stale', paid_attempt=1)
+            self.assertIsNone(store.reject_ci_v4_dispatch('paid', 'stale', refund_verification=True, paid_attempt=1))
+            self.assertEqual(store.get_job('paid', viewer={'actor_id': -1, 'scopes': ['admin']})['state'], 'queued')
+            self.assertEqual(store.list_pending_ci_v4_jobs(), [])
+
     def test_public_scan_dispatch_and_detail_on_core_adapter(self):
         store = self.store
         with store._tx():

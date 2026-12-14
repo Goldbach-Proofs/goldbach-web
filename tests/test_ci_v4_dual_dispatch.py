@@ -97,19 +97,21 @@ class _FakeHandler:
 class TestCiV4ExtensionCapability(unittest.TestCase):
     def test_capability_requires_exact_authenticated_response(self):
         client = ci_v4.CiV4Client(base_url='https://ci.example', token='test')
-        with patch.object(client, '_open', return_value=(200, {'verification_extension_seconds': 1800})) as opened:
-            self.assertTrue(client.supports_verification_extension('alice'))
+        def policy(seconds, enabled=True):
+            return {'enabled': enabled, 'tiers': {'grh': {'max_extra_replay_timeout_s': seconds}}}
+
+        with patch.object(client, '_open', return_value=(200, policy(1900))) as opened:
+            self.assertTrue(client.supports_verification_extension())
             request = opened.call_args.args[0]
             self.assertEqual(request.get_method(), 'GET')
-            self.assertEqual(request.full_url, 'https://ci.example/ci/v4/capabilities?submitter=alice')
+            self.assertEqual(request.full_url, 'https://ci.example/ci/v4/policy/timeout-boost')
             self.assertEqual(request.get_header('Authorization'), 'Bearer test')
-        for status, value in [(200, True), (200, 1800.0), (200, '1800'), (200, 0), (404, 1800)]:
-            with self.subTest(status=status, value=value), patch.object(
-                client, '_open', return_value=(status, {'verification_extension_seconds': value})
-            ):
-                self.assertFalse(client.supports_verification_extension('alice'))
+        for status, data in [(200, policy(True)), (200, policy(1800.0)), (200, policy('1800')),
+                             (200, policy(1799)), (404, policy(1800)), (200, policy(1800, False)), (200, {})]:
+            with self.subTest(status=status, data=data), patch.object(client, '_open', return_value=(status, data)):
+                self.assertFalse(client.supports_verification_extension())
         with patch.object(client, '_open', side_effect=ci_v4.CiV4HttpError(404, {})):
-            self.assertFalse(client.supports_verification_extension('alice'))
+            self.assertFalse(client.supports_verification_extension())
 
 
 class TestCiV4PriorityCapability(unittest.TestCase):

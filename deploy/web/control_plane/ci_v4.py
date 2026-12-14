@@ -283,11 +283,24 @@ class CiV4Client:
             return {}
         return data if status == 200 else {}
 
-    def supports_verification_extension(self, submitter: str) -> bool:
+    def supports_verification_extension(self) -> bool:
         from ..desk.wallet import VERIFICATION_EXTENSION_SECONDS
 
-        seconds = self._verification_capabilities(submitter).get("verification_extension_seconds")
-        return type(seconds) is int and seconds == VERIFICATION_EXTENSION_SECONDS
+        if not self.token:
+            return False
+        req = urllib.request.Request(
+            f"{self.base_url}/ci/v4/policy/timeout-boost",
+            headers={"Authorization": f"Bearer {self.token}", "Accept": "application/json", "Cache-Control": "no-cache"},
+        )
+        try:
+            status, data = self._open(req, timeout_s=2.5)
+        except (CiV4HttpError, OSError, ValueError):
+            return False
+        tiers = data.get("tiers")
+        grh = tiers.get("grh") if isinstance(tiers, dict) else None
+        seconds = grh.get("max_extra_replay_timeout_s") if isinstance(grh, dict) else None
+        return (status == 200 and data.get("enabled") is True and type(seconds) is int
+                and seconds >= VERIFICATION_EXTENSION_SECONDS)
 
     def supports_verification_priority(self, submitter: str) -> bool:
         return self._verification_capabilities(submitter).get("verification_priority") is True
@@ -576,7 +589,7 @@ class CiV4Dispatcher:
             self.on_job_rejected(job_id, outcome)
         return False
 
-    def _submit_proof(self, item: dict[str, Any], meta: dict[str, Any]) -> bool:
+    def _prepare_proof(self, item: dict[str, Any], meta: dict[str, Any]) -> bytes | None:
         payload = item["payload"]
         if item["kind"] == "assembly":
             files = {str(k): str(v).encode("utf-8") for k, v in (payload.get("sources") or {}).items()}
@@ -587,7 +600,8 @@ class CiV4Dispatcher:
         else:
             sub_kind = str(payload.get("kind") or "prove")
             if sub_kind not in ("prove", "refute"):
-                return self._reject(item["id"], f"unsupported submission kind {sub_kind!r} on CI v4")
+                self._reject(item["id"], f"unsupported submission kind {sub_kind!r} on CI v4")
+                return None
             files = self.store.read_submission_files(item["target_id"])
             imports = payload.get("imports")
             priority = max(0, min(10, int(payload.get("priority") or 0)))
@@ -619,9 +633,7 @@ class CiV4Dispatcher:
                 if (type(seconds) is not int or seconds != VERIFICATION_EXTENSION_SECONDS
                         or not self.store.has_verification_redemption(item["desk"], item["id"], "verification_extension")):
                     raise RuntimeError("verification extension has no matching redemption")
-                if not self.client.supports_verification_extension(meta["submitter"]):
-                    raise RuntimeError("CI v4 does not confirm paid verification extension support")
-                paid_meta["verification_extension_seconds"] = seconds
+                paid_meta["extra_replay_timeout_s"] = seconds
             if "verification_priority" in payload:
                 if (payload["verification_priority"] is not True
                         or not self.store.has_verification_redemption(item["desk"], item["id"], "verification_priority")):
@@ -630,8 +642,7 @@ class CiV4Dispatcher:
                     raise RuntimeError("CI v4 does not confirm paid verification priority support")
                 paid_meta["verification_priority"] = True
             meta.update(paid_meta)
-        self.client.submit_job(meta, archive)
-        return True
+        return archive
 
     def _submit_statements(self, item: dict[str, Any], meta: dict[str, Any]) -> bool:
         job_id = item["id"]
@@ -672,13 +683,29 @@ class CiV4Dispatcher:
         paid_priority = kind == "verify" and "verification_priority" in payload
         paid = paid_extension or paid_priority
         meta = {}
+        paid_attempt = 0
         try:
             meta.update(job_id=job_id, tier="grh", submitted_at=_iso_utc(item["created_at"]))
             callback = get_ci_v4_callback_base(self.public_origin)
             if callback:
                 meta["callback_url"] = callback
             if kind in ("verify", "assembly"):
-                sent = self._submit_proof(item, meta)
+                archive = self._prepare_proof(item, meta)
+                if archive is None:
+                    return False
+                if paid:
+                    paid_attempt = self.store.claim_paid_ci_v4_post(job_id, lease_s=max(60, int(self.client.timeout_s) + 15))
+                    if not paid_attempt:
+                        return False
+                response = self.client.submit_job(meta, archive)
+                if paid_extension:
+                    status, receipt = response
+                    if (status not in (200, 202) or receipt.get("job_id") != job_id
+                            or receipt.get("bundle_sha256") != meta["bundle_sha256"]
+                            or type(receipt.get("extra_replay_timeout_s")) is not int
+                            or receipt["extra_replay_timeout_s"] != meta["extra_replay_timeout_s"]):
+                        raise RuntimeError("CI v4 did not confirm the purchased replay timeout")
+                sent = True
             elif kind == "check_statement":
                 sent = self._submit_statements(item, meta)
             else:
@@ -691,12 +718,7 @@ class CiV4Dispatcher:
                     self.cancel_remote_async(job_id, reason="cancelled_by_user")
             return sent
         except CiV4HttpError as exc:
-            code = exc.body.get("code") if isinstance(exc.body, dict) else None
-            paid_conflict = ("verification_extension_seconds" in meta or "verification_priority" in meta) and exc.status == 409 and (
-                (paid_extension and code == "verification_extension_conflict")
-                or (paid_priority and code == "verification_priority_conflict")
-            )
-            if exc.status in (400, 413, 422) or paid_conflict:
+            if exc.status in (400, 413, 422):
                 diag = _format_ci_v4_rejection(exc.body)
                 attempts = int(item.get("ci_v4_attempts") or 0)
                 if (
@@ -716,10 +738,10 @@ class CiV4Dispatcher:
                     return False
                 if paid:
                     outcome = self.store.reject_ci_v4_dispatch(
-                        job_id, diag, refund_verification=True, paid_conflict=paid_conflict,
-                    ) if ("verification_extension_seconds" in meta or "verification_priority" in meta) else None
+                        job_id, diag, refund_verification=True, paid_attempt=paid_attempt,
+                    ) if paid_attempt else None
                     if not outcome:
-                        self.store.record_ci_v4_dispatch_error(job_id, diag)
+                        self.store.record_ci_v4_dispatch_error(job_id, diag, paid_attempt=paid_attempt)
                         return False
                 else:
                     outcome = self.store.reject_ci_v4_dispatch(job_id, diag)
@@ -729,10 +751,16 @@ class CiV4Dispatcher:
                 return False
             LOG.warning("CI v4 transient HTTP %d for job %s; will retry", exc.status, job_id)
             message = f"HTTP {exc.status}: {str(exc.body)[:400]}"
-            self.store.record_ci_v4_dispatch_error(job_id, "[paid dispatch uncertain] " + message if ("verification_extension_seconds" in meta or "verification_priority" in meta) else message)
+            if paid_attempt:
+                self.store.record_ci_v4_dispatch_error(job_id, "[paid dispatch uncertain] " + message, paid_attempt=paid_attempt)
+            elif not paid or not ("extra_replay_timeout_s" in meta or "verification_priority" in meta):
+                self.store.record_ci_v4_dispatch_error(job_id, message)
             return False
         except Exception as exc:
             LOG.warning("CI v4 dispatch error for job %s: %s", job_id, exc)
             message = str(exc)[:400]
-            self.store.record_ci_v4_dispatch_error(job_id, "[paid dispatch uncertain] " + message if ("verification_extension_seconds" in meta or "verification_priority" in meta) else message)
+            if paid_attempt:
+                self.store.record_ci_v4_dispatch_error(job_id, "[paid dispatch uncertain] " + message, paid_attempt=paid_attempt)
+            elif not paid or not ("extra_replay_timeout_s" in meta or "verification_priority" in meta):
+                self.store.record_ci_v4_dispatch_error(job_id, message)
             return False

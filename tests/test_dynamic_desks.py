@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
 import importlib.util
@@ -648,23 +649,12 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
         self._exercise_paid_desk_upload()
 
     def test_paid_desk_upload_refunds_definitive_preflight_rejection(self):
-        for status, code in [(422, 'verification_extension_exceeds_limit'), (409, 'verification_extension_conflict')]:
-            with self.subTest(status=status):
-                self._exercise_paid_desk_upload(rejection=(status, code))
+        self._exercise_paid_desk_upload(rejection=(422, 'timeout_boost_exceeds_limit'))
 
-    def test_paid_priority_upload_is_owner_bound_and_atomic_with_ci_queue(self):
-        self._exercise_paid_desk_upload(priority=True, extension=False)
+    def test_paid_desk_upload_refunds_undelivered_extension_without_changing_verdict(self):
+        self._exercise_paid_desk_upload(callback_without_extension=True)
 
-    def test_combined_paid_upload_requires_full_balance_and_replays_without_charging(self):
-        self._exercise_paid_desk_upload(priority=True)
-
-    def test_combined_paid_upload_refunds_both_on_definitive_rejection(self):
-        for rejection in [(409, 'verification_priority_conflict'),
-                          (409, 'verification_extension_conflict'), (422, 'invalid_job')]:
-            with self.subTest(rejection=rejection):
-                self._exercise_paid_desk_upload(priority=True, rejection=rejection)
-
-    def _exercise_paid_desk_upload(self, rejection=None, *, priority=False, extension=True):
+    def _exercise_paid_desk_upload(self, rejection=None, *, callback_without_extension=False):
         import gzip
         import struct
         import time
@@ -702,7 +692,7 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
             })
             bundle = gzip.compress(b'GBDL\x01' + struct.pack('<I', len(source)) + source)
 
-            def upload(uid=41, *, buy_priority=priority, buy_extension=extension, priority_value='1'):
+            def upload(uid=41, *, buy_priority=False, buy_extension=True):
                 h = _FakeHandler('PUT', '/api/v1/desk-upload')
                 h.rfile = io.BytesIO(bundle)
                 h.headers.update({'Content-Length': str(len(bundle)), 'X-Goldbach-Upload-Ticket': ticket})
@@ -711,7 +701,7 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
                 if buy_extension:
                     h.headers['X-Goldbach-Verification-Extension'] = '1'
                 if buy_priority:
-                    h.headers['X-Goldbach-Verification-Priority'] = priority_value
+                    h.headers['X-Goldbach-Verification-Priority'] = '1'
                 cp.handle_request(h, 'PUT')
                 return h.status, h.json()
 
@@ -722,63 +712,105 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
                             db.execute("SELECT received_at FROM goldbach_leases WHERE token_hash='paid'").fetchone()[0])
 
             def assert_paid_fields(data):
-                if priority:
-                    self.assertIs(data['verification_priority'], True)
-                else:
-                    self.assertNotIn('verification_priority', data)
-                if extension:
-                    self.assertEqual(data['verification_extension_seconds'], 1800)
-                else:
-                    self.assertNotIn('verification_extension_seconds', data)
+                self.assertNotIn('verification_priority', data)
+                self.assertEqual(data['verification_extension_seconds'], 1800)
 
-            if priority:
-                self.assertEqual(upload(priority_value='true')[0], 400)
-                self.assertEqual(upload(None)[0], 401)
+            self.assertEqual(upload(None)[0], 401)
             self.assertEqual(upload(42)[0], 403)
-            feature = 'verification_priority' if priority else 'verification_extension'
-            with patch('deploy.web.desk.wallet.points_ready', return_value=False):
-                self.assertEqual(upload(), (503, {'error': f'{feature}_unavailable',
-                                                 'message': 'points wallet schema is not ready'}))
-            balance = 30 * priority + 50 * extension
-            with patch.object(type(desk), 'site_wallet_earnings', return_value=balance):
+            balance = 50
+            with patch.object(type(desk), 'site_wallet_earnings', return_value=100):
+                for buy_extension in (False, True):
+                    status, body = upload(buy_priority=True, buy_extension=buy_extension)
+                    self.assertEqual((status, body['error']), (409, 'verification_priority_unavailable'))
+                    self.assertEqual(state(), ([], [], None))
+            with patch.object(client, 'supports_verification_extension', return_value=False):
                 self.assertEqual(upload()[0], 503)
                 self.assertEqual(state(), ([], [], None))
 
-            def capabilities(request, **_kwargs):
+            def policy(request, **_kwargs):
                 self.assertEqual(request.get_header('Authorization'), 'Bearer test')
-                return 200, {'verification_priority': True, 'verification_extension_seconds': 1800}
+                return 200, {'enabled': True, 'tiers': {'grh': {'max_extra_replay_timeout_s': 1800}}}
 
-            with patch.object(client, '_open', side_effect=capabilities):
+            with patch.object(client, '_open', side_effect=policy):
+                with patch('deploy.web.desk.wallet.points_ready', return_value=False):
+                    self.assertEqual(upload(), (503, {'error': 'verification_extension_unavailable',
+                                                     'message': 'points wallet schema is not ready'}))
                 with patch.object(type(desk), 'site_wallet_earnings', return_value=balance - 1):
                     status, error = upload()
                     self.assertEqual((status, error['error']), (409, 'insufficient_points'))
                     self.assertEqual(state(), ([], [], None))
-                with patch.object(type(desk), 'site_wallet_earnings', return_value=balance):
-                    status, result = upload()
-                    self.assertEqual(status, 200, result)
+                ready = threading.Barrier(2, timeout=5)
+                create = store.create_submission
+
+                def concurrent_create(**kwargs):
+                    ready.wait()
+                    return create(**kwargs)
+
+                with (patch.object(type(desk), 'site_wallet_earnings', return_value=balance),
+                      patch.object(store, 'create_submission', side_effect=concurrent_create),
+                      ThreadPoolExecutor(max_workers=2) as pool):
+                    responses = [pool.submit(upload) for _ in range(2)]
+                    outcomes = [response.result(timeout=10) for response in responses]
+                self.assertEqual([code for code, _ in outcomes], [200, 200], outcomes)
+                result, replay = sorted((body for _, body in outcomes), key=lambda body: body.get('already_received', False))
+                self.assertTrue(replay['already_received'])
+                self.assertEqual(replay['job_id'], result['job_id'])
+                assert_paid_fields(replay)
                 assert_paid_fields(result)
                 self.assertEqual(result['priority'], 0)
-                self.assertEqual(result['queue'], 'priority' if priority else 'normal')
-                expected = ([(result['job_id'], 'verification_extension', 50)] if extension else [])
-                if priority:
-                    expected.append((result['job_id'], 'verification_priority', 30))
+                self.assertEqual(result['queue'], 'normal')
+                expected = [(result['job_id'], 'verification_extension', 50)]
                 item, = store.list_pending_ci_v4_jobs()
-                with patch.object(client, 'submit_job', return_value=(201, {})) as sent:
+                from deploy.web.control_plane.ci_v4 import build_tar_gz
+                _, bundle_sha = build_tar_gz(store.read_submission_files(item['target_id']))
+                receipt = {'job_id': result['job_id'], 'extra_replay_timeout_s': 1800, 'bundle_sha256': bundle_sha}
+                with patch.object(client, 'submit_job', return_value=(202, receipt)) as sent:
                     self.assertFalse(cp.ci_v4_dispatcher._dispatch_one({**item, 'id': 'job_unpaid'}))
                     sent.assert_not_called()
-                    with patch.object(client, f'supports_{feature}', return_value=False):
+                    if callback_without_extension:
+                        def finish_before_response(_meta, _archive):
+                            store.apply_ci_v4_event({'event_id': 'paid-running', 'event_type': 'running',
+                                                     'job_id': item['id'], 'extra_replay_timeout_s': 0})
+                            event = {'event_id': 'paid-completed', 'event_type': 'completed',
+                                     'job_id': item['id'], 'verdict': 'rejected', 'diagnostic': 'proof rejected',
+                                     'extra_replay_timeout_s': 0}
+                            self.assertEqual(store.apply_ci_v4_event(event)['verdict'], 'rejected')
+                            self.assertTrue(store.apply_ci_v4_event(event)['duplicate'])
+                            return 200, {**receipt, 'extra_replay_timeout_s': 0}
+                        sent.side_effect = finish_before_response
                         self.assertFalse(cp.ci_v4_dispatcher._dispatch_one(item))
-                        sent.assert_not_called()
+                        self.assertEqual(state()[0], [])
+                        self.assertEqual(store.list_pending_ci_v4_jobs(), [])
+                        return
+                    if not rejection:
+                        # A second dispatcher with the same pending snapshot must not POST.
+                        with closing(PlatformStore(parent / 'cp-attach', three_db_dir=work)) as other_store:
+                            other = type(cp.ci_v4_dispatcher)(other_store, public_origin='', client=client)
+                            def submit_once(_meta, _archive):
+                                with ThreadPoolExecutor(max_workers=1) as pool:
+                                    self.assertFalse(pool.submit(other._dispatch_one, item).result(timeout=5))
+                                return 202, {**receipt, 'extra_replay_timeout_s': 0}
+                            sent.side_effect = submit_once
+                            self.assertFalse(cp.ci_v4_dispatcher._dispatch_one(item))
+                            self.assertEqual(sent.call_count, 1)
+                        sent.side_effect = None
+                        def expire_backoff():
+                            with store._tx():
+                                store._conn.execute('UPDATE jobs SET ci_v4_next_retry_at=0 WHERE id=?', (item['id'],))
+                        expire_backoff()
+                        sent.return_value = (202, {**receipt, 'extra_replay_timeout_s': 0})
+                        self.assertFalse(cp.ci_v4_dispatcher._dispatch_one(item))
                         self.assertEqual(state()[0], expected)
-                    if not rejection or rejection[0] == 409:
-                        for exc in [TimeoutError(), CiV4HttpError(422, {'code': 'invalid_job'}),
-                                    CiV4HttpError(409, {'code': 'other_conflict'})]:
+                        for exc in [TimeoutError(), CiV4HttpError(422, {'code': 'invalid_job'})]:
+                            expire_backoff()
                             sent.side_effect = exc
                             self.assertFalse(cp.ci_v4_dispatcher._dispatch_one(item))
                             self.assertEqual(state()[0], expected)
                             self.assertEqual(sent.call_args.args[0]['job_id'], result['job_id'])
-                            assert_paid_fields(sent.call_args.args[0])
+                            self.assertEqual(sent.call_args.args[0]['extra_replay_timeout_s'], 1800)
                         sent.side_effect = None
+                        sent.return_value = (200, receipt)
+                        expire_backoff()
                     if rejection:
                         http_status, code = rejection
                         sent.side_effect = CiV4HttpError(http_status, {'code': code})
@@ -788,8 +820,10 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
                         self.assertEqual(upload()[0], 409)
                         return
                     self.assertTrue(cp.ci_v4_dispatcher._dispatch_one(item))
-                    assert_paid_fields(sent.call_args.args[0])
-                    self.assertNotIn('priority', sent.call_args.args[0])
+                    meta = sent.call_args.args[0]
+                    self.assertEqual(meta['extra_replay_timeout_s'], 1800)
+                    for field in ('priority', 'verification_priority', 'verification_extension_seconds', 'extra_compile_timeout_s'):
+                        self.assertNotIn(field, meta)
             status, replay = upload()
             self.assertEqual(status, 200, replay)
             self.assertTrue(replay['already_received'])
@@ -802,8 +836,7 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
             self.assertTrue(ordinary['already_received'])
             self.assertNotIn('verification_priority', ordinary)
             self.assertNotIn('verification_extension_seconds', ordinary)
-            if not (priority and extension):
-                self.assertEqual(upload(buy_priority=True, buy_extension=True)[0], 409)
+            self.assertEqual(upload(buy_priority=True, buy_extension=True)[0], 409)
             ledger, jobs, received = state()
             self.assertEqual(ledger, expected)
             self.assertEqual(len(jobs), 1)
