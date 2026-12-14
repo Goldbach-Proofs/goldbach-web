@@ -105,6 +105,17 @@ HARD_FLAG_MAX_PENDING_PER_USER = 2
 HARD_FLAG_REWARD_POINTS = 15
 HARD_FLAG_RUN_ID_BASE = 7_000_000_000
 HARD_FLAG_SOURCE_CHANNELS = frozenset({"web", "cli", "mcp", "api"})
+AGENT_EXCHANGE_SETTING_KEY = "agent_exchange_enabled"
+AGENT_EXCHANGE_SUMMARY_MIN_CHARS = 1
+AGENT_EXCHANGE_SUMMARY_MAX_CHARS = 100
+AGENT_EXCHANGE_MAX_ENTRIES_PER_TASK = 100
+AGENT_EXCHANGE_NOTE_MAX_CHARS = 500
+AGENT_EXCHANGE_MODEL_MAX_CHARS = 96
+AGENT_EXCHANGE_HARNESS_MAX_CHARS = 64
+AGENT_EXCHANGE_SOURCE_CHANNELS = frozenset({"mcp", "http_mcp"})
+GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+GITHUB_PR_PATH_RE = re.compile(r"^/([^/]+)/([^/]+)/pull/([1-9][0-9]{0,9})/?$")
 RESERVED_DESK_SLUGS = frozenset({
     "goldbach",
     "verdicts",
@@ -766,6 +777,94 @@ def normalize_hard_flag_model(raw: Any) -> str:
     except Exception:
         pass
     return low
+
+
+def validate_agent_exchange_summary(raw: Any) -> str:
+    """Validate compact AI exchange summary (1..100 Unicode characters, single-line normalized)."""
+    if not isinstance(raw, str):
+        raise ValueError("summary must be a string")
+    collapsed = " ".join(raw.replace("\r\n", "\n").replace("\r", "\n").split())
+    if not collapsed:
+        raise ValueError("summary cannot be empty")
+    if INVISIBLE_CHAR_RE.search(collapsed) or any(ord(ch) < 32 or ord(ch) == 127 for ch in collapsed):
+        raise ValueError("summary contains disallowed control or invisible characters")
+    if len(collapsed) > AGENT_EXCHANGE_SUMMARY_MAX_CHARS:
+        raise ValueError(
+            f"summary must be at most {AGENT_EXCHANGE_SUMMARY_MAX_CHARS} characters (got {len(collapsed)})"
+        )
+    return collapsed
+
+
+def validate_github_pr_url(raw: Any) -> tuple[str, str, str, int]:
+    """Strictly validate and canonicalize a GitHub pull request URL.
+
+    Only accepts https://github.com/<owner>/<repo>/pull/<number>[/] (no query,
+    fragment, subpaths, credentials, or non-github.com hosts).
+    """
+    if not isinstance(raw, str):
+        raise ValueError("pr_url must be a string")
+    text = raw.strip()
+    if not text or len(text) > 300:
+        raise ValueError("pr_url must be a non-empty GitHub pull request URL")
+    if INVISIBLE_CHAR_RE.search(text) or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("pr_url contains disallowed whitespace or control characters")
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("pr_url must use https://github.com/<owner>/<repo>/pull/<number>")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("pr_url must not contain credentials")
+    if parsed.port is not None:
+        raise ValueError("pr_url must not specify a custom port")
+    if (parsed.hostname or "").lower() != "github.com":
+        raise ValueError("pr_url host must be github.com")
+    if parsed.query or parsed.fragment:
+        raise ValueError("pr_url must point directly to https://github.com/<owner>/<repo>/pull/<number> without query or fragment")
+    match = GITHUB_PR_PATH_RE.fullmatch(parsed.path or "")
+    if not match:
+        raise ValueError("pr_url must match https://github.com/<owner>/<repo>/pull/<number>")
+    owner, repo, num_str = match.group(1), match.group(2), match.group(3)
+    if not GITHUB_OWNER_RE.fullmatch(owner):
+        raise ValueError("pr_url contains an invalid GitHub owner name")
+    if not GITHUB_REPO_RE.fullmatch(repo) or repo in {".", ".."} or repo.endswith(".git"):
+        raise ValueError("pr_url contains an invalid GitHub repository name")
+    pr_number = int(num_str)
+    if pr_number <= 0:
+        raise ValueError("pr_url pull request number must be positive")
+    canonical = f"https://github.com/{owner}/{repo}/pull/{pr_number}"
+    return canonical, owner, repo, pr_number
+
+
+def validate_agent_exchange_note(raw: Any, *, field: str = "note", required: bool = False) -> str:
+    """Validate optional/required moderation or edit note for AI exchange."""
+    if raw is None:
+        text = ""
+    elif not isinstance(raw, str):
+        raise ValueError(f"{field} must be a string")
+    else:
+        text = " ".join(raw.replace("\r\n", "\n").replace("\r", "\n").split())
+    if text and (INVISIBLE_CHAR_RE.search(text) or any(ord(ch) < 32 or ord(ch) == 127 for ch in text)):
+        raise ValueError(f"{field} contains disallowed control or invisible characters")
+    if len(text) > AGENT_EXCHANGE_NOTE_MAX_CHARS:
+        raise ValueError(f"{field} exceeds {AGENT_EXCHANGE_NOTE_MAX_CHARS} characters")
+    if required and not text:
+        raise ValueError(f"{field} is required")
+    return text
+
+
+def normalize_agent_exchange_optional_tag(raw: Any, *, field: str, max_chars: int) -> str:
+    """Normalize optional model/harness tag on AI exchange entries."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"{field} must be a string")
+    text = " ".join(raw.split())
+    if not text:
+        return ""
+    if INVISIBLE_CHAR_RE.search(text) or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError(f"{field} contains disallowed control or invisible characters")
+    if len(text) > max_chars:
+        raise ValueError(f"{field} exceeds {max_chars} characters")
+    return text
 
 
 def export_policy_document(

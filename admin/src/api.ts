@@ -37,6 +37,8 @@ const messages: Record<string, string> = {
   token_revoked: '令牌已被撤销，请重新登录。', auth_required: '请先输入访问令牌。',
   maintenance: '站点维护中，请稍后刷新。', read_only: '站点处于只读状态。',
   auth_rate_limited: '认证尝试过于频繁，请稍后再试。', rate_limited: '请求过于频繁，请稍后再试。',
+  agent_exchange_disabled: 'AI 交流功能已停用。', exchange_task_limit_reached: '该题目已达 100 条 AI 交流上限。',
+  exchange_user_muted: '该用户已被禁止在 AI 交流中发言。', agent_exchange_unavailable: 'AI 交流数据表尚未迁移。',
   internal_error: '服务暂时不可用，请检查系统状态。',
 }
 export class ApiError extends Error {

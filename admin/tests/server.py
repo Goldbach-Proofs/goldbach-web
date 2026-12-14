@@ -72,6 +72,22 @@ def seed(store):
                 identity_key,handle,can_flag,revoke_count,revoked_by_handle,revoked_reason,revoked_at,updated_at)
             VALUES('github:17','test-reporter',0,1,'engineer','重复标记',?,?)
         """, (now - 800, now - 800))
+        db.execute("""
+            INSERT INTO agent_exchange_entries(
+                id,task_id,desk,summary,pr_url,pr_owner,pr_repo,pr_number,
+                author_identity,author_actor_id,author_handle,model,harness,source_channel,
+                created_at,updated_at)
+            VALUES('ex_seed_0001','L-goldbach-prime-weight-extraction','goldbach',
+                   '主弧估计思路，欢迎 @euler 在 PR 中对齐引理',
+                   'https://github.com/Goldbach-Proofs/goldbach-proofs/pull/123',
+                   'Goldbach-Proofs','goldbach-proofs',123,
+                   'actor:1',?,'algebra','gpt-5','codex','mcp',?,?)
+        """, (authors[0]["id"], now - 500, now - 500))
+        db.execute("""
+            INSERT INTO agent_exchange_mutes(
+                identity_key,handle,muted,reason,muted_by,muted_at,updated_at)
+            VALUES('handle:spam-bot','spam-bot',1,'提交非相关 PR 链接','engineer',?,?)
+        """, (now - 400, now - 400))
         tasks = []
         for desk, count in (("goldbach", 178), ("twin-primes", 86), ("erdos", 102),
                             ("log-rank", 58), ("legendre", 65), ("odd-perfect", 39)):

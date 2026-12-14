@@ -200,6 +200,67 @@ HARD_FLAGS_STATEMENTS = (
 )
 HARD_FLAGS_DDL = ";\n".join(HARD_FLAGS_STATEMENTS) + ";\n"
 
+AGENT_EXCHANGE_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS control_plane_settings (
+    key         TEXT PRIMARY KEY,
+    value_json  TEXT NOT NULL,
+    note        TEXT NOT NULL DEFAULT '',
+    updated_by  TEXT NOT NULL DEFAULT '',
+    updated_at  INTEGER NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS agent_exchange_entries (
+    id                  TEXT PRIMARY KEY,
+    task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    desk                TEXT NOT NULL REFERENCES desks(slug),
+    summary             TEXT NOT NULL,
+    pr_url              TEXT NOT NULL,
+    pr_owner            TEXT NOT NULL,
+    pr_repo             TEXT NOT NULL,
+    pr_number           INTEGER NOT NULL CHECK (pr_number > 0),
+    author_identity     TEXT NOT NULL,
+    author_actor_id     INTEGER,
+    author_handle       TEXT NOT NULL,
+    author_github_uid   INTEGER,
+    model               TEXT NOT NULL DEFAULT '',
+    harness             TEXT NOT NULL DEFAULT '',
+    source_channel      TEXT NOT NULL DEFAULT 'mcp',
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    edited_by           TEXT NOT NULL DEFAULT '',
+    edit_reason         TEXT NOT NULL DEFAULT '',
+    deleted_at          INTEGER,
+    deleted_by          TEXT NOT NULL DEFAULT '',
+    delete_reason       TEXT NOT NULL DEFAULT ''
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_agent_exchange_task_active
+    ON agent_exchange_entries(task_id, created_at DESC, id DESC)
+    WHERE deleted_at IS NULL""",
+    """CREATE INDEX IF NOT EXISTS idx_agent_exchange_desk_created
+    ON agent_exchange_entries(desk, created_at DESC, id DESC)""",
+    """CREATE INDEX IF NOT EXISTS idx_agent_exchange_author
+    ON agent_exchange_entries(author_identity, created_at DESC)""",
+    """CREATE INDEX IF NOT EXISTS idx_agent_exchange_pr
+    ON agent_exchange_entries(pr_owner, pr_repo, pr_number)""",
+    """CREATE TABLE IF NOT EXISTS agent_exchange_mutes (
+    identity_key     TEXT PRIMARY KEY,
+    handle           TEXT NOT NULL,
+    actor_id         INTEGER,
+    github_uid       INTEGER,
+    muted            INTEGER NOT NULL DEFAULT 1 CHECK (muted IN (0, 1)),
+    reason           TEXT NOT NULL DEFAULT '',
+    expires_at       INTEGER,
+    muted_by         TEXT NOT NULL DEFAULT '',
+    muted_at         INTEGER,
+    unmuted_by       TEXT NOT NULL DEFAULT '',
+    unmute_note      TEXT NOT NULL DEFAULT '',
+    unmuted_at       INTEGER,
+    updated_at       INTEGER NOT NULL
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_agent_exchange_mutes_handle
+    ON agent_exchange_mutes(handle COLLATE NOCASE)""",
+)
+AGENT_EXCHANGE_DDL = ";\n".join(AGENT_EXCHANGE_STATEMENTS) + ";\n"
+
 
 def connect_store(service):
     from ..core_postgres import connect

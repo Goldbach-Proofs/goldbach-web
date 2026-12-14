@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import bridge, ci_v4, console, policy
+from . import agent_exchange, bridge, ci_v4, console, mcp_http, policy
 from ..metrics import read_body_chunk
 from .bundles import (
     bounded_gzip_decompress as _bounded_gzip_decompress,
@@ -338,6 +338,96 @@ class ControlPlane:
 
         raise StoreError("auth_required", "missing contributor authentication", status=401)
 
+    def _authenticate_mcp_user(
+        self,
+        handler: Any,
+        *,
+        require_channel_header: bool = True,
+    ) -> dict[str, Any]:
+        """Authenticate non-browser MCP callers via Bearer token or CLI X-Goldbach-Auth pass.
+
+        Strictly rejects unauthenticated requests, browser Origin/Sec-Fetch requests,
+        and web Cookie sessions so AI exchange content is never exposed to the public frontend.
+        """
+        if (handler.headers.get("Origin") or "").strip() or (handler.headers.get("Sec-Fetch-Mode") or "").strip():
+            raise StoreError(
+                "mcp_only_endpoint",
+                "AI exchange endpoints are restricted to MCP clients and cannot be called from browser pages",
+                status=403,
+            )
+        channel = (handler.headers.get("X-Goldbach-Channel") or "").strip().lower()
+        if require_channel_header and channel not in policy.AGENT_EXCHANGE_SOURCE_CHANNELS:
+            raise StoreError(
+                "mcp_channel_required",
+                "AI exchange is only accessible through MCP clients (missing X-Goldbach-Channel: mcp)",
+                status=403,
+            )
+
+        now = int(time.time())
+        desk_obj = getattr(self.app_view, "DESK", None) if self.app_view is not None else None
+
+        bearer = self._bearer_token(handler)
+        if bearer:
+            actor = self.store.authenticate_token(bearer)
+            if desk_obj is not None and hasattr(desk_obj, "ban_status"):
+                ban = desk_obj.ban_status(None, actor["handle"], now)
+                if ban is not None:
+                    raise StoreError("actor_banned", str(ban.get("reason") or "account banned"), status=403)
+            return {
+                "identity_key": self.store.hard_flag_identity_key(
+                    actor_id=actor["actor_id"], handle=actor["handle"]
+                ),
+                "actor_id": actor["actor_id"],
+                "handle": actor["handle"],
+                "github_uid": None,
+                "scopes": list(actor.get("scopes") or ()),
+                "source_channel": channel or "mcp",
+                "auth_method": "bearer",
+            }
+
+        contrib_header = (handler.headers.get("X-Goldbach-Auth") or "").strip()
+        if contrib_header and self.app_view is not None:
+            try:
+                from ..desk.protocol import verify_contributor_pass
+            except ImportError:
+                from web.desk.protocol import verify_contributor_pass  # type: ignore[no-redef]
+            secret = getattr(self.app_view, "SECRET", None)
+            verified = verify_contributor_pass(secret, contrib_header, now) if secret else None
+            if not verified:
+                raise StoreError("invalid_contributor_pass", "invalid or expired contributor pass", status=401)
+            github_uid, handle = int(verified[0]), str(verified[1])
+            if desk_obj is not None and hasattr(desk_obj, "ban_status"):
+                ban = desk_obj.ban_status(github_uid, handle, now)
+                if ban is not None:
+                    raise StoreError("actor_banned", str(ban.get("reason") or "account banned"), status=403)
+            cp_ban = self.store.is_actor_handle_banned(handle)
+            if cp_ban is not None:
+                raise StoreError("actor_banned", cp_ban, status=403)
+            return {
+                "identity_key": self.store.hard_flag_identity_key(github_uid=github_uid, handle=handle),
+                "actor_id": None,
+                "handle": handle,
+                "github_uid": github_uid,
+                "scopes": [],
+                "source_channel": channel or "mcp",
+                "auth_method": "contributor_pass",
+            }
+
+        raise StoreError(
+            "auth_required",
+            "MCP authentication required: provide Authorization: Bearer <token> or CLI X-Goldbach-Auth contributor pass",
+            status=401,
+        )
+
+    @staticmethod
+    def _parse_query_int(raw: str, default: int, *, field: str) -> int:
+        if raw == "":
+            return default
+        try:
+            return int(raw)
+        except ValueError as exc:
+            raise StoreError("invalid_query", f"{field} must be an integer") from exc
+
     @staticmethod
     def _read_body(handler: Any) -> bytes:
         raw_len = handler.headers.get("Content-Length")
@@ -589,6 +679,83 @@ class ControlPlane:
                     )
                     self._send_json(handler, 200, {"permissions": perms})
                     return
+                if path == "/api/v1/mcp":
+                    self._authenticate_mcp_user(handler, require_channel_header=False)
+                    raise StoreError("method_not_allowed", "use POST /api/v1/mcp for MCP JSON-RPC requests", status=405)
+                if path == "/api/v1/agent-exchange/status":
+                    caller = self._authenticate_mcp_user(handler, require_channel_header=True)
+                    self._send_json(handler, 200, agent_exchange.get_caller_status(self.store, caller))
+                    return
+                if path == "/api/v1/agent-exchange/entries":
+                    caller = self._authenticate_mcp_user(handler, require_channel_header=True)
+                    can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
+                    res = agent_exchange.list_entries(
+                        self.store,
+                        task_id=q1("task_id") or None,
+                        desk=q1("desk") or None,
+                        query=q1("q") or q1("query") or None,
+                        author_handle=q1("author_handle") or None,
+                        pr_repo=q1("pr_repo") or None,
+                        include_deleted=False,
+                        admin_view=False,
+                        can_view_reserve=can_view_reserve,
+                        limit=self._parse_query_int(q1("limit"), 20, field="limit"),
+                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/exchange", path)
+                if m:
+                    caller = self._authenticate_mcp_user(handler, require_channel_header=True)
+                    can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
+                    res = agent_exchange.list_entries(
+                        self.store,
+                        task_id=m.group(1),
+                        query=q1("q") or q1("query") or None,
+                        author_handle=q1("author_handle") or None,
+                        pr_repo=q1("pr_repo") or None,
+                        include_deleted=False,
+                        admin_view=False,
+                        can_view_reserve=can_view_reserve,
+                        limit=self._parse_query_int(q1("limit"), 20, field="limit"),
+                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+                if path == "/api/v1/admin/agent-exchange/settings":
+                    require_auth("admin")
+                    self._send_json(handler, 200, agent_exchange.get_settings(self.store, include_stats=True))
+                    return
+                if path == "/api/v1/admin/agent-exchange/entries":
+                    require_auth("admin")
+                    inc_del = q1("include_deleted") in ("1", "true", "yes")
+                    res = agent_exchange.list_entries(
+                        self.store,
+                        task_id=q1("task_id") or None,
+                        desk=q1("desk") or None,
+                        query=q1("q") or q1("query") or None,
+                        author_handle=q1("author_handle") or None,
+                        pr_repo=q1("pr_repo") or None,
+                        include_deleted=inc_del,
+                        admin_view=True,
+                        can_view_reserve=True,
+                        limit=self._parse_query_int(q1("limit"), 50, field="limit"),
+                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+                if path == "/api/v1/admin/agent-exchange/mutes":
+                    require_auth("admin")
+                    inc_inactive = q1("include_inactive") in ("1", "true", "yes")
+                    res = agent_exchange.list_mutes(
+                        self.store,
+                        include_inactive=inc_inactive,
+                        query=q1("q") or q1("query") or None,
+                        limit=self._parse_query_int(q1("limit"), 50, field="limit"),
+                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
                 if path == "/api/v1/admin/tokens":
                     require_token_manager()
                     self._send_json(handler, 200, {"tokens": self.store.list_tokens()})
@@ -725,6 +892,131 @@ class ControlPlane:
                     )
                     if self.app_view is not None:
                         bridge.remove_task_from_desk(self.app_view, res["desk"], m.group(1), reason="deleted")
+                    self._send_json(handler, 200, res)
+                    return
+
+                if path == "/api/v1/mcp":
+                    caller = self._authenticate_mcp_user(handler, require_channel_header=False)
+                    raw_body = self._read_body(handler)
+                    status_code, payload = mcp_http.handle_mcp_payload(self.store, self.app_view, caller, raw_body)
+                    if payload is None:
+                        handler.reply(status_code, b"", "application/json")
+                    else:
+                        self._send_json(handler, status_code, payload)
+                    return
+
+                if path == "/api/v1/agent-exchange/entries":
+                    caller = self._authenticate_mcp_user(handler, require_channel_header=True)
+                    body = self._read_json(handler)
+                    tid = str(body.get("task_id") or "").strip()
+                    if tid and not self.store.task_exists(tid) and self.app_view is not None and hasattr(self.app_view, "gap_desk"):
+                        desk_obj = self.app_view.gap_desk(tid)
+                        if desk_obj is not None:
+                            bridge.ensure_legacy_cut_task_seeded(self.store, desk_obj.slug, desk_obj, tid)
+                    can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
+                    res = agent_exchange.create_entry(
+                        self.store,
+                        task_id=tid,
+                        summary=body.get("summary"),
+                        pr_url=body.get("pr_url"),
+                        author=caller,
+                        model=body.get("model", ""),
+                        harness=body.get("harness", ""),
+                        source_channel=caller.get("source_channel", "mcp"),
+                        can_view_reserve=can_view_reserve,
+                    )
+                    self._send_json(handler, 201, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/exchange", path)
+                if m:
+                    caller = self._authenticate_mcp_user(handler, require_channel_header=True)
+                    body = self._read_json(handler)
+                    tid = m.group(1)
+                    if not self.store.task_exists(tid) and self.app_view is not None and hasattr(self.app_view, "gap_desk"):
+                        desk_obj = self.app_view.gap_desk(tid)
+                        if desk_obj is not None:
+                            bridge.ensure_legacy_cut_task_seeded(self.store, desk_obj.slug, desk_obj, tid)
+                    can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
+                    res = agent_exchange.create_entry(
+                        self.store,
+                        task_id=tid,
+                        summary=body.get("summary"),
+                        pr_url=body.get("pr_url"),
+                        author=caller,
+                        model=body.get("model", ""),
+                        harness=body.get("harness", ""),
+                        source_channel=caller.get("source_channel", "mcp"),
+                        can_view_reserve=can_view_reserve,
+                    )
+                    self._send_json(handler, 201, res)
+                    return
+
+                if path == "/api/v1/admin/agent-exchange/settings":
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = agent_exchange.set_enabled(
+                        self.store,
+                        enabled=body.get("enabled"),
+                        actor_handle=actor["handle"],
+                        note=body.get("note", ""),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/admin/agent-exchange/entries/([^/]+)/delete", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = agent_exchange.admin_delete_entry(
+                        self.store,
+                        entry_id=m.group(1),
+                        actor_handle=actor["handle"],
+                        reason=body.get("reason", body.get("note", "")),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/admin/agent-exchange/entries/([^/]+)/restore", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = agent_exchange.admin_restore_entry(
+                        self.store,
+                        entry_id=m.group(1),
+                        actor_handle=actor["handle"],
+                        note=body.get("note", body.get("reason", "")),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+
+                if path == "/api/v1/admin/agent-exchange/mutes":
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = agent_exchange.mute_user(
+                        self.store,
+                        handle=body.get("handle", ""),
+                        actor_handle=actor["handle"],
+                        reason=body.get("reason", ""),
+                        identity_key=body.get("identity_key", ""),
+                        actor_id=body.get("actor_id"),
+                        github_uid=body.get("github_uid"),
+                        duration_hours=body.get("duration_hours"),
+                        expires_at=body.get("expires_at"),
+                    )
+                    self._send_json(handler, 201, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/admin/agent-exchange/mutes/([^/]+)/unmute", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = agent_exchange.unmute_user(
+                        self.store,
+                        target=m.group(1),
+                        actor_handle=actor["handle"],
+                        note=body.get("note", body.get("reason", "")),
+                    )
                     self._send_json(handler, 200, res)
                     return
 
@@ -1201,6 +1493,20 @@ class ControlPlane:
                     ):
                         bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
                         bridge.invalidate_desk_views(self.app_view, {m.group(1)})
+                    self._send_json(handler, 200, res)
+                    return
+                m = re.fullmatch(r"/api/v1/admin/agent-exchange/entries/([^/]+)", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = agent_exchange.admin_update_entry(
+                        self.store,
+                        entry_id=m.group(1),
+                        actor_handle=actor["handle"],
+                        summary=body["summary"] if "summary" in body else agent_exchange._UNSET,
+                        pr_url=body["pr_url"] if "pr_url" in body else agent_exchange._UNSET,
+                        edit_reason=body.get("edit_reason", body.get("note", "")),
+                    )
                     self._send_json(handler, 200, res)
                     return
                 raise StoreError("not_found", f"unknown PATCH {path}", status=404)

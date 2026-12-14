@@ -36,6 +36,7 @@ def split_database(target, db_path, path, name, desk, totals):
                 include_mirrored_logos=name == 'contributor-links' and 'mirrored_cdn_logos' in c.tables(target),
                 include_desk_profiles=name == 'platform' and 'desk_profiles' in c.tables(target),
                 include_hard_flags=name == 'platform' and schema.has_hard_flags(c.tables(target)),
+                include_agent_exchange=name == 'platform' and schema.has_agent_exchange(c.tables(target)),
                 include_telemetry=telemetry,
             )
         else:
@@ -96,6 +97,7 @@ def export(work, state):
     summary = {}
     with c.reader(work / c.CORE) as core:
         schema.validate_points(core)
+        schema.validate_agent_exchange(core)
         slugs = {row[0] for row in core.execute('SELECT slug FROM desks')}
         c.require('goldbach' in slugs, '主桌缺失')
         reserved = (set(schema.ALL_SOURCES) - set(schema.ALL_DESKS)) | {'verdicts', 'control-plane', 'activity'}

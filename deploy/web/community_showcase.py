@@ -78,6 +78,15 @@ _PRESET_WORKS = (
         "https://github.com/Hongyi-Du/Relic-Plugins/tree/main/plugins/relic/templates/goldbach-campaign",
         "Hongyi-Du",
     ),
+    (
+        "LoomMode-Math",
+        ("基于 Codex 的本地多角色 AI 数学研究协作工作流。",
+         "用于组织数学问题探索、推导与独立复核，并保留研究过程记录。"),
+        ("A local, multi-role AI workflow for mathematics research built on Codex.",
+         "Coordinates mathematical exploration, derivation, and independent review while preserving research records."),
+        "https://github.com/zluer7/LoomMode-Math",
+        "zluer7",
+    ),
 )
 
 

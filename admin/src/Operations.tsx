@@ -449,6 +449,10 @@ const actionNames: Record<string,string> = {
   'task.close':'关闭任务','task.reopen':'重开任务','task.delete':'移除任务',
   'hard_flag.created':'标记难题','hard_flag.approved':'通过难题标记','hard_flag.rejected':'驳回难题标记',
   'hard_flag.permission_restored':'恢复标记权限','hard_flag.superseded':'标记失效',
+  'agent_exchange.toggle':'切换 AI 交流开关','agent_exchange.create':'发布 AI 交流',
+  'agent_exchange.edit':'编辑 AI 交流','agent_exchange.delete':'删除 AI 交流',
+  'agent_exchange.restore':'恢复 AI 交流','agent_exchange.user_mute':'禁言 AI 交流用户',
+  'agent_exchange.user_unmute':'解除 AI 交流禁言',
 }
 type AuditEvent = {seq:number; action:string; actor_handle:string; target:string; created_at:number}
 type Log = {events:AuditEvent[]; total:number; actions:string[]; offset:number; limit:number}

@@ -332,6 +332,68 @@ CREATE TABLE IF NOT EXISTS actor_hard_flag_permissions (
 
 CREATE INDEX IF NOT EXISTS idx_actor_hard_flag_perm_handle
     ON actor_hard_flag_permissions(handle COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS control_plane_settings (
+    key         TEXT PRIMARY KEY,
+    value_json  TEXT NOT NULL,
+    note        TEXT NOT NULL DEFAULT '',
+    updated_by  TEXT NOT NULL DEFAULT '',
+    updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_exchange_entries (
+    id                  TEXT PRIMARY KEY,
+    task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    desk                TEXT NOT NULL REFERENCES desks(slug),
+    summary             TEXT NOT NULL,
+    pr_url              TEXT NOT NULL,
+    pr_owner            TEXT NOT NULL,
+    pr_repo             TEXT NOT NULL,
+    pr_number           INTEGER NOT NULL CHECK (pr_number > 0),
+    author_identity     TEXT NOT NULL,
+    author_actor_id     INTEGER,
+    author_handle       TEXT NOT NULL,
+    author_github_uid   INTEGER,
+    model               TEXT NOT NULL DEFAULT '',
+    harness             TEXT NOT NULL DEFAULT '',
+    source_channel      TEXT NOT NULL DEFAULT 'mcp',
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    edited_by           TEXT NOT NULL DEFAULT '',
+    edit_reason         TEXT NOT NULL DEFAULT '',
+    deleted_at          INTEGER,
+    deleted_by          TEXT NOT NULL DEFAULT '',
+    delete_reason       TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_exchange_task_active
+    ON agent_exchange_entries(task_id, created_at DESC, id DESC)
+    WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_agent_exchange_desk_created
+    ON agent_exchange_entries(desk, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_exchange_author
+    ON agent_exchange_entries(author_identity, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_exchange_pr
+    ON agent_exchange_entries(pr_owner, pr_repo, pr_number);
+
+CREATE TABLE IF NOT EXISTS agent_exchange_mutes (
+    identity_key     TEXT PRIMARY KEY,
+    handle           TEXT NOT NULL,
+    actor_id         INTEGER,
+    github_uid       INTEGER,
+    muted            INTEGER NOT NULL DEFAULT 1 CHECK (muted IN (0, 1)),
+    reason           TEXT NOT NULL DEFAULT '',
+    expires_at       INTEGER,
+    muted_by         TEXT NOT NULL DEFAULT '',
+    muted_at         INTEGER,
+    unmuted_by       TEXT NOT NULL DEFAULT '',
+    unmute_note      TEXT NOT NULL DEFAULT '',
+    unmuted_at       INTEGER,
+    updated_at       INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_exchange_mutes_handle
+    ON agent_exchange_mutes(handle COLLATE NOCASE);
 """
 
 
@@ -366,6 +428,11 @@ def _conn_has_hard_flag_tables(conn: sqlite3.Connection) -> bool:
         "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('task_hard_flags', 'actor_hard_flag_permissions')"
     ).fetchall()
     return len(rows) == 2
+
+
+def _conn_has_agent_exchange_tables(conn: sqlite3.Connection) -> bool:
+    from . import agent_exchange
+    return agent_exchange.conn_has_tables(conn)
 
 
 VALID_TOKEN_SCOPES = frozenset({"submit", "publish", "priority_queue", "worker", "admin", "super_admin"})
@@ -562,6 +629,7 @@ class PlatformStore:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public'")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_visibility ON tasks(visibility, desk, status)")
         self._ensure_hard_flag_tables_locked()
+        self._ensure_agent_exchange_tables_locked()
 
     def _ensure_ci_v4_columns_locked(self) -> None:
         job_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(jobs)").fetchall()}
@@ -1017,6 +1085,35 @@ class PlatformStore:
             from .three_db import HARD_FLAGS_STATEMENTS
             for stmt in HARD_FLAGS_STATEMENTS:
                 self._conn.execute(stmt)
+
+    def _has_agent_exchange_tables_locked(self) -> bool:
+        return _conn_has_agent_exchange_tables(self._conn)
+
+    def _ensure_agent_exchange_tables_locked(self) -> None:
+        if self._has_agent_exchange_tables_locked():
+            return
+        if not isinstance(self._conn, sqlite3.Connection):
+            raise StoreError(
+                "agent_exchange_unavailable",
+                "agent exchange tables require PostgreSQL core migration",
+                status=503,
+            )
+        from .three_db import AGENT_EXCHANGE_STATEMENTS
+        for stmt in AGENT_EXCHANGE_STATEMENTS:
+            self._conn.execute(stmt)
+
+    def is_actor_handle_banned(self, handle: str) -> str | None:
+        clean = str(handle or "").strip()
+        if not clean:
+            return None
+        with self._read_core(short=True) as db:
+            row = db.execute(
+                "SELECT ban_reason FROM actors WHERE LOWER(handle) = LOWER(?) AND banned = 1 LIMIT 1",
+                (clean,),
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row["ban_reason"] or "actor banned")
 
     @staticmethod
     def _hydrate_desk_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
@@ -2555,6 +2652,10 @@ class PlatformStore:
             if new_desk != old_desk:
                 if self._has_hard_flag_tables_locked():
                     self._conn.execute("UPDATE task_hard_flags SET desk = ? WHERE task_id = ?", (new_desk, task_id))
+                if self._has_agent_exchange_tables_locked():
+                    self._conn.execute(
+                        "UPDATE agent_exchange_entries SET desk = ? WHERE task_id = ?", (new_desk, task_id)
+                    )
                 detail["old_desk"] = old_desk
                 detail["new_desk"] = new_desk
             self._audit_locked(action, actor_handle, task_id, detail)
