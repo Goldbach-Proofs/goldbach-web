@@ -1358,57 +1358,6 @@ class ControlPlane:
                     self._send_json(handler, 200, res)
                     return
 
-                if path == "/api/v1/hard-flags/my-permission":
-                    optional_mode = q1("optional") in ("1", "true", "yes")
-                    try:
-                        ident = self._authenticate_hard_flag_user(handler, require_csrf=False)
-                    except StoreError as exc:
-                        if optional_mode and exc.code in ("auth_required", "github_link_required"):
-                            auth_state = (exc.details or {}).get("auth_state", "login") if isinstance(exc.details, dict) else "login"
-                            self._send_json(
-                                handler,
-                                200,
-                                {
-                                    "authenticated": False,
-                                    "can_flag": False,
-                                    "auth_state": auth_state,
-                                    "max_pending": policy.HARD_FLAG_MAX_PENDING_PER_USER,
-                                },
-                            )
-                            return
-                        raise
-                    self._send_json(handler, 200, self.store.get_hard_flag_permission(ident))
-                    return
-                if path == "/api/v1/hard-flags":
-                    viewer = optional_auth()
-                    scopes = set(viewer.get("scopes", ())) if viewer else set()
-                    can_review = bool(scopes & {"publish", "admin"})
-                    default_status = "pending_review" if can_review else "active"
-                    res = self.store.list_hard_flags(
-                        status=q1("status", default_status),
-                        desk=q1("desk") or None,
-                        task_id=q1("task_id") or None,
-                        flagger_handle=q1("flagger_handle") or None,
-                        limit=int(q1("limit", "50")),
-                        offset=int(q1("offset", "0")),
-                        include_review_details=can_review,
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-                m = re.fullmatch(r"/api/v1/hard-flags/([1-9][0-9]*)", path)
-                if m:
-                    require_auth("publish")
-                    self._send_json(handler, 200, self.store.get_hard_flag(int(m.group(1))))
-                    return
-                if path == "/api/v1/admin/hard-flag-permissions":
-                    require_auth("admin")
-                    inc = q1("include_restored") in ("1", "true", "yes")
-                    perms = self.store.list_hard_flag_permissions(
-                        include_restored=inc,
-                        limit=int(q1("limit", "100")),
-                    )
-                    self._send_json(handler, 200, {"permissions": perms})
-                    return
                 if path == "/api/v1/admin/tokens":
                     actor = require_token_manager()
                     body = self._read_json(handler)

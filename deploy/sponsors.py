@@ -264,8 +264,8 @@ AI_WORKS_URL = "https://www.zhihu.com/project/detail/210995"
 ZHIHU_DISCUSS_URL = "https://www.zhihu.com/question/2108591052059665116"
 
 
-def coinitiator_lockup(path, lang, prefix, *, placement="hero_colophon"):
-    zh = lang == "zh"
+def public_credits(path, prefix):
+    """Resolve only published display assets shared by the two renderers."""
     logo_path = None
     co_url = ZHIHU_SCIENCE_URL
     avatar_url = INITIATOR_AVATAR_FALLBACK
@@ -292,6 +292,14 @@ def coinitiator_lockup(path, lang, prefix, *, placement="hero_colophon"):
                         avatar_url = linked[0]
         except sqlite3.Error:
             pass
+    return {"avatar_url": avatar_url, "profile_url": INITIATOR_URL,
+            "organization_url": co_url, "logo_url": logo_path, "project_url": AI_WORKS_URL}
+
+
+def coinitiator_lockup(path, lang, prefix, *, placement="hero_colophon"):
+    zh = lang == "zh"
+    credits = public_credits(path, prefix)
+    logo_path, co_url, avatar_url = credits["logo_url"], credits["organization_url"], credits["avatar_url"]
     co_name = "知乎科学" if zh else "Zhihu Science"
     initiator_role = "发起人" if zh else "Initiator"
     co_role = "联合发起：" if zh else "Co-initiator:"
@@ -341,19 +349,29 @@ def footer_credit(path, lang, prefix):
     return f'<div class="footer-credit-line">{coinitiator_lockup(path, lang, prefix, placement="footer_colophon")}</div>'
 
 
-def wall(path, lang, prefix):
+def public_logos(path, prefix):
     with closing(connect_service(path)) as db:
         rows = db.execute(f"SELECT id,name,website,kind,revision,owner,{logo_publication.published_column()} FROM sponsor_logos "
                           f"WHERE state='approved' AND participant_duplicate=0 ORDER BY {DISPLAY_ORDER}").fetchall()
+    return [
+        {"id": ident, "name": name, "website": website, "kind": kind or "participant",
+         "logo_url": logo_publication.display_url(ident, revision, prefix, published, owner)}
+        for ident, name, website, kind, revision, owner, published in rows
+        if (kind or "participant") in KINDS
+    ]
+
+
+def wall(path, lang, prefix):
+    rows = public_logos(path, prefix)
     zh = lang == "zh"
     sections = []
     for kind, meta in KINDS.items():
         cards = []
-        for ident, name, website, row_kind, revision, owner, published in rows:
-            if (row_kind or "participant") != kind:
+        for row in rows:
+            if row["kind"] != kind:
                 continue
+            ident, name, website, src = row["id"], row["name"], row["website"], row["logo_url"]
             alt = escape(name) if website else ""
-            src = logo_publication.display_url(ident, revision, prefix, published, owner)
             image = (f'<img loading="lazy" decoding="async" '
                      f'src="{src}" alt="{alt}">')
             if website:

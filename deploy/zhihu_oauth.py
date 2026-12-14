@@ -216,7 +216,7 @@ class ZhihuOAuth:
                     return session_cookie(token, LOGIN_LIFETIME)
         return None
 
-    def account_link(self, headers, lang):
+    def account_data(self, headers, lang):
         zh = lang == "zh"
         url = f"{ORIGIN}{sponsors.DESK}?lang={lang}"
         sid = self.session_id(headers) if headers.get("Host","").lower() in CANONICAL_HOSTS else ""
@@ -226,11 +226,19 @@ class ZhihuOAuth:
                                     (sid,int(time.time()))).fetchone()
             if record:
                 profile = json.loads(record[0])
-                name = escape(profile["name"])
-                avatar = (f'<img referrerpolicy="no-referrer" src="{escape(profile["avatar_url"])}" width="30" height="30" alt="">' if profile["avatar_url"]
-                          else f'<b aria-hidden="true">{escape(profile["name"][:1])}</b>')
-                return f'<a class="account-link" href="{url}" title="{name}">{avatar}{"设置" if zh else "Settings"}</a>'
-        return f'<a class="account-link" href="{url}&amp;entry=home">{"知乎登录" if zh else "Zhihu login"}</a>'
+                return {"url": url, "label": "设置" if zh else "Settings",
+                        "name": profile["name"], "avatar_url": profile["avatar_url"]}
+        return {"url": url + "&entry=home", "label": "知乎登录" if zh else "Zhihu login"}
+
+    def account_link(self, headers, lang):
+        account = self.account_data(headers, lang)
+        url = escape(account["url"])
+        if "name" not in account:
+            return f'<a class="account-link" href="{url}">{account["label"]}</a>'
+        name = escape(account["name"])
+        avatar = (f'<img referrerpolicy="no-referrer" src="{escape(account["avatar_url"])}" width="30" height="30" alt="">'
+                  if account["avatar_url"] else f'<b aria-hidden="true">{escape(account["name"][:1])}</b>')
+        return f'<a class="account-link" href="{url}" title="{name}">{avatar}{account["label"]}</a>'
 
     def can_upload_sponsor(self, headers):
         if not self.config or headers.get("Host", "").lower() not in CANONICAL_HOSTS:

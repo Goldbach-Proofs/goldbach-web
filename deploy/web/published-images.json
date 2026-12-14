@@ -1,13 +1,14 @@
 {
-  "bundle": "c9370310ebc0888aaa4d6c07eacdac80f503871b78f6d3bc3352fc1e66564691",
+  "bundle": "c0542431d2ce3ce362a9a4ee40c3ea00837f615c85b32dc23ebd3c5d943ad059",
   "files": {
     "agent-icons.svg": "90fefd056b747dd30885fafa76d347d0d60ee5872c8d62e79703cd1579bfce01",
     "core-team-signup.svg": "94c33426c38a4d41e8e85daf5c29cb74ae572ede2100f20c578666011df9fdb6",
     "discussion-qr.svg": "f1915c2a2ed58611ba179f94347f4043cee136697ffede0b8c26acbe94e4fba3",
     "discussion-wechat-qr.svg": "482d334eaa91e5c28cba86f064f970bb95affd571ecba7494f4e7c70300db25c",
-    "goldbach-icon.svg": "b6c3c745b18f01775621cc047eccc871f30ae59e88210ece6d8055120bcce0be",
-    "site.css": "bfd8fd661222b90681982e7d8deb28478abe77ee6f22bc7b0df7d8bb4aa1e229",
-    "stage-results.png": "d28df5d61dd36e168635951a254ec73a45acab71f9d8d1589e0cc5f9655ca2c2",
+    "goldbach-icon.svg": "a2278965593ceed888786915b9b1ff4332b1685ccfc5286faaf5a5f362d1f1c4",
+    "participation-github-star.jpg": "d229bbd09cac5f6a090d43c9e49c9aa5b13763b467c822e4b41e1fdd1c9b8579",
+    "site.css": "1e031524bd1ca3309881bd5b2220592767a2c4ce746ca7e4be6b0e2a430860e4",
+    "stage-results.png": "02f97bb8daebe7efd1a064274983ccb7f4a73767b8a24ad026e29503d38a2328",
     "wechat.svg": "0ed119aaa27f3a9d8fbf6c52ee629036c6cf6bb672a4ef5102bd9af774b51aec"
   },
   "logos": [

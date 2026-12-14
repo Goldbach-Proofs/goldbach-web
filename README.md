@@ -12,6 +12,10 @@ The independent data timer fetches branch refs into a bare Git store. It publish
 
 `/versions` compares two branches or full commit IDs. Its API exposes paginated file and line statistics, per-file Lean patches and versioned catalogue or source content. Claims, verdicts, points and presence belong to the database and are excluded from snapshots.
 
+## 独立前端
+
+[goldbach-frontend](https://github.com/Goldbach-Proofs/goldbach-frontend) 使用 Vite 和 React。目录、研究台资料、账号入口、捐赠、社区和变更记录的只读接口见 [前端 API](docs/frontend-api.md)。原站页面与原有 API 继续可用。
+
 ## Polling task lists
 
 Use `GET /api/v1/tasks?summary=1&limit=100` for polling. The envelope, filters, permissions and order are the same as the full list. Each task contains `id`, `desk`, `status`, `statement_sha256`, `updated_at`, `points` and `readiness`. Fetch `GET /api/v1/tasks/{id}` for the statement, metadata and flags. Omitting `summary` preserves the full list response.

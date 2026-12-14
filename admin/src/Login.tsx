@@ -4,12 +4,7 @@ import { ApiError, client, sessionPath, type Session } from './api'
 
 export function Brand() {
   return <div className="brand">
-    <svg className="brand-mark" viewBox="0 0 36 36" fill="none" aria-hidden="true">
-      <path d="M29 9a14 14 0 1 0 2.8 11H19" stroke="currentColor" strokeWidth="4" strokeLinecap="round"/>
-      <path d="M3 25 17.8 17 31 10" stroke="currentColor" strokeWidth="1.75"/>
-      <circle cx="18" cy="17" r="4.5" fill="currentColor"/>
-      <circle cx="31" cy="9" r="3.5" fill="currentColor"/>
-    </svg>Goldbach</div>
+    <img className="brand-mark" src="/goldbach-icon.svg?v=a2278965" alt="" />Goldbach</div>
 }
 
 // A parametric, twisted torus. Draw the two families of curves separately

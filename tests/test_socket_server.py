@@ -493,6 +493,18 @@ class ConcurrencyTests(GatewayTestCase):
         self.assertEqual(recorder.wait_for(lambda r: r.finished == 3), (0, 1, 3, 3))
         self.assertTrue(c1.fileno() >= 0 and c2.fileno() >= 0 and c4.fileno() >= 0)
 
+    def test_socket_mode_validation_and_env_override(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GOLDBACH_SOCKET_MODE", None)
+            self.assertEqual(socket_server._socket_mode(), 0o666)
+        for raw, expected in (("0660", 0o660), ("660", 0o660), ("0600", 0o600), ("0666", 0o666)):
+            with patch.dict(os.environ, {"GOLDBACH_SOCKET_MODE": raw}):
+                self.assertEqual(socket_server._socket_mode(), expected)
+        for bad in ("0777", "0770", "04660", "0444", "0640", "not-octal"):
+            with patch.dict(os.environ, {"GOLDBACH_SOCKET_MODE": bad}):
+                with self.assertRaises(ValueError, msg=f"expected rejection for {bad!r}"):
+                    socket_server._socket_mode()
+
 
 if __name__ == "__main__":
     unittest.main()

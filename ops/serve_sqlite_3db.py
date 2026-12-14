@@ -220,6 +220,8 @@ def build(work, directory, origin):
         public_profiles = ZhihuOAuth.public_profiles
         def _connect(self):
             return _connect(self.db)
+        def account_data(self, headers, lang):
+            return {"url": None, "label": "本地只读" if lang == "zh" else "Local preview"}
         def account_link(self, headers, lang):
             return '<span>本地只读</span>' if lang == 'zh' else '<span>Local preview</span>'
     app.ZHIHU = Profiles()
@@ -326,6 +328,8 @@ def make_handler(app, *, published=False):
                 data = app.graph(slug)
                 data.pop('desks', None)
                 return self.public_json(data)
+            if path.startswith('/api/frontend/'):
+                return super().do_GET()
             if path in ('/community','/community/','/problems','/problems/') or path.removeprefix('/problems/') in app.PROBLEMS:
                 return super().do_GET()
             if not (desk and (sub in app.ASSETS or sub in ('/', '/platform-logo.svg', '/research-changes',

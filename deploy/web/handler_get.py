@@ -18,7 +18,7 @@ else:
     import sponsors
     from zhihu_oauth import BASE as ZHIHU_PATH
 
-from . import community_showcase, core_postgres, static_release
+from . import community_showcase, core_postgres, frontend, pages, static_release
 from .board import accepts_gzip, desk_has_task, public_verdicts, verdict_summary
 from .community import QR_CODES, qr_asset
 from .desk.workbench import online_counts
@@ -163,7 +163,11 @@ class GetRoutesMixin:
             wall_html = sponsors.wall(app.ZHIHU.db, lang, "../")
         except sqlite3.Error:
             wall_html = ""
-        directory = app.directory_page(lang).replace("</main>", "</main>" + wall_html, 1)
+        try:
+            directory = app.directory_page(lang).replace("</main>", "</main>" + wall_html, 1)
+        except sqlite3.Error:
+            # Never return a directory without the visibility filter.
+            return self.reply(503, b"{}", cache="no-store")
         directory = directory.replace("<!-- account -->", app.ZHIHU.account_link(self.headers, lang), 1)
         directory = app.version_assets(directory, "../")
         return self.reply(200, directory.encode(), "text/html", lang)
@@ -439,7 +443,7 @@ class GetRoutesMixin:
             return self.reply(503, b'{"error":"rankings unavailable"}')
         return self.public_json(payload, cache="public, max-age=10")
 
-    def _get_api_donations(self, url):
+    def _get_api_donations(self, url, *, structured=False):
         """One page of the donation board, so the home page never ships the full ledger."""
         app = self.APP
         params = parse_qs(url.query, keep_blank_values=True)
@@ -455,7 +459,7 @@ class GetRoutesMixin:
         if not donations.enabled():
             return self.reply(404, b'{"error":"donations disabled"}')
         try:
-            payload = donations.panel(app.ZHIHU.db, lang, tab, int(page), query)
+            payload = donations.panel(app.ZHIHU.db, lang, tab, int(page), query, structured=structured)
         except sqlite3.Error:
             return self.reply(503, b'{"error":"donations unavailable"}')
         return self.public_json(payload, cache="public, max-age=20")
@@ -582,6 +586,8 @@ class GetRoutesMixin:
             return self.reply(404, b"{}")
         if url.path.startswith("/api/v1/") or url.path in ("/downloads/gb.py", "/downloads/goldbach-cli/gb.py"):
             return app.CONTROL_PLANE.handle_request(self, "GET")
+        if url.path.startswith("/api/frontend/"):
+            return frontend.respond(self, url)
         if url.path == "/internal/workbench/online":
             return self._get_workbench_online()
         if url.path == "/api/metrics":
@@ -607,7 +613,7 @@ class GetRoutesMixin:
         if url.path == ZHIHU_PATH or url.path.startswith(ZHIHU_PATH + "/"):
             return self.zhihu_request(url.path, url.query)
         twin_primes_path = f"/problems/{TWIN_PRIMES_SLUG}"
-        demo = not getattr(app, "THREE_DB_DIR", None) and TWIN_PRIMES_SLUG not in app.PROBLEMS
+        demo = pages.twin_primes_demo(app)
         if (url.path in {"/community", "/problems"} or (demo and url.path == twin_primes_path)
                 or url.path.removeprefix("/problems/") in app.PROBLEMS):
             self.send_response(308)
@@ -631,7 +637,7 @@ class GetRoutesMixin:
         if path == "/api/desk/task":
             return self._get_desk_task_module(desk, slug, url)
         if path == "/health":
-            status, frontend = static_release.health(app.SITE_REVISION)
+            status, frontend_health = static_release.health(app.SITE_REVISION)
             cp = getattr(app, "CONTROL_PLANE", None)
             extra_ci = (
                 {
@@ -644,7 +650,7 @@ class GetRoutesMixin:
             return self.reply(
                 status,
                 json.dumps({
-                    **frontend,
+                    **frontend_health,
                     **extra_ci,
                     "catalogue_revision": app.RELEASE_SHA,
                     "site_revision": app.SITE_REVISION,

@@ -135,7 +135,7 @@ def _card(work, lang, *, featured=False, github=False):
     )
 
 
-def _public_url(url):
+def public_url(url):
     if not url or any(c.isspace() or ord(c) < 32 or c == "\\" for c in url):
         return False
     try:
@@ -161,7 +161,7 @@ def render(app, lang, host):
         message = "社区投稿暂时无法加载。" if zh else "Community submissions are temporarily unavailable."
         submissions = f'<p class="showcase-notice">{message}</p>'
     else:
-        cards = "".join(_card(work, lang) for work in works if _public_url(work["url"]))
+        cards = "".join(_card(work, lang) for work in works if public_url(work["url"]))
         submissions = ""
         if cards:
             heading = "社区投稿" if zh else "Community submissions"
