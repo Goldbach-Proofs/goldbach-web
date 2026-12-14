@@ -4615,6 +4615,15 @@ class PlatformStore:
             rows = _queue_reads.pending_jobs(self._conn, now=int(time.time()), limit=max(1, min(64, int(limit))))
         return [_queue_reads.dispatch_item(row) for row in rows]
 
+    def list_stale_ci_v4_jobs(self, *, stale_before: int, limit: int = 64) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = _queue_reads.stale_dispatched_v4_jobs(
+                self._conn,
+                stale_before=int(stale_before),
+                limit=max(1, min(256, int(limit))),
+            )
+        return [_queue_reads.stale_job_item(row) for row in rows]
+
     def mark_ci_v4_dispatched(self, job_id: str) -> str:
         now = int(time.time())
         with self._tx():

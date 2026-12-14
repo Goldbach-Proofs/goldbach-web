@@ -40,6 +40,10 @@ DEFAULT_CI_DISPATCH_MODE: Literal["v4"] = "v4"
 DEFAULT_CI_V4_URL = "http://127.0.0.1:8780"
 WEBHOOK_MAX_SKEW_S = 300
 DEFAULT_LOG_TAIL_BYTES = 32768
+DEFAULT_RECONCILE_INTERVAL_S = 300.0
+DEFAULT_RECONCILE_STALE_AFTER_S = 1800
+DEFAULT_RECONCILE_MISSING_AFTER_S = 7200
+DEFAULT_RECONCILE_BATCH_LIMIT = 16
 _LOG_TIMEOUT_S = 2.5
 _LOG_CONCURRENCY = 4
 _PROGRESS_ORDER = {
@@ -96,6 +100,51 @@ def get_ci_v4_callback_base(public_origin: str = "") -> str:
 def effective_ci_dispatch_mode() -> Literal["v4"]:
     """Return active dispatch backend (always 'v4'; legacy CI v3 runtime is retired)."""
     return "v4"
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
+
+
+def get_ci_v4_reconcile_interval_s() -> float:
+    return max(0.0, _env_float("GOLDBACH_CI_V4_RECONCILE_INTERVAL_SECONDS", DEFAULT_RECONCILE_INTERVAL_S))
+
+
+def get_ci_v4_reconcile_stale_after_s() -> int:
+    return _env_int("GOLDBACH_CI_V4_RECONCILE_STALE_AFTER_SECONDS", DEFAULT_RECONCILE_STALE_AFTER_S, minimum=60)
+
+
+def get_ci_v4_reconcile_missing_after_s() -> int:
+    return _env_int("GOLDBACH_CI_V4_RECONCILE_MISSING_AFTER_SECONDS", DEFAULT_RECONCILE_MISSING_AFTER_S, minimum=300)
+
+
+def _is_ci_v4_job_not_found(exc: "CiV4HttpError") -> bool:
+    if exc.status != 404:
+        return False
+    body = exc.body
+    if isinstance(body, dict):
+        if body.get("code") == "job_not_found":
+            return True
+        detail = body.get("detail")
+        if isinstance(detail, dict) and detail.get("code") == "job_not_found":
+            return True
+    return False
 
 
 def sign_ci_v4_webhook(secret: str, raw_body: bytes, *, timestamp: int | None = None) -> tuple[str, str]:
@@ -334,6 +383,21 @@ class CiV4Client:
         )
         return self._open(req)
 
+    def get_job(self, job_id: str, *, timeout_s: float = 10.0) -> tuple[int, dict[str, Any]]:
+        tok = self.token
+        if not tok:
+            raise RuntimeError("GOLDBACH_CI_V4_TOKEN is not configured")
+        req = urllib.request.Request(
+            f"{self.base_url}/ci/v4/jobs/{urllib.parse.quote(job_id, safe='')}",
+            method="GET",
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Accept": "application/json",
+                "User-Agent": "goldbach-web-ci-v4-bridge/1.0",
+            },
+        )
+        return self._open(req, timeout_s=timeout_s)
+
     def get_job_log(
         self,
         job_id: str,
@@ -457,20 +521,48 @@ class CiV4Dispatcher:
         public_origin: str = "",
         client: CiV4Client | None = None,
         on_job_rejected: Callable[[str, dict[str, Any]], None] | None = None,
+        on_event_applied: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+        on_archived_applied: Callable[[dict[str, Any]], None] | None = None,
         poll_interval_s: float = 5.0,
         cancel_retry_delays: tuple[float, ...] = DEFAULT_CANCEL_RETRY_DELAYS,
+        reconcile_interval_s: float | None = None,
+        reconcile_stale_after_s: int | None = None,
+        reconcile_missing_after_s: int | None = None,
     ):
         self.store = store
         self.public_origin = public_origin
         self.client = client or CiV4Client()
         self.on_job_rejected = on_job_rejected
+        self.on_event_applied = on_event_applied
+        self.on_archived_applied = on_archived_applied
         self.poll_interval_s = poll_interval_s
         self.cancel_retry_delays = tuple(float(d) for d in cancel_retry_delays) or (0.0,)
+        self.reconcile_interval_s = (
+            max(0.0, float(reconcile_interval_s))
+            if reconcile_interval_s is not None
+            else get_ci_v4_reconcile_interval_s()
+        )
+        self.reconcile_stale_after_s = (
+            max(1, int(reconcile_stale_after_s))
+            if reconcile_stale_after_s is not None
+            else get_ci_v4_reconcile_stale_after_s()
+        )
+        self.reconcile_missing_after_s = (
+            max(1, int(reconcile_missing_after_s))
+            if reconcile_missing_after_s is not None
+            else get_ci_v4_reconcile_missing_after_s()
+        )
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._cancel_lock = threading.Lock()
         self._inflight_cancels: set[str] = set()
+        self._reconcile_cooldown: dict[str, float] = {}
+        self._next_reconcile_at = (
+            time.monotonic() + min(60.0, self.reconcile_interval_s)
+            if self.reconcile_interval_s > 0
+            else float("inf")
+        )
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -551,8 +643,252 @@ class CiV4Dispatcher:
                 self.dispatch_pending_once()
             except Exception:
                 LOG.exception("CI v4 dispatcher loop error")
+            if (
+                not self._stop.is_set()
+                and self.reconcile_interval_s > 0
+                and time.monotonic() >= self._next_reconcile_at
+            ):
+                try:
+                    stats = self.reconcile_stale_once()
+                    if stats.get("reconciled", 0) > 0 and stats.get("checked", 0) >= DEFAULT_RECONCILE_BATCH_LIMIT:
+                        self._next_reconcile_at = time.monotonic() + min(10.0, self.reconcile_interval_s)
+                    else:
+                        self._next_reconcile_at = time.monotonic() + self.reconcile_interval_s
+                except Exception:
+                    LOG.exception("CI v4 stale-job reconciler error")
+                    self._next_reconcile_at = time.monotonic() + self.reconcile_interval_s
             if not self._stop.is_set():
                 self._wake.wait(timeout=self.poll_interval_s)
+
+    def _remote_ids_for_stale_item(self, item: dict[str, Any]) -> list[str]:
+        job_id = str(item["id"])
+        if item.get("kind") == "check_statement":
+            total = int(item.get("statement_count") or 0)
+            if total > 1:
+                done = item.get("subresults") or {}
+                return [f"{job_id}__s{idx}" for idx in range(total) if str(idx) not in done]
+        return [job_id]
+
+    def _apply_reconciled_event(self, event_body: dict[str, Any]) -> dict[str, Any]:
+        res = self.store.apply_ci_v4_event(event_body)
+        if self.on_event_applied is not None:
+            self.on_event_applied(event_body, res)
+        return res
+
+    def _reconcile_archive_if_present(self, remote_id: str, doc: dict[str, Any]) -> bool:
+        if str(doc.get("archive_status") or "").strip().lower() != "archived":
+            return False
+        commit_sha = str(doc.get("archive_commit_sha") or "").strip().lower()
+        module = str(doc.get("module") or "").strip()
+        if not module or not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
+            return False
+        arch_body = {
+            "event_id": f"reconcile-archive:{remote_id}:{commit_sha}",
+            "job_id": remote_id,
+            "module": module,
+            "archive_status": "archived",
+            "commit_sha": commit_sha,
+            "pr_url": str(doc.get("archive_pr_url") or "").strip(),
+        }
+        try:
+            arch_res = self.store.apply_ci_v4_archived(arch_body)
+        except Exception as exc:
+            LOG.info("CI v4 reconciler skipped archive sync for %s (%s): %s", remote_id, module, exc)
+            return False
+        if self.on_archived_applied is not None:
+            self.on_archived_applied(arch_res)
+        return bool(arch_res.get("entries") and not arch_res.get("duplicate"))
+
+    def reconcile_stale_once(
+        self,
+        *,
+        limit: int = DEFAULT_RECONCILE_BATCH_LIMIT,
+        stale_after_s: int | None = None,
+        missing_after_s: int | None = None,
+        respect_cooldown: bool = True,
+    ) -> dict[str, int]:
+        """Poll CI v4 Master for stale dispatched jobs whose webhooks may have dropped."""
+        stats = {
+            "checked": 0,
+            "reconciled": 0,
+            "archived": 0,
+            "progressed": 0,
+            "still_active": 0,
+            "missing": 0,
+            "errors": 0,
+        }
+        if self._stop.is_set() or not self.client.token:
+            return stats
+        if not hasattr(self.store, "list_stale_ci_v4_jobs"):
+            return stats
+
+        eff_limit = max(1, min(64, int(limit)))
+        eff_stale = self.reconcile_stale_after_s if stale_after_s is None else max(0, int(stale_after_s))
+        eff_missing = self.reconcile_missing_after_s if missing_after_s is None else max(0, int(missing_after_s))
+        now = int(time.time())
+        now_mono = time.monotonic()
+
+        # Prune expired per-job cooldown markers.
+        if self._reconcile_cooldown:
+            self._reconcile_cooldown = {k: v for k, v in self._reconcile_cooldown.items() if v > now_mono}
+
+        candidates = self.store.list_stale_ci_v4_jobs(
+            stale_before=now - eff_stale,
+            limit=max(eff_limit * 4, 64),
+        )
+        cooldown_s = max(60.0, self.reconcile_interval_s)
+
+        for item in candidates:
+            if self._stop.is_set() or stats["checked"] >= eff_limit:
+                break
+            job_id = str(item["id"])
+            if respect_cooldown and now_mono < self._reconcile_cooldown.get(job_id, 0.0):
+                continue
+
+            remote_ids = self._remote_ids_for_stale_item(item)
+            if not remote_ids:
+                self._reconcile_cooldown[job_id] = now_mono + cooldown_s
+                continue
+
+            kind = str(item.get("kind") or "")
+            dispatched_at = int(item.get("ci_v4_dispatched_at") or item.get("created_at") or now)
+            saw_active = False
+            saw_error = False
+
+            for remote_id in remote_ids:
+                if self._stop.is_set() or stats["checked"] >= eff_limit:
+                    break
+                stats["checked"] += 1
+                try:
+                    status_code, doc = self.client.get_job(remote_id)
+                except CiV4HttpError as exc:
+                    if _is_ci_v4_job_not_found(exc):
+                        if now - dispatched_at >= eff_missing:
+                            ev = {
+                                "event_id": f"reconcile:{remote_id}:missing:{dispatched_at}",
+                                "event_type": "completed",
+                                "job_id": remote_id,
+                                "verdict": "error",
+                                "status": "error",
+                                "error_code": "ci_job_not_found",
+                                "diagnostic": "CI v4 Master returned 404 job_not_found during stale-job reconciliation",
+                                "manifest": {},
+                                "metrics": {},
+                            }
+                            LOG.warning(
+                                "CI v4 reconciler closing missing job %s (dispatched %ds ago): 404 job_not_found",
+                                remote_id,
+                                now - dispatched_at,
+                            )
+                            res = self._apply_reconciled_event(ev)
+                            stats["missing"] += 1
+                            stats["reconciled"] += 1
+                            if not res.get("partial"):
+                                break
+                        else:
+                            saw_active = True
+                            LOG.info(
+                                "CI v4 reconciler observed 404 for %s (age %ds < %ds); deferring",
+                                remote_id,
+                                now - dispatched_at,
+                                eff_missing,
+                            )
+                        continue
+                    stats["errors"] += 1
+                    saw_error = True
+                    LOG.warning("CI v4 reconciler HTTP %d for %s; stopping pass", exc.status, remote_id)
+                    break
+                except Exception as exc:
+                    stats["errors"] += 1
+                    saw_error = True
+                    LOG.warning("CI v4 reconciler query error for %s: %s; stopping pass", remote_id, exc)
+                    break
+
+                if status_code != 200 or not isinstance(doc, dict):
+                    stats["errors"] += 1
+                    saw_error = True
+                    continue
+
+                remote_status = str(doc.get("status") or "").strip().lower()
+                remote_verdict = str(doc.get("verdict") or "").strip().lower()
+                attempt = doc.get("attempt")
+                attempt_field = {"attempt": attempt} if type(attempt) is int else {}
+                worker_id = str(doc.get("worker_id") or "").strip()
+                marker = str(doc.get("finished_at") or doc.get("phase_updated_at") or attempt or 0)
+
+                if remote_verdict in ("accepted", "rejected", "error") or remote_status in ("accepted", "rejected", "error"):
+                    verdict = remote_verdict if remote_verdict in ("accepted", "rejected", "error") else remote_status
+                    ev = {
+                        "event_id": f"reconcile:{remote_id}:{verdict}:{marker}",
+                        "event_type": "completed",
+                        "job_id": remote_id,
+                        "verdict": verdict,
+                        "status": remote_status or verdict,
+                        "diagnostic": str(doc.get("diagnostic") or ""),
+                        "error_code": str(doc.get("error_code") or ""),
+                        "manifest": doc.get("manifest") if isinstance(doc.get("manifest"), dict) else {},
+                        "metrics": doc.get("metrics") if isinstance(doc.get("metrics"), dict) else {},
+                        "worker_id": worker_id,
+                        **attempt_field,
+                    }
+                    res = self._apply_reconciled_event(ev)
+                    LOG.info(
+                        "CI v4 reconciler converged %s -> %s (duplicate=%s, ignored=%s, partial=%s)",
+                        remote_id,
+                        verdict,
+                        bool(res.get("duplicate")),
+                        bool(res.get("ignored")),
+                        bool(res.get("partial")),
+                    )
+                    if not res.get("duplicate") and not res.get("ignored"):
+                        stats["reconciled"] += 1
+                    if kind in ("verify", "assembly") and verdict == "accepted" and not res.get("ignored"):
+                        if self._reconcile_archive_if_present(remote_id, doc):
+                            stats["archived"] += 1
+                    if not res.get("partial"):
+                        break
+                elif remote_status == "cancelled":
+                    diag = str(doc.get("diagnostic") or doc.get("phase_detail") or "cancelled_on_ci").strip()
+                    ev = {
+                        "event_id": f"reconcile:{remote_id}:cancelled:{marker}",
+                        "event_type": "cancelled",
+                        "job_id": remote_id,
+                        "phase": "cancelled",
+                        "phase_detail": diag,
+                        "diagnostic": diag,
+                        "worker_id": worker_id,
+                        **attempt_field,
+                    }
+                    res = self._apply_reconciled_event(ev)
+                    if not res.get("duplicate") and not res.get("ignored"):
+                        stats["reconciled"] += 1
+                    break
+                elif remote_status in ("queued", "running"):
+                    saw_active = True
+                    stats["still_active"] += 1
+                    if remote_status == "running" and item.get("state") == "queued" and remote_id == job_id:
+                        phase = str(doc.get("phase") or "running").strip() or "running"
+                        prog_ev = {
+                            "event_id": f"reconcile:{remote_id}:running:{attempt or 0}:{phase}",
+                            "event_type": "running",
+                            "job_id": remote_id,
+                            "phase": phase,
+                            "worker_id": worker_id,
+                            **attempt_field,
+                        }
+                        prog_res = self._apply_reconciled_event(prog_ev)
+                        if not prog_res.get("duplicate") and not prog_res.get("ignored"):
+                            stats["progressed"] += 1
+                else:
+                    saw_active = True
+
+            if saw_error:
+                self._reconcile_cooldown[job_id] = now_mono + cooldown_s
+                break
+            if saw_active:
+                self._reconcile_cooldown[job_id] = now_mono + cooldown_s
+
+        return stats
 
     def dispatch_pending_once(self, *, limit: int = 16) -> int:
         if self._stop.is_set() or not self.client.token:

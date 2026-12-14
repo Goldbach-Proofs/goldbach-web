@@ -85,6 +85,8 @@ class ControlPlane:
             public_origin=self.public_origin,
             client=ci_v4_client,
             on_job_rejected=self._sync_completed_job_outcome,
+            on_event_applied=self._handle_ci_v4_event_outcome,
+            on_archived_applied=self._handle_ci_v4_archived_outcome,
         )
         if start_ci_v4_dispatcher:
             self.ci_v4_dispatcher.start()
@@ -203,6 +205,68 @@ class ControlPlane:
                     )
         elif res.get("verdict") in ("rejected", "error"):
             bridge.sync_rejected_to_desk(self.app_view, self.store, job_id, res)
+
+    def _handle_ci_v4_event_outcome(
+        self,
+        body: dict[str, Any],
+        res: dict[str, Any],
+        *,
+        raise_on_recovery_busy: bool = False,
+    ) -> None:
+        if res.get("needs_remote_cancel"):
+            remote_cancel_id = str(res.get("remote_job_id") or body.get("job_id") or "").strip()
+            if remote_cancel_id:
+                self.ci_v4_dispatcher.cancel_remote_async(remote_cancel_id, reason="cancelled_by_user")
+        if (res.get("duplicate") or res.get("ignored")) and res.get("reason") != "unknown_job":
+            target_job_id = str(res.get("job_id") or body.get("job_id") or "").strip()
+            if target_job_id:
+                try:
+                    bridge.recover_bound_jobs(
+                        self.app_view,
+                        self.store,
+                        job_id=target_job_id,
+                        lock_timeout=5.0,
+                    )
+                except TimeoutError:
+                    if raise_on_recovery_busy:
+                        raise StoreError(
+                            "recovery_in_progress",
+                            f"outbox recovery already running for job {target_job_id}",
+                            status=503,
+                        )
+                    LOG.warning("outbox recovery already running for job %s during reconciliation", target_job_id)
+        if not res.get("duplicate") and not res.get("ignored") and not res.get("partial"):
+            target_job_id = str(res.get("job_id") or body.get("job_id") or "")
+            if res.get("verdict") in ("accepted", "rejected", "error"):
+                self._sync_completed_job_outcome(target_job_id, res)
+            elif res.get("event_type") == "cancelled":
+                cancel_diag = str(body.get("diagnostic") or body.get("phase_detail") or "").strip()
+                bridge.sync_cancelled_to_desk(
+                    self.app_view,
+                    self.store,
+                    target_job_id,
+                    reason=cancel_diag or "cancelled",
+                    diagnostic=cancel_diag,
+                )
+            if res.get("verdict") == "accepted":
+                # Wake dispatcher in case an accepted child proof unlocked a ready legacy assembly job
+                self.ci_v4_dispatcher.wake()
+
+    def _handle_ci_v4_archived_outcome(self, res: dict[str, Any]) -> None:
+        entries = res.get("entries") or []
+        if entries and not res.get("duplicate"):
+            queued_asms: list[str] = []
+            if self.app_view is not None:
+                if self.store.three_db_lifecycle is None:
+                    bridge.sync_archived_to_desk(self.app_view, self.store, entries)
+                desks = self.store.archived_proof_desks(res.get("modules") or [])
+                if desks:
+                    queued_asms = bridge.enqueue_ready_legacy_assemblies(
+                        self.app_view, self.store, desk_slugs=desks
+                    )
+            nudged = self.store.nudge_waiting_ci_v4_assemblies()
+            if queued_asms or nudged:
+                self.ci_v4_dispatcher.wake()
 
     def render_cli_bytes(self) -> bytes:
         if self.cli_path is not None and self.cli_path.is_file():
@@ -1286,41 +1350,7 @@ class ControlPlane:
                     if not isinstance(body, dict):
                         raise StoreError("invalid_json", "JSON body must be an object")
                     res = self.store.apply_ci_v4_event(body)
-                    if res.get("needs_remote_cancel"):
-                        remote_cancel_id = str(res.get("remote_job_id") or body.get("job_id") or "").strip()
-                        if remote_cancel_id:
-                            self.ci_v4_dispatcher.cancel_remote_async(remote_cancel_id, reason="cancelled_by_user")
-                    if (res.get("duplicate") or res.get("ignored")) and res.get("reason") != "unknown_job":
-                        target_job_id = str(res.get("job_id") or body.get("job_id") or "").strip()
-                        if target_job_id:
-                            try:
-                                bridge.recover_bound_jobs(
-                                    self.app_view,
-                                    self.store,
-                                    job_id=target_job_id,
-                                    lock_timeout=5.0,
-                                )
-                            except TimeoutError:
-                                raise StoreError(
-                                    "recovery_in_progress",
-                                    f"outbox recovery already running for job {target_job_id}",
-                                    status=503,
-                                )
-                    if not res.get("duplicate") and not res.get("ignored") and not res.get("partial"):
-                        if res.get("verdict") in ("accepted", "rejected", "error"):
-                            self._sync_completed_job_outcome(str(res.get("job_id") or body.get("job_id") or ""), res)
-                        elif res.get("event_type") == "cancelled":
-                            cancel_diag = str(body.get("diagnostic") or body.get("phase_detail") or "").strip()
-                            bridge.sync_cancelled_to_desk(
-                                self.app_view,
-                                self.store,
-                                str(res.get("job_id") or body.get("job_id") or ""),
-                                reason=cancel_diag or "cancelled",
-                                diagnostic=cancel_diag,
-                            )
-                        if res.get("verdict") == "accepted":
-                            # Wake dispatcher in case an accepted child proof unlocked a ready legacy assembly job
-                            self.ci_v4_dispatcher.wake()
+                    self._handle_ci_v4_event_outcome(body, res, raise_on_recovery_busy=True)
                     self._send_json(handler, 200, res)
                     return
 
@@ -1341,20 +1371,7 @@ class ControlPlane:
                     if not isinstance(body, dict):
                         raise StoreError("invalid_json", "JSON body must be an object")
                     res = self.store.apply_ci_v4_archived(body)
-                    entries = res.get("entries") or []
-                    if entries and not res.get("duplicate"):
-                        queued_asms: list[str] = []
-                        if self.app_view is not None:
-                            if self.store.three_db_lifecycle is None:
-                                bridge.sync_archived_to_desk(self.app_view, self.store, entries)
-                            desks = self.store.archived_proof_desks(res.get("modules") or [])
-                            if desks:
-                                queued_asms = bridge.enqueue_ready_legacy_assemblies(
-                                    self.app_view, self.store, desk_slugs=desks
-                                )
-                        nudged = self.store.nudge_waiting_ci_v4_assemblies()
-                        if queued_asms or nudged:
-                            self.ci_v4_dispatcher.wake()
+                    self._handle_ci_v4_archived_outcome(res)
                     self._send_json(handler, 200, res)
                     return
 
