@@ -265,33 +265,38 @@ ZHIHU_DISCUSS_URL = "https://www.zhihu.com/question/2108591052059665116"
 
 
 def public_credits(path, prefix):
-    """Resolve only published display assets shared by the two renderers."""
+    if path:
+        try:
+            with closing(connect_service(path, pooled_read=True)) as db:
+                return _credits(db, prefix)
+        except sqlite3.Error:
+            pass
+    return _credits(None, prefix)
+
+
+def _credits(db, prefix):
     logo_path = None
     co_url = ZHIHU_SCIENCE_URL
     avatar_url = INITIATOR_AVATAR_FALLBACK
-    if path:
-        try:
-            with closing(connect_service(path)) as db:
-                row = db.execute(
-                    f"SELECT id, revision, website, owner, {logo_publication.published_column()} FROM sponsor_logos "
-                    f"WHERE state='approved' AND participant_duplicate=0 AND name='知乎科学' "
-                    f"ORDER BY {DISPLAY_ORDER} LIMIT 1"
-                ).fetchone()
-                if row:
-                    ident, revision, website, owner, published = row
-                    logo_path = logo_publication.display_url(ident, revision, prefix, published, owner)
-                    if website:
-                        co_url = website
-                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='links'").fetchone():
-                    linked = db.execute(
-                        "SELECT avatar_url FROM links WHERE (profile_url=? OR lower(handle)='cgandgameenginelearner') "
-                        "AND avatar_url != '' LIMIT 1",
-                        (INITIATOR_URL,),
-                    ).fetchone()
-                    if linked and linked[0]:
-                        avatar_url = linked[0]
-        except sqlite3.Error:
-            pass
+    if db is not None:
+        row = db.execute(
+            f"SELECT id, revision, website, owner, {logo_publication.published_column()} FROM sponsor_logos "
+            f"WHERE state='approved' AND participant_duplicate=0 AND name='知乎科学' "
+            f"ORDER BY {DISPLAY_ORDER} LIMIT 1"
+        ).fetchone()
+        if row:
+            ident, revision, website, owner, published = row
+            logo_path = logo_publication.display_url(ident, revision, prefix, published, owner)
+            if website:
+                co_url = website
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='links'").fetchone():
+            linked = db.execute(
+                "SELECT avatar_url FROM links WHERE (profile_url=? OR lower(handle)='cgandgameenginelearner') "
+                "AND avatar_url != '' LIMIT 1",
+                (INITIATOR_URL,),
+            ).fetchone()
+            if linked and linked[0]:
+                avatar_url = linked[0]
     return {"avatar_url": avatar_url, "profile_url": INITIATOR_URL,
             "organization_url": co_url, "logo_url": logo_path, "project_url": AI_WORKS_URL}
 
@@ -350,8 +355,12 @@ def footer_credit(path, lang, prefix):
 
 
 def public_logos(path, prefix):
-    with closing(connect_service(path)) as db:
-        rows = db.execute(f"SELECT id,name,website,kind,revision,owner,{logo_publication.published_column()} FROM sponsor_logos "
+    with closing(connect_service(path, pooled_read=True)) as db:
+        return _logos(db, prefix)
+
+
+def _logos(db, prefix):
+    rows = db.execute(f"SELECT id,name,website,kind,revision,owner,{logo_publication.published_column()} FROM sponsor_logos "
                           f"WHERE state='approved' AND participant_duplicate=0 ORDER BY {DISPLAY_ORDER}").fetchall()
     return [
         {"id": ident, "name": name, "website": website, "kind": kind or "participant",
@@ -359,6 +368,28 @@ def public_logos(path, prefix):
         for ident, name, website, kind, revision, owner, published in rows
         if (kind or "participant") in KINDS
     ]
+
+
+# Keep a single public snapshot per running site. Never cache account data,
+# translated labels, domain-specific filing information or expiring invitations.
+_ASSETS_LOCK = Lock()
+_ASSETS_TTL = 5.0
+
+
+def site_assets(site):
+    with _ASSETS_LOCK:
+        cached = getattr(site, "_sponsor_assets", None)
+        if cached and cached[0] == site.db and time.monotonic() < cached[1]:
+            return cached[2]
+        with closing(connect_service(site.db, pooled_read=True)) as db:
+            assets = _logos(db, "/"), _credits(db, "/")
+        site._sponsor_assets = (site.db, time.monotonic() + _ASSETS_TTL, assets)
+        return assets
+
+
+def invalidate_site_assets(site):
+    with _ASSETS_LOCK:
+        site._sponsor_assets = None
 
 
 def wall(path, lang, prefix):

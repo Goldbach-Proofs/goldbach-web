@@ -31,8 +31,10 @@ from threading import Thread
 from urllib.request import Request, urlopen
 
 if __package__:
+    from .web import supporter_index
     from .web.three_db_guard import connect_service
 else:
+    from web import supporter_index
     from web.three_db_guard import connect_service
 
 # The board ships its own stylesheet inline: site.css is pinned by the CDN publication receipt
@@ -318,6 +320,8 @@ def store_orders(db, items, *, source, confirmed, now=None):
                    WHERE out_trade_no=? AND (confirmed=0 OR total_cents!=? OR status!=? OR remark!=?)""",
                 (*row[:8], order["out_trade_no"], order["total_cents"], order["status"], order["remark"]),
             ).rowcount
+    if confirmed and (inserted or updated):
+        set_sync(db, "supporters_revision", os.urandom(16).hex())
     return inserted, updated
 
 
@@ -340,6 +344,8 @@ def store_sponsors(db, items):
              _stamp(item.get("first_pay_time") or item.get("create_time")), _stamp(item.get("last_pay_time"))),
         )
         written += 1
+    if written:
+        set_sync(db, "supporters_revision", os.urandom(16).hex())
     return written
 
 
@@ -601,7 +607,7 @@ def _supporters(db):
     return [row for row in rows if not row["anonymous"]], [row for row in rows if row["anonymous"]]
 
 
-def _panel(db, T, tab, page, query, now, size, *, structured=False):
+def _panel(db, T, tab, page, query, now, size, *, path, structured=False):
     """Keep the existing HTML contract and offer the same public rows as data."""
     today = datetime.fromtimestamp(now, CN_TZ)
     start_today = int(today.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
@@ -609,18 +615,12 @@ def _panel(db, T, tab, page, query, now, size, *, structured=False):
     data = {"tab": tab, "page": page, "pages": 1, "total": 0, "empty": True,
             "count_label": "", "more_label": "", "empty_title": "", "empty_text": ""}
     if tab == "all":
-        named, anonymous = _supporters(db)
-        if query:
-            needle = query.casefold()
-            named = [row for row in named if needle in (row["name"] or "").casefold()]
-            anonymous = []
-        total = len(named) + int(bool(anonymous))
-        pages = max(1, -(-total // size))
-        page = min(page, pages)
-        count = len(named) + len(anonymous)
-        items = [_supporter(row, T) for row in named[(page - 1) * size: page * size]]
+        rows, named, anonymous, page, pages = supporter_index.page(db, path, _supporters, query, page, size)
+        total = named + int(bool(anonymous))
+        count = named + anonymous
+        items = [_supporter(row, T) for row in rows]
         if anonymous and page == pages:
-            items.append(_anon_group(len(anonymous), T))
+            items.append(_anon_group(anonymous, T))
         data.update({
             "pages": pages, "total": total, "empty": total == 0,
             "count_label": (T["found"] if query else T["total_count"]).format(n=count),
@@ -629,7 +629,8 @@ def _panel(db, T, tab, page, query, now, size, *, structured=False):
         })
     else:
         since = start_today if tab == "today" else start_month
-        count, _cents = _orders_total(db, since)
+        count = db.execute("SELECT COUNT(*) FROM afdian_orders "
+                           "WHERE confirmed=1 AND status=2 AND created_at>=?", (since,)).fetchone()[0]
         pages = max(1, -(-count // size))
         page = min(page, pages)
         rows = _orders_page(db, since, page, size)
@@ -661,9 +662,9 @@ def panel(path, lang, tab="today", page=1, query="", *, now=None, size=PAGE_SIZE
     page = max(1, int(page))
     size = max(1, min(int(size), 50))
     query = (query or "").strip()[:40]
-    with closing(connect_service(path, timeout=30)) as db:
+    with closing(connect_service(path, timeout=30, pooled_read=True)) as db:
         db.row_factory = sqlite3.Row
-        return _panel(db, T, tab, page, query, now, size, structured=structured)
+        return _panel(db, T, tab, page, query, now, size, path=path, structured=structured)
 
 
 def _panel_html(data, T, *, tab, search=""):
@@ -704,10 +705,10 @@ def board(path, lang, *, now=None, size=PAGE_SIZE, prefix=""):
     search = (f'<div class="donations-search"><input type="search" id="donations-q" '
               f'placeholder="{escape(T["search_placeholder"])}" aria-label="{escape(T["search_label"])}" '
               f'autocomplete="off" maxlength="40"></div>')
-    with closing(connect_service(path, timeout=30)) as db:
+    with closing(connect_service(path, timeout=30, pooled_read=True)) as db:
         db.row_factory = sqlite3.Row
         panels = "".join(
-            _panel_html(_panel(db, T, tab, 1, "", now, size), T, tab=tab, search=search if tab == "all" else "")
+            _panel_html(_panel(db, T, tab, 1, "", now, size, path=path), T, tab=tab, search=search if tab == "all" else "")
             for tab in ("today", "month", "all"))
     tabs = "".join(
         f'<button type="button" data-donations-tab="{key}" aria-pressed="{"true" if key == "today" else "false"}">'

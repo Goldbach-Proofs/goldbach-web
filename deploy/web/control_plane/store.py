@@ -1063,11 +1063,24 @@ class PlatformStore:
     # Desks, Routes & Task Catalogue
     # ------------------------------------------------------------------
 
+    @contextmanager
+    def _directory_reader(self):
+        # A burst of small reads usually clears faster than opening independent
+        # transactions. Bound this grace period before trying a spare PG reader.
+        if self._lock.acquire(timeout=0.010):
+            try:
+                yield self._conn
+            finally:
+                self._lock.release()
+        else:
+            with PlatformStore._read_core(self, short=True) as db:
+                yield db
+
     def hidden_desk_slugs(self) -> set[str]:
         """Return desk slugs that must NOT appear on the public frontend (reserve or deleted)."""
-        with self._lock:
-            rows = self._conn.execute("SELECT slug FROM desks WHERE visibility != 'public'").fetchall()
-            return {r["slug"] for r in rows}
+        with self._directory_reader() as db:
+            rows = db.execute("SELECT slug FROM desks WHERE visibility != 'public'").fetchall()
+        return {r["slug"] for r in rows}
 
     def _has_desk_profiles_locked(self) -> bool:
         return _conn_has_desk_profiles(self._conn)
@@ -1906,22 +1919,25 @@ class PlatformStore:
         status: str = "approved",
         include_all: bool = False,
     ) -> list[dict[str, Any]]:
-        with self._lock:
-            clauses: list[str] = []
-            params: list[Any] = []
-            if desk:
-                clauses.append("r.desk = ?")
-                params.append(desk)
-            if not include_all:
-                clauses.append("r.status = ?")
-                params.append(status)
-                if status == "approved":
-                    clauses.append("d.visibility = 'public'")
-            elif status and status != "all":
-                clauses.append("r.status = ?")
-                params.append(status)
-            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-            rows = self._conn.execute(
+        clauses: list[str] = []
+        params: list[Any] = []
+        if desk:
+            clauses.append("r.desk = ?")
+            params.append(desk)
+        if not include_all:
+            clauses.append("r.status = ?")
+            params.append(status)
+            if status == "approved":
+                clauses.append("d.visibility = 'public'")
+        elif status and status != "all":
+            clauses.append("r.status = ?")
+            params.append(status)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        # A desk's approved routes are a short read. Decode feeds after releasing the reader.
+        # Offline catalogue validation calls this method with a CallbackReader.
+        reader = PlatformStore._directory_reader(self) if desk and not include_all else PlatformStore._read_core(self)
+        with reader as db:
+            rows = db.execute(
                 f"""
                 SELECT r.* FROM routes r
                 JOIN desks d ON d.slug = r.desk
@@ -1930,12 +1946,12 @@ class PlatformStore:
                 """,
                 params,
             ).fetchall()
-            out = []
-            for r in rows:
-                d = dict(r)
-                d["feeds"] = json.loads(d.pop("feeds_json", "[]") or "[]")
-                out.append(d)
-            return out
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["feeds"] = json.loads(d.pop("feeds_json", "[]") or "[]")
+            out.append(d)
+        return out
 
     def upsert_route(
         self,

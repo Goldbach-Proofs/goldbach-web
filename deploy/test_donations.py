@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -251,6 +252,56 @@ class DonationTests(unittest.TestCase):
         self.assertIn("Bob", found["html"])
         self.assertTrue(hidden["empty"])
         self.assertEqual(hidden["empty_title"], "没有找到「zzz」")
+
+    def test_public_index_coalesces_readers_and_tracks_committed_privacy_changes(self):
+        uid = "a" * 32
+        first = order(self.day + "1100001111111", uid, "23.00")
+        second = order(self.day + "1200002222222", uid, "4.00", remark="隐藏金额")
+        def query(q):
+            return donations.panel(self.path, "zh", "all", query=q, structured=True)["items"]
+
+        with closing(sqlite3.connect(self.path)) as db, db:
+            donations.store_orders(db, [first, second], source="api", confirmed=True)
+            donations.store_sponsors(db, [{"user": {"user_id": uid, "name": "Straße_%"}}])
+        with patch.object(donations, "_supporters", wraps=donations._supporters) as aggregate:
+            with ThreadPoolExecutor(8) as workers:
+                results = list(workers.map(query, ["", "STRASSE", "_%", "no match"] * 4))
+            self.assertEqual(aggregate.call_count, 1)
+            self.assertEqual(results[0], results[1])
+            self.assertEqual(results[0], results[2])
+            self.assertIsNone(results[0][0]["amount"])
+            self.assertEqual(results[3], [])
+            with closing(sqlite3.connect(self.path)) as db, db:
+                donations.store_sponsors(db, [{"user": {"user_id": uid, "name": "Renamed"}}])
+                donations.store_orders(db, [dict(second, status=1)], source="api", confirmed=True)
+            self.assertEqual(query("Straße"), [])
+            self.assertEqual(query("Renamed")[0]["amount"], "¥23")
+            self.assertEqual(aggregate.call_count, 2)
+            with closing(sqlite3.connect(self.path)) as db:
+                donations.store_orders(db, [dict(first, remark="匿名")], source="api", confirmed=True)
+                db.rollback()
+                self.assertEqual(query("Renamed")[0]["amount"], "¥23")
+                self.assertEqual(aggregate.call_count, 2)
+                donations.store_orders(db, [dict(first, remark="匿名")], source="api", confirmed=True)
+                db.commit()
+            self.assertEqual(query("Renamed"), [])
+            self.assertTrue(query("")[0]["anonymous"])
+            self.assertEqual(aggregate.call_count, 3)
+
+    def test_public_index_paginates_anonymous_group_and_keeps_query_literals(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            for i, name in enumerate(("Alice", "A_%", "Secret")):
+                uid = f"{i+1:032x}"
+                item = order(self.day + f"1000{i:02d}111111", uid, "5.00", remark="匿名" if i == 2 else "")
+                donations.store_orders(db, [item], source="api", confirmed=True, now=self.now)
+                donations.store_sponsors(db, [{"user": {"user_id": uid, "name": name}}])
+        def lookup(page=1, query=""):
+            return donations.panel(self.path, "en", "all", page, query, size=2, structured=True)
+        self.assertEqual([i["name"] for i in lookup()["items"]], ["A_%", "Alice"])
+        self.assertEqual(lookup(100)["page"], 2)
+        self.assertTrue(lookup(2)["items"][0]["anonymous"])
+        self.assertEqual(lookup(query="_%")["total"], 1)
+        self.assertEqual(lookup(query="Secret")["total"], 0)
 
     def test_donations_api_route_serves_pages(self):
         from urllib.parse import urlsplit

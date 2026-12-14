@@ -25,7 +25,6 @@
  <linearGradient id="rim" x1="0" y1="0" x2=".7" y2="1"><stop stop-color="#293f49"/><stop offset="1" stop-color="#142a33"/></linearGradient>
  <clipPath id="medalclip"><circle cx="500" cy="500" r="377"/></clipPath>
 </defs>
-<rect x="100" y="100" width="800" height="800" fill="#081e26"/><circle cx="500" cy="500" r="399" fill="#081e26"/>
 <circle cx="500" cy="500" r="385" fill="url(#field)" stroke="url(#brass)" stroke-width="12"/>
 <defs>
 <linearGradient id="ink" x2="0" y2="1"><stop stop-color="#102e32"/><stop offset="1" stop-color="#061b24"/></linearGradient>

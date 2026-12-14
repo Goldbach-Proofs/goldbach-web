@@ -34,9 +34,9 @@ def _groups(lang):
 def site(app, lang, host):
     """Shared display data. Do not consult account cookies here."""
     try:
-        logos = sponsors.public_logos(app.ZHIHU.db, "/")
+        logos, credits = sponsors.site_assets(app.ZHIHU)
     except sqlite3.Error:
-        logos = None
+        logos, credits = None, sponsors.public_credits(None, "/")
     walls = []
     if logos is not None:
         for kind, meta in sponsors.KINDS.items():
@@ -57,7 +57,7 @@ def site(app, lang, host):
     domain = host.partition(":")[0].lower().rstrip(".")
     return {
         "lang": lang, "groups": _groups(lang), "walls": walls, "donations": disclosure,
-        "credits": sponsors.public_credits(app.ZHIHU.db, "/"),
+        "credits": credits,
         "filing": "蜀ICP备2026010437号-3" if domain in {"goldbach.tech", "www.goldbach.tech"} else None,
         "proofmesh_url": community.PROOFMESH_JOIN_URL,
     }
@@ -117,11 +117,12 @@ def desk(app, slug, lang):
     return result
 
 
-def showcase(app, lang):
-    works = community_submissions.public_works(app.ZHIHU.db)
+def showcase(app, lang, before):
+    works, cursor = community_submissions.public_page(app.ZHIHU.db, before)
     return {
         "items": [{key: work[key] for key in ("title", "description", "purpose", "url", "author")}
                   for work in works if community_showcase.public_url(work["url"])],
+        "next_cursor": cursor,
         "submit_url": app.PUBLIC_SITE + "auth/zhihu/community?lang=" + lang,
     }
 
@@ -133,11 +134,13 @@ def respond(handler, url):
     if name == "donations":
         return handler._get_api_donations(url, structured=True)
     params = parse_qs(url.query, keep_blank_values=True)
-    allowed = {"lang", "end"} if name == "research-changes" else {"lang"}
+    allowed = {"lang"} | {"research-changes": {"end"}, "community": {"before"}}.get(name, set())
     lang = params.get("lang", ["zh"])[0]
     end = params.get("end", [None])[0]
+    before = params.get("before", [None])[0]
     if (not set(params) <= allowed or any(len(values) != 1 for values in params.values())
-            or lang not in {"zh", "en"} or (end is not None and not re.fullmatch(r"[0-9]{1,10}", end))):
+            or lang not in {"zh", "en"} or (end is not None and not re.fullmatch(r"[0-9]{1,10}", end))
+            or (before is not None and (not re.fullmatch(r"[1-9][0-9]{0,18}", before) or int(before) >= 2**63))):
         return handler.reply(400, b'{"error":"invalid_frontend_query"}')
     try:
         if name == "account":
@@ -152,11 +155,11 @@ def respond(handler, url):
         elif name == "research-changes":
             payload = pages.research_changes(app, end)
         elif name == "community":
-            payload = showcase(app, lang)
+            payload = showcase(app, lang, int(before) if before else None)
         else:
             payload = None
     except (sqlite3.Error, OSError, ValueError):
         return handler.reply(503, b'{"error":"frontend_data_unavailable"}', cache="no-store")
     if payload is None:
         return handler.reply(404, b'{"error":"not_found"}', cache="no-store")
-    return handler.public_json(payload, cache="public, no-cache")
+    return handler.public_json(payload, cache="public, no-cache", reuse_encoding=name == "site")

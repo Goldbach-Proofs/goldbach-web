@@ -10,17 +10,27 @@
 | `account` | 当前浏览器的账号入口 `label`、`url`。已登录时另有 `name` 和 `avatar_url`。只读预览可返回 `url: null`。 |
 | `problems` | 按页面顺序排列的公开研究台 `items`，每项含 `slug`、`title`、`formula`、`question` 和 `preview`。 |
 | `desks/<slug>` | 目录卡片字段、`summary`、`background`、参考链接 `materials`、参与提示词 `prompt` 和路线 `routes`。部分研究台有 `baseline`。若 `preview` 为真，只展示预览文案，跳过任务请求。 |
-| `community` | 审核通过且链接有效的社区投稿 `items` 和投稿入口 `submit_url`。每项含 `title`、`description`、`purpose`、`url`、`author`。 |
+| `community` | 审核通过且链接有效的社区投稿 `items`、投稿入口 `submit_url` 和翻页游标 `next_cursor`。每项含 `title`、`description`、`purpose`、`url`、`author`。 |
 | `research-changes` | 每页至多 20 条，最新在前。每项含 `at`、`title`、`url`，有 CI 记录时附 `actor` 和 `run_url`。用返回的 `previous_end`、`next_end` 作为查询参数 `end` 翻页，`null` 表示已到边界。 |
 | `donations` | 公开展示行 `items` 及 `page`、`pages`、`total`、`empty`、`count_label`、`more_label`、`empty_title`、`empty_text`。支持 `tab=today\|month\|all`、`page=1..999` 和至多 40 字符的昵称查询 `q`。默认读取今日第一页，昵称查询仅在 `all` 生效。 |
 
 子研究台的每条路线含 `id`、`title`、`description`、任务数 `total`、反证说明 `refutations` 和下游链接 `feeds`。主研究台使用 `/api/overview` 的研究图，`desks/goldbach` 的 `routes` 为空。任务、榜单与核验记录沿用根路径或 `/problems/<slug>/` 下的既有 API。原 `/api/donations` 仍返回 `html`，供现有网页使用。
+
+## 社区投稿翻页
+
+首屏请求 `GET /api/frontend/community?lang=zh`。每页按 ID 降序读取至多 24 条已审核记录，过滤无效链接后页面可能不足 24 条。若 `next_cursor` 为字符串，将其原样传给下一次请求的 `before` 参数，如 `GET /api/frontend/community?lang=zh&before=125`。当游标为 `null` 时停止，旧版本响应缺少此字段时也停止。新增或撤下作品不会改变已有游标的位置。每页重新核对审核状态。
 
 ## 缓存与可见性
 
 - 代理应保留 Host、查询参数和账号请求的 Cookie。账号响应使用 `Cache-Control: private, no-store` 和 `Vary: Cookie`，不得共享缓存。其余接口独立于登录状态，支持 ETag 再验证。捐赠分页可缓存 20 秒。
 - 捐赠行只有公开昵称、头像首字、匿名标记、展示金额和可选时间、说明或公开留言。隐藏金额时 `amount` 为 `null`。匿名捐赠者从昵称搜索中排除。订单标识、原始备注、个人账号标识不进入响应。
 - 非法、重复或未支持的查询参数返回 400。隐藏或不存在的研究台返回 404，关闭的捐赠板也返回 404。目录可见性读取失败返回 503。错误响应带 `error` 字段，客户端应尊重该结果。旧版 web 对未识别的 API 路径返回 404 和空对象 `{}`。
+
+## 读请求与数据更新
+
+- 站点只在进程内缓存公开署名和单位标识，最长 5 秒。两个查询共用一次连接池借用，审核、编辑、排序提交成功后清除当前站点的缓存。语言、备案域名和限时邀请按请求处理。
+- 总榜按工作区在进程内构建 SQLite 内存汇总表，昵称搜索、分页和不同语言共用。表里不保留订单号、用户 ID、匿名昵称或隐藏金额。订单确认、更正、退款及昵称同步和 `afdian_sync` 表里的 `supporters_revision` 在同一事务内提交。版本变化后的首个读取负责重建，其余读取等待同一次重建。对旧版写入和外部导入，汇总表最长保留 20 秒。无需新增持久表。
+- 目录和单桌路线读取先短暂等待现有连接，竞争持续时使用控制平面的备用只读连接。写事务内的读取仍然使用本事务，目录和详情不缓存可见性判断。
 
 ## 联调
 

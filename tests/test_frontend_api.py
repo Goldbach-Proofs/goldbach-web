@@ -1,5 +1,6 @@
 """Exercise the React data boundary through the same GET/HEAD router as the site."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 import os
@@ -11,7 +12,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from deploy.web import pages
+from deploy import sponsors
+from deploy.web import community_submissions, pages
 from deploy.web.handler_get import GetRoutesMixin
 from deploy.zhihu_oauth import ZhihuOAuth
 
@@ -122,6 +124,46 @@ class FrontendTests(unittest.TestCase):
             self.assertEqual(self.get("account")["name"], "Test")
             self.assertEqual(signed_in.call_args.args[1], "zh")
 
+    def test_site_shares_only_public_assets_and_rebuilds_after_expiry(self):
+        with patch.object(sponsors, "connect_service", wraps=sponsors.connect_service) as connect:
+            with ThreadPoolExecutor(max_workers=8) as workers:
+                data = list(workers.map(self.get, ["site?lang=en"] * 16))
+            self.assertEqual(connect.call_count, 1)
+            self.assertTrue(connect.call_args.kwargs["pooled_read"])
+            anon = Request(self.app, "/api/frontend/site?lang=zh")
+            anon.headers["Host"] = "localhost"
+            _, zh, _ = anon.do_GET()
+            self.assertIsNone(zh["filing"])
+            self.assertNotEqual(zh["walls"][0]["heading"], data[0]["walls"][0]["heading"])
+            self.assertEqual(connect.call_count, 1)
+            with patch.object(sponsors.time, "monotonic", return_value=time.monotonic() + 10):
+                self.get("site")
+            self.assertEqual(connect.call_count, 2)
+            sponsors.invalidate_site_assets(self.app.ZHIHU)
+            with patch.object(sponsors, "_logos", side_effect=sqlite3.OperationalError):
+                self.assertEqual(self.get("site")["walls"], [])
+            self.assertTrue(self.get("site")["walls"])
+            self.assertEqual(connect.call_count, 4)
+
+    def test_community_cursor_is_stable_across_insertions_and_withdrawals(self):
+        insert = """INSERT INTO community_works
+            (id,owner_uid,title,description,purpose,url,author,status,version)
+            VALUES (?,'u',?,'D','P','https://example.org','Team',?,1)"""
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executemany(insert, [(i, str(i), "pending" if i == 4 else "approved") for i in range(1, 7)])
+        with patch.object(community_submissions, "PUBLIC_PAGE_SIZE", 2):
+            first = self.get("community")
+            self.assertEqual([item["title"] for item in first["items"]], ["6", "5"])
+            self.assertEqual(first["next_cursor"], "5")
+            self.assertNotIn("id", first["items"][0])
+            with closing(sqlite3.connect(self.db)) as db, db:
+                db.execute(insert, (7, "7", "approved"))
+                db.execute("UPDATE community_works SET status='withdrawn' WHERE id=3")
+            last = self.get("community?before=" + first["next_cursor"])
+            self.assertEqual([item["title"] for item in last["items"]], ["2", "1"])
+            self.assertIsNone(last["next_cursor"])
+            self.assertEqual(len(community_submissions.public_works(self.db)), 5)
+
     def test_community_filters_review_state_and_links(self):
         with closing(sqlite3.connect(self.db)) as db, db:
             db.executemany("""INSERT INTO community_works
@@ -176,6 +218,8 @@ class FrontendTests(unittest.TestCase):
     def test_invalid_queries(self):
         for path in ("site?lang=", "account?lang=de", "desks/goldbach?lang=en&lang=zh",
                      "problems?include_hidden=1", "research-changes?end=-1", "research-changes?end=",
+                     "community?before=0", "community?before=-1", "community?before=9223372036854775808",
+                     "community?before=1&before=2", "community?before=", "problems?before=2",
                      "donations?page=0", "donations?tab=unknown"):
             self.get(path, 400)
         self.get("unrelated", 404)

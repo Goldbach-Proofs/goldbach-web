@@ -347,6 +347,11 @@ class ZhihuOAuth:
                     fresh = self.session(db, lang)
                     row = db.execute("SELECT * FROM sessions WHERE sid=?", (digest(fresh),)).fetchone()
                 result = sponsors.handle(method,path,params,headers,db,row,lang,redirect)
+                if method == "POST" and 300 <= result[0] < 400:
+                    # Publish invalidation only after a successful commit.
+                    if db.in_transaction:
+                        db.commit()
+                    sponsors.invalidate_site_assets(self)
                 if fresh:
                     result[1]["Set-Cookie"] = redirect(BASE, fresh)[1]["Set-Cookie"]
                 return result

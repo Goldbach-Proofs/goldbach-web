@@ -201,7 +201,9 @@ class ZhihuLinkTests(unittest.TestCase):
             with closing(sqlite3.connect(self.app.db)) as db, db:
                 db.execute("UPDATE logo_publications SET retry_at=0")
 
+        self.assertEqual(sponsors.site_assets(self.app)[0], [])
         self.assertEqual(decide("approved"), 303)
+        self.assertEqual(sponsors.site_assets(self.app)[0][0]["name"], "Test Lab")
         key = f"uploads/sponsors/{ident}-1.png"
         self.assertIn(f"../sponsors/logo/{ident}-1.png", wall())
         cloud.verify.side_effect = OSError("not visible at edge yet")
@@ -215,6 +217,7 @@ class ZhihuLinkTests(unittest.TestCase):
         cloud.put.assert_called_once()
         self.assertIn(flow.image_cdn.ORIGIN + "/" + key, wall())
         self.assertEqual(decide("withdrawn"), 303)
+        self.assertEqual(sponsors.site_assets(self.app)[0], [])
         self.assertNotIn(key, wall())
         self.assertIsNone(sponsors.public_logo_record(self.app.db, ident, 1))
         cloud.refresh_logo.side_effect = OSError("retry")

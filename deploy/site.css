@@ -1524,7 +1524,7 @@ body:not([data-problem]) .brand .wordmark {
   min-width: 0;
   padding: 0;
   border: 0;
-  background: var(--platform-icon, url("goldbach-icon.svg?v=a2278965")) center / contain no-repeat;
+  background: var(--platform-icon, url("goldbach-icon.svg?v=ad69c5de")) center / contain no-repeat;
   font-size: 0;
 }
 .masthead-actions { gap: .36rem; }
@@ -1705,7 +1705,7 @@ body:not([data-problem]) .hero-lead-bar::before {
   flex: none;
   width: clamp(3.5rem, 4.4vw, 4.35rem);
   aspect-ratio: 1;
-  background: var(--platform-icon, url("goldbach-icon.svg?v=a2278965")) center / contain no-repeat;
+  background: var(--platform-icon, url("goldbach-icon.svg?v=ad69c5de")) center / contain no-repeat;
 }
 .hero-lead-bar .hero-colophon {
   flex: 1;

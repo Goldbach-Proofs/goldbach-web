@@ -4,7 +4,7 @@ import { ApiError, client, sessionPath, type Session } from './api'
 
 export function Brand() {
   return <div className="brand">
-    <img className="brand-mark" src="/goldbach-icon.svg?v=a2278965" alt="" />Goldbach</div>
+    <img className="brand-mark" src="/goldbach-icon.svg?v=ad69c5de" alt="" />Goldbach</div>
 }
 
 // A parametric, twisted torus. Draw the two families of curves separately
