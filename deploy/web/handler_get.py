@@ -4,6 +4,7 @@ import gzip
 import json
 import re
 import sqlite3
+import struct
 import time
 import traceback
 from urllib.parse import parse_qs, urlsplit
@@ -41,6 +42,19 @@ TASK_CLI_UPGRADE = (
     "for smaller listings. https://github.com/Goldbach-Proofs/goldbach-proofs-cli"
 )
 LEGACY_TASK_PAGE_MAX_BYTES = 256 * 1024
+_FAVICON_CACHE: dict[tuple[str, int], bytes] = {}
+
+
+def _build_png_ico(png_bytes: bytes) -> bytes:
+    """Wrap a PNG image in a standard single-entry ICO container (RFC/Windows Vista+ PNG-in-ICO)."""
+    w = h = 0
+    if len(png_bytes) >= 24 and png_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        pw, ph = struct.unpack(">II", png_bytes[16:24])
+        w = 0 if pw >= 256 else pw
+        h = 0 if ph >= 256 else ph
+    # ICONDIR (6 bytes) + ICONDIRENTRY (16 bytes) + PNG payload
+    header = struct.pack("<HHHBBBBHHII", 0, 1, 1, w, h, 0, 0, 1, 32, len(png_bytes), 22)
+    return header + png_bytes
 
 
 def json_bytes(payload):
@@ -684,6 +698,28 @@ class GetRoutesMixin:
             )
         if path in {"/api/overview", "/api/task-page", "/api/catalogue-status"}:
             return self._get_api_board(desk, path, url)
+        if path == "/favicon.ico":
+            ico_path = app.ROOT / "favicon.ico"
+            if ico_path.is_file():
+                key = (str(ico_path), ico_path.stat().st_mtime_ns)
+                ico = _FAVICON_CACHE.get(key)
+                if ico is None:
+                    ico = ico_path.read_bytes()
+                    _FAVICON_CACHE.clear()
+                    _FAVICON_CACHE[key] = ico
+                return self.public_conditional(ico, "image/x-icon", cache="public, max-age=86400")
+            png_path = app.ROOT / "goldbach-icon.png"
+            if png_path.is_file():
+                key = (str(png_path), png_path.stat().st_mtime_ns)
+                ico = _FAVICON_CACHE.get(key)
+                if ico is None:
+                    ico = _build_png_ico(png_path.read_bytes())
+                    _FAVICON_CACHE.clear()
+                    _FAVICON_CACHE[key] = ico
+                return self.public_conditional(ico, "image/x-icon", cache="public, max-age=86400")
+            if "/goldbach-icon.svg" in app.ASSETS:
+                return self._get_asset(slug, "/goldbach-icon.svg", url)
+            return self.reply(204, b"", cache="public, max-age=86400")
         if path == "/platform-logo.svg":
             path = "/goldbach-icon.svg"
         if path in app.ASSETS:
