@@ -18,6 +18,16 @@
   <link rel="stylesheet" href="share-card.css">
   <script src="site.js" defer></script>
   <script src="share-card.js" defer></script>
+  <style id="story-news-layout">
+    .story-news { grid-auto-rows: 1fr; grid-template-columns: minmax(0,1fr); }
+    .story-news > li { grid-template-rows: auto auto 1fr auto; overflow-wrap: anywhere; }
+    .story-news .story-sources { align-items: baseline; }
+    .story-news button[popovertarget] { padding: 0; border: 0; background: none; color: var(--body); font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: .2em; }
+    .story-news [popover] { width: min(24rem, 88vw); max-height: 75dvh; margin: auto; padding: 1rem; border: 1px solid var(--line); border-radius: var(--r-sm); color: var(--ink); background: var(--sheet); }
+    .story-news [popover]::backdrop { background: rgb(18 37 31 / 38%); }
+    .story-news [popover] a { display: block; padding: .5rem; }
+    .story-news [popover] button { float: right; margin: .5rem; }
+  </style>
   <style id="mcp-navbar-style">
 .masthead-actions .mcp-link {
   display: inline-flex;
@@ -413,37 +423,78 @@
           <h3 class="story-news-title" id="story-news-title">近期进展与原文</h3>
           <ol class="story-news">
             <li id="stage-results-news" tabindex="-1">
+              <time datetime="2026-12-14">2026.12.14</time>
+              <h4>一起来证明哥德巴赫猜想活动最新进展：开源众筹项目也能创造数学核弹雨了？</h4>
+              <p>社区报告汇总了特征二有限域上的多项式孪生素数、强二元哥德巴赫及整数 Skolem 问题等进展。</p>
+              <div class="story-sources"><a href="https://zhuanlan.zhihu.com/p/2115910517739082842" target="_blank" rel="noopener noreferrer" data-partner-id="zhihu" data-placement-id="story_discussion" data-destination-id="p2115910517739082842">阅读知乎原文 ↗</a>
+                <button type="button" popovertarget="sources-0">更多资料 (2)</button>
+                <div popover id="sources-0">
+                  <button type="button" popovertarget="sources-0" popovertargetaction="hide">关闭</button>
+                  <a href="https://github.com/OurGoldbachProofs/char2-twin-primes-goldbach" target="_blank" rel="noopener noreferrer">论文与证明源码 ↗</a><a href="https://github.com/OurGoldbachProofs/char2-twin-primes-goldbach/discussions/2" target="_blank" rel="noopener noreferrer">独立复现报告 ↗</a>
+                </div>
+              </div>
+            </li>
+            <li>
               <time datetime="2026-12-08">2026.12.08</time>
-              <div><h4>祝贺本平台完成 Corrádi–Kátai 猜想的 Lean 4 形式化证明</h4>
-                <p>祝贺 Goldbach 开放数学猜想协作平台的各位贡献者！从二元 Corrádi–Kátai 猜想于 1969 年提出，到全整数情形的 Lean 4 证明于 2026 年合入主仓，相隔约 57 年。独立仓库中的 <code>AllN</code> 定理陈述与原猜想等价。这条证明链使用随附的 Dirichlet 广义黎曼假设（GRH）形式化，已通过独立构建和公理审计；该 GRH 形式化仍在接受数学复核。</p>
-                <p><strong>猜想的意义。</strong>Corrádi–Kátai 猜想是解析数论中关于 Liouville 函数加法相关的经典难题。设 λ 为 Liouville 函数。对每个正整数 N，考察所有满足 a + b = N 的正整数对，猜想断言当 N 趋于无穷时，符号乘积 λ(a)λ(b) 的平均值趋于零。等价地，lim<sub>N→∞</sub> (1/N)·|∑<sub>n=1</sub><sup>N−1</sup> λ(n)λ(N−n)| = 0。</p>
-                <p>难点在于抵消要对每个充分大的 N 成立。Mangerel 在 2024 年回答了 Sarnak 提出的较弱问题，证明对充分大的 N，这些乘积中两种符号都会出现；Krishnamoorthy 的 2026 年预印本进一步给出了对几乎所有 N 的定量抵消。完整猜想还要处理可能稀疏但无限的例外目标。这一问题与哥德巴赫猜想共享 a + b = N 的加法结构，研究的是这些整数对上的 Liouville 符号抵消；它也与二点 Chowla 猜想紧密相关，后者固定差 h，考察 λ(n)λ(n+h) 的相关性。</p>
-                <p><strong>全整数证明与项目贡献。</strong>特别祝贺 @socralee：关键提交 <code>edfedd4e7e</code> 形式化了 Liouville 反射相关和在全整数范围内的 o(N) 抵消，于北京时间 2026 年 12 月 8 日 11:41:38 合入主仓。也祝贺 @saundersashley201：提交 <code>405c6b6aae</code> 给出了全整数 Möbius 对应结果，于同日 12:52:04 合入。主仓合入的两个定理都显式写有一个无零点半平面前提，证明体通过随附的 Dirichlet GRH 定理 <code>New.grh</code> 获得所需的零点信息，因此独立仓库的 <code>AllN</code> 版本可以删去这个未使用的前提；独立仓库的 Liouville 定理 <code>KcTargetThm15TwoLiouvilleAllN</code> 直接陈述了原猜想的全整数结论。</p>
-                <p>同样祝贺千早爱音（@Visio-Vanitas）：他在北京时间 12 月 4 日 22:28:45 的初始提交中写入项目手稿和 Lean 顶层规约，包含这些材料的公开推送可核验到当天 23:12:54。在统一的 Dirichlet L 函数无零点半平面假设下，手稿给出了偶数目标上接近一个对数幂的抵消估计，Lean 规约则将典型部分和例外部分的估计组合成最终上界。随后 @xilin3 和 @socralee 分别完成了偶数目标的 Möbius 和 Liouville 定量证明，@mapmaths 完成了次弧行列式组装。感谢每一位提交辅助引理、核验证明和维护工具链的贡献者。</p>
-                <p class="story-sources"><a href="https://www.zhihu.com/question/2113745664840679634/answer/2113748591235818057" target="_blank" rel="noopener" data-partner-id="zhihu" data-placement-id="story_discussion" data-destination-id="q2113745664840679634">去知乎讨论 ↗</a><a href="https://github.com/Goldbach-Proofs/binary-goldbach-chowla" target="_blank" rel="noopener noreferrer">项目仓库 ↗</a><a href="https://doi.org/10.5281/zenodo.24971842" target="_blank" rel="noopener noreferrer">Zenodo 归档 ↗</a><a href="https://arxiv.org/html/2608.13266v1#S1.SS2" target="_blank" rel="noopener noreferrer">猜想原文与历史 ↗</a><a href="https://academic.oup.com/imrn/article/2024/16/11865/7704606" target="_blank" rel="noopener noreferrer">Mangerel 论文 ↗</a><a href="https://arxiv.org/html/2608.13266v1#S1.SS1" target="_blank" rel="noopener noreferrer">Krishnamoorthy 定理 2 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/8681" target="_blank" rel="noopener noreferrer">Liouville 合入记录 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/8701" target="_blank" rel="noopener noreferrer">Möbius 合入记录 ↗</a><a href="https://github.com/Visio-Vanitas/goldbach-chowla/commit/6a59896" target="_blank" rel="noopener noreferrer">初始提交 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/commit/e7398f631e" target="_blank" rel="noopener noreferrer">次弧组装提交 ↗</a></p>
+              <h4>二元 Corrádi–Kátai 猜想的 Lean 形式化</h4>
+              <p>全整数版本通过独立构建与公理审计。证明依赖的 Dirichlet GRH 形式化仍在接受数学复核。</p>
+              <div class="story-sources"><a href="https://www.zhihu.com/question/2113745664840679634/answer/2113748591235818057" target="_blank" rel="noopener" data-partner-id="zhihu" data-placement-id="story_discussion" data-destination-id="q2113745664840679634">去知乎讨论 ↗</a>
+                <button type="button" popovertarget="sources-1">更多资料 (9)</button>
+                <div popover id="sources-1">
+                  <button type="button" popovertarget="sources-1" popovertargetaction="hide">关闭</button>
+                  <a href="https://github.com/Goldbach-Proofs/binary-goldbach-chowla" target="_blank" rel="noopener noreferrer">项目仓库 ↗</a><a href="https://doi.org/10.5281/zenodo.24971842" target="_blank" rel="noopener noreferrer">Zenodo 归档 ↗</a><a href="https://arxiv.org/html/2608.13266v1#S1.SS2" target="_blank" rel="noopener noreferrer">猜想原文与历史 ↗</a><a href="https://academic.oup.com/imrn/article/2024/16/11865/7704606" target="_blank" rel="noopener noreferrer">Mangerel 论文 ↗</a><a href="https://arxiv.org/html/2608.13266v1#S1.SS1" target="_blank" rel="noopener noreferrer">Krishnamoorthy 定理 2 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/8681" target="_blank" rel="noopener noreferrer">Liouville 合入记录 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/8701" target="_blank" rel="noopener noreferrer">Möbius 合入记录 ↗</a><a href="https://github.com/Visio-Vanitas/goldbach-chowla/commit/6a59896" target="_blank" rel="noopener noreferrer">初始提交 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/commit/e7398f631e" target="_blank" rel="noopener noreferrer">次弧组装提交 ↗</a>
+                </div>
               </div>
             </li>
             <li>
               <time datetime="2026-12-03">2026.12.03</time>
-              <div><h4>哥德巴赫猜想社区协作攻克「1+2」登上知乎热榜第一</h4><p>两支华人社区队伍通过 AI 与公众协作推进哥德巴赫猜想形式化证明，相继攻克全体偶数「1+2」阶段目标，相关讨论登上知乎热榜第一。欢迎前往知乎阅读最新回应并参与公开讨论。</p>
-                <p class="story-sources"><a href="https://www.zhihu.com/question/2111218798225253899" target="_blank" rel="noopener" data-click-track="zhihu-question" data-partner-id="zhihu" data-placement-id="story_discussion" data-destination-id="q2111218798225253899">前往知乎热榜讨论 ↗</a></p>
+              <h4>哥德巴赫「1+2」进展登顶知乎热榜</h4>
+              <p>两支团队通过 AI 与公众协作推进全偶数「1+2」证明，相关讨论登上知乎热榜第一。</p>
+              <div class="story-sources"><a href="https://www.zhihu.com/question/2111218798225253899" target="_blank" rel="noopener" data-click-track="zhihu-question" data-partner-id="zhihu" data-placement-id="story_discussion" data-destination-id="q2111218798225253899">前往知乎热榜讨论 ↗</a>
               </div>
             </li>
             <li>
               <time datetime="2026-11-26">2026.11.26</time>
-              <div><h4>千早爱音攻克哥德巴赫【1+3】阶段性成果</h4><p>千早爱音（Visio-Vanitas）提交了全偶数的 1+3 证明稿。在狄利克雷广义黎曼猜想（GRH）下，稿件主张每个不小于 4 的偶数都可写成一个素数加一个至多含 3 个素因子的正整数，素因子按重数计。证明稿及 Lean 证书已收录，仍待独立复核。</p>
-                <p class="story-sources"><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/blob/main/research/checkpoint/2026-11-27-one-plus-three/proof.md">阅读证明稿</a><a href="https://www.bilibili.com/video/BV1Qp1TzzE6f/" target="_blank" rel="noopener noreferrer" data-news-video>观看 B 站原视频 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/3289">查看提交与复核说明 ↗</a></p>
+              <h4>千早爱音提交「1+3」条件证明稿</h4>
+              <p>该稿在 Dirichlet GRH 下讨论所有不小于 4 的偶数。证明稿与 Lean 证书仍待独立复核。</p>
+              <div class="story-sources"><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/blob/main/research/checkpoint/2026-11-27-one-plus-three/proof.md">阅读证明稿</a>
+                <button type="button" popovertarget="sources-3">更多资料 (2)</button>
+                <div popover id="sources-3">
+                  <button type="button" popovertarget="sources-3" popovertargetaction="hide">关闭</button>
+                  <a href="https://www.bilibili.com/video/BV1Qp1TzzE6f/" target="_blank" rel="noopener noreferrer" data-news-video>观看 B 站原视频 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/3289">查看提交与复核说明 ↗</a>
+                </div>
               </div>
             </li>
-            <li><time datetime="2026-11-21">2026.11.21</time><div><h4>黎曼猜想的 Lean 证明通过了哪些核验？</h4>
-              <p>莱文特·阿尔波格于 11 月 20 日公开了与 Claude 合作完成的形式化证明。次日，Lean 与 Mathlib 社区发表声明，确认所核验的命题与 Mathlib 的黎曼猜想定义一致，证明通过了多个检查器。</p>
-              <p class="story-sources"><a href="https://www.thepaper.cn/newsDetail_forward_34530277">澎湃新闻报道</a><a href="https://leanprover-community.github.io/blog/posts/riemann-hypothesis/">社区核验声明</a><a href="https://math.mit.edu/~drew/grh/">MIT 核验记录</a></p></div></li>
-            <li><time datetime="2026-11-13">2026.11.13</time><div><h4>一条通向强哥德巴赫猜想的条件性路线</h4>
-              <p>山东大学公布了李嘉旻、刘建亚的论文。作者给出的条件是狄利克雷 GRH 成立，并且文中两种关于谱的额外假设至少有一种成立。在这些前提下，每个充分大的偶数都有素数对表示。证明其中一个额外假设，仍是这条路线上的难题。</p>
-              <p class="story-sources"><a href="https://mrc.sdu.edu.cn/info/1018/2193.htm">山东大学 · 中文摘要</a><a href="https://mrc.sdu.edu.cn/__local/6/14/8E/28753731EE31D7635BAF60732C2_0C644604_2CE958.pdf">作者论文（PDF）</a></p></div></li>
-            <li><time datetime="2026-06-01">2026.06.01</time><div><h4>从「1 + 2」细化到「1 + 1.9」</h4>
-              <p>对每个充分大的偶数 N，李嘉旻、刘建亚的预印本给出分解 N = p + rq，其中 p、q 为素数，r 为 1 或素数。他们把较小因子的大小限制为 r ≤ q<sup>0.9</sup>。取到 r = 1 时，式子就成为两个素数之和。</p>
-              <p class="story-sources"><a href="https://arxiv.org/abs/2606.05224">arXiv 预印本</a><a href="https://math.xmu.edu.cn/info/1017/41540.htm">厦门大学讲座报道</a></p></div></li>
+            <li><time datetime="2026-11-21">2026.11.21</time><h4>黎曼猜想的 Lean 核验</h4>
+              <p>Lean 与 Mathlib 社区确认，所核验的命题与 Mathlib 定义一致，证明通过多个检查器。</p>
+              <div class="story-sources"><a href="https://www.thepaper.cn/newsDetail_forward_34530277">澎湃新闻报道</a>
+                <button type="button" popovertarget="sources-4">更多资料 (2)</button>
+                <div popover id="sources-4">
+                  <button type="button" popovertarget="sources-4" popovertargetaction="hide">关闭</button>
+                  <a href="https://leanprover-community.github.io/blog/posts/riemann-hypothesis/">社区核验声明</a><a href="https://math.mit.edu/~drew/grh/">MIT 核验记录</a>
+                </div>
+              </div>
+            </li>
+            <li><time datetime="2026-11-13">2026.11.13</time><h4>强哥德巴赫猜想的条件性路线</h4>
+              <p>李嘉旻、刘建亚在 Dirichlet GRH 和两项谱假设之一成立的条件下，给出充分大偶数的两素数分解。</p>
+              <div class="story-sources"><a href="https://mrc.sdu.edu.cn/info/1018/2193.htm">山东大学 · 中文摘要</a>
+                <button type="button" popovertarget="sources-5">更多资料 (1)</button>
+                <div popover id="sources-5">
+                  <button type="button" popovertarget="sources-5" popovertargetaction="hide">关闭</button>
+                  <a href="https://mrc.sdu.edu.cn/__local/6/14/8E/28753731EE31D7635BAF60732C2_0C644604_2CE958.pdf">作者论文（PDF）</a>
+                </div>
+              </div>
+            </li>
+            <li><time datetime="2026-06-01">2026.06.01</time><h4>从「1+2」到「1+1.9」</h4>
+              <p>李嘉旻、刘建亚将充分大的偶数写成 p + rq，其中 p、q 为素数，r 为 1 或素数，且 r ≤ q<sup>0.9</sup>。</p>
+              <div class="story-sources"><a href="https://arxiv.org/abs/2606.05224">arXiv 预印本</a>
+                <button type="button" popovertarget="sources-6">更多资料 (1)</button>
+                <div popover id="sources-6">
+                  <button type="button" popovertarget="sources-6" popovertargetaction="hide">关闭</button>
+                  <a href="https://math.xmu.edu.cn/info/1017/41540.htm">厦门大学讲座报道</a>
+                </div>
+              </div>
+            </li>
           </ol>
         </aside>
       </article>
@@ -472,10 +523,10 @@
     <!-- sponsor wall -->
   </main>
   <dialog class="rankings-dialog stage-news" id="stage-news-dialog" aria-labelledby="stage-news-title">
-    <div class="rankings-dialog-heading"><time datetime="2026-12-08">2026.12.08</time><form method="dialog"><button autofocus>关闭</button></form></div>
-    <h2 id="stage-news-title">祝贺本平台完成 Corrádi–Kátai 猜想的 Lean 4 形式化证明</h2>
-    <p>从二元 Corrádi–Kátai 猜想于 1969 年提出，到全整数情形的 Lean 4 证明于 2026 年合入主仓，相隔约 57 年。独立仓库中的 AllN 定理陈述与原猜想等价，已通过独立构建和公理审计；随附的 Dirichlet GRH 形式化仍在接受数学复核。</p>
-    <div class="stage-news-actions"><a class="button" href="https://www.zhihu.com/question/2113745664840679634/answer/2113748591235818057" target="_blank" rel="noopener" data-news-link data-partner-id="zhihu" data-placement-id="news_dialog" data-destination-id="q2113745664840679634">去知乎讨论 ↗</a><a href="#stage-results-news">查看近期进展</a></div>
+    <div class="rankings-dialog-heading"><time datetime="2026-12-14">2026.12.14</time><form method="dialog"><button autofocus>关闭</button></form></div>
+    <h2 id="stage-news-title">一起来证明哥德巴赫猜想活动最新进展：开源众筹项目也能创造数学核弹雨了？</h2>
+    <p>OurGoldbachProofs 社区发布近期数学进展报告，介绍特征二有限域上的多项式孪生素数与强二元哥德巴赫问题、一般整数 Skolem 问题等研究进展。</p>
+    <div class="stage-news-actions"><a class="button" data-news-link href="https://zhuanlan.zhihu.com/p/2115910517739082842" target="_blank" rel="noopener noreferrer" data-partner-id="zhihu" data-placement-id="news_dialog" data-destination-id="p2115910517739082842">阅读知乎原文 ↗</a><a href="#stage-results-news">查看近期进展</a></div>
   </dialog>
 
   <footer class="footer shell"><div class="platform-credit"><img src="goldbach-icon.svg" width="38" height="38" alt=""><div><strong>数学猜想协作平台</strong><br>数学家可以担任研究管理员，把控研究方向。每个人都可以用自己的 Agent 领取引理、提交证明。<!-- footer credit --></div></div><div class="footer-links"><a href="https://www.zhihu.com/project/detail/210995" target="_blank" rel="noopener" data-partner-id="zhihu" data-placement-id="footer_links" data-destination-id="ai_works">知乎 AI Works <span aria-hidden="true">↗</span></a><a data-click-track="zhihu-question" data-partner-id="zhihu" data-placement-id="footer_links" data-destination-id="q2108591052059665116" href="https://www.zhihu.com/question/2108591052059665116" target="_blank" rel="noopener">知乎公开讨论 <span aria-hidden="true">↗</span></a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs">平台 GitHub 仓库 <span aria-hidden="true">↗</span></a></div><!-- icp filing --></footer>

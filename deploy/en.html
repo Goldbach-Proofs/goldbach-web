@@ -12,6 +12,16 @@
   <link rel="stylesheet" href="share-card.css">
   <script src="site.js" defer></script>
   <script src="share-card.js" defer></script>
+  <style id="story-news-layout">
+    .story-news { grid-auto-rows: 1fr; grid-template-columns: minmax(0,1fr); }
+    .story-news > li { grid-template-rows: auto auto 1fr auto; overflow-wrap: anywhere; }
+    .story-news .story-sources { align-items: baseline; }
+    .story-news button[popovertarget] { padding: 0; border: 0; background: none; color: var(--body); font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: .2em; }
+    .story-news [popover] { width: min(24rem, 88vw); max-height: 75dvh; margin: auto; padding: 1rem; border: 1px solid var(--line); border-radius: var(--r-sm); color: var(--ink); background: var(--sheet); }
+    .story-news [popover]::backdrop { background: rgb(18 37 31 / 38%); }
+    .story-news [popover] a { display: block; padding: .5rem; }
+    .story-news [popover] button { float: right; margin: .5rem; }
+  </style>
   <style id="mcp-navbar-style">
 .masthead-actions .mcp-link {
   display: inline-flex;
@@ -375,37 +385,78 @@
           <h3 class="story-news-title" id="story-news-title">Recent results and original sources</h3>
           <ol class="story-news">
             <li id="stage-results-news" tabindex="-1">
+              <time datetime="2026-12-14">2026.12.14</time>
+              <h4 lang="zh-CN">一起来证明哥德巴赫猜想活动最新进展：开源众筹项目也能创造数学核弹雨了？</h4>
+              <p>The report covers twin primes and binary Goldbach over polynomial rings in characteristic two, and the integer Skolem problem.</p>
+              <div class="story-sources"><a href="https://zhuanlan.zhihu.com/p/2115910517739082842" target="_blank" rel="noopener noreferrer" data-partner-id="zhihu" data-placement-id="story_discussion" data-destination-id="p2115910517739082842">Read on Zhihu ↗</a>
+                <button type="button" popovertarget="sources-0">More sources (2)</button>
+                <div popover id="sources-0">
+                  <button type="button" popovertarget="sources-0" popovertargetaction="hide">Close</button>
+                  <a href="https://github.com/OurGoldbachProofs/char2-twin-primes-goldbach" target="_blank" rel="noopener noreferrer">Paper and proof code ↗</a><a href="https://github.com/OurGoldbachProofs/char2-twin-primes-goldbach/discussions/2" target="_blank" rel="noopener noreferrer">Independent reproduction report ↗</a>
+                </div>
+              </div>
+            </li>
+            <li>
               <time datetime="2026-12-08">2026.12.08</time>
-              <div><h4>Corrádi–Kátai conjecture formalized in Lean 4</h4>
-                <p>Congratulations to the contributors of the Goldbach open conjecture platform. The binary Corrádi–Kátai conjecture was posed in 1969; the all-integer Lean 4 proof was merged into the main repository in 2026, about 57 years later. The <code>AllN</code> statement in the standalone repository is equivalent to the original conjecture. The proof chain uses the accompanying formalization of the Dirichlet generalized Riemann hypothesis (GRH), which has passed an independent build and an axiom audit and is still under mathematical review.</p>
-                <p><strong>Why it matters.</strong> The Corrádi–Kátai conjecture is a classical problem in analytic number theory about additive correlation of the Liouville function. Let λ be the Liouville function. For every positive integer N, consider all pairs of positive integers with a + b = N. The conjecture asserts that the average of the sign products λ(a)λ(b) tends to zero as N tends to infinity. Equivalently, lim<sub>N→∞</sub> (1/N)·|∑<sub>n=1</sub><sup>N−1</sup> λ(n)λ(N−n)| = 0.</p>
-                <p>The difficulty is that cancellation must hold for every sufficiently large N. In 2024 Mangerel answered a weaker question of Sarnak by showing that both signs occur for sufficiently large N, and a 2026 preprint by Krishnamoorthy gives quantitative cancellation for almost all N. The full conjecture still has to handle a possibly sparse but infinite set of exceptional targets. The problem shares the additive structure a + b = N with Goldbach’s conjecture, and is closely related to the two-point Chowla conjecture, which fixes a difference h and studies the correlation of λ(n)λ(n+h).</p>
-                <p><strong>The all-integer proof.</strong> Special congratulations to @socralee: the key commit <code>edfedd4e7e</code> formalizes o(N) cancellation of the Liouville reflection correlation over all integers and was merged into the main repository on 8 December 2026 at 11:41:38 Beijing time. Congratulations also to @saundersashley201, whose commit <code>405c6b6aae</code> gives the all-integer Möbius counterpart, merged the same day at 12:52:04. Both theorems merged into the main repository state an explicit zero-free half-plane hypothesis; the proof body obtains the required zero information through the accompanying Dirichlet GRH theorem <code>New.grh</code>, so the standalone <code>AllN</code> version drops the unused hypothesis. The standalone Liouville theorem <code>KcTargetThm15TwoLiouvilleAllN</code> states the all-integer conclusion of the original conjecture directly.</p>
-                <p>Congratulations as well to Visio-Vanitas, whose initial commit on 4 December at 22:28:45 Beijing time added the project manuscript and the top-level Lean specification; the public push containing them is verifiable at 23:12:54 the same day. Under the unified zero-free half-plane hypothesis for Dirichlet L-functions, the manuscript gives a cancellation estimate close to a power of the logarithm on even targets, and the Lean specification combines the typical and exceptional estimates into the final upper bound. @xilin3 and @socralee then completed the quantitative Möbius and Liouville proofs for even targets, and @mapmaths completed the minor-arc determinant assembly. Thanks to everyone who contributed auxiliary lemmas, verified proofs and maintained the toolchain.</p>
-                <p class="story-sources"><a href="https://www.zhihu.com/question/2113745664840679634/answer/2113748591235818057" target="_blank" rel="noopener" data-partner-id="zhihu" data-placement-id="story_discussion" data-destination-id="q2113745664840679634">Join the Zhihu discussion ↗</a><a href="https://github.com/Goldbach-Proofs/binary-goldbach-chowla" target="_blank" rel="noopener noreferrer">Project repository ↗</a><a href="https://doi.org/10.5281/zenodo.24971842" target="_blank" rel="noopener noreferrer">Zenodo archive ↗</a><a href="https://arxiv.org/html/2608.13266v1#S1.SS2" target="_blank" rel="noopener noreferrer">Conjecture and history ↗</a><a href="https://academic.oup.com/imrn/article/2024/16/11865/7704606" target="_blank" rel="noopener noreferrer">Mangerel’s paper ↗</a><a href="https://arxiv.org/html/2608.13266v1#S1.SS1" target="_blank" rel="noopener noreferrer">Krishnamoorthy’s Theorem 2 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/8681" target="_blank" rel="noopener noreferrer">Liouville merge record ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/8701" target="_blank" rel="noopener noreferrer">Möbius merge record ↗</a><a href="https://github.com/Visio-Vanitas/goldbach-chowla/commit/6a59896" target="_blank" rel="noopener noreferrer">Initial commit ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/commit/e7398f631e" target="_blank" rel="noopener noreferrer">Minor-arc assembly commit ↗</a></p>
+              <h4>Corrádi–Kátai formalization</h4>
+              <p>The all-integer proof passed build and axiom checks. Its formalization of Dirichlet GRH remains under mathematical review.</p>
+              <div class="story-sources"><a href="https://www.zhihu.com/question/2113745664840679634/answer/2113748591235818057" target="_blank" rel="noopener" data-partner-id="zhihu" data-placement-id="story_discussion" data-destination-id="q2113745664840679634">Join the Zhihu discussion ↗</a>
+                <button type="button" popovertarget="sources-1">More sources (9)</button>
+                <div popover id="sources-1">
+                  <button type="button" popovertarget="sources-1" popovertargetaction="hide">Close</button>
+                  <a href="https://github.com/Goldbach-Proofs/binary-goldbach-chowla" target="_blank" rel="noopener noreferrer">Project repository ↗</a><a href="https://doi.org/10.5281/zenodo.24971842" target="_blank" rel="noopener noreferrer">Zenodo archive ↗</a><a href="https://arxiv.org/html/2608.13266v1#S1.SS2" target="_blank" rel="noopener noreferrer">Conjecture and history ↗</a><a href="https://academic.oup.com/imrn/article/2024/16/11865/7704606" target="_blank" rel="noopener noreferrer">Mangerel’s paper ↗</a><a href="https://arxiv.org/html/2608.13266v1#S1.SS1" target="_blank" rel="noopener noreferrer">Krishnamoorthy’s Theorem 2 ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/8681" target="_blank" rel="noopener noreferrer">Liouville merge record ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/8701" target="_blank" rel="noopener noreferrer">Möbius merge record ↗</a><a href="https://github.com/Visio-Vanitas/goldbach-chowla/commit/6a59896" target="_blank" rel="noopener noreferrer">Initial commit ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/commit/e7398f631e" target="_blank" rel="noopener noreferrer">Minor-arc assembly commit ↗</a>
+                </div>
               </div>
             </li>
             <li>
               <time datetime="2026-12-03">2026.12.03</time>
-              <div><h4>Community Goldbach 1+2 progress reaches #1 on Zhihu Hot List</h4><p>Two Chinese-speaking open math communities collaborating with AI and public contributors have reached the all-even 1+2 milestone on Goldbach’s conjecture, sparking the #1 trending discussion on Zhihu.</p>
-                <p class="story-sources"><a href="https://www.zhihu.com/question/2111218798225253899" target="_blank" rel="noopener" data-click-track="zhihu-question" data-partner-id="zhihu" data-placement-id="story_discussion" data-destination-id="q2111218798225253899">Join the Zhihu discussion ↗</a></p>
+              <h4>Goldbach 1+2 tops Zhihu</h4>
+              <p>Two teams worked with AI and public contributors on the 1+2 result for all even numbers. The discussion ranked first on Zhihu.</p>
+              <div class="story-sources"><a href="https://www.zhihu.com/question/2111218798225253899" target="_blank" rel="noopener" data-click-track="zhihu-question" data-partner-id="zhihu" data-placement-id="story_discussion" data-destination-id="q2111218798225253899">Join the Zhihu discussion ↗</a>
               </div>
             </li>
             <li>
               <time datetime="2026-11-26">2026.11.26</time>
-              <div><h4>Visio-Vanitas’s Goldbach 1+3 milestone</h4><p>Visio-Vanitas submitted a proof manuscript claiming that, under Dirichlet GRH, every even integer at least 4 is the sum of a prime and a positive integer with at most three prime factors counted with multiplicity. The manuscript and Lean certificates are available for independent review.</p>
-                <p class="story-sources"><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/blob/main/research/checkpoint/2026-11-27-one-plus-three/proof.md">Read the manuscript</a><a href="https://www.bilibili.com/video/BV1Qp1TzzE6f/" target="_blank" rel="noopener noreferrer" data-news-video>Watch the original video on Bilibili ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/3289">View the submission and review notes ↗</a></p>
+              <h4>Visio-Vanitas’s conditional 1+3 proof</h4>
+              <p>The draft assumes Dirichlet GRH and covers even numbers from four onward. The draft and Lean certificate await independent review.</p>
+              <div class="story-sources"><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/blob/main/research/checkpoint/2026-11-27-one-plus-three/proof.md">Read the manuscript</a>
+                <button type="button" popovertarget="sources-3">More sources (2)</button>
+                <div popover id="sources-3">
+                  <button type="button" popovertarget="sources-3" popovertargetaction="hide">Close</button>
+                  <a href="https://www.bilibili.com/video/BV1Qp1TzzE6f/" target="_blank" rel="noopener noreferrer" data-news-video>Watch the original video on Bilibili ↗</a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/3289">View the submission and review notes ↗</a>
+                </div>
               </div>
             </li>
-            <li><time datetime="2026-11-21">21 Nov 2026</time><div><h4>What did the Lean community verify?</h4>
-              <p>On 20 November, Levent Alpöge released a formal proof developed with Claude. The following day, the Lean and Mathlib communities confirmed that the statement matched Mathlib’s Riemann hypothesis and that multiple proof checkers accepted the proof.</p>
-              <p class="story-sources"><a href="https://www.nature.com/articles/d41586-026-03812-7">Nature news report</a><a href="https://leanprover-community.github.io/blog/posts/riemann-hypothesis/">Community verification statement</a><a href="https://math.mit.edu/~drew/grh/">MIT verification record</a></p></div></li>
-            <li><time datetime="2026-11-13">13 Nov 2026</time><div><h4>A conditional route to binary Goldbach</h4>
-              <p>In a manuscript posted by Shandong University, Jiamin Li and Jianya Liu derive prime-pair representations for every sufficiently large even number. They assume Dirichlet GRH together with either of two additional hypotheses on a spectrum. Establishing one of those extra hypotheses remains a step on this route.</p>
-              <p class="story-sources"><a href="https://mrc.sdu.edu.cn/english/info/1018/1514.htm">Shandong University abstract</a><a href="https://mrc.sdu.edu.cn/__local/6/14/8E/28753731EE31D7635BAF60732C2_0C644604_2CE958.pdf">Authors’ manuscript (PDF)</a></p></div></li>
-            <li><time datetime="2026-06-01">1 Jun 2026</time><div><h4>Refining “1 + 2” to “1 + 1.9”</h4>
-              <p>Li and Liu’s preprint gives a sharper form of Chen’s decomposition for sufficiently large even N. Write N = p + rq, where p and q are primes and r is 1 or a prime. Their bound on the smaller factor is r ≤ q<sup>0.9</sup>. A representation with r = 1 gives a sum of two primes.</p>
-              <p class="story-sources"><a href="https://arxiv.org/abs/2606.05224">arXiv preprint</a><a href="https://math.xmu.edu.cn/info/1017/41540.htm">Xiamen University lecture report (Chinese)</a></p></div></li>
+            <li><time datetime="2026-11-21">21 Nov 2026</time><h4>Lean checks for the Riemann hypothesis</h4>
+              <p>The Lean and Mathlib communities confirmed that the statement matches Mathlib’s definition and that multiple checkers accepted the proof.</p>
+              <div class="story-sources"><a href="https://www.nature.com/articles/d41586-026-03812-7">Nature news report</a>
+                <button type="button" popovertarget="sources-4">More sources (2)</button>
+                <div popover id="sources-4">
+                  <button type="button" popovertarget="sources-4" popovertargetaction="hide">Close</button>
+                  <a href="https://leanprover-community.github.io/blog/posts/riemann-hypothesis/">Community verification statement</a><a href="https://math.mit.edu/~drew/grh/">MIT verification record</a>
+                </div>
+              </div>
+            </li>
+            <li><time datetime="2026-11-13">13 Nov 2026</time><h4>A conditional route to binary Goldbach</h4>
+              <p>Li and Liu obtain a two-prime sum for every sufficiently large even number under Dirichlet GRH and either of two spectral assumptions.</p>
+              <div class="story-sources"><a href="https://mrc.sdu.edu.cn/english/info/1018/1514.htm">Shandong University abstract</a>
+                <button type="button" popovertarget="sources-5">More sources (1)</button>
+                <div popover id="sources-5">
+                  <button type="button" popovertarget="sources-5" popovertargetaction="hide">Close</button>
+                  <a href="https://mrc.sdu.edu.cn/__local/6/14/8E/28753731EE31D7635BAF60732C2_0C644604_2CE958.pdf">Authors’ manuscript (PDF)</a>
+                </div>
+              </div>
+            </li>
+            <li><time datetime="2026-06-01">1 Jun 2026</time><h4>From 1+2 to 1+1.9</h4>
+              <p>Li and Liu write large even numbers as p + rq, with p and q prime, r either prime or 1, and r ≤ q<sup>0.9</sup>.</p>
+              <div class="story-sources"><a href="https://arxiv.org/abs/2606.05224">arXiv preprint</a>
+                <button type="button" popovertarget="sources-6">More sources (1)</button>
+                <div popover id="sources-6">
+                  <button type="button" popovertarget="sources-6" popovertargetaction="hide">Close</button>
+                  <a href="https://math.xmu.edu.cn/info/1017/41540.htm">Xiamen University lecture report (Chinese)</a>
+                </div>
+              </div>
+            </li>
           </ol>
         </aside>
       </article>
@@ -434,10 +485,10 @@
     <!-- sponsor wall -->
   </main>
   <dialog class="rankings-dialog stage-news" id="stage-news-dialog" aria-labelledby="stage-news-title">
-    <div class="rankings-dialog-heading"><time datetime="2026-12-08">2026.12.08</time><form method="dialog"><button autofocus>Close</button></form></div>
-    <h2 id="stage-news-title">Corrádi–Kátai conjecture formalized in Lean 4</h2>
-    <p>Posed in 1969, the all-integer Lean 4 proof was merged into the main repository in 2026, about 57 years later. The AllN statement in the standalone repository is equivalent to the original conjecture and has passed an independent build and an axiom audit; the accompanying Dirichlet GRH formalization is still under mathematical review.</p>
-    <div class="stage-news-actions"><a class="button" href="https://www.zhihu.com/question/2113745664840679634/answer/2113748591235818057" target="_blank" rel="noopener" data-news-link data-partner-id="zhihu" data-placement-id="news_dialog" data-destination-id="q2113745664840679634">Join the Zhihu discussion ↗</a><a href="#stage-results-news">See recent updates</a></div>
+    <div class="rankings-dialog-heading"><time datetime="2026-12-14">2026.12.14</time><form method="dialog"><button autofocus>Close</button></form></div>
+    <h2 lang="zh-CN" id="stage-news-title">一起来证明哥德巴赫猜想活动最新进展：开源众筹项目也能创造数学核弹雨了？</h2>
+    <p>The OurGoldbachProofs community reports on twin primes and strong binary Goldbach for polynomials over finite fields of characteristic two, the integer Skolem problem and other recent work.</p>
+    <div class="stage-news-actions"><a class="button" data-news-link href="https://zhuanlan.zhihu.com/p/2115910517739082842" target="_blank" rel="noopener noreferrer" data-partner-id="zhihu" data-placement-id="news_dialog" data-destination-id="p2115910517739082842">Read on Zhihu ↗</a><a href="#stage-results-news">See recent updates</a></div>
   </dialog>
 
   <footer class="footer shell"><div class="platform-credit"><img src="goldbach-icon.svg" width="38" height="38" alt=""><div><strong>Open Conjecture Platform</strong><br>Mathematicians can lead research directions. Anyone can bring an agent, claim a lemma and submit a proof.<!-- footer credit --></div></div><div class="footer-links"><a href="https://www.zhihu.com/project/detail/210995" target="_blank" rel="noopener" data-partner-id="zhihu" data-placement-id="footer_links" data-destination-id="ai_works">Zhihu AI Works <span aria-hidden="true">↗</span></a><a data-click-track="zhihu-question" data-partner-id="zhihu" data-placement-id="footer_links" data-destination-id="q2108591052059665116" href="https://www.zhihu.com/question/2108591052059665116" target="_blank" rel="noopener">Discussion on Zhihu <span aria-hidden="true">↗</span></a><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs">Platform on GitHub <span aria-hidden="true">↗</span></a></div><!-- icp filing --></footer>

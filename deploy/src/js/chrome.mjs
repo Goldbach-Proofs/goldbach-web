@@ -25,7 +25,7 @@ export function initNavMenu() {
 export function initStageDialogs() {
   const stageNews = document.getElementById('stage-news-dialog');
   if (!topic && stageNews && typeof stageNews.showModal === 'function') {
-    const seenKey = 'goldbach.stage-news.corradi-katai-2026-12-08';
+    const seenKey = 'goldbach.stage-news.zhihu-2115910517739082842';
     let seen = false;
     try { seen = localStorage.getItem(seenKey) === '1'; } catch {}
     stageNews.addEventListener('close', () => {
