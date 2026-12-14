@@ -154,6 +154,9 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             ("goldbach-grh-circle-toolkit", "https://github.com/goldbach-proofs-resources/goldbach-grh-circle-toolkit"),
             ("goldbach-review-bots", "https://github.com/goldbach-proofs-resources/goldbach-review-bots"),
             ("goldbach-desk-index", "https://github.com/goldbach-proofs-resources/goldbach-desk-index"),
+            ("goldbach-swarm-kit", "https://github.com/top-ace/goldbach-swarm-kit"),
+            ("goldbach-tech-community-analytics", "https://github.com/goldbach-proofs-resources/goldbach-tech-community-analytics"),
+            ("Relic · Goldbach Campaign", "https://github.com/Hongyi-Du/Relic-Plugins/tree/main/plugins/relic/templates/goldbach-campaign"),
         )
         # The mirror proxy strips /goldbach/ before dispatching to the runtime.
         for host in ("www.goldbach.tech", "www.movan.tech"):
