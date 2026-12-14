@@ -51,6 +51,33 @@ _PRESET_WORKS = (
         "https://github.com/goldbach-proofs-resources/goldbach-desk-index",
         _ORG,
     ),
+    (
+        "goldbach-swarm-kit",
+        ("哥德巴赫研究台多 Agent 自动攻题蜂群调度套件与零依赖实时可视化分析仪表盘。",
+         "支持多路 Codex + Lean 4 并行攻题、防 OOM 编译限流、周额度燃烧预测与 429 安全退避提交。"),
+        ("Multi-agent proof swarm scheduler and zero-dependency real-time analytics dashboard for goldbach.tech.",
+         "Runs parallel Codex + Lean 4 proving with OOM-safe compile slots, quota tracking, and 429-safe submission."),
+        "https://github.com/top-ace/goldbach-swarm-kit",
+        "top-ace",
+    ),
+    (
+        "goldbach-tech-community-analytics",
+        ("面向 goldbach-proofs 社区 Issues 与 Discussions 的按日统计与离线 HTML 社区日报工具。",
+         "零第三方依赖生成近 7 日活跃趋势、声明任务关联分析与可离线阅读的单文件日报。"),
+        ("Daily analytics and self-contained offline HTML community reports for goldbach-proofs Issues and Discussions.",
+         "Generates 7-day activity trends, declared task-link buckets, and read-only daily digests with Python stdlib only."),
+        "https://github.com/goldbach-proofs-resources/goldbach-tech-community-analytics",
+        _ORG,
+    ),
+    (
+        "Relic · Goldbach Campaign",
+        ("基于 Relic 的多模型数学攻关团队模板，支持 Claude / Codex / Gemini 分工推导、独立审查与 Lean 4 核验。",
+         "提供带版本溯源、反驳联动重审、预算上限控制与零额度离线纠错演练的智能体攻关工作流。"),
+        ("A Relic multi-model math campaign template coordinating Claude, Codex, and Gemini across proving, review, and Lean 4 checks.",
+         "Provides versioned artifacts, refutation-triggered re-review, budget caps, and an offline verification demo."),
+        "https://github.com/Hongyi-Du/Relic-Plugins/tree/main/plugins/relic/templates/goldbach-campaign",
+        "Hongyi-Du",
+    ),
 )
 
 
