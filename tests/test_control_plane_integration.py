@@ -184,6 +184,18 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
                     self.assertIn("3 + 97 = 100", html)
                     self.assertIn('name="viewport"', html)
                     self.assertIn('lang="en"' if lang == "en" else 'lang="zh', html)
+                    daily_heading = "社区每日观察" if lang == "zh" else "Daily community digest"
+                    self.assertIn(f'<h2 id="showcase-daily-title">{daily_heading}</h2>', html)
+                    self.assertIn('class="showcase-daily"', html)
+                    self.assertIn('.showcase-daily {', html)
+                    self.assertIn(
+                        'href="https://goldbach-proofs-resources.github.io/goldbach-tech-community-analytics/latest.html" rel="noreferrer"',
+                        html,
+                    )
+                    self.assertIn(
+                        'href="https://goldbach-proofs-resources.github.io/goldbach-tech-community-analytics/" rel="noreferrer"',
+                        html,
+                    )
 
     def test_01_original_frontend_and_legacy_routes_preserved(self) -> None:
         # Homepage MUST serve the original rich Goldbach frontend (not a stub dashboard)
