@@ -1,12 +1,14 @@
 """GET and HEAD route dispatcher mixin, factored by endpoint group."""
 
 import gzip
+import hashlib
 import json
 import re
 import sqlite3
 import struct
 import time
 import traceback
+from threading import Lock
 from urllib.parse import parse_qs, urlsplit
 
 if __package__ and __package__.startswith("deploy."):
@@ -20,7 +22,7 @@ else:
     from zhihu_oauth import BASE as ZHIHU_PATH
 
 from . import community_showcase, core_postgres, frontend, pages, static_release
-from .board import accepts_gzip, desk_has_task, public_verdicts, verdict_summary
+from .board import _matching_meta, accepts_gzip, desk_has_task, public_verdicts, verdict_summary
 from .community import QR_CODES, qr_asset
 from .desk.workbench import online_counts
 from .logging_util import emit_event
@@ -59,6 +61,33 @@ def _build_png_ico(png_bytes: bytes) -> bytes:
 
 def json_bytes(payload):
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _encoded_board(meta, path, lang, payload, compress):
+    """One encoding per public snapshot and response shape. Never key on caller-supplied hashes."""
+    if path == "/api/overview":
+        shape = (path, lang, "tracks" in payload, compress)
+        # Time-limited claims and the atlas can change without replacing the board.
+        version = (payload["available"], payload.get("atlas"), payload.get("atlas_origin"), payload.get("atlas_delta"))
+        level = 3
+    else:
+        shape = (path, "manifest" in payload, compress)
+        # The live generated flags are checked by catalogue_status before this lookup.
+        version = payload["manifest_sha256"]
+        level = 9
+    slots = meta.setdefault("response_encodings", {})
+    slot = slots.setdefault(shape, {})
+    entry = slot.get("entry")
+    if entry is None or entry[0] != version:
+        with slot.setdefault("lock", Lock()):
+            entry = slot.get("entry")
+            if entry is None or entry[0] != version:
+                body = json_bytes(payload)
+                if compress:
+                    body = gzip.compress(body, compresslevel=level, mtime=0)
+                etag = '"' + hashlib.sha256(body).hexdigest() + '"'
+                entry = slot["entry"] = (version, (body, etag))
+    return entry[1]
 
 
 def disclosure(app, lang, prefix=""):
@@ -497,6 +526,20 @@ class GetRoutesMixin:
             return self.reply(503, b'{"error":"share unavailable"}')
         return self.reply(200, json.dumps(payload, ensure_ascii=False).encode())
 
+    def _get_atlas(self, url):
+        match = re.fullmatch(r"sha256=([0-9a-f]{64})", url.query)
+        if not match:
+            return self.reply(400, b'{"error":"invalid atlas query"}', cache="no-store")
+        publisher = getattr(self.APP, "_ATLAS_PUBLISHER", None)
+        digest = match[1]
+        body = publisher.file(digest, delta=url.path == "/api/atlas-delta") if publisher is not None else None
+        if body is None:
+            return self.reply(404, b'{}', cache="no-store")
+        # Validate current visibility even on an ETag hit. The file is gzip data,
+        # not a content-encoded response; the browser checks the compressed bytes.
+        return self.public_conditional(body, "application/octet-stream", etag='"' + digest + '"',
+                                       cache="public, no-cache, no-transform")
+
     def _get_api_board(self, desk, path, url):
         app = self.APP
         params = parse_qs(url.query, keep_blank_values=True)
@@ -548,6 +591,14 @@ class GetRoutesMixin:
             return self.reply(500, b'{"error":"board_internal_error"}')
         # Keep response writes outside the snapshot error handling. A peer
         # disconnect must not trigger a second response or a board alert.
+        if (desk is getattr(app, "DESK", None)
+                and (path == "/api/overview" or path == "/api/catalogue-status" and query.get("view") == "compact")):
+            meta = _matching_meta(getattr(app, "BOARD_CACHE", None), desk, data)
+            if meta:
+                compress = accepts_gzip(self.headers.get("Accept-Encoding", ""))
+                body, etag = _encoded_board(meta, path, query.get("lang"), payload, compress)
+                return self.public_conditional(body, encoding="gzip" if compress else None,
+                                               cache="public, no-cache", etag=etag, vary=True)
         if path == "/api/catalogue-status":
             return self.public_json(payload, catalogue=True)
         return self.public_json(payload)
@@ -602,6 +653,8 @@ class GetRoutesMixin:
             return app.CONTROL_PLANE.handle_request(self, "GET")
         if url.path.startswith("/api/frontend/"):
             return frontend.respond(self, url)
+        if url.path in ("/api/atlas", "/api/atlas-delta"):
+            return self._get_atlas(url)
         if url.path == "/internal/workbench/online":
             return self._get_workbench_online()
         if url.path == "/api/metrics":

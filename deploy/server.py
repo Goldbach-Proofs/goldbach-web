@@ -44,6 +44,7 @@ if __package__:
     from .web import (
         core_postgres as _core_postgres,
         analytics as _analytics,
+        atlas_cdn as _atlas_cdn,
         board as _board,
         community as _community,
         control_plane as _control_plane,
@@ -72,6 +73,7 @@ else:
     from web import (
         core_postgres as _core_postgres,
         analytics as _analytics,
+        atlas_cdn as _atlas_cdn,
         board as _board,
         community as _community,
         control_plane as _control_plane,
@@ -270,7 +272,7 @@ def refresh_presence_counts():
 
 
 _PRESENCE_THREAD = Thread(target=refresh_presence_counts, name="presence-counts", daemon=True)
-_LOGO_THREAD = _DONATIONS_THREAD = None
+_LOGO_THREAD = _DONATIONS_THREAD = _ATLAS_PUBLISHER = None
 ANALYTICS = globals().get('SHARED_ANALYTICS')
 if ANALYTICS is None:
     _ANALYTICS_DSN = os.getenv('GOLDBACH_ANALYTICS_DSN')
@@ -280,16 +282,19 @@ if ANALYTICS is None:
 
 
 def start_background_threads():
-    global _LOGO_THREAD, _DONATIONS_THREAD
+    global _LOGO_THREAD, _DONATIONS_THREAD, _ATLAS_PUBLISHER
     _PRESENCE_THREAD.start()
     _LOGO_THREAD = sponsors.logo_publication.start(ZHIHU.db, sponsors.render_public_logo, _PRESENCE_STOP)
     _DONATIONS_THREAD = donations.start(ZHIHU.db, _PRESENCE_STOP)
+    _ATLAS_PUBLISHER = _atlas_cdn.start(_APP, _PRESENCE_STOP)
     if not globals().get('SHARED_ANALYTICS'):
         ANALYTICS.start()
 
 
 def stop_background_threads(timeout=2.0, *, close_analytics=True):
     _PRESENCE_STOP.set()
+    if _ATLAS_PUBLISHER is not None:
+        _ATLAS_PUBLISHER.thread.join(timeout=2.0 if timeout is None else timeout)
     if close_analytics:
         ANALYTICS.close(timeout)
     if _LOGO_THREAD is not None:
@@ -531,9 +536,11 @@ available_tasks_cached = lambda desk, limit, offset=0, **kw: _board.available_ta
 task_detail_cached = lambda desk, gap_id: _board.task_detail_cached(_APP, desk, gap_id)
 map_route = lambda desk, gap: _board.map_route(DESK, desk, gap)
 board_overview = lambda desk, data, lang=None, known_tracks=None: _board.board_overview(
-    DESK, desk, data, lang=lang, known_tracks=known_tracks, cache=BOARD_CACHE
+    DESK, desk, data, lang=lang, known_tracks=known_tracks, cache=BOARD_CACHE, atlas=_ATLAS_PUBLISHER
 )
-catalogue_status = lambda desk, data, query: _board.catalogue_status(desk, data, query, cache=BOARD_CACHE)
+catalogue_status = lambda desk, data, query: _board.catalogue_status(
+    desk, data, query, cache=BOARD_CACHE, for_json=True
+)
 board_task = lambda desk, data, gap, counts=None: _board.board_task(DESK, desk, data, gap, counts)
 task_page = lambda desk, data, query: _board.task_page(DESK, desk, data, query, cache=BOARD_CACHE)
 desk_routes = lambda slug, lang: _board.desk_routes(

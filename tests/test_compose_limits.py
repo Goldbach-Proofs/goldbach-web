@@ -103,6 +103,16 @@ class ComposeProdLimitTests(unittest.TestCase):
             web.splitlines(),
         )
 
+    def test_atlas_upload_is_opt_in_and_uses_separate_environments(self):
+        assets, production = self.text.split("\n  web:\n", 1)
+        staging = (COMPOSE.parent / "compose.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("GOLDBACH_ATLAS_", assets)
+        self.assertNotIn("STAGING_ATLAS_OSS_ENV_FILE", self.text)
+        self.assertIn("path: ${STAGING_ATLAS_OSS_ENV_FILE:-/dev/null}\n        format: raw", staging)
+        for service in (production, staging):
+            for flag in ("GOLDBACH_ATLAS_CDN", "GOLDBACH_ATLAS_ORIGIN"):
+                self.assertIn(f"      {flag}: ${{{flag}:-0}}", service.splitlines())
+
     def test_rate_limit_env_passthrough_in_prod_and_staging(self):
         web = self.text.split("\n  web:\n", 1)[1]
         self.assertRegex(web, r"(?m)^      GOLDBACH_RATE_LIMIT: \$\{GOLDBACH_RATE_LIMIT:-enforce\}$")

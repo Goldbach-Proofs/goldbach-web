@@ -10,3 +10,4 @@ __pycache__/
 .static-cdn/
 oss-publisher.json
 oss-media.json
+oss-atlas.json

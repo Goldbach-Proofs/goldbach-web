@@ -34,6 +34,8 @@
 
 ## 联调
 
+哥德巴赫全图通过 `/api/overview` 的 `atlas` 或 `atlas_delta` 确定 CDN 底图及最新证明位图。仅在已验证底图且概览明确提供少量新增时，读取一次 `/api/atlas-delta?sha256=<摘要>`。下载失败或仅有 `atlas_origin` 时不回源取整图。见[全图发布与增量格式](atlas-cdn.md)。
+
 用 `python -m unittest tests.test_frontend_api` 运行接口测试。独立前端的 `GOLDBACH_BACKEND` 指向本地 web 服务时，Vite 会转发这些同源请求。填写实际端口后可直接核对响应。
 
 ```sh

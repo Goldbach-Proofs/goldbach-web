@@ -1,10 +1,13 @@
 """Project-scoped OSS writes and CDN reads/invalidations for Goldbach releases."""
+import base64
 from functools import lru_cache
+import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import re
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from .image_cdn import ORIGIN
 
@@ -12,6 +15,9 @@ BUCKET = "goldbach-web"
 REGION = "cn-beijing"
 ASSET_CACHE = "public, max-age=31536000, immutable"
 LOGO_CACHE = "public, max-age=60, s-maxage=300"
+ATLAS_ORIGINS = {"production": "https://www.goldbach.tech", "staging": "https://staging.goldbach.tech"}
+ATLAS_MIME = "application/octet-stream"
+ATLAS_FOLDERS = {"production": "prod", "staging": "staging"}
 
 
 def credentials(purpose):
@@ -91,6 +97,56 @@ def verify(key, body, mime):
         if (response.status != 200 or response.geturl() != url or response.headers.get_content_type() != mime
                 or response.read(len(body) + 1) != body):
             raise ValueError(f"Unexpected CDN response for {key}")
+
+
+class _NoAtlasRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def atlas_key(environment, digest):
+    return f"assets/site/{ATLAS_FOLDERS[environment]}/atlas/v1/{digest}.gz"
+
+
+def publish_atlas(key, body, origin):
+    """Publish one content-addressed gzip file and confirm the browser will get its exact bytes."""
+    import alibabacloud_oss_v2 as oss
+
+    environment = next((env for env, site in ATLAS_ORIGINS.items() if site == origin), None)
+    if (environment is None
+            or not isinstance(body, bytes) or not body.startswith(b"\x1f\x8b\x08")
+            or key != atlas_key(environment, hashlib.sha256(body).hexdigest())):
+        raise ValueError("Invalid atlas object")
+    try:
+        oss_client("atlas").put_object(oss.PutObjectRequest(
+            bucket=BUCKET, key=key, body=body, content_type=ATLAS_MIME, forbid_overwrite=True,
+            content_md5=base64.b64encode(hashlib.md5(body, usedforsecurity=False).digest()).decode("ascii"),
+            cache_control=ASSET_CACHE))
+    except Exception as exc:
+        # SDK and credential errors can contain request metadata. Only a duplicate may proceed.
+        cause = exc.unwrap() if isinstance(exc, oss.exceptions.OperationError) else exc
+        if not (isinstance(cause, oss.exceptions.ServiceError)
+                and cause.status_code == 409 and cause.code == "FileAlreadyExists"):
+            raise RuntimeError("Atlas OSS upload failed") from None
+
+    try:
+        _verify_atlas(f"{ORIGIN}/{key}", body, origin)
+    except (OSError, HTTPException):
+        raise RuntimeError("Atlas CDN read failed") from None
+
+
+def _verify_atlas(url, body, origin):
+    req = Request(url, headers={"Origin": origin, "Accept-Encoding": "identity", "Accept": ATLAS_MIME})
+    with build_opener(_NoAtlasRedirect).open(req, timeout=15) as response:
+        headers = response.headers
+        cache = {rule.strip().lower() for line in headers.get_all("Cache-Control", []) for rule in line.split(",")}
+        if (response.status != 200 or response.geturl() != url
+                or headers.get_content_type() != ATLAS_MIME or headers.get_all("Content-Encoding")
+                or headers.get_all("Access-Control-Allow-Origin") not in ([origin], ["*"])
+                or not {"public", "immutable", "max-age=31536000"} <= cache
+                or cache.intersection({"private", "no-store", "no-cache"})
+                or response.read(len(body) + 1) != body):
+            raise ValueError("Atlas CDN verification failed")
 
 
 def delete_logo(key):

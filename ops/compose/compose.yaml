@@ -13,12 +13,18 @@ services:
     pids_limit: 160
     mem_limit: 768m
     tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=64m"]
+    # Optional staging-only OSS settings, read by Compose on the host.
+    env_file:
+      - path: ${STAGING_ATLAS_OSS_ENV_FILE:-/dev/null}
+        format: raw
     environment:
       WEB_ENV: staging
       GOLDBACH_ANALYTICS_DSN: ${STAGING_ANALYTICS_DSN:-}
       PGPASSFILE: /analytics-credentials/analytics-staging.pgpass
       PGSSLROOTCERT: /analytics-credentials/analytics-staging-ca.pem
       GOLDBACH_IMAGE_CDN: ${GOLDBACH_IMAGE_CDN:-1}
+      GOLDBACH_ATLAS_CDN: ${GOLDBACH_ATLAS_CDN:-0}
+      GOLDBACH_ATLAS_ORIGIN: ${GOLDBACH_ATLAS_ORIGIN:-0}
       GOLDBACH_STATIC_CDN: ${GOLDBACH_STATIC_CDN:-1}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?}
       SITE_SHA: ${SITE_SHA:?}
