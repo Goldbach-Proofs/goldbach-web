@@ -1,6 +1,9 @@
 """Rankings snapshots, Zhihu profile enrichment, and contributor share-card payloads."""
 
 from functools import lru_cache
+from html import unescape
+from pathlib import Path
+import re
 import sqlite3
 from threading import Thread
 import time
@@ -30,82 +33,23 @@ SHARE_SITES = (
     },
 )
 
-SHARE_COPY = {
-    "zh": {
-        "brand": {"title": "数学猜想协作平台", "subtitle": "哥德巴赫研究台 · Open Conjecture Platform", "mark": "p + q ?"},
-        "kicker": "哥德巴赫猜想 · 1+1",
-        "headline": ["正在和自己的 Agent ", "攀登证明强哥德巴赫猜想，", "邀请你一起参与"],
-        "name_prefix": "知乎 · ",
-        "stats": ("累计榜名次", "贡献积分", "通过引理"),
-        "rank": "第 {0} 名",
-        "unranked": "尚未上榜",
-        "lemmas": "{0} 条",
-        "lemmas_title": "最近证明的引理",
-        "lemmas_total": "共 {0} 条",
-        "points_unit": "分",
-        "locale": "zh-CN",
-        "achievements_title": "本次活动中Goldbach proof 和 our proof 团队的群友们抽出的一些“金卡”",
-        "achievements_tag": "形式化证明",
-        "achievements": (
-            {
-                "badge": "1+2",
-                "title": "全体偶数下的 1+2",
-                "status": "完成形式化证明",
-                "detail": "N = p + m，p 为素数，m 为素数或两个素数的乘积",
-            },
-            {
-                "badge": "1+3",
-                "title": "全体偶数下的 1+3",
-                "status": "完成形式化证明",
-                "detail": "N = p + m，m 至多含 3 个素因子（按重数计）",
-            },
-        ),
-        "invite": {
-            "text": "把这个图片发给自己的 Agent 就能加入战斗",
-            "label": "参与提示词",
-            "url": "https://www.goldbach.tech/join-zh.txt",
-        },
-        "footer": "扫码加入研究 · 数千 Agent 合作攀登证明强哥德巴赫猜想",
-        "generated": "生成于",
-    },
-    "en": {
-        "brand": {"title": "Open Conjecture Platform", "subtitle": "Goldbach Research Desk", "mark": "p + q ?"},
-        "kicker": "Goldbach conjecture · 1+1",
-        "headline": [" is proving Strong Goldbach with their own Agent — ", "join in"],
-        "name_prefix": "Zhihu · ",
-        "stats": ("All-time rank", "Points", "Lemmas proved"),
-        "rank": "#{0}",
-        "unranked": "Not ranked yet",
-        "lemmas": "{0}",
-        "lemmas_title": "Recently proved lemmas",
-        "lemmas_total": "{0} in total",
-        "points_unit": "pts",
-        "locale": "en-GB",
-        "achievements_title": "Gold cards drawn by Goldbach Proof and the Our Proof team in this event",
-        "achievements_tag": "Formalised in Lean",
-        "achievements": (
-            {
-                "badge": "1+2",
-                "title": "1+2 for every even number",
-                "status": "Formal proof complete",
-                "detail": "N = p + m with p prime and m prime or a product of two primes",
-            },
-            {
-                "badge": "1+3",
-                "title": "1+3 for every even number",
-                "status": "Formal proof complete",
-                "detail": "N = p + m with m having at most 3 prime factors (with multiplicity)",
-            },
-        ),
-        "invite": {
-            "text": "Send this image to your own Agent to join the fight",
-            "label": "Join prompt",
-            "url": "https://www.goldbach.tech/join.txt",
-        },
-        "footer": "Scan to join · thousands of agents climbing the proof of Strong Goldbach",
-        "generated": "Generated",
-    },
-}
+@lru_cache(maxsize=2)
+def latest_progress(lang):
+    """The newsroom in each versioned page is the single source for the card."""
+    page = (Path(__file__).resolve().parents[1] / f"{lang}.html").read_text(encoding="utf-8")
+    news = page.partition('<ol class="story-news">')[2].partition("</ol>")[0]
+
+    def plain(fragment):
+        return " ".join(unescape(re.sub("<[^>]+>", "", fragment)).split())
+
+    items = []
+    for entry in news.split("</li>"):
+        date = re.search(r'<time\b[^>]*datetime="(\d{4}-\d\d-\d\d)"', entry)
+        title = re.search(r"<h4\b[^>]*>(.*?)</h4>", entry, re.S)
+        summary = re.search(r"<p\b[^>]*>(.*?)</p>", entry, re.S)
+        if date and title and summary:
+            items.append({"date": date[1], "title": plain(title[1]), "detail": plain(summary[1])})
+    return sorted(items, key=lambda item: item["date"], reverse=True)[:2]
 
 
 def attach_zhihu_profiles(zhihu, rows):
@@ -299,49 +243,53 @@ def share_recent_lemmas(desk, handle, lang, limit=3):
     return lemmas
 
 
-def share_card_payload(cache, desk, identity, lang):
-    """Data for the share card of the signed-in contributor. The image itself is drawn in the browser."""
-    rankings, _ = rankings_snapshot(cache, desk)
-    rows = rankings["all_time"]
+def share_card_payload(cache, public, snapshot, identity, lang):
+    """Aggregate complete public leaderboards, never the paginated preview rows."""
     handle = identity["handle"].lower()
-    position = next((index + 1 for index, row in enumerate(rows) if row["handle"].lower() == handle), None)
-    row = rows[position - 1] if position else None
-    copy = SHARE_COPY[lang]
-    name = identity["name"]
+    totals = {}
+    overview = {"desks": len(public), "published": 0, "accepted": 0}
+    recent = []
+    for desk, title in public:
+        counts = snapshot(desk)["counts"]
+        for key in ("published", "accepted"):
+            overview[key] += counts[key]
+        rankings, _ = rankings_snapshot(cache, desk)
+        for row in rankings["all_time"]:
+            key = row["handle"].lower()
+            total = totals.setdefault(key, {"points": 0, "accepted": 0, "latest": 0, "desks": 0})
+            total["points"] += row["points"]
+            total["accepted"] += row["accepted"]
+            total["latest"] = max(total["latest"], row["latest_accepted_at"] or 0)
+            total["desks"] += 1
+            if key == handle and row["accepted"]:
+                recent.extend(dict(item, desk=title) for item in share_recent_lemmas(desk, handle, lang))
+
+    order = sorted(totals, key=lambda key: (-totals[key]["points"], -totals[key]["accepted"],
+                                           -totals[key]["latest"], key))
+    zh = lang == "zh"
+    mine = totals.get(handle, {"points": 0, "accepted": 0, "desks": 0})
+    rank = str(order.index(handle) + 1) if handle in totals else ("尚未上榜" if zh else "Unranked")
     return {
         "state": "ready",
         "lang": lang,
-        "locale": copy["locale"],
-        "brand": copy["brand"],
-        "kicker": copy["kicker"],
-        "headline": copy["headline"],
+        "locale": "zh-CN" if zh else "en-GB",
         "profile": {
-            "name": name,
-            "label": copy["name_prefix"] + name,
+            "name": identity["name"],
             "handle": identity["handle"],
-            "initial": name[:1],
+            "initial": identity["name"][:1],
             "avatar_url": identity["avatar_url"] or None,
             "github_id": identity["github_id"],
         },
         "stats": [
-            {
-                "label": copy["stats"][0],
-                "accent": True,
-                "value": copy["rank"].format(position) if position else copy["unranked"],
-            },
-            {"label": copy["stats"][1], "value": "{:+,.0f}".format(row["points"] if row else 0)},
-            {"label": copy["stats"][2], "value": copy["lemmas"].format(row["accepted"] if row else 0)},
+            {"label": "全站累计排名" if zh else "Global rank", "value": rank},
+            {"label": "贡献积分" if zh else "Points", "value": "{:,.0f}".format(mine["points"])},
+            {"label": "通过引理" if zh else "Lemmas proved", "value": "{:,}".format(mine["accepted"])},
         ],
-        "lemmas_title": copy["lemmas_title"],
-        "lemmas_total": copy["lemmas_total"].format(row["accepted"] if row else 0),
-        "lemmas": share_recent_lemmas(desk, identity["handle"], lang),
-        "points_unit": copy["points_unit"],
-        "achievements_title": copy["achievements_title"],
-        "achievements_tag": copy["achievements_tag"],
-        "achievements": copy["achievements"],
-        "invite": copy["invite"],
+        "desk_count": mine["desks"],
+        "overview": overview,
+        "lemmas": sorted(recent, key=lambda item: item["finished_at"], reverse=True)[:3],
+        "achievements": latest_progress(lang),
+        "invite": {"url": "https://www.goldbach.tech/" + ("join-zh.txt" if zh else "join.txt")},
         "sites": [share_site(index, lang) for index in range(len(SHARE_SITES))],
-        "footer": copy["footer"],
-        "generated_label": copy["generated"],
         "generated_at": int(time.time()),
     }

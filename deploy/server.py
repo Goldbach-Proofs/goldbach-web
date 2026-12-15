@@ -112,7 +112,6 @@ WECHAT_GROUP_URL = _community.WECHAT_GROUP_URL
 qr_asset = _community.qr_asset
 theme_toggle_button = _community.theme_toggle_button
 RANKINGS_PAGE_SIZE = _share.RANKINGS_PAGE_SIZE
-SHARE_COPY = _share.SHARE_COPY
 SHARE_SITES = _share.SHARE_SITES
 share_recent_lemmas = _share.share_recent_lemmas
 share_site = _share.share_site
@@ -510,7 +509,14 @@ CONTROL_PLANE.store.stage_desk_visibility = _stage_desk_visibility
 attach_zhihu_profiles = lambda rows: _share.attach_zhihu_profiles(ZHIHU, rows)
 rankings_snapshot = lambda desk: _share.rankings_snapshot(BOARD_CACHE, desk)
 rankings_page = lambda desk, mode, offset, limit: _share.rankings_page(BOARD_CACHE, ZHIHU, desk, mode, offset, limit)
-share_card_payload = lambda desk, identity, lang: _share.share_card_payload(BOARD_CACHE, desk, identity, lang)
+def share_card_payload(desk, identity, lang):
+    hidden = _pages.hidden_desks(_APP)
+    profiles = {"goldbach": _pages.GOLDBACH_PROFILE, **PROBLEMS}
+    public = [(item, profiles[slug]["title"][lang]) for slug, item in DESKS.items()
+              if slug in profiles and slug not in hidden]
+    return _share.share_card_payload(BOARD_CACHE, public, board_snapshot, identity, lang)
+
+
 research_status = lambda desk=DESK, *, compact=False, board=False, index=False: _board.research_status(
     _APP, desk, compact=compact, board=board, index=index
 )

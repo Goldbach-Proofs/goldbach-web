@@ -105,6 +105,29 @@ print(json.dumps({"gap": gap, "zh": share_card_payload(DESK, identity, "zh"),
                   "none": share_card_payload(DESK, stranger, "zh")}, ensure_ascii=False))
 """
 
+    def test_public_desk_totals_and_recent_proofs(self):
+        from deploy.web import share
+
+        def rankings(cache, desk):
+            rows = [{"handle": "Alice" if desk == 1 else "alice", "accepted": 2,
+                     "points": 3 * desk, "latest_accepted_at": desk}]
+            if desk == 1:
+                rows.append({"handle": "bob", "accepted": 1, "points": 8, "latest_accepted_at": 4})
+            return {"all_time": rows}, {}
+
+        def recent(desk, handle, lang):
+            return [{"finished_at": desk + offset} for offset in (0, 2)]
+
+        identity = {"handle": "ALICE", "name": "Alice", "avatar_url": "", "github_id": 77}
+        with patch.object(share, "rankings_snapshot", rankings), patch.object(share, "share_recent_lemmas", recent):
+            card = share.share_card_payload(None, [(1, "A"), (2, "B")],
+                                            lambda d: {"counts": {"published": d + 2, "accepted": d}},
+                                            identity, "en")
+        self.assertEqual([cell["value"] for cell in card["stats"]], ["1", "9", "4"])
+        self.assertEqual(card["desk_count"], 2)
+        self.assertEqual(card["overview"], {"desks": 2, "published": 7, "accepted": 3})
+        self.assertEqual([item["desk"] for item in card["lemmas"]], ["B", "A", "B"])
+
     def payload(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for name in self.FILES:
@@ -129,16 +152,22 @@ print(json.dumps({"gap": gap, "zh": share_card_payload(DESK, identity, "zh"),
         self.assertEqual((zh["profile"]["avatar_url"], zh["profile"]["github_id"]),
                          ("https://picx.zhimg.com/avatar.jpg", 77))
         self.assertEqual((none["profile"]["avatar_url"], none["profile"]["github_id"]), (None, 78))
-        self.assertEqual(zh["achievements_title"], "本次活动中Goldbach proof 和 our proof 团队的群友们抽出的一些“金卡”")
-        self.assertEqual([cell["value"] for cell in zh["stats"]], ["第 1 名", "+7", "1 条"])
-        self.assertEqual([cell["value"] for cell in en["stats"]], ["#1", "+7", "1"])
-        self.assertEqual([cell["value"] for cell in none["stats"]], ["尚未上榜", "+0", "0 条"])
+        for card in (zh, en):
+            self.assertEqual(len(card["achievements"]), 2)
+            self.assertGreaterEqual(card["achievements"][0]["date"], card["achievements"][1]["date"])
+            self.assertTrue(card["achievements"][0]["title"])
+        self.assertEqual(zh["desk_count"], 1)
+        self.assertEqual(none["desk_count"], 0)
+        self.assertGreater(zh["overview"]["published"], 0)
+        self.assertEqual([cell["value"] for cell in zh["stats"]], ["1", "7", "1"])
+        self.assertEqual([cell["value"] for cell in en["stats"]], ["1", "7", "1"])
+        self.assertEqual([cell["value"] for cell in none["stats"]], ["尚未上榜", "0", "0"])
         first_gap = json.loads((ROOT / "tests/fixtures/gaps.json").read_text(encoding="utf-8"))["gaps"][0]["id"]
         self.assertEqual(data["gap"], first_gap)
         self.assertEqual([lemma["id"] for lemma in zh["lemmas"]], [first_gap])
         self.assertEqual(zh["lemmas"][0]["points"], 7)
         self.assertTrue(zh["lemmas"][0]["brief"])
-        self.assertEqual(zh["lemmas_total"], "共 1 条")
+        self.assertEqual(zh["lemmas"][0]["desk"], "强哥德巴赫猜想")
         self.assertEqual(none["lemmas"], [])
         self.assertEqual((zh["locale"], en["locale"]), ("zh-CN", "en-GB"))
         self.assertEqual(zh["invite"]["url"], "https://www.goldbach.tech/join-zh.txt")
