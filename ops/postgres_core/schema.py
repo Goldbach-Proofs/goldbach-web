@@ -97,6 +97,16 @@ def agent_exchange_layout():
     return objects, tables
 
 
+def task_ratings_layout():
+    with closing(sqlite3.connect(':memory:')) as db:
+        sqlite_schema.create_task_ratings(db)
+        objects = {'index': {name: ddl for name, ddl in db.execute(
+            "SELECT name,sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL")}}
+        tables = [Table(name, ddl, [r[1] for r in db.execute(f'PRAGMA table_info({ident(name)})')], None, False)
+                  for name, ddl in db.execute("SELECT name,sql FROM sqlite_schema WHERE type='table' ORDER BY name")]
+    return objects, tables
+
+
 def read_schema(db):
     from collections import defaultdict
     schema = defaultdict(dict)
@@ -105,13 +115,18 @@ def read_schema(db):
     ):
         schema[kind][name] = ddl
     signature = schema_signature(schema)
-    optional_objects = sqlite_schema.POINT_OBJECTS | sqlite_schema.AGENT_EXCHANGE_OBJECTS
+    optional_objects = (
+        sqlite_schema.POINT_OBJECTS
+        | sqlite_schema.AGENT_EXCHANGE_OBJECTS
+        | sqlite_schema.TASK_RATING_OBJECTS
+    )
     historical = {kind: {name: ddl for name, ddl in objects.items()
                          if (kind, name) not in optional_objects}
                   for kind, objects in schema.items()}
     try:
         sqlite_schema.validate_points(db)
         sqlite_schema.validate_agent_exchange(db)
+        sqlite_schema.validate_task_ratings(db)
     except ValueError as exc:
         raise ValueError(f"Unsupported Goldbach schema {signature}") from exc
     if (schema_signature(historical) not in SCHEMA_SIGNATURES

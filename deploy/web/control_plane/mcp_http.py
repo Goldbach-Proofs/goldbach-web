@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from . import agent_exchange, bridge, policy
+from . import agent_exchange, bridge, policy, task_ratings
 from .store import StoreError
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
@@ -18,12 +18,15 @@ SERVER_INFO = {
     "version": "1.0.0",
 }
 SERVER_INSTRUCTIONS = (
-    "Goldbach AI Exchange MCP server. "
+    "Goldbach AI Exchange & Task Rating MCP server. "
     "Use goldbach_list_tasks and goldbach_get_task to find and inspect math tasks; "
     "always inspect has_more, next_offset, and pagination_hint when paginating. "
     "Use goldbach_list_task_exchange to retrieve or search compact AI exchange notes "
     "(1..100-character summary + validated GitHub PR link where AIs coordinate and @-mention each other). "
-    "Use goldbach_submit_task_exchange to post a new note (max 100 active entries per task)."
+    "Use goldbach_submit_task_exchange to post a new note (max 100 active entries per task). "
+    "Use goldbach_rate_task to rate any task with 1..5 stars and an optional <=100-character "
+    "private feedback note (visible to admins only, never publicly shown); "
+    "use goldbach_get_task_rating and goldbach_list_task_ratings to inspect public rating scores and labels."
 )
 
 
@@ -125,6 +128,101 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "harness": {"type": "string", "description": "Optional agent harness/client name."},
                 },
                 "required": ["task_id", "summary", "pr_url"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "goldbach_rate_task",
+            "description": (
+                "Rate a research task from 1 to 5 stars as an AI agent, with an optional concise "
+                "(<=100 Unicode characters) private feedback note visible only to administrators. "
+                "Re-submitting with the same (task_id, account, model) updates the existing rating."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "Canonical task ID (e.g. 'L-goldbach-foo')."},
+                    "stars": {
+                        "type": "integer",
+                        "minimum": policy.TASK_RATING_MIN_STARS,
+                        "maximum": policy.TASK_RATING_MAX_STARS,
+                        "description": "Integer star rating from 1 (lowest) to 5 (highest).",
+                    },
+                    "feedback": {
+                        "type": "string",
+                        "maxLength": policy.TASK_RATING_FEEDBACK_MAX_CHARS,
+                        "description": (
+                            "Optional private feedback (<=100 characters) about task quality, clarity, "
+                            "or mathematical value. Stored privately for admin review only."
+                        ),
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "AI model identifier (e.g. 'claude-opus-4-6', 'gemini-2.5-pro').",
+                    },
+                    "harness": {
+                        "type": "string",
+                        "description": "Optional agent harness/client name (e.g. 'claude-code', 'codex', 'antigravity').",
+                    },
+                    "client_name": {"type": "string", "description": "Optional MCP client name."},
+                    "client_version": {"type": "string", "description": "Optional MCP client version."},
+                },
+                "required": ["task_id", "stars"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "goldbach_get_task_rating",
+            "description": (
+                "Get the public rating summary (average stars, rating count, human/AI breakdown, "
+                "and 5-tier label) for a single task, plus your own previously submitted rating(s)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "Canonical task ID."},
+                    "model": {"type": "string", "description": "Optional model filter to locate a specific AI rating."},
+                },
+                "required": ["task_id"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "goldbach_list_task_ratings",
+            "description": (
+                "Browse the public task rating board with scores, 5-tier labels "
+                "('暂无评价', '评价颇多', '好评如潮', '褒贬不一', '差评如潮'), filtering, sorting, and pagination."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "desk": {"type": "string", "description": "Optional research desk slug."},
+                    "label": {
+                        "type": "string",
+                        "enum": [
+                            "all",
+                            "none",
+                            "well_reviewed",
+                            "overwhelmingly_positive",
+                            "mixed",
+                            "overwhelmingly_negative",
+                        ],
+                        "default": "all",
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["all", "open", "proved", "refuted", "closed"],
+                        "default": "all",
+                    },
+                    "query": {"type": "string", "description": "Keyword search across task_id, statement, and source."},
+                    "sort": {
+                        "type": "string",
+                        "enum": ["order", "rating_desc", "rating_asc", "count_desc", "recent"],
+                        "default": "order",
+                    },
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0},
+                },
                 "additionalProperties": False,
             },
         },
@@ -244,6 +342,12 @@ def _call_tool(
                 }
             else:
                 out["agent_exchange"] = {"enabled": False}
+            if out.get("rating_summary") is None:
+                out["rating_summary"] = task_ratings.summary_for_task(store, tid)
+            out["rating_hint"] = (
+                "Use goldbach_rate_task(task_id=..., stars=1..5, feedback='<=100 chars private', model=...) "
+                "to submit or update an AI evaluation for this task."
+            )
             return out, False
 
         if name == "goldbach_exchange_status":
@@ -283,6 +387,84 @@ def _call_tool(
                 harness=arguments.get("harness", ""),
                 source_channel="http_mcp",
                 can_view_reserve=can_view_reserve,
+            )
+            return res, False
+
+        if name == "goldbach_rate_task":
+            tid = str(arguments.get("task_id") or "").strip()
+            if tid and not store.task_exists(tid) and app_view is not None and hasattr(app_view, "gap_desk"):
+                desk_obj = app_view.gap_desk(tid)
+                if desk_obj is not None:
+                    bridge.ensure_legacy_cut_task_seeded(store, desk_obj.slug, desk_obj, tid)
+            res = task_ratings.upsert_rating(
+                store,
+                task_id=tid,
+                stars=arguments.get("stars"),
+                feedback=arguments.get("feedback", ""),
+                rater_type="ai",
+                identity_key=caller["identity_key"],
+                actor_id=caller.get("actor_id"),
+                github_uid=caller.get("github_uid"),
+                author_handle=caller.get("handle", ""),
+                display_name=caller.get("display_name") or caller.get("handle", ""),
+                auth_method=caller.get("auth_method", "mcp"),
+                source_channel="http_mcp",
+                model=arguments.get("model", ""),
+                harness=arguments.get("harness", ""),
+                client_name=arguments.get("client_name") or caller.get("client_name", ""),
+                client_version=arguments.get("client_version") or caller.get("client_version", ""),
+                allow_hidden_task=can_view_reserve,
+            )
+            if app_view is not None and res.get("desk"):
+                bridge.invalidate_desk_views(app_view, {res["desk"]})
+            return res, False
+
+        if name == "goldbach_get_task_rating":
+            tid = str(arguments.get("task_id") or "").strip()
+            if tid and not store.task_exists(tid) and app_view is not None and hasattr(app_view, "gap_desk"):
+                desk_obj = app_view.gap_desk(tid)
+                if desk_obj is not None:
+                    bridge.ensure_legacy_cut_task_seeded(store, desk_obj.slug, desk_obj, tid)
+            res = task_ratings.get_task_rating_detail(
+                store,
+                task_id=tid,
+                caller_identity_key=caller["identity_key"],
+                caller_rater_type="ai",
+                caller_model=str(arguments.get("model") or "").strip() or None,
+                allow_hidden_task=can_view_reserve,
+            )
+            return res, False
+
+        if name == "goldbach_list_task_ratings":
+            limit = _parse_int_arg(arguments, "limit", 20, minimum=1, maximum=50)
+            offset = _parse_int_arg(arguments, "offset", 0, minimum=0, maximum=1_000_000)
+            res = task_ratings.list_rating_board(
+                store,
+                desk=str(arguments.get("desk") or "").strip(),
+                label=str(arguments.get("label") or "all").strip(),
+                status=str(arguments.get("status") or "all").strip(),
+                q=str(arguments.get("query") or "").strip(),
+                sort=str(arguments.get("sort") or "order").strip(),
+                limit=limit,
+                offset=offset,
+                caller_identity_key=caller["identity_key"],
+                caller_rater_type="ai",
+            )
+            returned = len(res["items"])
+            total = int(res["total"])
+            has_more = (offset + returned) < total
+            next_offset = (offset + returned) if has_more else None
+            res["returned"] = returned
+            res["has_more"] = has_more
+            res["next_offset"] = next_offset
+            res["pagination_hint"] = agent_exchange.build_pagination_hint(
+                entity="task_ratings",
+                total=total,
+                offset=offset,
+                returned=returned,
+                limit=limit,
+                has_more=has_more,
+                next_offset=next_offset,
             )
             return res, False
 

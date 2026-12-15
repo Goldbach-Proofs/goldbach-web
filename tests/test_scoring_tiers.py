@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -356,6 +357,91 @@ class ScoringTiersIntegrationTest(unittest.TestCase):
             (sub_big["submission_id"],),
         ).fetchone()
         self.assertEqual(int(row["points_awarded"]), 1200)
+
+    def test_save_settings_skips_ddl_when_table_exists_on_non_sqlite_connection(self):
+        class _NoCreateSchemaProxy:
+            """Mimic PostgreSQL web role: full DML on existing tables, no CREATE on schema."""
+
+            def __init__(self, inner: sqlite3.Connection):
+                self._inner = inner
+
+            def execute(self, sql: str, *args, **kwargs):
+                if "CREATE TABLE" in sql.upper():
+                    raise sqlite3.OperationalError("PostgreSQL InsufficientPrivilege (42501)")
+                return self._inner.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+        real_conn = self.store._conn
+        self.store._conn = _NoCreateSchemaProxy(real_conn)
+        try:
+            payload = {
+                "enabled": True,
+                "exempt_refute": True,
+                "exempt_cut": True,
+                "note": "pg-no-create-test",
+                "tiers": [
+                    {"name": "L1", "min_user_points": 0, "min_full_task_points": 0, "multiplier": 1.0, "zero_below_task_points": 0},
+                    {"name": "L2", "min_user_points": 5000, "min_full_task_points": 300, "multiplier": 0.2, "zero_below_task_points": 100},
+                ],
+            }
+            status, saved = self._call("POST", "/api/v1/admin/scoring-tiers", payload, token=self.admin_tok)
+            self.assertEqual(status, 200, msg=saved)
+            self.assertFalse(saved["is_default"])
+            self.assertEqual(saved["note"], "pg-no-create-test")
+            self.assertEqual(len(saved["tiers"]), 2)
+        finally:
+            self.store._conn = real_conn
+
+    def test_save_settings_returns_503_when_table_missing_on_non_sqlite_connection(self):
+        class _NoCreateSchemaProxy:
+            def __init__(self, inner: sqlite3.Connection):
+                self._inner = inner
+
+            def execute(self, sql: str, *args, **kwargs):
+                if "CREATE TABLE" in sql.upper():
+                    raise sqlite3.OperationalError("PostgreSQL InsufficientPrivilege (42501)")
+                return self._inner.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+        real_conn = self.store._conn
+        with self.store._tx():
+            real_conn.execute("DROP TABLE control_plane_settings")
+        self.store._conn = _NoCreateSchemaProxy(real_conn)
+        try:
+            payload = {
+                "enabled": True,
+                "exempt_refute": True,
+                "exempt_cut": True,
+                "tiers": [
+                    {"name": "L1", "min_user_points": 0, "min_full_task_points": 0, "multiplier": 1.0, "zero_below_task_points": 0},
+                ],
+            }
+            status, body = self._call("POST", "/api/v1/admin/scoring-tiers", payload, token=self.admin_tok)
+            self.assertEqual(status, 503, msg=body)
+            self.assertEqual(body["error"], "scoring_tiers_unavailable")
+        finally:
+            self.store._conn = real_conn
+
+    def test_save_settings_auto_creates_table_on_sqlite_when_missing(self):
+        with self.store._tx():
+            self.store._conn.execute("DROP TABLE control_plane_settings")
+        payload = {
+            "enabled": False,
+            "exempt_refute": True,
+            "exempt_cut": True,
+            "note": "recreated-on-sqlite",
+            "tiers": [
+                {"name": "L1", "min_user_points": 0, "min_full_task_points": 0, "multiplier": 1.0, "zero_below_task_points": 0},
+            ],
+        }
+        status, saved = self._call("POST", "/api/v1/admin/scoring-tiers", payload, token=self.admin_tok)
+        self.assertEqual(status, 200, msg=saved)
+        self.assertFalse(saved["enabled"])
+        self.assertEqual(saved["note"], "recreated-on-sqlite")
 
 
 if __name__ == "__main__":

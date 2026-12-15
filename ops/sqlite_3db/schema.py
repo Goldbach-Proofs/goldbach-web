@@ -72,6 +72,14 @@ AGENT_EXCHANGE_OBJECTS = frozenset({
     ("index", "idx_agent_exchange_pr"),
     ("index", "idx_agent_exchange_mutes_handle"),
 })
+TASK_RATING_TABLES = frozenset({"task_ratings"})
+TASK_RATING_OBJECTS = frozenset({
+    *(("table", table) for table in TASK_RATING_TABLES),
+    ("index", "idx_task_ratings_task_active"),
+    ("index", "idx_task_ratings_desk_updated"),
+    ("index", "idx_task_ratings_identity"),
+    ("index", "idx_task_ratings_rater_channel"),
+})
 SHARED_STORES = frozenset({"actor-moderation", "github-device", "contributor-links",
                            "task-display", "page-views", "link-clicks"})
 
@@ -106,6 +114,20 @@ def create_agent_exchange(conn):
             conn.execute(statement)
 
 
+def has_task_ratings(tables):
+    """Task ratings table upgrades atomically."""
+    present = TASK_RATING_TABLES.intersection(tables)
+    if present and present != TASK_RATING_TABLES:
+        raise ValueError(f"platform 题目评价表缺失 {sorted(TASK_RATING_TABLES - present)}")
+    return bool(present)
+
+
+def create_task_ratings(conn):
+    for statement in _sections()["task-ratings"].split(";"):
+        if statement.strip():
+            conn.execute(statement)
+
+
 @lru_cache(maxsize=1)
 def _sections():
     sql = Path(__file__).with_name("source_schemas.sql").read_text(encoding="utf-8")
@@ -134,7 +156,8 @@ def has_telemetry(conn, table):
 
 def create_empty(conn, name, *, include_recovery=False, include_click_targets=False,
                  include_mirrored_logos=False, include_desk_profiles=False, include_hard_flags=False,
-                 include_agent_exchange=False, include_open_gap=False, include_telemetry=False):
+                 include_agent_exchange=False, include_task_ratings=False, include_open_gap=False,
+                 include_telemetry=False):
     """Create a schema-only fixture matching the 2026-12-08 source or its dev upgrade."""
     if name not in ALL_SOURCES:
         raise ValueError(f"未知源库 {name}")
@@ -150,6 +173,8 @@ def create_empty(conn, name, *, include_recovery=False, include_click_targets=Fa
             conn.executescript(_sections()["hard-flags"])
         if name == "platform" and include_agent_exchange:
             conn.executescript(_sections()["agent-exchange"])
+        if name == "platform" and include_task_ratings:
+            conn.executescript(_sections()["task-ratings"])
         if name == "platform" and include_telemetry:
             conn.executescript(_sections()["submission-telemetry"])
         return
@@ -200,7 +225,7 @@ def _signature(kind, sql):
     raise ValueError("建表语句未闭合")
 
 
-def _catalog(conn, *, points_only=False, agent_exchange_only=False):
+def _catalog(conn, *, points_only=False, agent_exchange_only=False, task_ratings_only=False):
     result = {}
     # Implicit autoindexes (SQL NULL) follow from the checked UNIQUE/PK clauses.
     for kind, name, owner, sql in conn.execute(
@@ -213,6 +238,9 @@ def _catalog(conn, *, points_only=False, agent_exchange_only=False):
             continue
         if (agent_exchange_only and key not in AGENT_EXCHANGE_OBJECTS
                 and owner not in AGENT_EXCHANGE_TABLES and name not in AGENT_EXCHANGE_TABLES):
+            continue
+        if (task_ratings_only and key not in TASK_RATING_OBJECTS
+                and owner not in TASK_RATING_TABLES and name not in TASK_RATING_TABLES):
             continue
         if key in result:
             raise ValueError(f"重复结构对象 {kind} {name}")
@@ -247,6 +275,15 @@ def validate_agent_exchange(conn):
         return False
     if actual != _expected(("agent-exchange",)):
         raise ValueError("AI 交流表结构不符")
+    return True
+
+
+def validate_task_ratings(conn):
+    actual = _catalog(conn, task_ratings_only=True)
+    if not actual:
+        return False
+    if actual != _expected(("task-ratings",)):
+        raise ValueError("题目评价表结构不符")
     return True
 
 
@@ -306,6 +343,8 @@ def validate(conn, name):
         sections.append("hard-flags")
     if name == "platform" and has_agent_exchange(t for kind, t in actual if kind == "table"):
         sections.append("agent-exchange")
+    if name == "platform" and has_task_ratings(t for kind, t in actual if kind == "table"):
+        sections.append("task-ratings")
     if name == "platform" and has_telemetry(conn, "submissions"):
         sections.append("submission-telemetry")
     unopened = False

@@ -107,6 +107,16 @@ HARD_FLAG_RUN_ID_BASE = 7_000_000_000
 HARD_FLAG_SOURCE_CHANNELS = frozenset({"web", "cli", "mcp", "api"})
 AGENT_EXCHANGE_SETTING_KEY = "agent_exchange_enabled"
 SCORING_TIERS_SETTING_KEY = "scoring_tiers_config"
+TASK_RATING_CONFIG_SETTING_KEY = "task_rating_label_config"
+TASK_RATING_MIN_STARS = 1
+TASK_RATING_MAX_STARS = 5
+TASK_RATING_FEEDBACK_MAX_CHARS = 100
+TASK_RATING_NOTE_MAX_CHARS = 500
+TASK_RATING_MODEL_MAX_CHARS = 96
+TASK_RATING_HARNESS_MAX_CHARS = 64
+TASK_RATING_CLIENT_MAX_CHARS = 64
+TASK_RATING_SOURCE_CHANNELS = frozenset({"web", "cli", "mcp", "http_mcp", "api"})
+TASK_RATING_RATER_TYPES = frozenset({"human", "ai"})
 AGENT_EXCHANGE_SUMMARY_MIN_CHARS = 1
 AGENT_EXCHANGE_SUMMARY_MAX_CHARS = 100
 AGENT_EXCHANGE_MAX_ENTRIES_PER_TASK = 100
@@ -868,6 +878,58 @@ def normalize_agent_exchange_optional_tag(raw: Any, *, field: str, max_chars: in
     return text
 
 
+def validate_task_rating_stars(raw: Any) -> int:
+    """Validate integer star rating in [1, 5] (strictly rejecting bools and floats)."""
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(
+            f"stars must be an integer between {TASK_RATING_MIN_STARS} and {TASK_RATING_MAX_STARS}"
+        )
+    if raw < TASK_RATING_MIN_STARS or raw > TASK_RATING_MAX_STARS:
+        raise ValueError(
+            f"stars must be between {TASK_RATING_MIN_STARS} and {TASK_RATING_MAX_STARS}"
+        )
+    return raw
+
+
+def validate_task_rating_feedback(raw: Any) -> str:
+    """Validate optional private feedback (0..100 Unicode chars, single-line normalized)."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError("feedback must be a string")
+    collapsed = " ".join(raw.replace("\r\n", "\n").replace("\r", "\n").split())
+    if not collapsed:
+        return ""
+    if INVISIBLE_CHAR_RE.search(collapsed) or any(ord(ch) < 32 or ord(ch) == 127 for ch in collapsed):
+        raise ValueError("feedback contains disallowed control or invisible characters")
+    if len(collapsed) > TASK_RATING_FEEDBACK_MAX_CHARS:
+        raise ValueError(
+            f"feedback must be at most {TASK_RATING_FEEDBACK_MAX_CHARS} characters (got {len(collapsed)})"
+        )
+    return collapsed
+
+
+def normalize_task_rating_model(raw: Any) -> str:
+    """Normalize optional AI model name on task ratings."""
+    text = normalize_agent_exchange_optional_tag(
+        raw, field="model", max_chars=TASK_RATING_MODEL_MAX_CHARS
+    )
+    if not text:
+        return ""
+    low = text.lower()
+    if low in ("human", "unknown"):
+        return low
+    try:
+        from ..desk.models import model_ranking_name
+
+        normalized = model_ranking_name(text)
+        if normalized and normalized != "unknown":
+            return normalized[:TASK_RATING_MODEL_MAX_CHARS]
+    except Exception:
+        pass
+    return low
+
+
 def export_policy_document(
     verified_imports_sha256: str,
     *,
@@ -914,5 +976,8 @@ def export_policy_document(
         "hard_flag_max_pending_per_user": HARD_FLAG_MAX_PENDING_PER_USER,
         "hard_flag_reward_points": HARD_FLAG_REWARD_POINTS,
         "hard_flag_review_scope": "publish",
+        "task_rating_min_stars": TASK_RATING_MIN_STARS,
+        "task_rating_max_stars": TASK_RATING_MAX_STARS,
+        "task_rating_feedback_max_chars": TASK_RATING_FEEDBACK_MAX_CHARS,
         "verified_imports_sha256": verified_imports_sha256,
     }

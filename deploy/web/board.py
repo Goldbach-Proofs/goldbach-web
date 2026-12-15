@@ -43,17 +43,17 @@ TASK_DETAIL_FIELDS = (
     "depends_on", "unproved_deps", "readiness", "blocking_count", "reduction_progress",
     "static_reductions", "cut_imports", "cuts", "cut_origin",
     "takes_cuts", "cut_reason", "claims_closed_reason", "depth", "reductions_live", "refutation", "assembly",
-    "hard_flag",
+    "hard_flag", "rating_summary",
 )
 BOARD_TASK_FIELDS = (
     "plain_statement", "route_id", "route_parent", "track", "program", "role", "depends_on",
     "parallel", "challenge_only", "answer_review", "reward_pool", "claims_closed_reason",
-    "hard_flag",
+    "hard_flag", "rating_summary",
 )
 AVAILABLE_TASK_FIELDS = (
     "id", "answer_review", "plain_statement", "track", "role",
     "challenge_only", "takes_cuts", "cut_reason", "brief",
-    "depends_on", "unproved_deps", "reduction_progress", "hard_flag",
+    "depends_on", "unproved_deps", "reduction_progress", "hard_flag", "rating_summary",
 )
 
 
@@ -646,12 +646,18 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
         if hasattr(desk, "prefetch_external_state"):
             options["external_state"] = desk.prefetch_external_state()
         hard_flags = {}
+        rating_summaries = {}
         cp = getattr(app, "CONTROL_PLANE", None)
         if cp is not None and hasattr(cp.store, "active_hard_flags_for_desk"):
             try:
                 hard_flags = cp.store.active_hard_flags_for_desk(desk.slug)
             except Exception:
                 hard_flags = {}
+        if cp is not None and hasattr(cp.store, "task_rating_summaries_for_desk"):
+            try:
+                rating_summaries = cp.store.task_rating_summaries_for_desk(desk.slug)
+            except Exception:
+                rating_summaries = {}
         merged = getattr(desk, "three_db_lifecycle", None) is not None
         reader = desk.transaction() if merged else closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True))
         with reader as conn:
@@ -792,6 +798,7 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                     "resolved": key in resolved,
                     "route_id": app.TASK_ROUTE.get(gap.get("route_parent", key), "unclassified"),
                     "hard_flag": hf,
+                    "rating_summary": rating_summaries.get(key),
                 })
     accepted = sum(gap["proved"] for gap in gaps)
     desk_status = desk.public_status()

@@ -125,6 +125,8 @@ def expected_counts(records, *, points):
         counts[CORE] += len(schema.HARD_FLAG_TABLES)
     if schema.has_agent_exchange(records["platform"]["tables"]):
         counts[CORE] += len(schema.AGENT_EXCHANGE_TABLES)
+    if schema.has_task_ratings(records["platform"]["tables"]):
+        counts[CORE] += len(schema.TASK_RATING_TABLES)
     if schema.has_click_targets(records["link-clicks"]["tables"]):
         counts[ACTIVITY] += len(schema.CLICK_TARGETS)
     return counts
@@ -213,6 +215,18 @@ def migrate_agent_exchange(path):
         if schema.validate_agent_exchange(db):
             return False
         schema.create_agent_exchange(db)
+        return True
+
+
+def migrate_task_ratings(path):
+    """Atomically install task ratings table onto an existing offline merged core."""
+    path = Path(path).resolve(strict=True)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        require({'desks', 'desk_sequences', 'core_outbox'} <= set(tables(db)), '不是合并核心库')
+        if schema.validate_task_ratings(db):
+            return False
+        schema.create_task_ratings(db)
         return True
 
 

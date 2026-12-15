@@ -286,6 +286,55 @@ class ZhihuOAuth:
                               (session["subject"],)).fetchone()
         return ("ready", dict(link)) if link else ("link", None)
 
+    def rating_identity(self, headers):
+        """Return (state, identity) for web task ratings.
+
+        Only requires a valid Zhihu session ('ready'); if the user also linked
+        a GitHub account, include github_id and handle for provenance.
+        """
+        if not self.config:
+            return "unavailable", None
+        if headers.get("Host", "").lower() not in CANONICAL_HOSTS:
+            return "canonical", None
+        sid = self.session_id(headers)
+        if not sid:
+            return "login", None
+        with closing(self._connect(timeout=15)) as db:
+            db.row_factory = sqlite3.Row
+            session = db.execute(
+                "SELECT subject, profile FROM sessions WHERE sid=? AND expires>? AND subject IS NOT NULL",
+                (sid, int(time.time())),
+            ).fetchone()
+            if not session:
+                return "login", None
+            link = db.execute(
+                "SELECT handle, name, avatar_url, profile_url, github_id FROM links WHERE subject=?",
+                (session["subject"],),
+            ).fetchone()
+        profile = {}
+        try:
+            parsed = json.loads(session["profile"] or "{}")
+            if isinstance(parsed, dict):
+                profile = parsed
+        except (TypeError, ValueError):
+            profile = {}
+        subject = str(session["subject"])
+        display_name = str(
+            (link["name"] if link and link["name"] else "")
+            or profile.get("name")
+            or (link["handle"] if link and link["handle"] else "")
+            or subject
+        )
+        return "ready", {
+            "zhihu_uid": subject,
+            "display_name": display_name,
+            "name": display_name,
+            "avatar_url": str((link["avatar_url"] if link and link["avatar_url"] else "") or profile.get("avatar_url") or ""),
+            "profile_url": str((link["profile_url"] if link and link["profile_url"] else "") or profile.get("profile_url") or ""),
+            "github_id": int(link["github_id"]) if link and link["github_id"] else None,
+            "handle": str(link["handle"] or "") if link else "",
+        }
+
     @staticmethod
     def destination(next_step, lang):
         if next_step in NEXT_STEPS:

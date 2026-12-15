@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import {
   Activity, ArrowUpRight, Boxes, CheckCircle2, ChevronRight, CircleHelp, ClipboardList, Cpu, Files,
   FileClock, Flag, GitBranch, KeyRound, LayoutDashboard, LineChart, ListChecks, LogOut,
-  Menu, MessagesSquare, PanelLeft, RefreshCw, Search, Settings2, ShieldCheck, SlidersHorizontal, UsersRound, X, type LucideIcon,
+  Menu, MessagesSquare, PanelLeft, RefreshCw, Search, Settings2, ShieldCheck, SlidersHorizontal, Star, UsersRound, X, type LucideIcon,
 } from 'lucide-react'
 import { client, ConsoleContext, sessionPath, useConsole, useQuery, type Session } from './api'
 import { Badge, Fields, Modal } from './ui'
@@ -17,13 +17,14 @@ import Submissions from './Submissions'
 import Records from './Records'
 import Exchange from './Exchange'
 import ScoringTiers from './ScoringTiers'
+import Ratings from './Ratings'
 
 type Item = [string, string, LucideIcon, string?]
 const groups: [string, Item[]][] = [
   ['工作空间', [['overview','系统总览', LayoutDashboard], ['progress','研究进度', LineChart], ['rankings','贡献排行', UsersRound]]],
   ['数学研究', [['desks','研究桌', Boxes], ['routes','研究路线', GitBranch], ['tasks','任务管理', ListChecks], ['flags','难题审核', Flag]]],
   ['技术运维', [['submissions','提交与作业', ClipboardList], ['workers','工作节点', Cpu], ['runtime','运行监控', Activity], ['policy','验证策略', Settings2]]],
-  ['权限与审计', [['tokens','令牌管理', KeyRound,'tokens'], ['permissions','标记权限', ShieldCheck,'admin'], ['scoring-tiers','分段计分', SlidersHorizontal,'admin'], ['exchange','AI 交流', MessagesSquare,'admin'], ['records','运营核查', Files,'admin'], ['audit','审计日志', FileClock,'admin']]],
+  ['权限与审计', [['tokens','令牌管理', KeyRound,'tokens'], ['permissions','标记权限', ShieldCheck,'admin'], ['scoring-tiers','分段计分', SlidersHorizontal,'admin'], ['ratings','题目评价', Star,'admin'], ['exchange','AI 交流', MessagesSquare,'admin'], ['records','运营核查', Files,'admin'], ['audit','审计日志', FileClock,'admin']]],
 ]
 const envName: Record<string, string> = {local: '本地环境', production: '生产环境', staging: '预发环境'}
 const role = (user: Session) => user.scopes.includes('super_admin') ? '超级管理员' : user.is_admin ? '管理员' : '发布者'
@@ -42,6 +43,7 @@ function CurrentPage({page, health}: {page: string; health: ReturnType<typeof us
     case 'records': return <Records/>
     case 'exchange': return <Exchange/>
     case 'scoring-tiers': return <ScoringTiers/>
+    case 'ratings': return <Ratings/>
     case 'submissions': return <Submissions/>
     default: return <div className="panel padded">该页面不存在或当前令牌没有访问权限。 <a href="#overview">返回总览</a></div>
   }

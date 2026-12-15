@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import agent_exchange, bridge, ci_v4, console, mcp_http, policy, scoring_tiers
+from . import agent_exchange, bridge, ci_v4, console, mcp_http, policy, scoring_tiers, task_ratings
 from ..metrics import read_body_chunk
 from .bundles import (
     bounded_gzip_decompress as _bounded_gzip_decompress,
@@ -488,6 +488,154 @@ class ControlPlane:
 
         raise StoreError("auth_required", "missing contributor authentication", status=401)
 
+    @staticmethod
+    def _extract_client_info(handler: Any) -> tuple[str, str]:
+        name = (handler.headers.get("X-Goldbach-Client-Name") or "").strip()
+        version = (handler.headers.get("X-Goldbach-Client-Version") or "").strip()
+        if not name:
+            ua = (handler.headers.get("User-Agent") or "").strip()
+            if ua:
+                first = ua.split()[0]
+                if "/" in first:
+                    c_name, c_ver = first.split("/", 1)
+                    name = c_name.strip()[: policy.TASK_RATING_CLIENT_MAX_CHARS]
+                    if not version:
+                        version = c_ver.strip()[: policy.TASK_RATING_CLIENT_MAX_CHARS]
+                else:
+                    name = first[: policy.TASK_RATING_CLIENT_MAX_CHARS]
+        return name[: policy.TASK_RATING_CLIENT_MAX_CHARS], version[: policy.TASK_RATING_CLIENT_MAX_CHARS]
+
+    def _authenticate_rating_user(self, handler: Any, *, require_csrf: bool = False) -> dict[str, Any]:
+        """Authenticate a task rater via Bearer token, CLI X-Goldbach-Auth pass, or Web Zhihu session."""
+        now = int(time.time())
+        desk_obj = getattr(self.app_view, "DESK", None) if self.app_view is not None else None
+        raw_channel = (handler.headers.get("X-Goldbach-Channel") or "").strip().lower()
+        client_name, client_version = self._extract_client_info(handler)
+
+        bearer = self._bearer_token(handler)
+        if bearer:
+            actor = self.store.authenticate_token(bearer)
+            if desk_obj is not None and hasattr(desk_obj, "ban_status"):
+                ban = desk_obj.ban_status(None, actor["handle"], now)
+                if ban is not None:
+                    raise StoreError("actor_banned", str(ban.get("reason") or "account banned"), status=403)
+            channel = raw_channel if raw_channel in ("mcp", "http_mcp", "cli", "api") else "api"
+            return {
+                "identity_key": self.store.hard_flag_identity_key(
+                    actor_id=actor["actor_id"], handle=actor["handle"]
+                ),
+                "actor_id": actor["actor_id"],
+                "zhihu_uid": "",
+                "github_uid": None,
+                "handle": actor["handle"],
+                "display_name": actor.get("display_name") or actor["handle"],
+                "scopes": list(actor.get("scopes") or ()),
+                "default_rater_type": "ai",
+                "source_channel": channel,
+                "auth_method": "api_token",
+                "client_name": client_name,
+                "client_version": client_version,
+            }
+
+        contrib_header = (handler.headers.get("X-Goldbach-Auth") or "").strip()
+        if contrib_header and self.app_view is not None:
+            try:
+                from ..desk.protocol import verify_contributor_pass
+            except ImportError:
+                from web.desk.protocol import verify_contributor_pass  # type: ignore[no-redef]
+            secret = getattr(self.app_view, "SECRET", None)
+            verified = verify_contributor_pass(secret, contrib_header, now) if secret else None
+            if not verified:
+                raise StoreError("invalid_contributor_pass", "invalid or expired contributor pass", status=401)
+            github_uid, handle = int(verified[0]), str(verified[1])
+            if desk_obj is not None and hasattr(desk_obj, "ban_status"):
+                ban = desk_obj.ban_status(github_uid, handle, now)
+                if ban is not None:
+                    raise StoreError("actor_banned", str(ban.get("reason") or "account banned"), status=403)
+            cp_ban = self.store.is_actor_handle_banned(handle)
+            if cp_ban is not None:
+                raise StoreError("actor_banned", cp_ban, status=403)
+            channel = raw_channel if raw_channel in ("mcp", "http_mcp", "cli", "api") else "cli"
+            return {
+                "identity_key": self.store.hard_flag_identity_key(github_uid=github_uid, handle=handle),
+                "actor_id": None,
+                "zhihu_uid": "",
+                "github_uid": github_uid,
+                "handle": handle,
+                "display_name": handle,
+                "scopes": [],
+                "default_rater_type": "ai",
+                "source_channel": channel,
+                "auth_method": "contributor_pass",
+                "client_name": client_name,
+                "client_version": client_version,
+            }
+
+        zhihu = getattr(self.app_view, "ZHIHU", None) if self.app_view is not None else None
+        if zhihu is not None and (hasattr(zhihu, "rating_identity") or hasattr(zhihu, "share_identity")):
+            if hasattr(zhihu, "rating_identity"):
+                state, ident = zhihu.rating_identity(handler.headers)
+            else:
+                state, ident = zhihu.share_identity(handler.headers)
+            if state == "ready" and isinstance(ident, dict):
+                if require_csrf:
+                    origin = (handler.headers.get("Origin") or "").rstrip("/")
+                    sec_site = (handler.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                    if origin != self.public_origin and sec_site != "same-origin":
+                        raise StoreError("forbidden_origin", "cross-origin rating request rejected", status=403)
+                zhihu_uid = str(ident.get("zhihu_uid") or "").strip()
+                github_uid = int(ident["github_id"]) if ident.get("github_id") else None
+                handle = str(ident.get("handle") or "").strip()
+                display_name = str(ident.get("display_name") or ident.get("name") or handle or zhihu_uid).strip()
+                if desk_obj is not None and hasattr(desk_obj, "ban_status") and (github_uid or handle):
+                    ban = desk_obj.ban_status(github_uid, handle, now)
+                    if ban is not None:
+                        raise StoreError("actor_banned", str(ban.get("reason") or "account banned"), status=403)
+                if handle:
+                    cp_ban = self.store.is_actor_handle_banned(handle)
+                    if cp_ban is not None:
+                        raise StoreError("actor_banned", cp_ban, status=403)
+                identity_key = (
+                    f"zhihu:{zhihu_uid}"
+                    if zhihu_uid
+                    else self.store.hard_flag_identity_key(github_uid=github_uid, handle=handle or display_name)
+                )
+                return {
+                    "identity_key": identity_key,
+                    "actor_id": None,
+                    "zhihu_uid": zhihu_uid,
+                    "github_uid": github_uid,
+                    "handle": handle,
+                    "display_name": display_name,
+                    "scopes": [],
+                    "default_rater_type": "human",
+                    "source_channel": "web",
+                    "auth_method": "zhihu_cookie",
+                    "client_name": client_name,
+                    "client_version": client_version,
+                }
+            raise StoreError(
+                "auth_required",
+                "请先登录账号后再给题目打分。",
+                status=401,
+                details={"auth_state": state},
+            )
+
+        raise StoreError("auth_required", "authentication required to rate tasks", status=401)
+
+    def _optional_rating_user(self, handler: Any) -> tuple[dict[str, Any] | None, str]:
+        try:
+            return self._authenticate_rating_user(handler, require_csrf=False), "ready"
+        except StoreError as exc:
+            if exc.status == 401:
+                auth_state = (
+                    exc.details.get("auth_state", "login")
+                    if isinstance(exc.details, dict)
+                    else "login"
+                )
+                return None, str(auth_state)
+            raise
+
     def _authenticate_mcp_user(
         self,
         handler: Any,
@@ -926,6 +1074,98 @@ class ControlPlane:
                     )
                     self._send_json(handler, 200, res)
                     return
+                if path == "/api/v1/task-ratings/board":
+                    viewer_ident, auth_state = self._optional_rating_user(handler)
+                    res = task_ratings.list_rating_board(
+                        self.store,
+                        desk=q1("desk"),
+                        label=q1("label", "all"),
+                        status=q1("status", "all"),
+                        q=q1("q") or q1("query"),
+                        sort=q1("sort", "order"),
+                        limit=self._parse_query_int(q1("limit"), 24, field="limit"),
+                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
+                        caller_identity_key=viewer_ident["identity_key"] if viewer_ident else None,
+                        caller_rater_type=viewer_ident["default_rater_type"] if viewer_ident else "human",
+                    )
+                    res["viewer"] = (
+                        {
+                            "authenticated": True,
+                            "auth_state": "ready",
+                            "display_name": viewer_ident["display_name"],
+                            "author_handle": viewer_ident["handle"],
+                            "rater_type": viewer_ident["default_rater_type"],
+                            "auth_method": viewer_ident["auth_method"],
+                        }
+                        if viewer_ident
+                        else {
+                            "authenticated": False,
+                            "auth_state": auth_state,
+                        }
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/rating", path)
+                if m:
+                    tid = m.group(1)
+                    if not self.store.task_exists(tid) and self.app_view is not None and hasattr(self.app_view, "gap_desk"):
+                        desk_obj = self.app_view.gap_desk(tid)
+                        if desk_obj is not None:
+                            bridge.ensure_legacy_cut_task_seeded(self.store, desk_obj.slug, desk_obj, tid)
+                    optional = q1("optional") in ("1", "true", "yes")
+                    if optional:
+                        viewer_ident, auth_state = self._optional_rating_user(handler)
+                    else:
+                        viewer_ident, auth_state = self._authenticate_rating_user(handler, require_csrf=False), "ready"
+                    can_view_reserve = bool(
+                        viewer_ident and (set(viewer_ident.get("scopes") or ()) & {"publish", "admin", "super_admin"})
+                    )
+                    res = task_ratings.get_task_rating_detail(
+                        self.store,
+                        task_id=tid,
+                        caller_identity_key=viewer_ident["identity_key"] if viewer_ident else None,
+                        caller_rater_type=viewer_ident["default_rater_type"] if viewer_ident else None,
+                        caller_model=q1("model") or None,
+                        allow_hidden_task=can_view_reserve,
+                    )
+                    res["authenticated"] = viewer_ident is not None
+                    res["auth_state"] = auth_state
+                    if viewer_ident is not None:
+                        res["viewer"] = {
+                            "display_name": viewer_ident["display_name"],
+                            "author_handle": viewer_ident["handle"],
+                            "rater_type": viewer_ident["default_rater_type"],
+                            "auth_method": viewer_ident["auth_method"],
+                        }
+                    self._send_json(handler, 200, res)
+                    return
+                if path == "/api/v1/admin/task-ratings":
+                    require_auth("admin")
+                    inc_del = q1("include_deleted") in ("1", "true", "yes")
+                    raw_stars = q1("stars")
+                    stars_filter = (
+                        self._parse_query_int(raw_stars, 0, field="stars")
+                        if raw_stars != ""
+                        else None
+                    )
+                    res = task_ratings.list_admin_ratings(
+                        self.store,
+                        desk=q1("desk"),
+                        task_id=q1("task_id"),
+                        rater_type=q1("rater_type"),
+                        source_channel=q1("source_channel"),
+                        stars=stars_filter,
+                        q=q1("q") or q1("query"),
+                        include_deleted=inc_del,
+                        limit=self._parse_query_int(q1("limit"), 50, field="limit"),
+                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+                if path == "/api/v1/admin/task-ratings/settings":
+                    require_auth("admin")
+                    self._send_json(handler, 200, task_ratings.get_label_settings(self.store, include_admin_meta=True))
+                    return
                 if path == "/api/v1/admin/tokens":
                     require_token_manager()
                     self._send_json(handler, 200, {"tokens": self.store.list_tokens()})
@@ -1081,12 +1321,77 @@ class ControlPlane:
 
                 if path == "/api/v1/mcp":
                     caller = self._authenticate_mcp_user(handler, require_channel_header=False)
+                    c_name, c_ver = self._extract_client_info(handler)
+                    caller = {**caller, "client_name": c_name, "client_version": c_ver}
                     raw_body = self._read_body(handler)
                     status_code, payload = mcp_http.handle_mcp_payload(self.store, self.app_view, caller, raw_body)
                     if payload is None:
                         handler.reply(status_code, b"", "application/json")
                     else:
                         self._send_json(handler, status_code, payload)
+                    return
+
+                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/rating", path)
+                if m:
+                    caller = self._authenticate_rating_user(handler, require_csrf=True)
+                    body = self._read_json(handler)
+                    tid = m.group(1)
+                    if not self.store.task_exists(tid) and self.app_view is not None and hasattr(self.app_view, "gap_desk"):
+                        desk_obj = self.app_view.gap_desk(tid)
+                        if desk_obj is not None:
+                            bridge.ensure_legacy_cut_task_seeded(self.store, desk_obj.slug, desk_obj, tid)
+                    if caller["source_channel"] == "web":
+                        rater_type = "human"
+                        source_channel = "web"
+                    else:
+                        req_type = str(body.get("rater_type") or caller["default_rater_type"]).strip().lower()
+                        rater_type = req_type
+                        req_channel = str(body.get("source_channel") or caller["source_channel"]).strip().lower()
+                        source_channel = (
+                            req_channel
+                            if req_channel in ("cli", "mcp", "http_mcp", "api")
+                            else caller["source_channel"]
+                        )
+                    can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
+                    res = task_ratings.upsert_rating(
+                        self.store,
+                        task_id=tid,
+                        stars=body.get("stars"),
+                        feedback=body.get("feedback", ""),
+                        rater_type=rater_type,
+                        identity_key=caller["identity_key"],
+                        actor_id=caller.get("actor_id"),
+                        zhihu_uid=caller.get("zhihu_uid", ""),
+                        github_uid=caller.get("github_uid"),
+                        author_handle=caller.get("handle", ""),
+                        display_name=caller.get("display_name") or caller.get("handle", ""),
+                        auth_method=caller.get("auth_method", ""),
+                        source_channel=source_channel,
+                        model=body.get("model", ""),
+                        harness=body.get("harness", ""),
+                        client_name=body.get("client_name") or caller.get("client_name", ""),
+                        client_version=body.get("client_version") or caller.get("client_version", ""),
+                        allow_hidden_task=can_view_reserve,
+                    )
+                    if self.app_view is not None and res.get("desk"):
+                        bridge.invalidate_desk_views(self.app_view, {res["desk"]})
+                    self._send_json(handler, 201 if res["action"] == "created" else 200, res)
+                    return
+
+                if path == "/api/v1/admin/task-ratings/settings":
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = task_ratings.save_label_settings(
+                        self.store,
+                        payload=body,
+                        actor_handle=actor["handle"],
+                        note=body.get("note", ""),
+                    )
+                    if self.app_view is not None:
+                        desks_map = getattr(self.app_view, "DESKS", None) or {}
+                        if desks_map:
+                            bridge.invalidate_desk_views(self.app_view, set(desks_map.keys()))
+                    self._send_json(handler, 200, res)
                     return
 
                 if path == "/api/v1/agent-exchange/entries":
@@ -1697,6 +2002,20 @@ class ControlPlane:
                     if self.app_view is not None:
                         bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
                         bridge.invalidate_desk_views(self.app_view, {m.group(1)})
+                    self._send_json(handler, 200, res)
+                    return
+                m = re.fullmatch(r"/api/v1/admin/task-ratings/([^/]+)", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = task_ratings.delete_admin_rating(
+                        self.store,
+                        rating_id=m.group(1),
+                        actor_handle=actor["handle"],
+                        reason=body.get("reason") or q1("reason"),
+                    )
+                    if self.app_view is not None and res.get("desk"):
+                        bridge.invalidate_desk_views(self.app_view, {res["desk"]})
                     self._send_json(handler, 200, res)
                     return
                 raise StoreError("not_found", f"unknown DELETE {path}", status=404)

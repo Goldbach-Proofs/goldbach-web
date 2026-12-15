@@ -628,7 +628,7 @@ class GetRoutesMixin:
             return self.zhihu_request(url.path, url.query)
         twin_primes_path = f"/problems/{TWIN_PRIMES_SLUG}"
         demo = pages.twin_primes_demo(app)
-        if (url.path in {"/community", "/problems"} or (demo and url.path == twin_primes_path)
+        if (url.path in {"/community", "/problems", "/ratings"} or (demo and url.path == twin_primes_path)
                 or url.path.removeprefix("/problems/") in app.PROBLEMS):
             self.send_response(308)
             suffix = "?" + url.query if url.query else ""
@@ -639,6 +639,24 @@ class GetRoutesMixin:
         if url.path == "/community/":
             lang = self.language(url)
             page = community_showcase.render(app, lang, self.headers.get("Host", ""))
+            return self.reply(200, page.encode(), "text/html", lang)
+        if url.path == "/ratings/":
+            lang = self.language(url)
+            title = "题目评价看板 · 哥德巴赫研究台" if lang == "zh" else "Task Ratings Board · Goldbach"
+            hint = (
+                "点击下方链接打开独立前端题目评价看板，或直接调用 /api/v1/task-ratings/board。"
+                if lang == "zh"
+                else "Open the Task Ratings Board below or query /api/v1/task-ratings/board."
+            )
+            cta = "打开题目评价看板" if lang == "zh" else "Open Task Ratings Board"
+            page = (
+                f'<!doctype html><html lang="{"zh-CN" if lang == "zh" else "en"}"><head>'
+                f'<meta charset="utf-8"><title>{title}</title></head>'
+                f'<body><main><h1>{title}</h1><p>{hint}</p>'
+                f'<p><a href="/?view=ratings&lang={lang}">{cta}</a> · '
+                f'<a href="/?lang={lang}">{"返回首页" if lang == "zh" else "Home"}</a></p>'
+                f"</main></body></html>"
+            )
             return self.reply(200, page.encode(), "text/html", lang)
         if url.path == "/problems/":
             return self._get_problems_directory(url)

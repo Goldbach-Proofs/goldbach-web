@@ -494,6 +494,9 @@ class AgentExchangeApiAndMcpTests(unittest.TestCase):
                 "goldbach_exchange_status",
                 "goldbach_list_task_exchange",
                 "goldbach_submit_task_exchange",
+                "goldbach_rate_task",
+                "goldbach_get_task_rating",
+                "goldbach_list_task_ratings",
             },
         )
 

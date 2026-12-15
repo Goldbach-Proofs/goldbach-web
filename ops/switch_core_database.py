@@ -13,7 +13,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "deploy")]
 
 from ops import phase1_recovery, phase1_writer
 from ops.postgres_core import workspace
-from ops.sqlite_3db.convert import migrate_agent_exchange, migrate_points
+from ops.sqlite_3db.convert import migrate_agent_exchange, migrate_points, migrate_task_ratings
 
 
 def main():
@@ -21,7 +21,8 @@ def main():
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--environment", required=True, choices=("production", "staging", "local"))
     parser.add_argument("--to", required=True, choices=["sqlite","postgresql","resume-current-postgresql",
-                                                        "migrate-points", "migrate-agent-exchange"])
+                                                        "migrate-points", "migrate-agent-exchange",
+                                                        "migrate-task-ratings"])
     args = parser.parse_args()
     state = args.state_dir.resolve(strict=True)
     environment = os.environ.get("WEB_ENV")
@@ -66,6 +67,18 @@ def main():
             else:
                 with phase1_recovery.candidate(state, root, doc) as stage:
                     migrate_agent_exchange(stage / 'work/goldbach.sqlite3')
+        elif args.to == "migrate-task-ratings":
+            phase1_writer.verify_hold(root, doc)
+            if prev:
+                from ops.postgres_core.transfer import migrate_task_ratings as migrate_postgres_task_ratings
+                schema, generation = doc['held_hashes']['postgres'].split(':')
+                if prev[0] != schema:
+                    raise ValueError('Maintenance receipt mismatch')
+                with workspace.operator_connections(args.environment) as (web, owner):
+                    migrate_postgres_task_ratings(owner, schema, web.info.user, generation=int(generation))
+            else:
+                with phase1_recovery.candidate(state, root, doc) as stage:
+                    migrate_task_ratings(stage / 'work/goldbach.sqlite3')
         elif args.to == "resume-current-postgresql":
             if not prev:
                 raise ValueError("Current batch is not a PostgreSQL batch")

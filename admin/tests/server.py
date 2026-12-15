@@ -173,6 +173,20 @@ def seed(store):
         """, (json.dumps({"statements": ["a", "b"]}), json.dumps({
             "verdict": "error", "ci_v4_metrics": {"failure_phase": "checking_statement", "peak_mem_mb": 135.25},
         }), now - 120, now - 110))
+        db.execute("""
+            INSERT INTO task_ratings(
+                id, task_id, desk, rater_type, identity_key, model_key, stars, feedback,
+                actor_id, zhihu_uid, github_uid, author_handle, display_name, auth_method,
+                source_channel, model, harness, client_name, client_version, created_at, updated_at
+            )
+            VALUES
+                ('rt-seed-human-1', 'L-goldbach-bound-000', 'goldbach', 'human', 'zhihu:10086', '', 5,
+                 '题干清晰，拆解粒度很适合形式化入门。', NULL, '10086', 4242, 'euler-fan', '欧拉爱好者',
+                 'zhihu_cookie', 'web', '', '', 'Mozilla', '5.0', ?, ?),
+                ('rt-seed-ai-1', 'L-goldbach-bound-000', 'goldbach', 'ai', 'github:4242', 'claude-opus-4-6', 4,
+                 '边界条件明确，仅依赖基础数论引理。', NULL, '', 4242, 'euler-fan', 'euler-fan',
+                 'contributor_pass', 'http_mcp', 'claude-opus-4-6', 'claude-code', 'claude-code', '1.0.0', ?, ?)
+        """, (now - 300, now - 300, now - 180, now - 180))
     return tokens
 
 

@@ -109,7 +109,7 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   assert.equal(await metrics.count(),0)
   assert.equal(await modal.getByText('作业结果').count(),0)
   await page.keyboard.press('Escape')
-  for(const id of ['tokens','audit','permissions','exchange','records']) assert.equal(await nav(id).count(),0)
+  for(const id of ['tokens','audit','permissions','ratings','exchange','records']) assert.equal(await nav(id).count(),0)
   await page.evaluate(()=>{location.hash='tokens'})
   await page.getByText(/该页面不存在/).waitFor()
   await button('退出登录').click()
@@ -137,7 +137,7 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   await page.locator('.recent .task-ref').first().click()
   await modal.getByText('job_0001').waitFor()
   await page.keyboard.press('Escape')
-  const pages = ['progress','rankings','desks','routes','tasks','flags','submissions','workers','runtime','policy','tokens','permissions','exchange','records','audit']
+  const pages = ['progress','rankings','desks','routes','tasks','flags','submissions','workers','runtime','policy','tokens','permissions','ratings','exchange','records','audit']
   for (const id of pages) {
     const before = requests.length
     await visit(id)
@@ -320,6 +320,12 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   await modal.waitFor({state:'hidden'})
   await page.getByLabel('标记权范围').selectOption('1')
   await page.locator('tbody').getByText('已恢复',{exact:true}).waitFor()
+  await visit('ratings')
+  await page.getByText('题干清晰，拆解粒度很适合形式化入门。').waitFor()
+  await page.getByText('边界条件明确，仅依赖基础数论引理。').waitFor()
+  await button('评价标签阈值').click()
+  await modal.getByRole('button', { name: '保存配置' }).click()
+  await modal.waitFor({ state: 'hidden' })
   await visit('exchange')
   await page.getByText('主弧估计思路').waitFor()
   await button('编辑').click()

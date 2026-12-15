@@ -17,6 +17,7 @@ from .schema import (
     points_layout,
     read_schema,
     table_ddl,
+    task_ratings_layout,
 )
 
 SQL = Path(__file__).resolve().parent
@@ -182,6 +183,49 @@ def migrate_agent_exchange(pg, schema, web_role, *, generation):
             raise ValueError('PostgreSQL core changed after the maintenance seal')
 
 
+def pg_has_task_ratings(pg, schema, tables):
+    present = []
+    for table in tables:
+        relation = pg.execute(
+            'SELECT relkind FROM pg_class JOIN pg_namespace n ON relnamespace=n.oid '
+            'WHERE n.nspname=%s AND relname=%s', (schema, table.name)).fetchone()
+        if relation is None:
+            continue
+        if relation != ('r',) or pg_columns(pg, schema, table.name) != table.columns:
+            raise ValueError(f'Unreviewed PostgreSQL task ratings table {schema}.{table.name}')
+        present.append(table.name)
+    if present and len(present) != len(tables):
+        raise ValueError('Incomplete PostgreSQL task ratings tables')
+    return bool(present)
+
+
+def add_task_ratings_tables(pg, schema):
+    objects, tables = task_ratings_layout()
+    if not pg_has_task_ratings(pg, schema, tables):
+        for table in tables:
+            pg.execute(table_ddl(table))
+        for ddl in objects['index'].values():
+            pg.execute(index_ddl(ddl))
+    return tables
+
+
+def migrate_task_ratings(pg, schema, web_role, *, generation):
+    """Install the task ratings table as core owner without changing the writer generation."""
+    if not re.fullmatch(r'[a-z][a-z_0-9]{0,62}', web_role):
+        raise ValueError('Invalid application role')
+    with pg.transaction():
+        select_schema(pg, schema)
+        if not pg.execute('SELECT nspowner = (current_user::regrole)::oid FROM pg_namespace WHERE nspname=%s',
+                          (schema,)).fetchone() == (True,):
+            from psycopg.errors import InsufficientPrivilege
+            raise InsufficientPrivilege('Task ratings migration requires the core schema owner')
+        for table in add_task_ratings_tables(pg, schema):
+            fence_table(pg, table.name)
+            pg.execute(f'GRANT SELECT, INSERT, UPDATE, DELETE ON {ident(table.name)} TO {ident(web_role)}')
+        if pg.execute('SELECT generation FROM core_authority WHERE singleton FOR UPDATE').fetchone() != (generation,):
+            raise ValueError('PostgreSQL core changed after the maintenance seal')
+
+
 def create_desk_views(pg, schema, role):
     if __package__.startswith("ops."):
         from deploy.web.desk.three_db import _TABLES, _VIEWS, _physical
@@ -248,7 +292,8 @@ def import_sqlite(source, pg, schema, web_role):
         pg.execute((SQL / "authority.sql").read_text())
         points = add_points_tables(pg, schema)
         exchange = add_agent_exchange_tables(pg, schema)
-        names = sorted({t.name for t in (*tables, *points, *exchange)})
+        ratings = add_task_ratings_tables(pg, schema)
+        names = sorted({t.name for t in (*tables, *points, *exchange, *ratings)})
         for name in names:
             fence_table(pg, name)
         grants = ','.join(map(ident, names))
@@ -297,6 +342,14 @@ def export_sqlite(template, output, pg, schema):
                     objects['index'].update(ex_objects['index'])
             elif template_has_exchange:
                 raise ValueError('PostgreSQL core is missing the agent exchange tables in the template')
+            tr_objects, tr_tables = task_ratings_layout()
+            template_has_ratings = any(t.name == tr_tables[0].name for t in tables)
+            if pg_has_task_ratings(pg, schema, tr_tables):
+                if not template_has_ratings:
+                    tables.extend(tr_tables)
+                    objects['index'].update(tr_objects['index'])
+            elif template_has_ratings:
+                raise ValueError('PostgreSQL core is missing the task ratings tables in the template')
             for t in tables:
                 sl.execute(t.ddl)
                 if t.name in TELEMETRY_TABLES:

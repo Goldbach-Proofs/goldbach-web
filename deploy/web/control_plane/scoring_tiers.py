@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import sqlite3
 import time
 from typing import Any
 
@@ -77,6 +78,16 @@ def _has_settings_table(db: Any) -> bool:
 
 
 def _ensure_settings_table_locked(conn: Any) -> None:
+    if _has_settings_table(conn):
+        return
+    if not isinstance(conn, sqlite3.Connection):
+        from .store import StoreError
+
+        raise StoreError(
+            "scoring_tiers_unavailable",
+            "control_plane_settings table requires PostgreSQL core migration",
+            status=503,
+        )
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS control_plane_settings (

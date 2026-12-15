@@ -394,6 +394,44 @@ CREATE TABLE IF NOT EXISTS agent_exchange_mutes (
 
 CREATE INDEX IF NOT EXISTS idx_agent_exchange_mutes_handle
     ON agent_exchange_mutes(handle COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS task_ratings (
+    id                  TEXT PRIMARY KEY,
+    task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    desk                TEXT NOT NULL REFERENCES desks(slug),
+    rater_type          TEXT NOT NULL CHECK (rater_type IN ('human', 'ai')),
+    identity_key        TEXT NOT NULL,
+    model_key           TEXT NOT NULL DEFAULT '',
+    stars               INTEGER NOT NULL CHECK (stars BETWEEN 1 AND 5),
+    feedback            TEXT NOT NULL DEFAULT '',
+    actor_id            INTEGER,
+    zhihu_uid           TEXT NOT NULL DEFAULT '',
+    github_uid          INTEGER,
+    author_handle       TEXT NOT NULL DEFAULT '',
+    display_name        TEXT NOT NULL DEFAULT '',
+    auth_method         TEXT NOT NULL DEFAULT '',
+    source_channel      TEXT NOT NULL DEFAULT 'web',
+    model               TEXT NOT NULL DEFAULT '',
+    harness             TEXT NOT NULL DEFAULT '',
+    client_name         TEXT NOT NULL DEFAULT '',
+    client_version      TEXT NOT NULL DEFAULT '',
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    deleted_at          INTEGER,
+    deleted_by          TEXT NOT NULL DEFAULT '',
+    delete_reason       TEXT NOT NULL DEFAULT '',
+    UNIQUE(task_id, rater_type, identity_key, model_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_ratings_task_active
+    ON task_ratings(task_id, updated_at DESC, id DESC)
+    WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_task_ratings_desk_updated
+    ON task_ratings(desk, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_task_ratings_identity
+    ON task_ratings(identity_key, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_ratings_rater_channel
+    ON task_ratings(rater_type, source_channel, updated_at DESC);
 """
 
 
@@ -1114,6 +1152,21 @@ class PlatformStore:
             )
         from .three_db import AGENT_EXCHANGE_STATEMENTS
         for stmt in AGENT_EXCHANGE_STATEMENTS:
+            self._conn.execute(stmt)
+
+    def _ensure_task_ratings_table_locked(self) -> None:
+        from . import task_ratings
+
+        if task_ratings.conn_has_table(self._conn):
+            return
+        if not isinstance(self._conn, sqlite3.Connection):
+            raise StoreError(
+                "task_ratings_unavailable",
+                "task ratings table requires PostgreSQL core migration (migrate-task-ratings)",
+                status=503,
+            )
+        from .three_db import TASK_RATINGS_STATEMENTS
+        for stmt in TASK_RATINGS_STATEMENTS:
             self._conn.execute(stmt)
 
     def is_actor_handle_banned(self, handle: str) -> str | None:
@@ -6120,3 +6173,59 @@ class PlatformStore:
             variant,
         )
         return self._copy_overview(result)
+
+    # ------------------------------------------------------------------
+    # Task ratings (5-star + optional private 100-char feedback)
+    # ------------------------------------------------------------------
+
+    def task_rating_summaries_for_desk(self, desk: str) -> dict[str, dict[str, Any]]:
+        from . import task_ratings
+        return task_ratings.summaries_for_desk(self, desk)
+
+    def task_rating_summaries_for_tasks(self, task_ids: list[str] | set[str]) -> dict[str, dict[str, Any]]:
+        from . import task_ratings
+        return task_ratings.summaries_for_tasks(self, task_ids)
+
+    def get_task_rating_label_settings(self, *, include_admin_meta: bool = True) -> dict[str, Any]:
+        from . import task_ratings
+        return task_ratings.get_label_settings(self, include_admin_meta=include_admin_meta)
+
+    def save_task_rating_label_settings(
+        self,
+        *,
+        payload: dict[str, Any],
+        actor_handle: str,
+        note: Any = "",
+    ) -> dict[str, Any]:
+        from . import task_ratings
+        return task_ratings.save_label_settings(
+            self, payload=payload, actor_handle=actor_handle, note=note
+        )
+
+    def upsert_task_rating(self, **kwargs: Any) -> dict[str, Any]:
+        from . import task_ratings
+        return task_ratings.upsert_rating(self, **kwargs)
+
+    def get_task_rating_detail(self, **kwargs: Any) -> dict[str, Any]:
+        from . import task_ratings
+        return task_ratings.get_task_rating_detail(self, **kwargs)
+
+    def list_task_rating_board(self, **kwargs: Any) -> dict[str, Any]:
+        from . import task_ratings
+        return task_ratings.list_rating_board(self, **kwargs)
+
+    def list_admin_task_ratings(self, **kwargs: Any) -> dict[str, Any]:
+        from . import task_ratings
+        return task_ratings.list_admin_ratings(self, **kwargs)
+
+    def delete_admin_task_rating(
+        self,
+        *,
+        rating_id: str,
+        actor_handle: str,
+        reason: Any = "",
+    ) -> dict[str, Any]:
+        from . import task_ratings
+        return task_ratings.delete_admin_rating(
+            self, rating_id=rating_id, actor_handle=actor_handle, reason=reason
+        )
