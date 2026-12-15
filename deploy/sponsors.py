@@ -257,8 +257,16 @@ def render_public_logo(raw, *, webp=False, hd=False):
     return result
 
 
-INITIATOR_URL = "https://www.zhihu.com/people/cg-22-2"
-INITIATOR_AVATAR_FALLBACK = "https://avatars.githubusercontent.com/u/103875245?v=4&s=64"
+TEAM_URL = "https://github.com/OurGoldbachProofs"
+# Single-line pixel lettering from goldbach-icon.svg, shared by hero and footer.
+TEAM_WORDMARK = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 107 13" width="214" height="26" role="img" aria-label="OurGoldbachProofs">
+  <title>OurGoldbachProofs</title>
+  <rect width="107" height="13" rx="3" fill="#0b3431"/>
+  <rect x=".45" y=".45" width="106.1" height="12.1" rx="2.6" fill="none" stroke="#dbb669" stroke-width=".45"/>
+  <path fill="#fff2d6" d="M5 3h3v1h-3zM5 9h3v1h-3zM4 4h2v5h-2zM7 4h2v5h-2zM10 5h2v4h-2zM13 5h2v4h-2zM11 9h4v1h-4zM16 5h2v1h-2zM16 7h2v3h-2zM19 5h1v1h-1zM16 6h3v1h-3z"/>
+  <path fill="#ffcf75" d="M23 3h4v1h-4zM23 9h4v1h-4zM22 4h2v5h-2zM25 6h2v1h-2zM26 7h1v2h-1zM29 5h3v1h-3zM29 9h3v1h-3zM28 6h2v3h-2zM31 6h2v3h-2zM34 3h2v6h-2zM35 9h2v1h-2zM41 3h2v2h-2zM41 6h2v3h-2zM39 5h4v1h-4zM39 9h4v1h-4zM38 6h2v3h-2zM44 3h2v2h-2zM44 6h2v3h-2zM44 5h4v1h-4zM44 9h4v1h-4zM47 6h2v3h-2zM51 5h3v1h-3zM53 6h2v1h-2zM53 8h2v1h-2zM51 7h4v1h-4zM51 9h4v1h-4zM50 8h2v1h-2zM57 5h4v1h-4zM57 9h4v1h-4zM56 6h2v3h-2zM62 3h2v2h-2zM62 6h2v4h-2zM62 5h4v1h-4zM65 6h2v4h-2z"/>
+  <path fill="#fff2d6" d="M69 3h4v1h-4zM69 6h4v1h-4zM69 4h2v2h-2zM69 7h2v3h-2zM72 4h2v2h-2zM75 5h2v1h-2zM75 7h2v3h-2zM78 5h1v1h-1zM75 6h3v1h-3zM81 5h3v1h-3zM81 9h3v1h-3zM80 6h2v3h-2zM83 6h2v3h-2zM87 5h3v1h-3zM87 9h3v1h-3zM86 6h2v3h-2zM89 6h2v3h-2zM94 3h3v1h-3zM93 4h2v1h-2zM93 6h2v4h-2zM92 5h4v1h-4zM99 5h4v1h-4zM98 6h2v1h-2zM99 7h3v1h-3zM101 8h2v1h-2zM98 9h4v1h-4z"/>
+</svg>"""
 ZHIHU_SCIENCE_URL = "https://www.zhihu.com/org/zhi-hu-ke-xue"
 AI_WORKS_URL = "https://www.zhihu.com/project/detail/210995"
 ZHIHU_DISCUSS_URL = "https://www.zhihu.com/question/2108591052059665116"
@@ -277,7 +285,6 @@ def public_credits(path, prefix):
 def _credits(db, prefix):
     logo_path = None
     co_url = ZHIHU_SCIENCE_URL
-    avatar_url = INITIATOR_AVATAR_FALLBACK
     if db is not None:
         row = db.execute(
             f"SELECT id, revision, website, owner, {logo_publication.published_column()} FROM sponsor_logos "
@@ -289,24 +296,16 @@ def _credits(db, prefix):
             logo_path = logo_publication.display_url(ident, revision, prefix, published, owner)
             if website:
                 co_url = website
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='links'").fetchone():
-            linked = db.execute(
-                "SELECT avatar_url FROM links WHERE (profile_url=? OR lower(handle)='cgandgameenginelearner') "
-                "AND avatar_url != '' LIMIT 1",
-                (INITIATOR_URL,),
-            ).fetchone()
-            if linked and linked[0]:
-                avatar_url = linked[0]
-    return {"avatar_url": avatar_url, "profile_url": INITIATOR_URL,
+    return {"avatar_url": "", "profile_url": TEAM_URL,
             "organization_url": co_url, "logo_url": logo_path, "project_url": AI_WORKS_URL}
 
 
 def coinitiator_lockup(path, lang, prefix, *, placement="hero_colophon"):
     zh = lang == "zh"
     credits = public_credits(path, prefix)
-    logo_path, co_url, avatar_url = credits["logo_url"], credits["organization_url"], credits["avatar_url"]
+    logo_path, co_url = credits["logo_url"], credits["organization_url"]
     co_name = "知乎科学" if zh else "Zhihu Science"
-    initiator_role = "发起人" if zh else "Initiator"
+    initiator_role = "发起团队:" if zh else "Founding team:"
     co_role = "联合发起：" if zh else "Co-initiator:"
     co_content = (
         f'<img class="coinitiator-logo" src="{logo_path}" alt="{co_name}" loading="eager">'
@@ -315,9 +314,8 @@ def coinitiator_lockup(path, lang, prefix, *, placement="hero_colophon"):
     return (
         f'<div class="colophon-credits">'
         f'<span class="colophon-party"><span class="colophon-role">{initiator_role}</span>'
-        f'<a class="colophon-person" href="{INITIATOR_URL}" target="_blank" rel="noopener" data-partner-id="zhihu" data-placement-id="{placement}" data-destination-id="initiator">'
-        f'<span class="author-avatar" aria-hidden="true">L<img src="{escape(avatar_url)}" alt="" loading="eager" referrerpolicy="no-referrer"></span>'
-        f'<strong>@lifesize</strong></a></span>'
+        f'<a class="colophon-person" href="{TEAM_URL}" target="_blank" rel="noopener">'
+        f'{TEAM_WORDMARK}</a></span>'
         f'<span class="colophon-sep" aria-hidden="true"></span>'
         f'<span class="colophon-party colophon-party-co"><span class="colophon-role">{co_role}</span>'
         f'<a class="colophon-org" href="{escape(co_url)}" target="_blank" rel="noopener ugc nofollow" data-partner-id="zhihu" data-placement-id="{placement}" data-destination-id="science">'

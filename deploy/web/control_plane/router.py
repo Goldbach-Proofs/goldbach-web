@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import agent_exchange, bridge, ci_v4, console, mcp_http, policy
+from . import agent_exchange, bridge, ci_v4, console, mcp_http, policy, scoring_tiers
 from ..metrics import read_body_chunk
 from .bundles import (
     bounded_gzip_decompress as _bounded_gzip_decompress,
@@ -750,7 +750,23 @@ class ControlPlane:
                     return
                 m = re.fullmatch(r"/api/v1/tasks/([^/]+)", path)
                 if m:
-                    self._send_json(handler, 200, self.store.get_task(m.group(1), **task_access()))
+                    task_res = self.store.get_task(m.group(1), **task_access())
+                    viewer = optional_auth()
+                    preview_handle = (viewer.get("handle") if viewer else "") or q1("handle")
+                    if preview_handle and isinstance(task_res.get("points"), int):
+                        sp = scoring_tiers.evaluate_for_store(
+                            self.store,
+                            handle=preview_handle,
+                            task_raw_points=task_res["points"],
+                            kind=q1("kind", "prove") or "prove",
+                        )
+                        task_res["scoring_preview"] = sp
+                        if sp.get("reduced") and sp.get("warning"):
+                            task_res["scoring_warning"] = sp["warning"]
+                    self._send_json(handler, 200, task_res)
+                    return
+                if path == "/api/v1/scoring-tiers":
+                    self._send_json(handler, 200, scoring_tiers.get_settings(self.store, include_admin_meta=False))
                     return
                 if path == "/api/v1/submissions":
                     subs = self.store.list_submissions(
@@ -876,6 +892,10 @@ class ControlPlane:
                     require_auth("admin")
                     self._send_json(handler, 200, agent_exchange.get_settings(self.store, include_stats=True))
                     return
+                if path == "/api/v1/admin/scoring-tiers":
+                    require_auth("admin")
+                    self._send_json(handler, 200, scoring_tiers.get_settings(self.store, include_admin_meta=True))
+                    return
                 if path == "/api/v1/admin/agent-exchange/entries":
                     require_auth("admin")
                     inc_del = q1("include_deleted") in ("1", "true", "yes")
@@ -943,9 +963,23 @@ class ControlPlane:
                     kind = str(body.get("kind", "prove")).strip().lower()
                     if not task_id:
                         raise StoreError("missing_task_id", "task_id is required")
-                    self._send_json(handler, 200, self.store.prepare_task_target(
+                    prep = self.store.prepare_task_target(
                         task_id, kind=kind, **task_access(),
-                    ))
+                    )
+                    viewer = optional_auth()
+                    preview_handle = (viewer.get("handle") if viewer else "") or str(body.get("handle") or "").strip()
+                    raw_pts = (prep.get("task") or {}).get("points")
+                    if preview_handle and isinstance(raw_pts, int):
+                        sp = scoring_tiers.evaluate_for_store(
+                            self.store,
+                            handle=preview_handle,
+                            task_raw_points=raw_pts,
+                            kind=kind,
+                        )
+                        prep["scoring_preview"] = sp
+                        if sp.get("reduced") and sp.get("warning"):
+                            prep["scoring_warning"] = sp["warning"]
+                    self._send_json(handler, 200, prep)
                     return
 
                 if path == "/api/v1/tasks":
@@ -1112,6 +1146,41 @@ class ControlPlane:
                         note=body.get("note", ""),
                     )
                     self._send_json(handler, 200, res)
+                    return
+
+                if path == "/api/v1/admin/scoring-tiers":
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = scoring_tiers.save_settings(
+                        self.store,
+                        payload=body,
+                        actor_handle=actor["handle"],
+                        note=body.get("note", ""),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+
+                if path == "/api/v1/admin/scoring-tiers/preview":
+                    require_auth("admin")
+                    body = self._read_json(handler)
+                    if isinstance(body.get("config"), dict):
+                        try:
+                            cfg = scoring_tiers.validate_config(body["config"])
+                        except ValueError as exc:
+                            raise StoreError("invalid_scoring_tiers", str(exc)) from exc
+                    else:
+                        cfg = scoring_tiers.get_settings(self.store, include_admin_meta=False)
+                    try:
+                        u_pts = int(body.get("user_points", 0))
+                        t_pts = int(body.get("task_raw_points", 0))
+                    except (TypeError, ValueError) as exc:
+                        raise StoreError("invalid_preview_input", "user_points and task_raw_points must be integers") from exc
+                    kind = str(body.get("kind", "prove") or "prove").strip().lower()
+                    self._send_json(
+                        handler,
+                        200,
+                        scoring_tiers.evaluate(cfg, user_points=u_pts, task_raw_points=t_pts, kind=kind),
+                    )
                     return
 
                 m = re.fullmatch(r"/api/v1/admin/agent-exchange/entries/([^/]+)/delete", path)
@@ -1398,6 +1467,21 @@ class ControlPlane:
                         self.ci_v4_dispatcher.cancel_remote_async(old_v4_id, reason="superseded_by_new_submission")
                     if res.get("ci_backend") == "v4":
                         self.ci_v4_dispatcher.wake()
+                    try:
+                        sub_task = self.store.get_task(sub_task_id, can_view_reserve=True)
+                        raw_pts = sub_task.get("points")
+                        if isinstance(raw_pts, int):
+                            sp = scoring_tiers.evaluate_for_store(
+                                self.store,
+                                handle=actor["handle"],
+                                task_raw_points=raw_pts,
+                                kind=str(meta.get("kind", "prove")).strip().lower(),
+                            )
+                            res["scoring_preview"] = sp
+                            if sp.get("reduced") and sp.get("warning"):
+                                res["scoring_warning"] = sp["warning"]
+                    except Exception:
+                        pass
                     self._send_json(handler, 201, res)
                     return
 

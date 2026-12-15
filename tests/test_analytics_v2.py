@@ -56,7 +56,9 @@ class AnalyticsTest(unittest.TestCase):
         for render, placement in ((sponsors.author_colophon, 'hero_colophon'),
                                   (sponsors.footer_credit, 'footer_colophon')):
             html = render(None, 'zh', '')
-            self.assertEqual(html.count(f'data-placement-id="{placement}"'), 2)
+            self.assertEqual(html.count(f'data-placement-id="{placement}"'), 1)
+            self.assertNotIn('data-destination-id="initiator"', html)
+            # Existing historical events are still valid.
             for destination in ('science', 'initiator'):
                 event = browser_event(dict(self.click(), placement_id=placement, destination_id=destination))
                 self.assertEqual(event.destination_id, destination)

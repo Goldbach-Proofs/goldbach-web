@@ -514,8 +514,53 @@ def seed_tasks_from_desks(
             close_if_open(task["id"], task["desk"], task["module"], status)
         return status
 
+    def current_contributor_points(handle: str, github_uid: int | None = None) -> int:
+        norm = str(handle or "").strip().lower()
+        if not norm:
+            return 0
+        board_cache = getattr(app, "BOARD_CACHE", None)
+        if board_cache is None:
+            return 0
+        try:
+            from ..share import rankings_snapshot
+        except Exception:
+            return 0
+        total = 0.0
+        for desk_obj in (getattr(app, "DESKS", None) or {}).values():
+            try:
+                rankings, _ = rankings_snapshot(board_cache, desk_obj)
+            except Exception:
+                continue
+            for row in (rankings or {}).get("all_time") or ():
+                if str(row.get("handle") or "").strip().lower() == norm:
+                    total += float(row.get("points") or 0)
+                    break
+        return max(0, int(total))
+
+    def evaluate_desk_scoring_tier(
+        handle: str,
+        github_uid: int | None,
+        raw_points: int,
+        kind: str = "prove",
+    ) -> dict[str, Any]:
+        from . import scoring_tiers
+
+        return scoring_tiers.evaluate_for_store(
+            store,
+            handle=handle,
+            github_uid=github_uid,
+            task_raw_points=raw_points,
+            kind=kind,
+        )
+
     with store._tx():
         store.desk_task_status = current_desk_status
+        store.contributor_points_fn = current_contributor_points
+        for desk_obj in desks.values():
+            try:
+                desk_obj.scoring_tier_evaluator = evaluate_desk_scoring_tier
+            except AttributeError:
+                pass
         dynamic_task_ids = {
             r[0] for r in store._conn.execute("SELECT id FROM tasks WHERE origin != 'seed'").fetchall()
         }

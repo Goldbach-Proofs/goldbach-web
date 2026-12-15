@@ -303,11 +303,26 @@ class SubmissionsMixin:
         submission_id = secrets.token_hex(20)
         if lease["reward_pool_id"]:
             conn.execute("UPDATE goldbach_leases SET receipt_id=? WHERE token_hash=?", (submission_id, digest))
-        points = reductions.CREDIT_POINTS if lease["kind"] == "cut" else self.points(lease["gap"], now, conn)
+        raw_points = reductions.CREDIT_POINTS if lease["kind"] == "cut" else self.points(lease["gap"], now, conn)
+        points = raw_points
+        scoring_preview = None
         if lease["reward_pool_id"]:
             locked, = conn.execute("SELECT points FROM reward_pools WHERE id=?", (lease["reward_pool_id"],)).fetchone()
             if locked is not None:
                 points = locked
+        else:
+            tier_eval_fn = getattr(self, "scoring_tier_evaluator", None)
+            if tier_eval_fn is not None:
+                try:
+                    scoring_preview = tier_eval_fn(
+                        lease["handle"],
+                        github_uid if github_uid is not None else lease["github_uid"],
+                        raw_points,
+                        lease["kind"],
+                    )
+                    points = int(scoring_preview["expected_points"])
+                except Exception:
+                    scoring_preview = None
         expires = now + SUBMISSION_SECONDS
         conn.execute("""
             UPDATE goldbach_leases SET pr = 0, head = ?, submitted_at = ?, expires_at = ?,
@@ -335,7 +350,7 @@ class SubmissionsMixin:
             gap, lease, github_uid, submission_id, body, sinfo, now,
             compile_profile=compile_profile,
         )
-        return 200, {
+        resp = {
             "submitted": True,
             "private": True,
             "submission_id": submission_id,
@@ -347,6 +362,12 @@ class SubmissionsMixin:
             "expires_at": expires,
             "absolute_expires_at": lease["absolute_expires_at"],
         }
+        if scoring_preview is not None:
+            resp["raw_points"] = raw_points
+            resp["scoring_preview"] = scoring_preview
+            if scoring_preview.get("reduced") and scoring_preview.get("warning"):
+                resp["scoring_warning"] = scoring_preview["warning"]
+        return 200, resp
 
     def _handle_pr_submit(self, conn, body, digest, lease, github_uid, now):
         pr, head = body.get("pr"), body.get("head")
@@ -366,7 +387,21 @@ class SubmissionsMixin:
                 return 200, {"submitted": True, **self.lease_times(lease)}
             return error(409, "lease_already_submitted")
 
-        points = reductions.CREDIT_POINTS if lease["kind"] == "cut" else self.points(lease["gap"], now, conn)
+        raw_points = reductions.CREDIT_POINTS if lease["kind"] == "cut" else self.points(lease["gap"], now, conn)
+        points = raw_points
+        scoring_preview = None
+        tier_eval_fn = getattr(self, "scoring_tier_evaluator", None)
+        if tier_eval_fn is not None:
+            try:
+                scoring_preview = tier_eval_fn(
+                    lease["handle"],
+                    github_uid if github_uid is not None else lease["github_uid"],
+                    raw_points,
+                    lease["kind"],
+                )
+                points = int(scoring_preview["expected_points"])
+            except Exception:
+                scoring_preview = None
         # A submitted proof waits for a hosted runner independently of its authoring lease.
         expires = now + SUBMISSION_SECONDS
         conn.execute("""
@@ -390,12 +425,18 @@ class SubmissionsMixin:
             agent["task_time_ms"],
             digest,
         ))
-        return 200, {
+        resp = {
             "submitted": True,
             "points": points,
             "expires_at": expires,
             "absolute_expires_at": lease["absolute_expires_at"],
         }
+        if scoring_preview is not None:
+            resp["raw_points"] = raw_points
+            resp["scoring_preview"] = scoring_preview
+            if scoring_preview.get("reduced") and scoring_preview.get("warning"):
+                resp["scoring_warning"] = scoring_preview["warning"]
+        return 200, resp
 
     def _prepare_single_gap(self, conn, gap_id, *, external_state=None):
         """Fast single-task descriptor builder for direct_task/prepare-task without full-catalogue dispatch_context."""

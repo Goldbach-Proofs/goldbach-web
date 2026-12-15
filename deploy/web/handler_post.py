@@ -278,6 +278,37 @@ class PostRoutesMixin:
                                 if isinstance(result.get("gap"), dict):
                                     result["gap"] = {**result["gap"], "hard_flag": hf}
                                 result["hard_flag"] = hf
+                    if (
+                        cp is not None
+                        and path in ("/api/desk/prepare-task", "/api/desk/claim")
+                        and isinstance(result.get("gap"), dict)
+                        and "scoring_preview" not in result
+                    ):
+                        raw_pts = result["gap"].get("points")
+                        if isinstance(raw_pts, int):
+                            preview_handle = str(body.get("handle") or "").strip() if isinstance(body, dict) else ""
+                            preview_uid = None
+                            auth_hdr = self.headers.get("X-Goldbach-Auth")
+                            if auth_hdr:
+                                verified = verify_contributor_pass(app.SECRET, auth_hdr, int(time.time()))
+                                if verified:
+                                    preview_uid, preview_handle = verified[0], verified[1]
+                            if preview_handle:
+                                try:
+                                    from .control_plane import scoring_tiers
+
+                                    sp = scoring_tiers.evaluate_for_store(
+                                        cp.store,
+                                        handle=preview_handle,
+                                        github_uid=preview_uid,
+                                        task_raw_points=raw_pts,
+                                        kind=str(result.get("kind") or (body.get("kind") if isinstance(body, dict) else "") or "prove"),
+                                    )
+                                    result["scoring_preview"] = sp
+                                    if sp.get("reduced") and sp.get("warning"):
+                                        result["scoring_warning"] = sp["warning"]
+                                except Exception:
+                                    pass
                 if (
                     path == "/api/desk/status"
                     and status == 200

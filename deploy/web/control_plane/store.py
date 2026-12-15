@@ -482,6 +482,7 @@ class PlatformStore:
     def __init__(self, state_dir: Path | str, *, baseline_verified_imports: dict[str, str] | None = None,
                  three_db_dir: Path | str | None = None):
         self.desk_task_status: Callable[[sqlite3.Row], str] | None = None
+        self.contributor_points_fn: Callable[[str, int | None], int] | None = None
         self.state_dir = Path(state_dir).resolve()
         from ..three_db_guard import reject_three_db_target
         from ..desk.three_db_lifecycle import Lifecycle
@@ -3753,10 +3754,22 @@ class PlatformStore:
                         outcome["children"] = created_children
                         outcome["parent_id"] = task["id"]
                 elif sub["kind"] == "prove":
+                    from . import scoring_tiers
+
                     entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(
                         sub, manifest, now, ci_backend=job_ci_backend
                     )
-                    points_awarded = self._task_points(task, now)
+                    raw_points = self._task_points(task, now)
+                    tier_cfg, _ = scoring_tiers.get_config_on_conn(self._conn)
+                    user_pts = self._get_contributor_total_points_locked(handle=str(sub["handle"] or ""))
+                    tier_eval = scoring_tiers.evaluate(
+                        tier_cfg,
+                        user_points=user_pts,
+                        task_raw_points=raw_points,
+                        kind="prove",
+                    )
+                    points_awarded = int(tier_eval["expected_points"])
+                    outcome["scoring_preview"] = tier_eval
                     self._conn.execute(
                         """
                         UPDATE tasks
@@ -3780,10 +3793,22 @@ class PlatformStore:
                     rebuild_index = True
                     self._check_ready_assemblies_locked(task["id"], now)
                 elif sub["kind"] == "refute":
+                    from . import scoring_tiers
+
                     entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(
                         sub, manifest, now, ci_backend=job_ci_backend
                     )
-                    points_awarded = self._task_points(task, now)
+                    raw_points = self._task_points(task, now)
+                    tier_cfg, _ = scoring_tiers.get_config_on_conn(self._conn)
+                    user_pts = self._get_contributor_total_points_locked(handle=str(sub["handle"] or ""))
+                    tier_eval = scoring_tiers.evaluate(
+                        tier_cfg,
+                        user_points=user_pts,
+                        task_raw_points=raw_points,
+                        kind="refute",
+                    )
+                    points_awarded = int(tier_eval["expected_points"])
+                    outcome["scoring_preview"] = tier_eval
                     if self.three_db_lifecycle is not None and not payload.get("desk_submission_id"):
                         from .three_db import record_native_refutation
                         record_native_refutation(self._conn, task, sub, job_id, entry_sha, now)
@@ -5053,6 +5078,52 @@ class PlatformStore:
                     (lim,),
                 ).fetchall()
             return [dict(r) for r in rows]
+
+    def _cp_contributor_points_on_conn(self, db: Any, handle: str) -> int:
+        norm = str(handle or "").strip().lower()
+        if not norm:
+            return 0
+        row = db.execute(
+            """
+            SELECT COALESCE(SUM(points_awarded), 0) AS pts
+            FROM submissions
+            WHERE state = 'accepted' AND lower(handle) = ?
+            """,
+            (norm,),
+        ).fetchone()
+        pts = int(row["pts"] or 0) if row else 0
+        if _conn_has_hard_flag_tables(db):
+            hf_row = db.execute(
+                """
+                SELECT COALESCE(SUM(points_awarded), 0) AS pts
+                FROM task_hard_flags
+                WHERE status = 'approved' AND points_awarded > 0 AND lower(flagger_handle) = ?
+                """,
+                (norm,),
+            ).fetchone()
+            pts += int(hf_row["pts"] or 0) if hf_row else 0
+        return max(0, pts)
+
+    def _get_contributor_total_points_locked(self, *, handle: str = "", github_uid: int | None = None) -> int:
+        cp_pts = self._cp_contributor_points_on_conn(self._conn, handle)
+        desk_pts = 0
+        if self.contributor_points_fn is not None:
+            try:
+                desk_pts = max(0, int(self.contributor_points_fn(handle, github_uid) or 0))
+            except Exception:
+                desk_pts = 0
+        return max(cp_pts, desk_pts)
+
+    def get_contributor_total_points(self, *, handle: str = "", github_uid: int | None = None) -> int:
+        with self._read_core(short=True) as db:
+            cp_pts = self._cp_contributor_points_on_conn(db, handle)
+        desk_pts = 0
+        if self.contributor_points_fn is not None:
+            try:
+                desk_pts = max(0, int(self.contributor_points_fn(handle, github_uid) or 0))
+            except Exception:
+                desk_pts = 0
+        return max(cp_pts, desk_pts)
 
     # ------------------------------------------------------------------
     # Ultra-Hard Problem Flags & Review Workflow
