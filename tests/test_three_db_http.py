@@ -7,7 +7,10 @@ import json
 import os
 import sqlite3
 import threading
+from urllib.parse import urlencode
 from unittest.mock import patch
+from io import BytesIO
+from zipfile import ZipFile
 
 from ops.prepare_sqlite_3db import prepare
 from ops.sqlite_3db import files
@@ -141,6 +144,104 @@ class ThreeDatabaseHTTPTests(ThreeDatabaseHTTPFixture):
         with self.connection("goldbach.sqlite3") as db:
             self.assertEqual(db.execute("SELECT desk,verdict,published_sha FROM goldbach_leases").fetchall(),
                              [("goldbach", "ACCEPTED", "b" * 40)])
+
+    def test_certificate_eligibility_for_bound_native_proof(self):
+        self.test_dynamic_desk_upload_and_signed_completion()
+        desk = self.rt.current_app.DESKS["goldbach"]
+        with desk.transaction() as conn:
+            run, attempt = conn.execute("SELECT run_id, attempt FROM verdicts").fetchone()
+            record = desk.certificate_record(conn, run, attempt)
+            self.assertEqual(record["github_uid"], 12345)
+            self.assertEqual(record["handle"], "matthew-test")
+            self.assertEqual(record["gap"]["id"], record["task_id"])
+            self.assertEqual(record["run"], run)
+            self.assertEqual(record["attempt"], attempt)
+            self.assertTrue(record["evidence_url"].endswith("/commit/" + "b" * 40))
+            self.assertIsNone(desk.certificate_record(conn, run, attempt + 1))
+
+        for query in ("", "?view=summary"):
+            with self.subTest(query=query):
+                status, _, raw = self._req("GET", "/api/records" + query)
+                self.assertEqual(status, 200)
+                result, = json.loads(raw)["results"]
+                self.assertIs(result["certificate"], True)
+                self.assertNotIn("github_uid", result)
+
+        from web.certificate import ORIGIN
+
+        path = f"/certificate?run={run}&attempt={attempt}&lang=en"
+        status, headers, body = self._req("GET", path)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
+        self.assertIn(b"matthew-test", body)
+        self.assertIn(f"GB-{run}-{attempt}".encode(), body)
+        status, headers, body = self._req("GET", path + "&download=1")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(headers["Content-Disposition"], f'attachment; filename="GB-{run}-{attempt}.zip"')
+        self.assertEqual(headers["Content-Type"], "application/zip")
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
+        with ZipFile(BytesIO(body)) as archive:
+            page = archive.read(f"GB-{run}-{attempt}.html")
+        self.assertIn(b"matthew-test", page)
+        self.assertNotIn(b"<form", page)
+
+        oauth = self.rt.current_app.ZHIHU
+        def identity(headers, uid):
+            if headers.get("Cookie") == "test_owner=1" and uid == 12345:
+                return {"handle": "matthew-test", "name": "Unselected nickname", "csrf": "owner-token"}
+            return None
+
+        form = {"csrf": "owner-token", "signature": "real", "real_name": "Example Author", "action": "preview"}
+        req_headers = {"Origin": ORIGIN, "Content-Type": "application/x-www-form-urlencoded", "Cookie": "test_owner=1"}
+        with patch.object(oauth, "certificate_identity", side_effect=identity):
+            for overrides, fields in (({"Cookie": ""}, {}), ({"Origin": "https://example.org"}, {}),
+                                      ({}, {"csrf": "wrong-token"})):
+                with self.subTest(overrides=overrides, fields=fields):
+                    status, headers, body = self._req("POST", path, headers={**req_headers, **overrides},
+                                                      body=urlencode({**form, **fields}).encode())
+                    self.assertEqual(status, 403, body)
+                    self.assertIn("no-store", headers["Cache-Control"].split(", "))
+            for action in ("preview", "download"):
+                with self.subTest(action=action):
+                    status, headers, body = self._req("POST", path, headers=req_headers,
+                                                      body=urlencode({**form, "action": action}).encode())
+                    self.assertEqual(status, 200, body)
+                    self.assertEqual(headers["Cache-Control"], "private, no-store")
+                    self.assertEqual("Content-Disposition" in headers, action == "download")
+                    if action == "download":
+                        self.assertEqual(headers["Content-Type"], "application/zip")
+                        with ZipFile(BytesIO(body)) as archive:
+                            body = archive.read(f"GB-{run}-{attempt}.html")
+                        self.assertNotIn(b"<form", body)
+                        self.assertNotIn(b"owner-token", body)
+                        self.assertNotIn(b"Unselected nickname", body)
+                    self.assertIn(b"Example Author", body)
+
+        for query, expected in ((f"run={run}&attempt={attempt + 1}", 404),
+                                (f"run={run}&run={run}&attempt={attempt}", 400)):
+            status, headers, _ = self._req("GET", "/certificate?" + query)
+            self.assertEqual(status, expected)
+            self.assertEqual(headers["Cache-Control"], "private, no-store")
+
+        with closing(sqlite3.connect(self.work / "goldbach.sqlite3")) as db, db:
+            original, = db.execute("SELECT body FROM verdicts WHERE run_id=? AND attempt=?", (run, attempt)).fetchone()
+            for patch_fields in ({"manifest": None}, {"kind": "refute"}, {"head_sha": "f" * 40}):
+                with self.subTest(verdict_fields=patch_fields):
+                    db.execute("UPDATE verdicts SET body=? WHERE run_id=? AND attempt=?",
+                               (json.dumps({**json.loads(original), **patch_fields}).encode(), run, attempt))
+                    db.commit()
+                    with desk.transaction() as conn:
+                        self.assertIsNone(desk.certificate_record(conn, run, attempt))
+                    status, _, raw = self._req("GET", "/api/records?view=summary")
+                    self.assertEqual(status, 200)
+                    self.assertIs(json.loads(raw)["results"][0]["certificate"], False)
+            db.execute("UPDATE verdicts SET body=? WHERE run_id=? AND attempt=?", (original, run, attempt))
+            db.execute("UPDATE tasks SET visibility='reserve' WHERE id=?", (record["task_id"],))
+        with desk.transaction() as conn:
+            self.assertIsNone(desk.certificate_record(conn, run, attempt))
+        status, headers, _ = self._req("GET", f"/certificate?run={run}&attempt={attempt}")
+        self.assertEqual(status, 404)
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
 
     def test_signed_rejection_preserves_history(self):
         control.ControlPlaneIntegrationTests.test_v3_rejected_verdict_and_16digit_run_id_surface_in_records(self)

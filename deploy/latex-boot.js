@@ -2,7 +2,7 @@
 // Generated from ES Modules in deploy/src/js/ by tools/build_assets.py — do not edit directly.
 (() => {
 
-const _EMBEDDED_LATEX_VERSIONS = {"css":"24c935ad","js":"068d0b72"};
+const _EMBEDDED_LATEX_VERSIONS = {"css":"5a254d59","js":"36017b48"};
 
 // --- deploy/src/js/latex.mjs ---
 /*

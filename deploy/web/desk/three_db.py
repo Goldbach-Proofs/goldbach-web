@@ -191,6 +191,16 @@ class DeskConnection:
             )
         """))
 
+    def certificate_task(self, task_id):
+        return self._db.execute("""
+            SELECT 1 FROM main.desks d
+            LEFT JOIN main.tasks t ON t.id=?
+            WHERE d.slug=? AND d.visibility='public'
+              AND ((t.desk=d.slug AND t.visibility='public') OR (t.id IS NULL AND EXISTS (
+                  SELECT 1 FROM main.cut_tasks c WHERE c.desk=d.slug AND c.id=?
+              )))
+        """, (task_id, self.desk_slug, task_id)).fetchone() is not None
+
     def public_verdict_manifest(self, run_id, attempt):
         """Check one scoped verdict against its task's current owner, including after a move."""
         # Keep the desk-scoped verdicts view. Only the task and its owner are

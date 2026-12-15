@@ -670,7 +670,7 @@ class Handler(
         ).encode("utf-8")
         return self.reply(429, payload, retry_after=decision.retry_after, rate_limit=decision)
 
-    def reply(self, status, body, content_type="application/json", language=None, encoding=None, static=False, cache=None, etag=None, vary=False, retry_after=None, rate_limit=None, close_connection=False):
+    def reply(self, status, body, content_type="application/json", language=None, encoding=None, static=False, cache=None, etag=None, vary=False, retry_after=None, rate_limit=None, close_connection=False, disposition=None):
         if status == 200 and self.command == "GET" and content_type == "text/html":
             try:
                 _storage.record_page_view(PAGE_VIEWS_DB, IP_KEY, self.client_ip())
@@ -705,6 +705,8 @@ class Handler(
         if content_type == "application/json" or content_type.startswith("text/"):
             content_type += "; charset=utf-8"
         self.send_header("Content-Type", content_type)
+        if disposition:
+            self.send_header("Content-Disposition", disposition)
         if isinstance(vary, str):
             self.send_header("Vary", vary)
         elif static or vary:

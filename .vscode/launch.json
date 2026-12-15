@@ -1,0 +1,24 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "证书文案：MiniMax-M4（月度会员）",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/tools/draft_certificate_copy.py",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/deploy/.env",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "证书文案：MiniMax 模拟测试",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "unittest",
+      "args": ["discover", "-s", "tests", "-p", "test_certificate_copy.py"],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/deploy/.env",
+      "console": "integratedTerminal"
+    }
+  ]
+}
