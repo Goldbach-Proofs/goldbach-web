@@ -37,6 +37,30 @@ _site = split_origin(ORIGIN)
 CANONICAL_HOSTS = {_site.netloc.lower()}
 if _site.port is None:
     CANONICAL_HOSTS.add(_site.hostname.lower()+(":443" if _site.scheme=="https" else ":80"))
+
+
+def same_origin_request(headers, expected_origin=ORIGIN):
+    """Verify same-origin POSTs, with safe fallback for mobile browsers omitting Origin."""
+    expected = expected_origin.rstrip("/")
+    origin = (headers.get("Origin") or "").strip()
+    if origin and origin.lower() != "null":
+        return origin.rstrip("/") == expected
+    sec_site = (headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sec_site:
+        return sec_site == "same-origin"
+    referer = (headers.get("Referer") or "").strip()
+    if not referer:
+        return False
+    try:
+        ref = split_origin(referer)
+        exp = split_origin(expected)
+    except ValueError:
+        return False
+    return (
+        bool(ref.scheme and ref.netloc)
+        and ref.scheme.lower() == exp.scheme.lower()
+        and ref.netloc.lower() == exp.netloc.lower()
+    )
 FILE_LIMIT = 4 * 1024 * 1024
 LIMIT = FILE_LIMIT + 16 * 1024
 # Participating and sponsoring organizations share one desk, one review queue and one logo pipeline;
@@ -554,14 +578,19 @@ def handle(method, path, params, headers, db, row, lang, redirect):
     csrf = f'<input type="hidden" name="csrf" value="{row["csrf"]}">'
     if not uid:
         if method == "GET" and path == DESK:
-            dest = "home" if params.get("entry")=="home" else KINDS[entry]["step"]
-            return settings_page(200, lang, title, f'<section class="card signin"><p>{tr("使用知乎账号投稿或登录审核。","Sign in with Zhihu to submit or review logos.")}</p>'
+            home_entry = params.get("entry") == "home"
+            dest = "home" if home_entry else KINDS[entry]["step"]
+            heading = tr("知乎登录", "Zhihu sign in") if home_entry else title
+            intro = (tr("使用知乎账号登录主站，用于题目评分、提交单位 Logo 或绑定贡献榜署名。",
+                        "Sign in with your Zhihu account to rate tasks, submit logos, or link leaderboard attribution.")
+                     if home_entry else tr("使用知乎账号投稿或登录审核。", "Sign in with Zhihu to submit or review logos."))
+            return settings_page(200, lang, heading, f'<section class="card signin"><p>{intro}</p>'
                         f'<form action="/auth/zhihu/start" method="post">{csrf}<input type="hidden" name="next" value="{dest}">'
                         f'<button class="primary">{tr("使用知乎登录","Sign in with Zhihu")}</button></form></section>')
         return msg(403, tr("请先登录知乎。","Please sign in with Zhihu."))
     admin = db.execute("SELECT 1 FROM site_admins WHERE subject=?", (uid,)).fetchone()
     if method == "POST":
-        if headers.get("Origin") != ORIGIN or not hmac.compare_digest(str(params.get("csrf","")).encode(),row["csrf"].encode()):
+        if not same_origin_request(headers, ORIGIN) or not hmac.compare_digest(str(params.get("csrf","")).encode(),row["csrf"].encode()):
             return msg(403, tr("请刷新后重试。","Refresh and try again."))
         if path == DESK+"/logout":
             db.execute("DELETE FROM sessions WHERE sid=?", (row["sid"],))
