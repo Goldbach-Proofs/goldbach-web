@@ -46,6 +46,8 @@ if __package__:
         analytics as _analytics,
         atlas_cdn as _atlas_cdn,
         board as _board,
+        certificate_copy as _certificate_copy,
+        certificate_jobs as _certificate_jobs,
         community as _community,
         control_plane as _control_plane,
         dep_overlay as _dep_overlay,
@@ -75,6 +77,8 @@ else:
         analytics as _analytics,
         atlas_cdn as _atlas_cdn,
         board as _board,
+        certificate_copy as _certificate_copy,
+        certificate_jobs as _certificate_jobs,
         community as _community,
         control_plane as _control_plane,
         dep_overlay as _dep_overlay,
@@ -281,8 +285,75 @@ if ANALYTICS is None:
         _analytics.ActiveSocket(*_ANALYTICS_ROUTE) if _ANALYTICS_DSN and _ANALYTICS_ROUTE else None))
 
 
+CERTIFICATE_JOBS = (_certificate_jobs.CertificateJobs(STATE_ROOT / 'certificate-copy.sqlite3',
+                                                     _certificate_copy.generate_copy)
+                    if os.getenv('MINIMAX_MPLAN_API_KEY', '').strip() else None)
+_CERTIFICATE_THREAD = None
+
+
+def discover_certificate_jobs(desk, cursor):
+    candidates = []
+    with desk.transaction() as conn:
+        if not hasattr(conn, 'certificate_task') and not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='verdicts'"
+        ).fetchone():
+            return None
+        rows = conn.execute('''
+            SELECT run_id, attempt FROM verdicts WHERE (run_id, attempt) > (?, ?)
+            ORDER BY run_id, attempt LIMIT 64
+        ''', cursor).fetchall()
+        for run, attempt in rows:
+            record = desk.certificate_record(conn, run, attempt)
+            if record is not None:
+                candidates.append(record)
+    for record in candidates:
+        if _PRESENCE_STOP.is_set():
+            break
+        CERTIFICATE_JOBS.enqueue(record['copy_key'])
+    return tuple(rows[-1]) if len(rows) == 64 else None
+
+
+def resolve_certificate_copy(copy_key):
+    slug, run, attempt, _ = copy_key.split(':', 3)
+    desk = DESKS.get(slug)
+    if desk is None:
+        return None
+    with desk.transaction() as conn:
+        record = desk.certificate_record(conn, int(run), int(attempt))
+    if record is None or record['copy_key'] != copy_key:
+        return None
+    return record['copy_input']
+
+
+def _run_certificate_jobs():
+    scans = {}
+    while not _PRESENCE_STOP.is_set():
+        try:
+            desks = DESKS
+            scans = {slug: scans.get(slug, ((0, 0), 0)) for slug in desks}
+            for slug, desk in desks.items():
+                cursor, next_scan = scans[slug]
+                if time.monotonic() < next_scan:
+                    continue
+                try:
+                    following = discover_certificate_jobs(desk, cursor)
+                except (sqlite3.Error, ValueError):
+                    _logging_util.emit_event('certificate_discovery_error', level='ERROR', desk=slug)
+                    scans[slug] = (cursor, time.monotonic() + 30)
+                else:
+                    scans[slug] = (following, 0) if following is not None else ((0, 0), time.monotonic() + 30)
+            if CERTIFICATE_JOBS.run_once(resolve=resolve_certificate_copy, stop=_PRESENCE_STOP):
+                continue
+        except (sqlite3.Error, ValueError):
+            _logging_util.emit_event('certificate_worker_error', level='ERROR')
+        _PRESENCE_STOP.wait(2)
+
+
 def start_background_threads():
-    global _LOGO_THREAD, _DONATIONS_THREAD, _ATLAS_PUBLISHER
+    global _LOGO_THREAD, _DONATIONS_THREAD, _ATLAS_PUBLISHER, _CERTIFICATE_THREAD
+    if CERTIFICATE_JOBS is not None:
+        _CERTIFICATE_THREAD = Thread(target=_run_certificate_jobs, name='certificate-copy', daemon=True)
+        _CERTIFICATE_THREAD.start()
     _PRESENCE_THREAD.start()
     _LOGO_THREAD = sponsors.logo_publication.start(ZHIHU.db, sponsors.render_public_logo, _PRESENCE_STOP)
     _DONATIONS_THREAD = donations.start(ZHIHU.db, _PRESENCE_STOP)
@@ -303,6 +374,9 @@ def stop_background_threads(timeout=2.0, *, close_analytics=True):
         _DONATIONS_THREAD.join(timeout=timeout)
     if _PRESENCE_THREAD.is_alive():
         _PRESENCE_THREAD.join(timeout=timeout)
+    if _CERTIFICATE_THREAD is not None:
+        # Like Atlas, certificate discovery is read-only and must not hold up writer handover.
+        _CERTIFICATE_THREAD.join(timeout=2.0 if timeout is None else timeout)
     try:
         CONTROL_PLANE.close()
     except Exception:
@@ -677,7 +751,7 @@ class Handler(
         ).encode("utf-8")
         return self.reply(429, payload, retry_after=decision.retry_after, rate_limit=decision)
 
-    def reply(self, status, body, content_type="application/json", language=None, encoding=None, static=False, cache=None, etag=None, vary=False, retry_after=None, rate_limit=None, close_connection=False):
+    def reply(self, status, body, content_type="application/json", language=None, encoding=None, static=False, cache=None, etag=None, vary=False, retry_after=None, rate_limit=None, close_connection=False, disposition=None):
         if status == 200 and self.command == "GET" and content_type == "text/html":
             try:
                 _storage.record_page_view(PAGE_VIEWS_DB, IP_KEY, self.client_ip())
@@ -712,6 +786,8 @@ class Handler(
         if content_type == "application/json" or content_type.startswith("text/"):
             content_type += "; charset=utf-8"
         self.send_header("Content-Type", content_type)
+        if disposition:
+            self.send_header("Content-Disposition", disposition)
         if isinstance(vary, str):
             self.send_header("Vary", vary)
         elif static or vary:

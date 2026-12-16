@@ -335,6 +335,22 @@ class ZhihuOAuth:
             "handle": str(link["handle"] or "") if link else "",
         }
 
+    def certificate_identity(self, headers, github_uid):
+        if not self.config or headers.get("Host", "").lower() not in CANONICAL_HOSTS:
+            return None
+        sid = self.session_id(headers)
+        if not sid:
+            return None
+        with closing(self._connect(timeout=15)) as db:
+            row = db.execute("""
+                SELECT l.handle,s.profile,s.csrf FROM sessions s JOIN links l ON l.subject=s.subject
+                WHERE s.sid=? AND s.expires>? AND l.github_id=?
+            """, (sid, int(time.time()), int(github_uid))).fetchone()
+        if row:
+            handle, profile, csrf = row
+            return {"handle": handle, "name": json.loads(profile).get("name", ""), "csrf": csrf}
+        return None
+
     @staticmethod
     def destination(next_step, lang):
         if next_step in NEXT_STEPS:

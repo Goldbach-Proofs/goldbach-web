@@ -23,6 +23,7 @@ else:
 
 from . import community_showcase, core_postgres, frontend, pages, static_release
 from .board import _matching_meta, accepts_gzip, desk_has_task, public_verdicts, verdict_summary
+from .certificate import serve_certificate
 from .community import QR_CODES, qr_asset
 from .desk.workbench import online_counts
 from .logging_util import emit_event
@@ -150,6 +151,8 @@ def render_homepage(app, slug, lang, headers):
 
 
 class GetRoutesMixin:
+    APP = None
+
     def public_json(self, payload, cache="public, max-age=10", *, catalogue=False, reuse_encoding=False):
         """Serialize once for live traffic, read-only previews and handoff captures."""
         return self.public_json_body(json_bytes(payload), cache=cache,
@@ -358,6 +361,38 @@ class GetRoutesMixin:
             return self.reply(404, b'{"error":"manifest not found"}')
         return self.public_json({"manifest": json.loads(row[0])}, cache="public, max-age=300")
 
+    def _certificate_request(self, desk, slug, url):
+        cache = "private, no-store"
+        try:
+            query = parse_qs(url.query, keep_blank_values=True, max_num_fields=4)
+        except ValueError:
+            return self.reply(400, b'{"error":"invalid certificate query"}', cache=cache)
+        run, attempt = (query.get(key, []) for key in ("run", "attempt"))
+        if (
+            not set(query) <= {"run", "attempt", "lang", "download"}
+            or len(run) != 1 or not re.fullmatch(r"[1-9][0-9]{0,17}", run[0])
+            or len(attempt) != 1 or not re.fullmatch(r"[1-9][0-9]{0,8}", attempt[0])
+            or query.get("lang", ["en"]) not in (["en"], ["zh"])
+            or query.get("download", ["1"]) not in (["1"], ["pdf"])
+        ):
+            return self.reply(400, b'{"error":"invalid certificate query"}', cache=cache)
+        try:
+            with desk.transaction() as conn:
+                record = desk.certificate_record(conn, int(run[0]), int(attempt[0]))
+        except sqlite3.Error:
+            return self.reply(503, b'{"error":"certificate unavailable"}', cache=cache)
+        if record is None:
+            return self.reply(404, b'{"error":"certificate not found"}', cache=cache)
+        jobs = getattr(self.APP, 'CERTIFICATE_JOBS', None)
+        if jobs is None:
+            record['copy_status'] = 'unconfigured'
+        else:
+            try:
+                record['copy_status'], record['draft'] = jobs.lookup(record['copy_key'])
+            except sqlite3.Error:
+                return self.reply(503, b'{"error":"certificate unavailable"}', cache=cache)
+        return serve_certificate(self, desk, slug, url, record)
+
     def _get_api_records(self, desk, url):
         query = parse_qs(url.query, keep_blank_values=True)
         view = query.pop("view", None)
@@ -411,6 +446,12 @@ class GetRoutesMixin:
                         ).fetchall()
                 results = [json.loads(row[2]) for row in rows[:limit]]
                 desk.annotate_verdicts(results, conn)
+                for result, (run, attempt, _) in zip(results, rows):
+                    result["certificate"] = (
+                        result.get("verdict") == "ACCEPTED"
+                        and result.get("kind", "prove") == "prove"
+                        and desk.certificate_record(conn, run, attempt) is not None
+                    )
             following = f"{rows[limit - 1][0]}-{rows[limit - 1][1]}" if len(rows) > limit else None
             payload = {"results": results, "next": following, "total": total}
             if use_page:
@@ -749,6 +790,8 @@ class GetRoutesMixin:
             return self._get_api_task(desk, slug, url)
         if path == "/api/task-search":
             return self._get_api_task_search(desk, url)
+        if path == "/certificate":
+            return self._certificate_request(desk, slug, url)
         if path == "/api/record-manifest":
             return self._get_api_record_manifest(desk, url)
         if path == "/api/records":

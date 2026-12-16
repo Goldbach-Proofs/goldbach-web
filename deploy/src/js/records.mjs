@@ -15,6 +15,11 @@ import { renderRankings } from './rankings.mjs';
 import { appState, dom } from './state.mjs';
 import { appendRouteLink, programName } from './tasks.mjs';
 
+export function proofCertificateHref(run) {
+  if (run.certificate !== true) return null;
+  return 'certificate?' + new URLSearchParams({run: run.run_id, attempt: run.run_attempt, lang});
+}
+
 export function renderLogEntry(run) {
   const article = element('article');
   article.dataset.run = run.run_id + '/' + run.run_attempt;
@@ -30,6 +35,8 @@ export function renderLogEntry(run) {
   }
   label.append(element('code', run.lemma_id, 'log-id'), meta);
   row.append(label, verdictTag(strings[judgement], judgement), runLink(run, strings.run));
+  const certificate = proofCertificateHref(run);
+  if (certificate) meta.append(anchor(lang === 'zh' ? '查看贡献证书' : 'View proof certificate', certificate, 'evidence-link'));
   article.append(row);
   if (run.agent) {
     const a = run.agent;
