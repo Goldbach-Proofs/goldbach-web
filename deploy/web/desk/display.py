@@ -123,7 +123,9 @@ class DisplayMixin:
             status, result = lifecycle.display(action, uid=uid, handle=handle, desk=self.slug,
                                                gap=body.get("gap"), lease_id=body.get("lease_id"),
                                                now=None if realtime else now,
-                                               catalogue=getattr(self, "gaps", None))
+                                               catalogue=getattr(self, "gaps", None),
+                                               replace=body.get("replace") is True,
+                                               auto_recover=body.get("auto_recover") is True)
             if status == 200:
                 result["pending_verifications"] += self._external_pending_for(result["gap"])
             return status, result
@@ -136,6 +138,10 @@ class DisplayMixin:
                 "permanent": ban["permanent"],
             }
         lease_id = body.get("lease_id")
+        replace = body.get("replace") is True
+        auto_recover = body.get("auto_recover") is True
+        fallback_gap = body.get("gap") if (action == "renew" and auto_recover and isinstance(body.get("gap"), str) and body.get("gap")) else None
+        recovered_from = None
         if action != "register" and not positive_id(lease_id):
             return error(400, "invalid_lease_id")
         if action in {"register", "switch"}:
@@ -156,40 +162,75 @@ class DisplayMixin:
                     (lease_id, uid, self.slug),
                 ).fetchone()
             if existing is None or existing[2] <= now:
-                return error(410, "display_lease_inactive")
-            gap_id, lease_sha = existing[0], existing[1]
-            with self.transaction() as conn:
-                gap_info = self._display_gap_status(conn, gap_id, now, expected_sha=lease_sha)
-            if gap_info["closed"]:
-                with db_write_lock(self.display_db), closing(sqlite3.connect(self.display_db, timeout=30)) as db, db:
-                    configure_connection(db, timeout_ms=30000, write=True)
-                    db.execute("BEGIN IMMEDIATE")
-                    db.execute(
-                        "DELETE FROM task_display_leases WHERE lease_id=? AND github_uid=? AND desk=?",
-                        (lease_id, uid, self.slug),
-                    )
-                return gap_info["http_status"], {
-                    "error": gap_info["error"],
-                    "gap": gap_id,
-                    "task_closed": True,
-                    "gap_status": gap_info["gap_status"],
-                    "lease_released": True,
-                }
-            sha = lease_sha
+                if fallback_gap is None:
+                    return error(410, "display_lease_inactive")
+                recovered_from = lease_id
+                gap_id = fallback_gap
+                with self.transaction() as conn:
+                    gap_info = self._display_gap_status(conn, gap_id, now)
+                if gap_info["closed"]:
+                    if gap_info["http_status"] == 409:
+                        return gap_info["http_status"], {
+                            "error": gap_info["error"],
+                            "gap": gap_id,
+                            "task_closed": True,
+                            "gap_status": gap_info["gap_status"],
+                            "lease_released": False,
+                        }
+                    return error(gap_info["http_status"], gap_info["error"])
+                sha = gap_info["sha"]
+            else:
+                gap_id, lease_sha = existing[0], existing[1]
+                with self.transaction() as conn:
+                    gap_info = self._display_gap_status(conn, gap_id, now, expected_sha=lease_sha)
+                if gap_info["closed"]:
+                    with db_write_lock(self.display_db), closing(sqlite3.connect(self.display_db, timeout=30)) as db, db:
+                        configure_connection(db, timeout_ms=30000, write=True)
+                        db.execute("BEGIN IMMEDIATE")
+                        db.execute(
+                            "DELETE FROM task_display_leases WHERE lease_id=? AND github_uid=? AND desk=?",
+                            (lease_id, uid, self.slug),
+                        )
+                    return gap_info["http_status"], {
+                        "error": gap_info["error"],
+                        "gap": gap_id,
+                        "task_closed": True,
+                        "gap_status": gap_info["gap_status"],
+                        "lease_released": True,
+                    }
+                sha = lease_sha
         with closing(sqlite3.connect(self.display_db, timeout=30)) as db:
             configure_connection(db, timeout_ms=30000, write=True)
             with db_write_lock(self.display_db), db:
                 db.execute("BEGIN IMMEDIATE")
                 now = int(time.time())
                 deadline = now + WORKBENCH_WINDOW
-                if action == "renew":
+                replaced_lease_id = None
+                row = None
+                if action == "renew" and recovered_from is None:
                     row = db.execute("""
                         UPDATE task_display_leases
                         SET handle=?, renewed_at=max(renewed_at,?), expires_at=max(expires_at,?)
                         WHERE lease_id=? AND github_uid=? AND desk=? AND expires_at>?
                         RETURNING lease_id, gap, statement_sha256, created_at, renewed_at, expires_at, credited_hours
                     """, (handle, now, deadline, lease_id, uid, self.slug, now)).fetchone()
-                else:
+                    if row is None and fallback_gap == gap_id:
+                        recovered_from = lease_id
+                if action == "renew" and recovered_from is not None:
+                    db.execute("DELETE FROM task_display_leases WHERE expires_at<=?", (now,))
+                    row = db.execute("""
+                        INSERT INTO task_display_leases(
+                            github_uid, desk, gap, statement_sha256, created_at, renewed_at, expires_at, handle, credited_hours
+                        )
+                        VALUES (?,?,?,?,?,?,?,?,0)
+                        ON CONFLICT(github_uid) DO UPDATE SET
+                            handle=excluded.handle,
+                            renewed_at=max(renewed_at,excluded.renewed_at),
+                            expires_at=max(expires_at,excluded.expires_at)
+                        WHERE desk=excluded.desk AND gap=excluded.gap AND statement_sha256=excluded.statement_sha256
+                        RETURNING lease_id, gap, statement_sha256, created_at, renewed_at, expires_at, credited_hours
+                    """, (uid, self.slug, gap_id, sha, now, now, deadline, handle)).fetchone()
+                elif action != "renew":
                     if action == "switch":
                         deleted = db.execute(
                             "DELETE FROM task_display_leases WHERE github_uid=? AND lease_id=?",
@@ -211,13 +252,29 @@ class DisplayMixin:
                         RETURNING lease_id, gap, statement_sha256, created_at, renewed_at, expires_at, credited_hours
                     """, (uid, self.slug, gap_id, sha, now, now, deadline, handle)).fetchone()
                 if row is None:
-                    if action == "renew":
+                    if action == "renew" and recovered_from is None:
                         return error(410, "display_lease_inactive")
                     active = db.execute(
                         "SELECT lease_id,desk,gap FROM task_display_leases WHERE github_uid=?",
                         (uid,),
                     ).fetchone()
-                    return 409, {"error": "already_reporting", "lease_id": active[0], "desk": active[1], "gap": active[2]}
+                    if active is None:
+                        return error(410, "display_lease_inactive")
+                    if action == "register" and replace:
+                        replaced_lease_id = active[0]
+                        db.execute(
+                            "DELETE FROM task_display_leases WHERE github_uid=? AND lease_id=?",
+                            (uid, replaced_lease_id),
+                        )
+                        row = db.execute("""
+                            INSERT INTO task_display_leases(
+                                github_uid, desk, gap, statement_sha256, created_at, renewed_at, expires_at, handle, credited_hours
+                            )
+                            VALUES (?,?,?,?,?,?,?,?,0)
+                            RETURNING lease_id, gap, statement_sha256, created_at, renewed_at, expires_at, credited_hours
+                        """, (uid, self.slug, gap_id, sha, now, now, deadline, handle)).fetchone()
+                    else:
+                        return 409, {"error": "already_reporting", "lease_id": active[0], "desk": active[1], "gap": active[2]}
                 row_lease_id, row_gap, row_sha, created_at, renewed_at, expires_at, credited_hours = row
                 elapsed = max(0, renewed_at - created_at)
                 completed_hours = elapsed // HEARTBEAT_BONUS_SECONDS
@@ -262,6 +319,11 @@ class DisplayMixin:
             }
             if gap_info["reward_closes_at"] is not None:
                 payload["reward_closes_at"] = gap_info["reward_closes_at"]
+            if recovered_from is not None:
+                payload["recovered"] = True
+                payload["previous_lease_id"] = recovered_from
+            if replaced_lease_id is not None:
+                payload["replaced_lease_id"] = replaced_lease_id
             return 200, payload
 
     def heartbeat_ranking_totals(self, now):

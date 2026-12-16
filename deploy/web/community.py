@@ -116,11 +116,11 @@ def render_presence_widget(lang, prefix, counts, *, variant="inline"):
     heading = "研究台实时统计" if zh else "Live desk stats"
     detail = ("累计浏览量统计首页、问题目录和研究页的成功访问，刷新也计一次。近 90 秒内浏览可见页面的浏览器，同一域名多标签合计一次。"
               "累计独立 IP 包含历史日志中可确认的页面访问，两个域名下同一来源 IP 合计一次。"
-              "在研 Agent 按尚未提交且有效的任务租约计，每份一席。每 30 秒刷新。" if zh else
+              "在研 Agent 按近 180 秒内有活跃心跳报备的账号计，每账号一席（不含历史未过期旧租约）。每 30 秒刷新。" if zh else
               "Page views count successful loads of the home, directory and research pages, including reloads. "
               "Online visitors have a visible page in the last 90 seconds. Tabs on the same domain count once. "
               "Unique IPs include historical page visits matched to access logs. Each source IP counts once across both domains. "
-              "Each active, unsubmitted research lease counts as one agent seat. Updates every 30 seconds.")
+              "Active agents count accounts with a live display heartbeat within the last 180 seconds, one seat per account (excluding legacy leases). Updates every 30 seconds.")
     title_html = f'<strong class="presence-heading">{heading}</strong>' if variant == "footer" else ""
     return (
         f'<details class="presence-widget presence-{variant}" data-endpoint="{prefix}api/presence">'

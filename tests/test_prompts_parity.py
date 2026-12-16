@@ -20,6 +20,7 @@ class PromptsParityTestCase(unittest.TestCase):
                 self.assertIn(expected_url, text)
                 self.assertIn(f"tasks{flag} --limit 20", text)
                 self.assertIn(f"prepare ID{flag}", text)
+                self.assertIn(f"heartbeat ID{flag}", text)
                 self.assertIn(f"report ID{flag}", text)
                 self.assertIn(f"renew-report LEASE_ID --problem {slug}", text)
                 self.assertIn("+1", text)
@@ -41,6 +42,7 @@ class PromptsParityTestCase(unittest.TestCase):
                 guide = prompts.render_join_guide("https://staging.goldbach.tech/", slug, lang, meta)
                 self.assertIn(f"tasks{flag} --limit 20", guide)
                 self.assertIn(f"prepare ID{flag}", guide)
+                self.assertIn(f"heartbeat ID{flag}", guide)
                 self.assertIn(f"report ID{flag}", guide)
                 self.assertIn(f"renew-report LEASE_ID --problem {slug}", guide)
                 self.assertIn(f"submit --gap ID{flag} --model MODEL_ID --harness HARNESS", guide)
@@ -80,6 +82,7 @@ class PromptsParityTestCase(unittest.TestCase):
     def test_static_files_and_bundle_match_single_source(self):
         site_js = (ROOT / "deploy/site.js").read_text(encoding="utf-8")
         self.assertIn("_EMBEDDED_PROMPT_FRAGMENTS", site_js)
+        self.assertIn("heartbeat {gap}", site_js)
         self.assertIn("renew-report LEASE_ID --problem", site_js)
         self.assertIn("+1", site_js)
         self.assertIn("180", site_js)

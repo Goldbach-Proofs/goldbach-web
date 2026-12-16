@@ -549,12 +549,12 @@ class Lifecycle:
                     gap_status="open" if cutoff is None else "reward_window_open")
 
     def display(self, action, *, uid, handle, desk, gap=None, lease_id=None, now=None, ticket=None,
-                catalogue=None):
+                catalogue=None, replace=False, auto_recover=False):
         """Internal authenticated entry. An optional expected ticket is never trusted as current state."""
         with self._slots:
-            return self._display(action, uid, handle, desk, gap, lease_id, now, ticket, catalogue)
+            return self._display(action, uid, handle, desk, gap, lease_id, now, ticket, catalogue, replace, auto_recover)
 
-    def _display(self, action, uid, handle, desk, gap, lease_id, now, ticket, catalogue):
+    def _display(self, action, uid, handle, desk, gap, lease_id, now, ticket, catalogue, replace=False, auto_recover=False):
         handle = canonical_handle(handle)
         if not positive_id(uid) or not handle:
             return error(400, "invalid_identity")
@@ -562,30 +562,41 @@ class Lifecycle:
             return error(400, "invalid_action")
         if action != "register" and not positive_id(lease_id):
             return error(400, "invalid_lease_id")
+        fallback_gap = gap if (action == "renew" and auto_recover and isinstance(gap, str) and gap) else None
+        recovered_from = None
+        lease = None
         if action == "renew":
             with self.activity_reader() as db:
                 lease = db.execute("""SELECT gap,statement_sha256,task_rev,expires_at FROM task_display_leases
                     WHERE lease_id=? AND github_uid=? AND desk=?""", (lease_id,uid,desk)).fetchone()
-            if not lease or lease["expires_at"] <= _now(now):
+            if lease and lease["expires_at"] > _now(now):
+                if lease["task_rev"] is None:
+                    return error(409, "unmapped_display_lease")
+                gap = lease["gap"]
+            elif fallback_gap is not None:
+                recovered_from = lease_id
+                lease = None
+                gap = fallback_gap
+            else:
                 return error(410, "display_lease_inactive")
-            if lease["task_rev"] is None:
-                return error(409, "unmapped_display_lease")
-            gap = lease["gap"]
         if not isinstance(gap, str) or not gap:
             return error(400, "invalid_gap")
 
         def closed(status, activity=None):
             result = dict(error="task_closed", task_closed=True, gap=gap, gap_status=status)
             if action == "renew" and catalogue is not None:
-                # The public Desk contract releases the reporting slot. Match the
-                # exact lease observed before waiting, including its generation.
-                writer = nullcontext(activity) if activity is not None else self._db(self.activity_path, "display")
-                with writer as conn:
-                    deleted = conn.execute("""DELETE FROM task_display_leases
-                        WHERE lease_id=? AND github_uid=? AND desk=? AND gap=?
-                          AND task_rev=? AND statement_sha256=?""",
-                        (lease_id, uid, desk, gap, lease["task_rev"], lease["statement_sha256"]))
-                    result["lease_released"] = deleted.rowcount == 1
+                if lease is not None:
+                    # The public Desk contract releases the reporting slot. Match the
+                    # exact lease observed before waiting, including its generation.
+                    writer = nullcontext(activity) if activity is not None else self._db(self.activity_path, "display")
+                    with writer as conn:
+                        deleted = conn.execute("""DELETE FROM task_display_leases
+                            WHERE lease_id=? AND github_uid=? AND desk=? AND gap=?
+                              AND task_rev=? AND statement_sha256=?""",
+                            (lease_id, uid, desk, gap, lease["task_rev"], lease["statement_sha256"]))
+                        result["lease_released"] = deleted.rowcount == 1
+                else:
+                    result["lease_released"] = False
             return 409, result
 
         with self._db(self.core_path) as db:
@@ -616,7 +627,7 @@ class Lifecycle:
             # Read time again after acquiring the write lock. A delayed renewal must
             # respect BOTH the activity fence and the lease/reward deadlines.
             ts = _now(now)
-            if task["is_cut"] and rev == 1 and action != "renew":
+            if task["is_cut"] and rev == 1 and (action != "renew" or recovered_from is not None):
                 self._ensure_cut_fence(db, desk, gap, sha)
             if not db.execute("""SELECT 1 FROM task_fences WHERE desk=? AND gap=? AND task_rev=?
                     AND statement_sha256=? AND status='open'""", (desk,gap,rev,sha)).fetchone():
@@ -625,14 +636,36 @@ class Lifecycle:
                 return closed("reward_window_closed", db)
             returning = " RETURNING lease_id,gap,statement_sha256,created_at,renewed_at,expires_at,credited_hours"
             deadline = ts + WORKBENCH_WINDOW
-            if action == "renew":
+            replaced_lease_id = None
+            row = None
+            if action == "renew" and recovered_from is None:
                 row = db.execute("""UPDATE task_display_leases SET handle=?,renewed_at=max(renewed_at,?),
                     expires_at=max(expires_at,?) WHERE lease_id=? AND github_uid=? AND desk=? AND gap=?
                     AND task_rev=? AND statement_sha256=? AND expires_at>?""" + returning,
                     (handle,ts,deadline,lease_id,uid,desk,gap,rev,sha,ts)).fetchone()
                 if not row:
+                    if fallback_gap == gap:
+                        recovered_from = lease_id
+                    else:
+                        return error(410, "display_lease_inactive")
+            if action == "renew" and recovered_from is not None:
+                db.execute("DELETE FROM task_display_leases WHERE expires_at<=? AND task_rev IS NOT NULL", (ts,))
+                row = db.execute("""INSERT INTO task_display_leases(github_uid,desk,gap,statement_sha256,
+                    created_at,renewed_at,expires_at,handle,task_rev) VALUES(?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(github_uid) DO UPDATE SET handle=excluded.handle,
+                    renewed_at=max(renewed_at,excluded.renewed_at),expires_at=max(expires_at,excluded.expires_at)
+                    WHERE desk=excluded.desk AND gap=excluded.gap AND task_rev=excluded.task_rev
+                    AND statement_sha256=excluded.statement_sha256""" + returning,
+                    (uid,desk,gap,sha,ts,ts,deadline,handle,rev)).fetchone()
+                if not row:
+                    active = db.execute("SELECT lease_id,desk,gap,task_rev FROM task_display_leases WHERE github_uid=?",
+                                        (uid,)).fetchone()
+                    if active and active["task_rev"] is None:
+                        return error(409, "unmapped_display_lease")
+                    if active:
+                        return 409, dict(error="already_reporting", lease_id=active[0], desk=active[1], gap=active[2])
                     return error(410, "display_lease_inactive")
-            else:
+            elif action != "renew":
                 if action == "switch":
                     changed = db.execute("""DELETE FROM task_display_leases WHERE lease_id=? AND github_uid=?
                         AND task_rev IS NOT NULL AND expires_at>?""", (lease_id,uid,ts))
@@ -651,5 +684,19 @@ class Lifecycle:
                                         (uid,)).fetchone()
                     if active["task_rev"] is None:
                         return error(409, "unmapped_display_lease")
-                    return 409, dict(error="already_reporting", lease_id=active[0], desk=active[1], gap=active[2])
-            return account_heartbeat(db,row,uid,handle,desk,ts,info)
+                    if action == "register" and replace:
+                        replaced_lease_id = active[0]
+                        db.execute("""DELETE FROM task_display_leases WHERE lease_id=? AND github_uid=?
+                            AND task_rev IS NOT NULL""", (replaced_lease_id, uid))
+                        row = db.execute("""INSERT INTO task_display_leases(github_uid,desk,gap,statement_sha256,
+                            created_at,renewed_at,expires_at,handle,task_rev) VALUES(?,?,?,?,?,?,?,?,?)""" + returning,
+                            (uid,desk,gap,sha,ts,ts,deadline,handle,rev)).fetchone()
+                    else:
+                        return 409, dict(error="already_reporting", lease_id=active[0], desk=active[1], gap=active[2])
+            status, payload = account_heartbeat(db,row,uid,handle,desk,ts,info)
+            if recovered_from is not None:
+                payload["recovered"] = True
+                payload["previous_lease_id"] = recovered_from
+            if replaced_lease_id is not None:
+                payload["replaced_lease_id"] = replaced_lease_id
+            return status, payload
