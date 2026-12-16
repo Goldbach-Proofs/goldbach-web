@@ -558,6 +558,10 @@ class PostRoutesMixin:
             return self.afdian_webhook()
         if self.path.startswith(ZHIHU_PATH + "/"):
             return self.zhihu_request(url.path)
+        if url.path.endswith("/certificate"):
+            desk, path, slug = self.scope(url.path)
+            if desk is not None and path == "/certificate":
+                return self._certificate_request(desk, slug, url)
         desk, path, slug = self.scope(self.path)
         if desk is not None and path.startswith("/api/desk/"):
             return self.desk_post(desk, path, slug)

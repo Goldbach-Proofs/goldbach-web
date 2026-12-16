@@ -289,6 +289,7 @@ class StoreLockDecouplingAndCachingTests(unittest.TestCase):
                 write_free = []
                 orig_guard = policy.static_guard_files
                 orig_write = store_mod.atomic_write_bytes
+                orig_copy = store_mod.atomic_copy_path
 
                 def _spy_guard(*a, **kw):
                     guard_free.append(self._assert_store_lock_is_free_from_other_thread(store))
@@ -298,10 +299,15 @@ class StoreLockDecouplingAndCachingTests(unittest.TestCase):
                     write_free.append((Path(path).name, self._assert_store_lock_is_free_from_other_thread(store)))
                     return orig_write(path, data)
 
+                def _spy_copy(path, source):
+                    write_free.append((Path(path).name, self._assert_store_lock_is_free_from_other_thread(store)))
+                    return orig_copy(path, source)
+
                 proof_src = b"theorem Conjectures.Goldbach.LockTest : 1 = 1 := rfl\n"
                 with (
                     mock.patch.object(policy, "static_guard_files", side_effect=_spy_guard),
                     mock.patch.object(store_mod, "atomic_write_bytes", side_effect=_spy_write),
+                    mock.patch.object(store_mod, "atomic_copy_path", side_effect=_spy_copy),
                 ):
                     sub = store.create_submission(
                         task_id="L-goldbach-locktest",

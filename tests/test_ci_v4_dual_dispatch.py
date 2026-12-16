@@ -249,7 +249,7 @@ class TestCiV4DualDispatch(unittest.TestCase):
 
         for scopes, profile in (
             (["submit"], "standard"),
-            (["submit", "publish"], "extended"),
+            (["submit", "publish"], "publish"),
             (["submit", "priority_queue"], "extended"),
             (["admin"], "admin"),
             (["super_admin"], "admin"),
@@ -259,11 +259,28 @@ class TestCiV4DualDispatch(unittest.TestCase):
                 auth = {"Authorization": f"Bearer {token}"}
                 policy_request = _FakeHandler("GET", "/api/v1/policy", headers=auth)
                 self.cp.handle_request(policy_request, "GET")
-                self.assertEqual(policy_request.json()["bundle_profile"], profile)
-                self.assertEqual(
-                    policy_request.json()["max_bundle_decompressed_bytes"],
-                    policy.MAX_DECOMPRESSED_BYTES if profile == "standard" else policy.EXTENDED_DECOMPRESSED_BYTES,
+                policy_document = policy_request.json()
+                self.assertEqual(policy_document["bundle_profile"], profile)
+                archive_limit = (
+                    policy.MAX_BUNDLE_ARCHIVE_BYTES
+                    if profile in ("publish", "admin")
+                    else policy.DEFAULT_MAX_BUNDLE_ARCHIVE_BYTES
                 )
+                self.assertEqual(policy_document["max_bundle_archive_bytes"], archive_limit)
+                self.assertEqual(policy_document["allow_precompiled"], profile == "admin")
+                self.assertEqual(
+                    policy_document["max_bundle_decompressed_bytes"],
+                    policy.MAX_DECOMPRESSED_BYTES if profile == "standard" else (
+                        policy.EXTENDED_DECOMPRESSED_BYTES if profile == "extended" else policy.LARGE_BUNDLE_BYTES
+                    ),
+                )
+                oversized = _FakeHandler(
+                    "POST",
+                    f"/api/v1/submissions?task_id={task_id}",
+                    headers={**auth, "Content-Length": str(archive_limit + 1)},
+                )
+                self.cp.handle_request(oversized, "POST")
+                self.assertEqual(oversized.status, 413, oversized.json())
                 for content_type, body in bodies:
                     request = _FakeHandler(
                         "POST",

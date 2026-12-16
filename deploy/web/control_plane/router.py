@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import threading
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -727,7 +728,7 @@ class ControlPlane:
             raise StoreError("invalid_query", f"{field} must be an integer") from exc
 
     @staticmethod
-    def _read_body(handler: Any) -> bytes:
+    def _read_body(handler: Any, *, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> bytes:
         raw_len = handler.headers.get("Content-Length")
         if raw_len is None:
             handler._body_consumed = True
@@ -736,11 +737,37 @@ class ControlPlane:
             length = int(raw_len)
         except ValueError:
             raise StoreError("invalid_content_length", "invalid Content-Length")
-        if length < 0 or length > MAX_REQUEST_BODY_BYTES:
-            raise StoreError("payload_too_large", f"body exceeds {MAX_REQUEST_BODY_BYTES} bytes", status=413)
+        if length < 0 or length > max_bytes:
+            raise StoreError("payload_too_large", f"body exceeds {max_bytes} bytes", status=413)
         data = read_body_chunk(handler, length) if length else b""
         handler._body_consumed = True
         return data
+
+    @staticmethod
+    def _read_body_to_path(handler: Any, path: Path, *, max_bytes: int) -> None:
+        """Copy a bounded Content-Length body to disk without retaining the upload in memory."""
+        raw_len = handler.headers.get("Content-Length")
+        if raw_len is None:
+            handler._body_consumed = True
+            path.write_bytes(b"")
+            return
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise StoreError("invalid_content_length", "invalid Content-Length") from exc
+        if length < 0 or length > max_bytes:
+            raise StoreError("payload_too_large", f"body exceeds {max_bytes} bytes", status=413)
+        remaining = length
+        with path.open("xb") as output:
+            while remaining:
+                chunk = read_body_chunk(handler, min(1024 * 1024, remaining))
+                if not chunk:
+                    raise StoreError("invalid_body", "request body ended before Content-Length bytes were read")
+                if len(chunk) > remaining:
+                    raise StoreError("invalid_body", "request body exceeded Content-Length")
+                output.write(chunk)
+                remaining -= len(chunk)
+        handler._body_consumed = True
 
     def _read_json(self, handler: Any) -> dict[str, Any]:
         raw = self._read_body(handler)
@@ -1727,39 +1754,46 @@ class ControlPlane:
 
                 if path == "/api/v1/submissions":
                     actor = require_auth("submit")
-                    raw_body = self._read_body(handler)
                     limits = policy.bundle_limits_for_scopes(actor.get("scopes"))
-                    meta, files = _parse_submission_payload(
-                        handler.headers.get("Content-Type", ""), raw_body, qs, limits=limits,
-                    )
-                    del raw_body
-                    sub_task_id = str(meta.get("task_id", "")).strip()
-                    sub_desk = self.store.get_task_desk(sub_task_id, allow_reserved=True)
-                    if not sub_desk:
-                        raise StoreError("task_not_found", f"task {sub_task_id!r} not found", status=404)
-                    self._enforce_assembly_lock(sub_desk, sub_task_id)
-                    no_prio_hdr = (handler.headers.get("X-Goldbach-No-Priority") or "").strip().lower() in ("1", "true", "yes")
-                    no_prio_meta = str(meta.get("no_priority", "")).strip().lower() in ("1", "true", "yes")
-                    explicit_zero = str(meta.get("priority", "")).strip() == "0"
-                    eff_priority = (
-                        DEFAULT_PRIORITY_QUEUE_LEVEL
-                        if has_priority_queue_scope(actor.get("scopes")) and not (no_prio_hdr or no_prio_meta or explicit_zero)
-                        else 0
-                    )
-                    res = self.store.create_submission(
-                        task_id=sub_task_id,
-                        kind=str(meta.get("kind", "prove")).strip().lower(),
-                        files=files,
-                        actor=actor,
-                        model=str(meta.get("model", "")),
-                        harness=str(meta.get("harness", "")),
-                        harness_version=str(meta.get("harness_version", "")),
-                        reasoning_effort=meta.get("reasoning_effort"),
-                        token_usage=meta.get("token_usage"),
-                        task_time_ms=meta.get("task_time_ms"),
-                        compile_profile=str(meta.get("compile_profile", "")),
-                        priority=eff_priority,
-                    )
+                    with tempfile.TemporaryDirectory(
+                        prefix=".upload-", dir=self.store.state_dir,
+                    ) as upload_dir:
+                        raw_body_path = Path(upload_dir) / "request-body"
+                        self._read_body_to_path(
+                            handler, raw_body_path, max_bytes=limits.max_bundle_archive_bytes,
+                        )
+                        with raw_body_path.open("rb") as raw_body:
+                            meta, files = _parse_submission_payload(
+                                handler.headers.get("Content-Type", ""), raw_body, qs,
+                                limits=limits, temp_dir=Path(upload_dir),
+                            )
+                        sub_task_id = str(meta.get("task_id", "")).strip()
+                        sub_desk = self.store.get_task_desk(sub_task_id, allow_reserved=True)
+                        if not sub_desk:
+                            raise StoreError("task_not_found", f"task {sub_task_id!r} not found", status=404)
+                        self._enforce_assembly_lock(sub_desk, sub_task_id)
+                        no_prio_hdr = (handler.headers.get("X-Goldbach-No-Priority") or "").strip().lower() in ("1", "true", "yes")
+                        no_prio_meta = str(meta.get("no_priority", "")).strip().lower() in ("1", "true", "yes")
+                        explicit_zero = str(meta.get("priority", "")).strip() == "0"
+                        eff_priority = (
+                            DEFAULT_PRIORITY_QUEUE_LEVEL
+                            if has_priority_queue_scope(actor.get("scopes")) and not (no_prio_hdr or no_prio_meta or explicit_zero)
+                            else 0
+                        )
+                        res = self.store.create_submission(
+                            task_id=sub_task_id,
+                            kind=str(meta.get("kind", "prove")).strip().lower(),
+                            files=files,
+                            actor=actor,
+                            model=str(meta.get("model", "")),
+                            harness=str(meta.get("harness", "")),
+                            harness_version=str(meta.get("harness_version", "")),
+                            reasoning_effort=meta.get("reasoning_effort"),
+                            token_usage=meta.get("token_usage"),
+                            task_time_ms=meta.get("task_time_ms"),
+                            compile_profile=str(meta.get("compile_profile", "")),
+                            priority=eff_priority,
+                        )
                     for old_jid in res.pop("_superseded_job_ids", ()):
                         bridge.sync_cancelled_to_desk(
                             self.app_view,

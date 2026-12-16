@@ -13,7 +13,13 @@ import {
   tokenizeBareMath, tokenizeLatex, tokenizeTextWithMath, tokenizeWholeFormula, unicodeMathToLatex,
 } from '../src/js/latex.mjs';
 import { ensureBrandSprite, isProofMeshContributor, seedRankingFeeds } from '../src/js/rankings.mjs';
-import { activityTotalPages } from '../src/js/records.mjs';
+import { activityTotalPages, proofCertificateHref } from '../src/js/records.mjs';
+
+test('certificate links are confined to the current desk and eligible records', () => {
+  const run = {run_id: 123, run_attempt: 2, certificate: true};
+  assert.equal(proofCertificateHref(run), 'certificate?run=123&attempt=2&lang=en');
+  assert.equal(proofCertificateHref({...run, certificate: false}), null);
+});
 import { createResearchMap } from '../src/js/research-map.mjs';
 import { appState, dom } from '../src/js/state.mjs';
 import { assigned, canClaim, canHardFlag, challengeOnlySummary, gapStatus, hardFlagSummary, programOf, rememberTasks } from '../src/js/tasks.mjs';

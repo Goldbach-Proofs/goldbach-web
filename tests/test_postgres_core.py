@@ -306,11 +306,11 @@ class PostgresFixture:
         receipt = self.work / "workspace.json"
         receipt.write_text(json.dumps(dict(json.loads(receipt.read_bytes()),postgres_schema=self.schema)))
 
-    def connection(self,filename):
+    def connection(self,filename,*,write=False):
         if filename != "goldbach.sqlite3":
-            return super().connection(filename)
+            return super().connection(filename, write=write)
         from deploy.web.core_postgres import connect
-        return closing(connect(self.work / filename,read_only=True))
+        return closing(connect(self.work / filename, read_only=not write))
 
     def tearDown(self):
         import psycopg
