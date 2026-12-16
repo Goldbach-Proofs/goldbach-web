@@ -532,6 +532,98 @@ class PostRoutesMixin:
             return self.reply(503, b'{"ec":500,"em":"storage unavailable"}')
         return self.reply(200, b'{"ec":200,"em":""}')
 
+    def proofmesh_distributions_post(self):
+        """ProofMesh score-report receiver (ProofMesh-org/ProofMesh#507, #540 contract shape).
+
+        Verifies the per-member HMAC signature (X-PM-Uid / X-PM-Time /
+        X-PM-Signature), plans server-authoritative awards from the submitted
+        weights and records them in point_adjustments; pending / no_credit
+        verdicts come from the existing credit-state checks.
+        """
+        if __package__ and __package__.startswith("deploy."):
+            from .. import proofmesh_receiver as receiver
+        else:
+            import proofmesh_receiver as receiver
+
+        # X4: three-DB / PG deployments run the receiver against the desk's own
+        # scoped database (the same lifecycle transaction the desk writer uses);
+        # the legacy single-DB path keeps the plain verdicts connection.
+        # X5: this endpoint is unauthenticated except for the per-member
+        # signature, so it must not be an unthrottled 401 oracle.
+        # X5: the signature is computed over the raw request bytes; decode the
+        # JSON body only after verification so a non-UTF-8 body cannot 500.
+        app = self.APP
+        rate_limiter = getattr(app, "RATE_LIMITER", None)
+        if rate_limiter is not None:
+            decision = rate_limiter.check_bucket("proofmesh_internal", self.client_ip())
+            if not decision.allowed:
+                return self.reply_rate_limited(decision)
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            size = 0
+        if not 1 <= size <= 65536:
+            return self.reply(400, b'{"error":"params incomplete"}')
+        self.connection.settimeout(10)
+        try:
+            raw = _read_exact_body(self, size)
+        except ValueError:
+            return self.reply(400, b'{"error":"params incomplete"}')
+        try:
+            signer_uid = int(self.headers.get("X-PM-Uid", ""))
+        except ValueError:
+            return self.reply(401, b'{"error":"bad_signer"}')
+        unix_time = self.headers.get("X-PM-Time", "")
+        signature = self.headers.get("X-PM-Signature", "")
+        db_path = getattr(self.APP, "ADMIN_DB_PATH", None) or getattr(self.APP, "DB", None)
+        if db_path is None:
+            return self.reply(503, b'{"error":"storage_unavailable"}')
+        with closing(connect_service(db_path, timeout=30)) as db, db:
+            db.row_factory = sqlite3.Row
+            self._proofmesh_distributions(db, receiver, raw, unix_time, signature, signer_uid, app)
+
+    def _proofmesh_distributions(self, db, receiver, raw, unix_time, signature, signer_uid, app):
+        try:
+            secret = receiver.lookup_signing_secret(db, signer_uid)
+            if secret is None or not receiver.verify_signature(
+                secret, "POST", "/api/internal/proofmesh/distributions", unix_time, raw, signature
+            ):
+                return self.reply(401, b'{"error":"bad_signature"}')
+            try:
+                batch = receiver.parse_batch(json.loads(raw.decode("utf-8")))
+            except (ValueError, UnicodeDecodeError):
+                return self.reply(400, b'{"error":"params incomplete"}')
+            now = int(time.time())
+            try:
+                status, awards = receiver.claim_batch(db, batch, raw, now, signer_uid)
+            except receiver.BatchConflict:
+                return self.reply(409, b'{"error":"batch_conflict"}')
+            invalidate = getattr(app, "invalidate_desk_cache", None)
+            if invalidate is not None and status == "posted":
+                try:
+                    invalidate(batch.get("desk") or None, verdicts=False)
+                except Exception:  # noqa: BLE001 - best-effort
+                    pass
+            if status == "pending":
+                return self.reply(200, b'{"status":"pending"}')
+            if status == "no_credit":
+                return self.reply(200, b'{"status":"no_credit","awards":[]}')
+            if status == "reversed":
+                return self.reply(
+                    200,
+                    json.dumps({"status": "reversed", "awards": []}).encode("utf-8"),
+                )
+            payload = json.dumps(
+                {
+                    "status": "posted",
+                    "awards": [{"uid": uid, "points": points} for uid, points in awards],
+                }
+            ).encode("utf-8")
+            return self.reply(200, payload)
+        finally:
+            pass
+
+
     def do_POST(self):
         url = urlsplit(self.path)
         if url.path.startswith("/api/v1/"):
@@ -556,6 +648,8 @@ class PostRoutesMixin:
             return self.track_post()
         if url.path == "/api/sponsors/afdian":
             return self.afdian_webhook()
+        if url.path == "/api/internal/proofmesh/distributions":
+            return self.proofmesh_distributions_post()
         if self.path.startswith(ZHIHU_PATH + "/"):
             return self.zhihu_request(url.path)
         if url.path.endswith("/certificate"):
