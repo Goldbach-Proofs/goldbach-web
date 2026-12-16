@@ -691,6 +691,13 @@ class GetRoutesMixin:
         else:
             import proofmesh_receiver as receiver
 
+        app = self.APP
+        rate_limiter = getattr(app, "RATE_LIMITER", None)
+        if rate_limiter is not None:
+            decision = rate_limiter.check_bucket("proofmesh_internal", self.client_ip())
+            if not decision.allowed:
+                return self.reply_rate_limited(decision)
+
         query = parse_qs(urlsplit(self.path).query)
         desk = (query.get("desk") or [""])[0]
         submission_id = (query.get("submission_id") or [""])[0]
@@ -702,21 +709,10 @@ class GetRoutesMixin:
             return self.reply(401, b'{"error":"bad_signer"}')
         unix_time = self.headers.get("X-PM-Time", "")
         signature = self.headers.get("X-PM-Signature", "")
-        if __package__ and __package__.startswith("deploy."):
-            from ..web.desk.three_db import transaction as three_db_transaction
-        else:
-            from web.desk.three_db import transaction as three_db_transaction
-
-        lifecycle = getattr(self.APP, "three_db_lifecycle", None)
-        if lifecycle is not None:
-            with three_db_transaction(lifecycle, desk) as db:
-                return self._proofmesh_credit_status(db, receiver, desk, submission_id, signer_uid, unix_time, signature)
-        db_path = getattr(self.APP, "ADMIN_DB_PATH", None)
+        db_path = getattr(self.APP, "ADMIN_DB_PATH", None) or getattr(self.APP, "DB", None)
         if db_path is None:
-            from deploy import server as server_mod
-
-            db_path = server_mod.DB
-        with closing(connect_service(db_path, timeout=30)) as db, db:
+            return self.reply(503, b'{"error":"storage_unavailable"}')
+        with closing(connect_service(db_path, timeout=30, read_only=True)) as db:
             db.row_factory = sqlite3.Row
             return self._proofmesh_credit_status(db, receiver, desk, submission_id, signer_uid, unix_time, signature)
 
@@ -733,7 +729,14 @@ class GetRoutesMixin:
                 secret, "GET", signed_target, unix_time, b"", signature
             ):
                 return self.reply(401, b'{"error":"bad_signature"}')
-            status = receiver.credit_status(db, {"desk": desk, "submission_id": submission_id})
+            try:
+                status = receiver.credit_status(
+                    db,
+                    {"desk": desk, "submission_id": submission_id},
+                    signer_uid=signer_uid,
+                )
+            except receiver.BatchForbidden:
+                return self.reply(403, b'{"error":"forbidden"}')
             return self.reply(200, json.dumps(status).encode("utf-8"))
         finally:
             pass

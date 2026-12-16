@@ -230,6 +230,18 @@ def migrate_task_ratings(path):
         return True
 
 
+def migrate_proofmesh(path):
+    """Atomically install ProofMesh receiver tables onto an existing offline merged core."""
+    path = Path(path).resolve(strict=True)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        require({'desks', 'desk_sequences', 'core_outbox'} <= set(tables(db)), '不是合并核心库')
+        if schema.validate_proofmesh(db):
+            return False
+        schema.create_proofmesh(db)
+        return True
+
+
 def build(paths, directory, records):
     with closing(sqlite3.connect(directory / CORE, uri=True)) as db:
         with reader(paths["platform"]) as platform:

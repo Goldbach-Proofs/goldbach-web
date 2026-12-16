@@ -298,6 +298,8 @@ def verify(root, merged, report):
                 expected[CORE].update(schema.AGENT_EXCHANGE_TABLES)
             if name == CORE and schema.validate_task_ratings(db):
                 expected[CORE].update(schema.TASK_RATING_TABLES)
+            if name == CORE and schema.validate_proofmesh(db):
+                expected[CORE].update(schema.PROOFMESH_TABLES)
             require(tables == expected[name] | AUX[name], f"{name} 业务表或辅助表清单不符")
             require(views == (VIEWS if name == CORE else set()), f"{name} 视图清单不符")
             require(sequence_map(db).keys() == (GLOBAL_IDS.keys() & tables), f"{name} 全局序列清单异常")

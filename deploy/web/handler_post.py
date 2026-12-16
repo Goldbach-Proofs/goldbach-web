@@ -575,31 +575,9 @@ class PostRoutesMixin:
             return self.reply(401, b'{"error":"bad_signer"}')
         unix_time = self.headers.get("X-PM-Time", "")
         signature = self.headers.get("X-PM-Signature", "")
-        if __package__ and __package__.startswith("deploy."):
-            from ..web.desk.three_db import transaction as three_db_transaction
-        else:
-            from web.desk.three_db import transaction as three_db_transaction
-
-        # The batch carries its own desk; prefer it over a fixed APP attribute
-        # so a multi-desk deployment does not misroute the batch.
-        body_desk = None
-        try:
-            body_desk = json.loads(raw.decode("utf-8")).get("desk")
-        except (ValueError, UnicodeDecodeError, AttributeError):
-            body_desk = None
-        lifecycle = getattr(self.APP, "three_db_lifecycle", None)
-        if lifecycle is not None:
-            # Three-DB / PG: open the desk's scoped writer connection through
-            # the same lifecycle transaction the desk writer uses.
-            desk_slug = body_desk or getattr(self.APP, "proofmesh_desk", "goldbach")
-            with three_db_transaction(lifecycle, desk_slug, write=True) as db:
-                self._proofmesh_distributions(db, receiver, raw, unix_time, signature, signer_uid, app)
-            return
-        db_path = getattr(self.APP, "ADMIN_DB_PATH", None)
+        db_path = getattr(self.APP, "ADMIN_DB_PATH", None) or getattr(self.APP, "DB", None)
         if db_path is None:
-            from deploy import server as server_mod
-
-            db_path = server_mod.DB
+            return self.reply(503, b'{"error":"storage_unavailable"}')
         with closing(connect_service(db_path, timeout=30)) as db, db:
             db.row_factory = sqlite3.Row
             self._proofmesh_distributions(db, receiver, raw, unix_time, signature, signer_uid, app)

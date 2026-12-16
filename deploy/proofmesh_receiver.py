@@ -32,6 +32,21 @@ ADJUSTMENT_REASON_PREFIX = "proofmesh:distributions:"
 OFFSET_REASON_SUFFIX = ":offset"
 
 
+def _admin_db():
+    """Import admin_db under any import layout (package / bare / deploy)."""
+    try:
+        from . import admin_db
+        return admin_db
+    except ImportError:
+        pass
+    try:
+        import admin_db  # top-level: deploy/ on sys.path
+        return admin_db
+    except ImportError:
+        from deploy import admin_db
+        return admin_db
+
+
 def _credit_points():
     """Import credit_points under any import layout (package / bare / deploy)."""
     try:
@@ -102,62 +117,110 @@ CREATE TABLE IF NOT EXISTS proofmesh_distribution_awards (
 """
 
 
+REQUIRED_RECEIVER_TABLES = frozenset({
+    "proofmesh_signing_keys",
+    "proofmesh_distribution_batches",
+    "proofmesh_distribution_awards",
+})
+
+
 def _table_missing_error(exc) -> bool:
     msg = str(exc).lower()
     return "no such table" in msg or "does not exist" in msg or "undefinedtable" in msg
 
 
-def ensure_signing_keys(conn) -> None:
-    """Create the receiver tables when the role is allowed to.
+def _existing_tables(conn) -> set[str]:
+    return {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
 
-    The production PG web role may lack CREATE TABLE (the tables are then
-    pre-created by the migration), so a permission error here is not fatal.
+
+def _has_desk_column(conn, table: str) -> bool:
+    if table not in _existing_tables(conn):
+        return False
+    return "desk" in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _try_savepoint(conn, name: str) -> bool:
+    try:
+        conn.execute(f"SAVEPOINT {name}")
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def ensure_signing_keys(conn) -> None:
+    """Create the receiver tables when missing and the role is allowed to.
+
+    Short-circuits with zero DDL when all receiver tables already exist so
+    production PG web requests never hit CREATE TABLE permission errors. When a
+    table is missing, each DDL runs inside a SAVEPOINT so a permission or
+    read-only error on PostgreSQL cannot abort the surrounding transaction.
     """
+    if REQUIRED_RECEIVER_TABLES <= _existing_tables(conn):
+        return
+    created = False
     for ddl in (SIGNING_KEYS_TABLE_SQL, BATCHES_TABLE_SQL, BATCH_AWARD_TABLE_SQL):
+        sp = _try_savepoint(conn, "pm_ddl")
         try:
             conn.execute(ddl)
+            created = True
+            if sp:
+                conn.execute("RELEASE SAVEPOINT pm_ddl")
         except Exception as exc:  # noqa: BLE001
+            if sp:
+                try:
+                    conn.execute("ROLLBACK TO SAVEPOINT pm_ddl")
+                    conn.execute("RELEASE SAVEPOINT pm_ddl")
+                except Exception:  # noqa: BLE001
+                    pass
+            msg = str(exc).lower()
             if not _table_missing_error(exc):
-                # Only tolerate "cannot create" style errors; re-raise others.
-                if "permission" not in str(exc).lower() and "create" not in str(exc).lower():
+                if (
+                    "permission" not in msg
+                    and "create" not in msg
+                    and "readonly" not in msg
+                    and "read-only" not in msg
+                ):
                     raise
-    _commit(conn)
+    if created:
+        _commit(conn)
 
 
 def is_desk_scoped(conn) -> bool:
-    """True when the connection is a DeskConnection (three-DB / PG mode).
-
-    The desk-scoped connection exposes its bound slug and rejects unqualified
-    writes; the legacy receiver path is a plain sqlite3.Connection.
-    """
-    return getattr(conn, "desk_slug", None) is not None
+    """True when the connection is a DeskConnection or merged three-DB/PG core."""
+    return getattr(conn, "desk_slug", None) is not None or _has_desk_column(conn, "point_adjustments")
 
 
 def insert_point_adjustment(conn, batch: dict, handle: str, uid: int, points: int, reason: str,
                             run_id: int | None, now: int) -> None:
-    """Record one auditable ledger row on either backend.
+    """Record one auditable ledger row on any backend.
 
-    The legacy path is a plain sqlite3 table with an AUTOINCREMENT id. The
-    desk-scoped path requires a `desk` column and a sequence-allocated `id`,
-    so the desk slug and the next id are bound from the desk's own sequence
-    (X4). Both forms insert exactly one row.
+    - ``DeskConnection`` (``conn.desk_slug`` set) injects ``desk`` and allocates
+      ``id`` from ``desk_sequences`` automatically on unqualified inserts.
+    - Merged three-DB SQLite / PostgreSQL core connections expose physical
+      ``point_adjustments.desk`` without ``conn.desk_slug``: allocate ``id``
+      from ``desk_sequences`` for ``batch['desk']`` and write both columns.
+    - Legacy single-DB SQLite uses ``AUTOINCREMENT`` without a ``desk`` column.
     """
-    if is_desk_scoped(conn):
+    if getattr(conn, "desk_slug", None) is None and _has_desk_column(conn, "point_adjustments"):
+        desk = batch["desk"]
         conn.execute(
             "INSERT OR IGNORE INTO desk_sequences(desk, entity, last_id) VALUES (?, 'point_adjustments', 0)",
-            (conn.desk_slug,),
+            (desk,),
         )
         seq = conn.execute(
             "UPDATE desk_sequences SET last_id = last_id + 1"
             " WHERE desk = ? AND entity = 'point_adjustments' RETURNING last_id",
-            (conn.desk_slug,),
+            (desk,),
         ).fetchone()
         if seq is None:
             raise ValueError("unable to allocate point_adjustments sequence")
         conn.execute(
-            "INSERT OR IGNORE INTO point_adjustments (desk, id, handle, github_uid, points,"
+            "INSERT INTO point_adjustments (desk, id, handle, github_uid, points,"
             " reason, gap, run_id, effective_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (conn.desk_slug, int(seq[0]), handle, uid, points, reason, batch["gap"], run_id, now, now),
+            (desk, int(seq[0]), handle, uid, points, reason, batch["gap"], run_id, now, now),
         )
         return
     conn.execute(
@@ -171,18 +234,8 @@ def insert_point_adjustment(conn, batch: dict, handle: str, uid: int, points: in
 
 
 def ensure_batch_schema(conn, desk: str) -> None:
-    """Create the batch/award tables on a desk-scoped connection.
-
-    The desk-scoped cursor rejects unqualified `CREATE TABLE` and requires the
-    desk column plus a sequence-allocated `id`; the plain SQLite path needs no
-    extra handling. Idempotent either way.
-    """
+    """Create the batch/award tables if missing and allowed."""
     ensure_signing_keys(conn)
-    if is_desk_scoped(conn):
-        # The desk-scoped connection already exposes the shared tables through
-        # TEMP views; the batch tables are receiver-owned and created by
-        # ensure_signing_keys on the underlying connection.
-        pass
 
 
 def provision_signing_key(conn, uid: int, now: int | None = None, secret: str | None = None) -> str:
@@ -194,23 +247,22 @@ def provision_signing_key(conn, uid: int, now: int | None = None, secret: str | 
         """
         INSERT INTO proofmesh_signing_keys (github_uid, signing_secret, created_at)
         VALUES (?, ?, ?)
-        ON CONFLICT(github_uid) DO UPDATE SET signing_secret = excluded.signing_secret
+        ON CONFLICT(github_uid) DO UPDATE SET
+            signing_secret = excluded.signing_secret,
+            created_at = excluded.created_at
         """,
         (uid, secret, now),
     )
-    conn.commit()
+    _commit(conn)
     return secret
 
 
 def lookup_signing_secret(conn, uid: int) -> bytes | None:
-    try:
-        row = conn.execute(
-            "SELECT signing_secret FROM proofmesh_signing_keys WHERE github_uid = ?", (uid,)
-        ).fetchone()
-    except Exception as exc:  # noqa: BLE001
-        if _table_missing_error(exc):
-            return None
-        raise
+    if "proofmesh_signing_keys" not in _existing_tables(conn):
+        return None
+    row = conn.execute(
+        "SELECT signing_secret FROM proofmesh_signing_keys WHERE github_uid = ?", (uid,)
+    ).fetchone()
     return row[0].encode("utf-8") if row is not None else None
 
 
@@ -336,13 +388,24 @@ def reverse_batch(conn, desk: str, submission_id: str, now: int | None = None) -
     if stored is None:
         raise KeyError(batch_key(batch))
     reason = reversal_reason(batch)
-    existing = [
-        dict(row)
-        for row in conn.execute(
-            "SELECT github_uid, handle, points FROM point_adjustments WHERE reason = ? ORDER BY github_uid",
-            (reason,),
-        )
-    ]
+    adj_has_desk = _has_desk_column(conn, "point_adjustments")
+    if adj_has_desk:
+        existing = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT github_uid, handle, points FROM point_adjustments"
+                " WHERE desk = ? AND reason = ? ORDER BY github_uid",
+                (desk, reason),
+            )
+        ]
+    else:
+        existing = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT github_uid, handle, points FROM point_adjustments WHERE reason = ? ORDER BY github_uid",
+                (reason,),
+            )
+        ]
     if existing:
         return {
             "status": "reversed",
@@ -372,11 +435,18 @@ def reverse_batch(conn, desk: str, submission_id: str, now: int | None = None) -
         )
     # Cancel the negative first-solution offset too, so a reversal restores the
     # site total to zero rather than leaving the offset behind.
-    offset_rows = conn.execute(
-        "SELECT github_uid, handle, points FROM point_adjustments"
-        " WHERE reason = ? ORDER BY github_uid",
-        (adjustment_reason(batch) + OFFSET_REASON_SUFFIX,),
-    ).fetchall()
+    if adj_has_desk:
+        offset_rows = conn.execute(
+            "SELECT github_uid, handle, points FROM point_adjustments"
+            " WHERE desk = ? AND reason = ? ORDER BY github_uid",
+            (desk, adjustment_reason(batch) + OFFSET_REASON_SUFFIX),
+        ).fetchall()
+    else:
+        offset_rows = conn.execute(
+            "SELECT github_uid, handle, points FROM point_adjustments"
+            " WHERE reason = ? ORDER BY github_uid",
+            (adjustment_reason(batch) + OFFSET_REASON_SUFFIX,),
+        ).fetchall()
     for row in offset_rows:
         insert_point_adjustment(
             conn, rev_batch, row["handle"], row["github_uid"], -int(row["points"]),
@@ -429,12 +499,18 @@ def run_verdict(conn, batch: dict) -> str:
     desk (X2-C): no lease row, a cut, a pending/rejected verdict, a gap or
     desk mismatch, or a missing run all fail closed.
     """
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    tables = _existing_tables(conn)
     if "goldbach_leases" not in tables:
         return "no_lease_evidence"
-    lease = conn.execute(
-        "SELECT kind, verdict, gap FROM goldbach_leases WHERE run_id = ?", (batch["run_id"],)
-    ).fetchone()
+    if _has_desk_column(conn, "goldbach_leases"):
+        lease = conn.execute(
+            "SELECT kind, verdict, gap FROM goldbach_leases WHERE desk = ? AND run_id = ?",
+            (batch["desk"], batch["run_id"]),
+        ).fetchone()
+    else:
+        lease = conn.execute(
+            "SELECT kind, verdict, gap FROM goldbach_leases WHERE run_id = ?", (batch["run_id"],)
+        ).fetchone()
     if lease is None:
         return "no_lease_evidence"
     if lease["kind"] == "cut":
@@ -485,17 +561,29 @@ def authoritative_pool(conn, batch: dict) -> int | None:
     first-solution adjustment for the run. ``None`` means the desk has no
     authoritative amount for this run yet, and the batch stays pending.
     """
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    tables = _existing_tables(conn)
     if "goldbach_leases" in tables:
-        lease = conn.execute(
-            "SELECT points FROM goldbach_leases WHERE run_id = ?", (batch["run_id"],)
-        ).fetchone()
+        if _has_desk_column(conn, "goldbach_leases"):
+            lease = conn.execute(
+                "SELECT points FROM goldbach_leases WHERE desk = ? AND run_id = ?",
+                (batch["desk"], batch["run_id"]),
+            ).fetchone()
+        else:
+            lease = conn.execute(
+                "SELECT points FROM goldbach_leases WHERE run_id = ?", (batch["run_id"],)
+            ).fetchone()
         if lease is not None and lease["points"] is not None and int(lease["points"]) > 0:
             return int(lease["points"])
-    row = conn.execute(
-        "SELECT SUM(points) AS points FROM point_adjustments WHERE run_id = ?",
-        (batch["run_id"],),
-    ).fetchone()
+    if _has_desk_column(conn, "point_adjustments"):
+        row = conn.execute(
+            "SELECT SUM(points) AS points FROM point_adjustments WHERE desk = ? AND run_id = ?",
+            (batch["desk"], batch["run_id"]),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT SUM(points) AS points FROM point_adjustments WHERE run_id = ?",
+            (batch["run_id"],),
+        ).fetchone()
     if row is not None and row["points"] is not None and int(row["points"]) > 0:
         return int(row["points"])
     return None
@@ -508,12 +596,18 @@ def collective_uid(conn, batch: dict) -> int | None:
     offset against this account so the site total stays at the pool instead of
     double-crediting (the lease already added the pool here).
     """
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    tables = _existing_tables(conn)
     if "goldbach_leases" not in tables:
         return None
-    row = conn.execute(
-        "SELECT github_uid FROM goldbach_leases WHERE run_id = ?", (batch["run_id"],)
-    ).fetchone()
+    if _has_desk_column(conn, "goldbach_leases"):
+        row = conn.execute(
+            "SELECT github_uid FROM goldbach_leases WHERE desk = ? AND run_id = ?",
+            (batch["desk"], batch["run_id"]),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT github_uid FROM goldbach_leases WHERE run_id = ?", (batch["run_id"],)
+        ).fetchone()
     if row is not None and row[0] is not None:
         return int(row[0])
     return None
@@ -532,15 +626,20 @@ def owner_binding(conn, batch: dict, signer_uid: int) -> bool:
     Closes the score-mint hole: a valid key alone must not claim somebody
     else's run, and a run belongs to exactly one desk.
     """
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    tables = _existing_tables(conn)
     if "goldbach_leases" not in tables:
         return False
     cols = {row[1] for row in conn.execute("PRAGMA table_info(goldbach_leases)")}
-    row = conn.execute(
-        "SELECT github_uid" + (", desk" if "desk" in cols else "")
-        + " FROM goldbach_leases WHERE run_id = ?",
-        (batch["run_id"],),
-    ).fetchone()
+    if "desk" in cols:
+        row = conn.execute(
+            "SELECT github_uid, desk FROM goldbach_leases WHERE desk = ? AND run_id = ?",
+            (batch["desk"], batch["run_id"]),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT github_uid FROM goldbach_leases WHERE run_id = ?",
+            (batch["run_id"],),
+        ).fetchone()
     if row is None:
         return False
     owner = int(row[0]) if row[0] is not None else None
@@ -558,7 +657,7 @@ def owner_binding(conn, batch: dict, signer_uid: int) -> bool:
 
 def cross_desk_run_taken(conn, batch: dict) -> bool:
     """True when the same run_id was already claimed under a different desk."""
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    tables = _existing_tables(conn)
     if "proofmesh_distribution_batches" not in tables:
         return False
     row = conn.execute(
@@ -581,7 +680,9 @@ def batch_status(conn, batch: dict, now: int) -> str:
 
     if run_verdict(conn, batch) != "accepted":
         return "no_credit"
-    reason = credit_points.existing_credit_reason(conn, batch["run_id"], now)
+    reason = credit_points.existing_credit_reason(
+        conn, batch["run_id"], now, desk=batch["desk"]
+    )
     if reason is not None:
         if "awaiting settlement" in reason:
             return "pending"
@@ -633,12 +734,16 @@ def claim_batch(conn, batch: dict, raw: bytes, now: int, signer_uid: int) -> tup
         ]
         return existing["status"], awards
     status = batch_status(conn, batch, now)
-    if cross_desk_run_taken(conn, batch) or not owner_binding(conn, batch, signer_uid):
-        # A run belongs to one desk and to its owner/members; a key alone must
-        # not mint. The batch is still recorded for replay/conflict detection.
-        status = "no_credit"
+    if cross_desk_run_taken(conn, batch):
+        return "no_credit", []
+    if status != "no_credit" and not owner_binding(conn, batch, signer_uid):
+        # An unauthorized signer trying to claim an existing accepted run must
+        # fail closed without occupying UNIQUE(desk, run_id) and blocking the
+        # real lease owner's subsequent submission.
+        return "no_credit", []
     pool = authoritative_pool(conn, batch) if status == "posted" else 0
     awards = plan_awards(batch, pool) if status == "posted" else []
+    sp = _try_savepoint(conn, "pm_claim")
     try:
         conn.execute(
             """
@@ -662,7 +767,15 @@ def claim_batch(conn, batch: dict, raw: bytes, now: int, signer_uid: int) -> tup
                 now,
             ),
         )
+        if sp:
+            conn.execute("RELEASE SAVEPOINT pm_claim")
     except sqlite3.IntegrityError as exc:  # concurrent same-key delivery
+        if sp:
+            try:
+                conn.execute("ROLLBACK TO SAVEPOINT pm_claim")
+                conn.execute("RELEASE SAVEPOINT pm_claim")
+            except Exception:  # noqa: BLE001
+                pass
         _commit(conn)
         raise BatchConflict(batch_key(batch)) from exc
     if status == "posted":
@@ -728,6 +841,10 @@ class BatchConflict(ValueError):
     """A same-key request carried a different body than the claimed batch."""
 
 
+class BatchForbidden(PermissionError):
+    """A signer attempted to read a batch owned by a different signer."""
+
+
 def apply_awards(conn, batch: dict, awards: list[tuple[int, int]], now: int, signer_uid: int, signer_login: str) -> list[tuple[int, int]]:
     """Record one point_adjustments row per awarded UID.
 
@@ -768,25 +885,54 @@ def apply_awards(conn, batch: dict, awards: list[tuple[int, int]], now: int, sig
     return list(awards)
 
 
-def credit_status(conn, batch: dict) -> dict:
+def credit_status(conn, batch: dict, *, signer_uid: int | None = None) -> dict:
     """Read-back for the polling revocation channel (push/callback stays optional)."""
-    ensure_signing_keys(conn)
+    tables = _existing_tables(conn)
+    stored = _load_batch(conn, batch) if "proofmesh_distribution_batches" in tables else None
+    if (
+        stored is not None
+        and signer_uid is not None
+        and stored["signer_uid"] is not None
+        and int(stored["signer_uid"]) != int(signer_uid)
+    ):
+        raise BatchForbidden(batch_key(batch))
     reason = adjustment_reason(batch)
-    rows = [
-        dict(row)
-        for row in conn.execute(
-            "SELECT github_uid, points, handle, run_id, effective_at FROM point_adjustments WHERE reason = ? ORDER BY github_uid",
-            (reason,),
-        )
-    ]
-    reversal_rows = [
-        dict(row)
-        for row in conn.execute(
-            "SELECT github_uid, points, handle, run_id, effective_at FROM point_adjustments WHERE reason = ? ORDER BY github_uid",
-            (reversal_reason(batch),),
-        )
-    ]
-    stored = _load_batch(conn, batch)
+    adj_has_desk = _has_desk_column(conn, "point_adjustments")
+    if "point_adjustments" not in tables:
+        rows = []
+        reversal_rows = []
+    elif adj_has_desk:
+        rows = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT github_uid, points, handle, run_id, effective_at FROM point_adjustments"
+                " WHERE desk = ? AND reason = ? ORDER BY github_uid",
+                (batch["desk"], reason),
+            )
+        ]
+        reversal_rows = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT github_uid, points, handle, run_id, effective_at FROM point_adjustments"
+                " WHERE desk = ? AND reason = ? ORDER BY github_uid",
+                (batch["desk"], reversal_reason(batch)),
+            )
+        ]
+    else:
+        rows = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT github_uid, points, handle, run_id, effective_at FROM point_adjustments WHERE reason = ? ORDER BY github_uid",
+                (reason,),
+            )
+        ]
+        reversal_rows = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT github_uid, points, handle, run_id, effective_at FROM point_adjustments WHERE reason = ? ORDER BY github_uid",
+                (reversal_reason(batch),),
+            )
+        ]
     if stored is not None and stored["status"] == "reversed":
         status = "reversed"
     elif rows:
@@ -813,7 +959,7 @@ def main(argv=None) -> int:
     import argparse
     from pathlib import Path
 
-    from deploy import admin_db
+    admin_db = _admin_db()
 
     parser = argparse.ArgumentParser(description="ProofMesh receiver admin utilities")
     admin_db.options(parser, desk=False)
@@ -827,7 +973,7 @@ def main(argv=None) -> int:
     reverse.add_argument("--desk", required=True)
     reverse.add_argument("--submission-id", required=True)
     args = parser.parse_args(argv)
-    from deploy import credit_points
+    credit_points = _credit_points()
 
     def run(conn) -> None:
         if args.command == "provision-key":
