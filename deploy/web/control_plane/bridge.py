@@ -871,7 +871,7 @@ def queue_bound_job(db, job, outcome, now, *, files=()):
 
 
 def _restore_proofs(store, payload, *, verified_map: dict[str, str] | None = None) -> bool:
-    from .store import atomic_write_bytes
+    from .store import atomic_copy_path, atomic_write_bytes
 
     if not payload["files"]:
         return False
@@ -887,15 +887,17 @@ def _restore_proofs(store, payload, *, verified_map: dict[str, str] | None = Non
         _require_binding(proof and tuple(proof) == (expected, job["desk"]))
         if verified_map is None or verified_map.get(module) != expected:
             needs_index = True
-        if dest.exists() and policy.sha256_bytes(dest.read_bytes()) == expected:
+        if dest.exists() and policy.sha256_file(dest) == expected:
             continue
         if job["kind"] == "assembly":
             data = job["payload"]["sources"][rel].encode()
+            _require_binding(policy.sha256_bytes(data) == expected, "缺失的证明与原始提交不一致")
+            atomic_write_bytes(dest, data)
         else:
             root = policy.safe_join(store.submissions_dir, job["target_id"])
-            data = policy.safe_join(root, rel).read_bytes()
-        _require_binding(policy.sha256_bytes(data) == expected, "缺失的证明与原始提交不一致")
-        atomic_write_bytes(dest, data)
+            source = policy.safe_join(root, rel)
+            _require_binding(policy.sha256_file(source) == expected, "缺失的证明与原始提交不一致")
+            atomic_copy_path(dest, source)
     if needs_index:
         store._rebuild_verified_index()
     return needs_index

@@ -47,6 +47,7 @@ DEFAULT_RECONCILE_MISSING_AFTER_S = 7200
 DEFAULT_RECONCILE_BATCH_LIMIT = 16
 _LOG_TIMEOUT_S = 2.5
 _LOG_CONCURRENCY = 4
+_BUNDLE_SUBMIT_TIMEOUT_S = 300.0
 _PROGRESS_ORDER = {
     "queued": 0, "running": 0, "fetching_bundle": 1, "fetching_cache": 2,
     "compiling_deps": 3, "compiling": 4, "compiled": 5, "replaying": 6,
@@ -190,27 +191,85 @@ def _tar_info(relpath: str, size: int) -> tarfile.TarInfo:
     return info
 
 
-def submission_tar_size(files: dict[str, bytes]) -> int:
+def _file_size(data: bytes | Path) -> int:
+    return data.stat().st_size if isinstance(data, Path) else len(data)
+
+
+def submission_tar_size(files: dict[str, bytes | Path]) -> int:
     """Size of the uncompressed tar, including PAX headers and record padding."""
     block = tarfile.BLOCKSIZE
     size = 2 * block  # End-of-archive blocks.
     for relpath, data in files.items():
-        size += len(_tar_info(relpath, len(data)).tobuf())
-        size += (len(data) + block - 1) // block * block
+        file_size = _file_size(data)
+        size += len(_tar_info(relpath, file_size).tobuf())
+        size += (file_size + block - 1) // block * block
     record = tarfile.RECORDSIZE
     return (size + record - 1) // record * record
 
 
-def build_tar_gz(files: dict[str, bytes]) -> tuple[bytes, str]:
-    """Pack relative .lean paths into a deterministic .tar.gz and return (bytes, sha256_hex)."""
-    buf = io.BytesIO()
-    # Packing runs on the single dispatch thread. Pin the level across
-    # Python versions so retries are reproducible (ops/bench_ci_dispatch.py).
-    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0, compresslevel=4) as gz:
-        with tarfile.open(fileobj=gz, mode="w:") as tf:
+class SubmissionArchiveTooLarge(ValueError):
+    pass
+
+
+class _CountingWriter:
+    def __init__(self, max_bytes: int):
+        self.max_bytes = max_bytes
+        self.bytes_written = 0
+
+    def write(self, data: bytes) -> int:
+        new_total = self.bytes_written + len(data)
+        if new_total > self.max_bytes:
+            raise SubmissionArchiveTooLarge(
+                f"compressed submission archive exceeds {self.max_bytes} bytes"
+            )
+        self.bytes_written = new_total
+        return len(data)
+
+    def flush(self) -> None:
+        return None
+
+
+def _write_tar_gz(files: dict[str, bytes | Path], sink, *, compresslevel: int) -> None:
+    # The stream mode feeds large Path-backed attachments to gzip in bounded chunks.
+    with gzip.GzipFile(filename="", mode="wb", fileobj=sink, mtime=0, compresslevel=compresslevel) as gz:
+        with tarfile.open(fileobj=gz, mode="w|") as tf:
             for relpath in sorted(files):
                 data = files[relpath]
-                tf.addfile(_tar_info(relpath, len(data)), io.BytesIO(data))
+                size = _file_size(data)
+                if isinstance(data, Path):
+                    with data.open("rb") as source:
+                        tf.addfile(_tar_info(relpath, size), source)
+                else:
+                    tf.addfile(_tar_info(relpath, size), io.BytesIO(data))
+
+
+def submission_tar_gz_size(files: dict[str, bytes | Path], *, max_bytes: int) -> int:
+    """Compress deterministically without retaining the archive, stopping at the cap."""
+    sink = _CountingWriter(max_bytes)
+    try:
+        _write_tar_gz(files, sink, compresslevel=9)
+    except SubmissionArchiveTooLarge:
+        raise
+    return sink.bytes_written
+
+
+def build_tar_gz(
+    files: dict[str, bytes | Path], *, max_bytes: int = 100 * 1024 * 1024,
+) -> tuple[bytes, str]:
+    """Pack submission files as deterministic gzip-9 tar, enforcing the CI archive cap."""
+    buf = io.BytesIO()
+    class _BoundedBuffer:
+        def write(self, data: bytes) -> int:
+            if buf.tell() + len(data) > max_bytes:
+                raise SubmissionArchiveTooLarge(
+                    f"compressed submission archive exceeds {max_bytes} bytes"
+                )
+            return buf.write(data)
+
+        def flush(self) -> None:
+            return None
+
+    _write_tar_gz(files, _BoundedBuffer(), compresslevel=9)
     raw = buf.getvalue()
     return raw, hashlib.sha256(raw).hexdigest()
 
@@ -365,7 +424,9 @@ class CiV4Client:
                 "User-Agent": "goldbach-web-ci-v4-bridge/1.0",
             },
         )
-        return self._open(req)
+        return self._open(
+            req, timeout_s=max(self.timeout_s, _BUNDLE_SUBMIT_TIMEOUT_S) if bundle_tar_gz is not None else None,
+        )
 
     def cancel_job(self, job_id: str, reason: str = "cancelled") -> tuple[int, dict[str, Any]]:
         tok = self.token
@@ -948,7 +1009,7 @@ class CiV4Dispatcher:
             sub_kind = str(payload.get("kind") or "prove")
             if sub_kind not in ("prove", "refute"):
                 return self._reject(item["id"], f"unsupported submission kind {sub_kind!r} on CI v4")
-            files = self.store.read_submission_files(item["target_id"])
+            files = self.store.read_submission_files(item["target_id"], as_paths=True)
             imports = payload.get("imports")
             priority = max(0, min(10, int(payload.get("priority") or 0)))
             if priority:
@@ -961,12 +1022,13 @@ class CiV4Dispatcher:
                         task_id=str(payload.get("task_id") or ""),
                         submitter=str(item.get("submitter") or "contributor"),
                         model=str(item.get("model") or ""), harness=str(item.get("harness") or ""),
-                        harness_version=str(item.get("harness_version") or ""))
+                        harness_version=str(item.get("harness_version") or ""),
+                        precompiled=bool(payload.get("precompiled", False)))
 
         statement_imports = [str(x).strip() for x in (imports or []) if str(x).strip()]
         if statement_imports:
             meta["statement_imports"] = statement_imports
-        archive, digest = build_tar_gz(files)
+        archive, digest = build_tar_gz(files, max_bytes=policy.MAX_BUNDLE_ARCHIVE_BYTES)
         meta.update(module=str(payload["module"]), entry_file=str(payload["entry_file"]),
                     frozen_statement=str(payload["statement"]), statement_sha256=str(payload["statement_sha256"]),
                     bundle_sha256=digest)
