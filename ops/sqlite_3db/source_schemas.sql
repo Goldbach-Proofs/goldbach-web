@@ -928,3 +928,36 @@ ALTER TABLE submissions ADD COLUMN task_time_ms BIGINT;
 ALTER TABLE goldbach_leases ADD COLUMN reasoning_effort TEXT;
 ALTER TABLE goldbach_leases ADD COLUMN token_usage BIGINT;
 ALTER TABLE goldbach_leases ADD COLUMN task_time_ms BIGINT;
+
+-- [proofmesh-distributions]
+CREATE TABLE IF NOT EXISTS proofmesh_signing_keys (
+    github_uid BIGINT PRIMARY KEY,
+    signing_secret TEXT NOT NULL,
+    created_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS proofmesh_distribution_batches (
+    desk TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    run_id BIGINT NOT NULL,
+    version INTEGER NOT NULL,
+    gap TEXT NOT NULL,
+    body_digest TEXT NOT NULL,
+    weight_total BIGINT NOT NULL,
+    total_units BIGINT NOT NULL,
+    reserved_units BIGINT NOT NULL,
+    status TEXT NOT NULL,
+    signer_uid BIGINT,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (desk, submission_id),
+    UNIQUE (desk, run_id)
+);
+CREATE TABLE IF NOT EXISTS proofmesh_distribution_awards (
+    desk TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    github_uid BIGINT NOT NULL,
+    handle TEXT NOT NULL,
+    points BIGINT NOT NULL,
+    weight BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (desk, submission_id, github_uid)
+);

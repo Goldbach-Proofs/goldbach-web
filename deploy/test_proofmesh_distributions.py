@@ -556,8 +556,11 @@ class _FakeHandler(PostRoutesMixin, GetRoutesMixin):
     """Minimal request surface; inherits the real route methods so the
     production handler code (not a hand-rolled duplicate) is what gets tested."""
 
-    def __init__(self, db_path, path, headers, raw=b""):
-        self.APP = SimpleNamespace(ADMIN_DB_PATH=str(db_path))
+    def __init__(self, db_path, path, headers, raw=b"", *, use_db_attr=False, rate_limiter=None):
+        app_attrs = {"DB": str(db_path)} if use_db_attr else {"ADMIN_DB_PATH": str(db_path)}
+        if rate_limiter is not None:
+            app_attrs["RATE_LIMITER"] = rate_limiter
+        self.APP = SimpleNamespace(**app_attrs)
         self.path = path
         self.headers = headers
         self.rfile = io.BytesIO(raw)
@@ -568,6 +571,10 @@ class _FakeHandler(PostRoutesMixin, GetRoutesMixin):
     def reply(self, status, body):
         self.replies.append((status, body))
         return body
+
+    def reply_rate_limited(self, decision):
+        self.replies.append((429, b'{"error":"rate_limited"}'))
+        return b'{"error":"rate_limited"}'
 
     def client_ip(self):
         return "127.0.0.1"
@@ -622,6 +629,7 @@ class ProofMeshRouteTests(unittest.TestCase):
         path = "/api/internal/proofmesh/distributions"
         post = _FakeHandler(self.db_path, path, _signed_headers("POST", path, raw), raw)
         PostRoutesMixin.proofmesh_distributions_post(post)
+        self.assertEqual(len(post.replies), 1)
         self.assertEqual(post.replies[0][0], 200)
         self.assertEqual(json.loads(post.replies[0][1])["status"], "posted")
         get_path = STATUS_PATH + "?desk=D1&submission_id=S1"
@@ -629,6 +637,7 @@ class ProofMeshRouteTests(unittest.TestCase):
             self.db_path, get_path, _signed_headers("GET", status_target("D1", "S1"), b"")
         )
         GetRoutesMixin.proofmesh_credit_status_get(get)
+        self.assertEqual(len(get.replies), 1)
         self.assertEqual(get.replies[0][0], 200)
         status = json.loads(get.replies[0][1])
         self.assertEqual(status["status"], "posted")
@@ -636,6 +645,104 @@ class ProofMeshRouteTests(unittest.TestCase):
             status["awards"],
             [{"uid": 101, "points": 50}, {"uid": 102, "points": 25}, {"uid": 103, "points": 25}],
         )
+
+    def test_routes_work_with_production_app_db_attribute(self):
+        # Production deploy/server.py exposes self.APP.DB (never ADMIN_DB_PATH).
+        raw = json.dumps(BATCH).encode("utf-8")
+        path = "/api/internal/proofmesh/distributions"
+        post = _FakeHandler(
+            self.db_path, path, _signed_headers("POST", path, raw), raw, use_db_attr=True
+        )
+        PostRoutesMixin.proofmesh_distributions_post(post)
+        self.assertEqual(len(post.replies), 1)
+        self.assertEqual(post.replies[0][0], 200)
+        self.assertEqual(json.loads(post.replies[0][1])["status"], "posted")
+
+        get_path = STATUS_PATH + "?desk=D1&submission_id=S1"
+        get = _FakeHandler(
+            self.db_path,
+            get_path,
+            _signed_headers("GET", status_target("D1", "S1"), b""),
+            use_db_attr=True,
+        )
+        GetRoutesMixin.proofmesh_credit_status_get(get)
+        self.assertEqual(len(get.replies), 1)
+        self.assertEqual(get.replies[0][0], 200)
+        self.assertEqual(json.loads(get.replies[0][1])["status"], "posted")
+
+    def test_owner_spoofing_via_members_and_credit_status_idor_are_rejected(self):
+        # Provision a second valid signer (uid 202) and verify:
+        # 1) uid 202 cannot claim uid 101's run_id by inserting itself in `members`.
+        # 2) uid 202 cannot read uid 101's posted batch via GET credit-status.
+        other_secret = b"other-signer-secret-32-bytes-ok!"
+        conn = credit_points.open_verdicts(self.db_path)
+        receiver.provision_signing_key(conn, 202, NOW, secret=other_secret.decode("utf-8"))
+        conn.close()
+
+        spoof = dict(
+            BATCH,
+            submission_id="S-spoof",
+            total=1,
+            members=[{"uid": 202, "login": "eve", "weight": 1}],
+        )
+        raw_spoof = json.dumps(spoof).encode("utf-8")
+        path = "/api/internal/proofmesh/distributions"
+        post_spoof = _FakeHandler(
+            self.db_path,
+            path,
+            _signed_headers("POST", path, raw_spoof, secret=other_secret, uid=202),
+            raw_spoof,
+            use_db_attr=True,
+        )
+        PostRoutesMixin.proofmesh_distributions_post(post_spoof)
+        self.assertEqual(len(post_spoof.replies), 1)
+        self.assertEqual(post_spoof.replies[0][0], 200)
+        self.assertEqual(json.loads(post_spoof.replies[0][1]), {"status": "no_credit", "awards": []})
+
+        # Legitimate owner posts S1; uid 202 must receive 403 reading S1.
+        raw_ok = json.dumps(BATCH).encode("utf-8")
+        post_ok = _FakeHandler(
+            self.db_path, path, _signed_headers("POST", path, raw_ok), raw_ok, use_db_attr=True
+        )
+        PostRoutesMixin.proofmesh_distributions_post(post_ok)
+        self.assertEqual(json.loads(post_ok.replies[0][1])["status"], "posted")
+
+        idor_get = _FakeHandler(
+            self.db_path,
+            STATUS_PATH + "?desk=D1&submission_id=S1",
+            _signed_headers("GET", status_target("D1", "S1"), b"", secret=other_secret, uid=202),
+            use_db_attr=True,
+        )
+        GetRoutesMixin.proofmesh_credit_status_get(idor_get)
+        self.assertEqual(len(idor_get.replies), 1)
+        self.assertEqual(idor_get.replies[0][0], 403)
+
+    def test_get_route_enforces_rate_limiter_and_handles_missing_tables(self):
+        deny = SimpleNamespace(
+            check_bucket=lambda bucket, ip: SimpleNamespace(allowed=False, retry_after=10)
+        )
+        throttled = _FakeHandler(
+            self.db_path,
+            STATUS_PATH + "?desk=D1&submission_id=S1",
+            _signed_headers("GET", status_target("D1", "S1"), b""),
+            use_db_attr=True,
+            rate_limiter=deny,
+        )
+        GetRoutesMixin.proofmesh_credit_status_get(throttled)
+        self.assertEqual(throttled.replies[0][0], 429)
+
+        # Fresh DB with no proofmesh_* tables yet must return 401 (never 500) on read-only GET.
+        fresh_path = Path(self.tmp.name) / "fresh.sqlite3"
+        fresh_conn = credit_points.open_verdicts(fresh_path)
+        fresh_conn.close()
+        missing = _FakeHandler(
+            fresh_path,
+            STATUS_PATH + "?desk=D1&submission_id=S1",
+            _signed_headers("GET", status_target("D1", "S1"), b""),
+            use_db_attr=True,
+        )
+        GetRoutesMixin.proofmesh_credit_status_get(missing)
+        self.assertEqual(missing.replies[0][0], 401)
 
     def test_post_route_rejects_bad_signature_and_unknown_signer(self):
         raw = json.dumps(BATCH).encode("utf-8")
@@ -666,6 +773,158 @@ class ProofMeshRouteTests(unittest.TestCase):
         )
         GetRoutesMixin.proofmesh_credit_status_get(swapped)
         self.assertEqual(swapped.replies[0][0], 401)
+
+
+class ProofMeshMergedThreeDbTests(unittest.TestCase):
+    """Exercise the merged three-DB / PostgreSQL core table shape (desk column +
+    desk_sequences, no DeskConnection wrapper) end-to-end through real routes."""
+
+    def setUp(self):
+        import sqlite3
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "merged.sqlite3"
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE desks (slug TEXT PRIMARY KEY);
+            INSERT INTO desks(slug) VALUES ('D1'), ('D2');
+            CREATE TABLE desk_sequences (
+                desk TEXT NOT NULL,
+                entity TEXT NOT NULL,
+                last_id INTEGER NOT NULL,
+                PRIMARY KEY (desk, entity)
+            );
+            INSERT INTO desk_sequences(desk, entity, last_id)
+            VALUES ('D1', 'point_adjustments', 0), ('D2', 'point_adjustments', 0);
+            CREATE TABLE goldbach_leases (
+                desk TEXT NOT NULL,
+                run_id BIGINT,
+                gap TEXT NOT NULL,
+                kernel_verified_at INTEGER,
+                finished_at INTEGER,
+                kind TEXT NOT NULL DEFAULT 'prove',
+                verdict TEXT,
+                reward_pool_id INTEGER,
+                github_uid INTEGER,
+                points INTEGER
+            );
+            CREATE TABLE goldbach_resolution_targets (
+                desk TEXT NOT NULL,
+                gap TEXT NOT NULL,
+                target TEXT NOT NULL,
+                PRIMARY KEY (desk, gap)
+            );
+            CREATE TABLE point_adjustments (
+                desk TEXT NOT NULL,
+                id INTEGER NOT NULL,
+                handle TEXT NOT NULL,
+                github_uid INTEGER,
+                points INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                gap TEXT,
+                run_id BIGINT,
+                effective_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (desk, id),
+                UNIQUE (desk, run_id)
+            );
+            """
+        )
+        receiver.provision_signing_key(conn, 101, NOW, secret=ROUTE_SECRET.decode("utf-8"))
+        # Desk D2 has an earlier solve for the same gap name 'L-g1'; D1's run 42
+        # must still qualify as first solution within desk D1.
+        conn.execute(
+            "INSERT INTO goldbach_leases (desk, run_id, gap, finished_at, kind, verdict, github_uid, points)"
+            " VALUES ('D2', 10, 'L-g1', 900000, 'prove', 'ACCEPTED', 202, 100)"
+        )
+        conn.execute(
+            "INSERT INTO goldbach_leases (desk, run_id, gap, finished_at, kind, verdict, github_uid, points)"
+            " VALUES ('D1', 42, 'L-g1', 1000000, 'prove', 'ACCEPTED', 101, 100)"
+        )
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_three_db_post_get_and_reverse_allocate_sequences(self):
+        import sqlite3
+
+        raw = json.dumps(BATCH).encode("utf-8")
+        path = "/api/internal/proofmesh/distributions"
+        post = _FakeHandler(
+            self.db_path, path, _signed_headers("POST", path, raw), raw, use_db_attr=True
+        )
+        PostRoutesMixin.proofmesh_distributions_post(post)
+        self.assertEqual(len(post.replies), 1)
+        self.assertEqual(post.replies[0][0], 200)
+        body = json.loads(post.replies[0][1])
+        self.assertEqual(body["status"], "posted")
+        self.assertEqual(
+            body["awards"],
+            [{"uid": 101, "points": 50}, {"uid": 102, "points": 25}, {"uid": 103, "points": 25}],
+        )
+
+        get = _FakeHandler(
+            self.db_path,
+            STATUS_PATH + "?desk=D1&submission_id=S1",
+            _signed_headers("GET", status_target("D1", "S1"), b""),
+            use_db_attr=True,
+        )
+        GetRoutesMixin.proofmesh_credit_status_get(get)
+        self.assertEqual(len(get.replies), 1)
+        self.assertEqual(get.replies[0][0], 200)
+        self.assertEqual(json.loads(get.replies[0][1])["status"], "posted")
+
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            ids = [
+                (r["desk"], r["id"], r["points"])
+                for r in conn.execute("SELECT desk, id, points FROM point_adjustments ORDER BY id")
+            ]
+            self.assertEqual(ids, [("D1", 1, 50), ("D1", 2, 25), ("D1", 3, 25), ("D1", 4, -100)])
+            rev = receiver.reverse_batch(conn, "D1", "S1", NOW + 10)
+            self.assertEqual(rev["status"], "reversed")
+            total, count = conn.execute(
+                "SELECT SUM(points), COUNT(*) FROM point_adjustments WHERE desk = 'D1'"
+            ).fetchone()
+            self.assertEqual((total, count), (0, 8))
+            last_id = conn.execute(
+                "SELECT last_id FROM desk_sequences WHERE desk='D1' AND entity='point_adjustments'"
+            ).fetchone()[0]
+            self.assertEqual(last_id, 8)
+        finally:
+            conn.close()
+
+    def test_postgres_core_schema_layout_registers_proofmesh_tables(self):
+        import sqlite3
+        from ops.postgres_core import schema as pg_schema
+        from ops.sqlite_3db import schema as s3_schema
+
+        db = sqlite3.connect(":memory:")
+        try:
+            s3_schema.create_proofmesh(db)
+            self.assertTrue(s3_schema.validate_proofmesh(db))
+        finally:
+            db.close()
+
+        objs, tables = pg_schema.proofmesh_layout()
+        self.assertEqual(
+            [t.name for t in tables],
+            [
+                "proofmesh_distribution_awards",
+                "proofmesh_distribution_batches",
+                "proofmesh_signing_keys",
+            ],
+        )
+        self.assertEqual(objs["index"], {})
+        for table in tables:
+            ddl = pg_schema.table_ddl(table)
+            self.assertIn(f"CREATE TABLE {table.name}", ddl)
+            self.assertNotIn("INTEGER", ddl)
 
 
 if __name__ == "__main__":

@@ -80,6 +80,12 @@ TASK_RATING_OBJECTS = frozenset({
     ("index", "idx_task_ratings_identity"),
     ("index", "idx_task_ratings_rater_channel"),
 })
+PROOFMESH_TABLES = frozenset({
+    "proofmesh_signing_keys",
+    "proofmesh_distribution_batches",
+    "proofmesh_distribution_awards",
+})
+PROOFMESH_OBJECTS = frozenset({*(("table", table) for table in PROOFMESH_TABLES)})
 SHARED_STORES = frozenset({"actor-moderation", "github-device", "contributor-links",
                            "task-display", "page-views", "link-clicks"})
 
@@ -124,6 +130,20 @@ def has_task_ratings(tables):
 
 def create_task_ratings(conn):
     for statement in _sections()["task-ratings"].split(";"):
+        if statement.strip():
+            conn.execute(statement)
+
+
+def has_proofmesh(tables):
+    """ProofMesh receiver tables upgrade atomically."""
+    present = PROOFMESH_TABLES.intersection(tables)
+    if present and present != PROOFMESH_TABLES:
+        raise ValueError(f"ProofMesh 分账表缺失 {sorted(PROOFMESH_TABLES - present)}")
+    return bool(present)
+
+
+def create_proofmesh(conn):
+    for statement in _sections()["proofmesh-distributions"].split(";"):
         if statement.strip():
             conn.execute(statement)
 
@@ -225,7 +245,8 @@ def _signature(kind, sql):
     raise ValueError("建表语句未闭合")
 
 
-def _catalog(conn, *, points_only=False, agent_exchange_only=False, task_ratings_only=False):
+def _catalog(conn, *, points_only=False, agent_exchange_only=False, task_ratings_only=False,
+             proofmesh_only=False):
     result = {}
     # Implicit autoindexes (SQL NULL) follow from the checked UNIQUE/PK clauses.
     for kind, name, owner, sql in conn.execute(
@@ -241,6 +262,9 @@ def _catalog(conn, *, points_only=False, agent_exchange_only=False, task_ratings
             continue
         if (task_ratings_only and key not in TASK_RATING_OBJECTS
                 and owner not in TASK_RATING_TABLES and name not in TASK_RATING_TABLES):
+            continue
+        if (proofmesh_only and key not in PROOFMESH_OBJECTS
+                and owner not in PROOFMESH_TABLES and name not in PROOFMESH_TABLES):
             continue
         if key in result:
             raise ValueError(f"重复结构对象 {kind} {name}")
@@ -284,6 +308,15 @@ def validate_task_ratings(conn):
         return False
     if actual != _expected(("task-ratings",)):
         raise ValueError("题目评价表结构不符")
+    return True
+
+
+def validate_proofmesh(conn):
+    actual = _catalog(conn, proofmesh_only=True)
+    if not actual:
+        return False
+    if actual != _expected(("proofmesh-distributions",)):
+        raise ValueError("ProofMesh 分账表结构不符")
     return True
 
 

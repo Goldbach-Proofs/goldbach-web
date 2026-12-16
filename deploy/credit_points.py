@@ -64,42 +64,108 @@ FIRST_SOLUTION_LEGACY_SQL = """
 """
 
 
-def holds_first_solution_points(conn, run_id, now):
+FIRST_SOLUTION_DESK_SQL = """
+    WITH accepted AS (
+        SELECT goldbach_leases.run_id AS run_id,
+               ROW_NUMBER() OVER (
+                   PARTITION BY COALESCE(goldbach_resolution_targets.target, goldbach_leases.gap)
+                   ORDER BY COALESCE(goldbach_leases.kernel_verified_at, goldbach_leases.finished_at),
+                            goldbach_leases.finished_at, goldbach_leases.run_id
+               ) AS position
+        FROM goldbach_leases
+        LEFT JOIN goldbach_resolution_targets
+          ON goldbach_resolution_targets.desk = goldbach_leases.desk
+         AND goldbach_resolution_targets.gap = goldbach_leases.gap
+        WHERE goldbach_leases.desk = ?
+          AND goldbach_leases.kind != 'cut'
+          AND goldbach_leases.verdict = 'ACCEPTED'
+          AND goldbach_leases.run_id IS NOT NULL
+          AND goldbach_leases.finished_at <= ?
+    )
+    SELECT 1 FROM accepted WHERE run_id = ? AND position = 1
+"""
+
+FIRST_SOLUTION_LEGACY_DESK_SQL = """
+    WITH accepted AS (
+        SELECT goldbach_leases.run_id AS run_id,
+               ROW_NUMBER() OVER (
+                   PARTITION BY COALESCE(goldbach_resolution_targets.target, goldbach_leases.gap)
+                   ORDER BY COALESCE(goldbach_leases.kernel_verified_at, goldbach_leases.finished_at),
+                            goldbach_leases.finished_at, goldbach_leases.run_id
+               ) AS position
+        FROM goldbach_leases
+        LEFT JOIN goldbach_resolution_targets
+          ON goldbach_resolution_targets.desk = goldbach_leases.desk
+         AND goldbach_resolution_targets.gap = goldbach_leases.gap
+        WHERE goldbach_leases.desk = ?
+          AND goldbach_leases.kind != 'cut'
+          AND goldbach_leases.verdict = 'ACCEPTED'
+          AND goldbach_leases.run_id IS NOT NULL
+          AND goldbach_leases.reward_pool_id IS NULL
+          AND goldbach_leases.finished_at <= ?
+    )
+    SELECT 1 FROM accepted WHERE run_id = ? AND position = 1
+"""
+
+
+def holds_first_solution_points(conn, run_id, now, *, desk=None):
     """Mirror the leaderboard first-solution rule in desk.public_status."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(goldbach_leases)")}
+    if desk is not None and "desk" in cols:
+        sql = FIRST_SOLUTION_LEGACY_DESK_SQL if "reward_pool_id" in cols else FIRST_SOLUTION_DESK_SQL
+        return conn.execute(sql, (desk, now, run_id)).fetchone() is not None
     sql = FIRST_SOLUTION_LEGACY_SQL if "reward_pool_id" in cols else FIRST_SOLUTION_SQL
     return conn.execute(sql, (now, run_id)).fetchone() is not None
 
 
-def existing_credit_reason(conn, run_id, now):
+def existing_credit_reason(conn, run_id, now, *, desk=None):
     """Check whether `run_id` already holds (or awaits) leaderboard credit via first-solution or shared pool."""
-    if holds_first_solution_points(conn, run_id, now):
+    if holds_first_solution_points(conn, run_id, now, desk=desk):
         return "run already holds first-solution points"
     cols = {r[1] for r in conn.execute("PRAGMA table_info(goldbach_leases)")}
     if "reward_pool_id" not in cols:
         return None
-    lease = conn.execute(
-        "SELECT reward_pool_id, github_uid, verdict, kind FROM goldbach_leases WHERE run_id = ?",
-        (run_id,),
-    ).fetchone()
+    scoped = desk is not None and "desk" in cols
+    if scoped:
+        lease = conn.execute(
+            "SELECT reward_pool_id, github_uid, verdict, kind FROM goldbach_leases WHERE desk = ? AND run_id = ?",
+            (desk, run_id),
+        ).fetchone()
+    else:
+        lease = conn.execute(
+            "SELECT reward_pool_id, github_uid, verdict, kind FROM goldbach_leases WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
     if lease is None or lease["reward_pool_id"] is None or lease["kind"] == "cut" or lease["verdict"] != "ACCEPTED":
         return None
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "reward_pools" not in tables:
         return None
-    pool = conn.execute(
-        "SELECT finalized_at FROM reward_pools WHERE id = ?",
-        (lease["reward_pool_id"],),
-    ).fetchone()
+    if scoped and "desk" in {r[1] for r in conn.execute("PRAGMA table_info(reward_pools)")}:
+        pool = conn.execute(
+            "SELECT finalized_at FROM reward_pools WHERE desk = ? AND id = ?",
+            (desk, lease["reward_pool_id"]),
+        ).fetchone()
+    else:
+        pool = conn.execute(
+            "SELECT finalized_at FROM reward_pools WHERE id = ?",
+            (lease["reward_pool_id"],),
+        ).fetchone()
     if pool is None:
         return None
     if pool["finalized_at"] is None:
         return "run is ACCEPTED in a shared reward pool awaiting settlement"
     if "reward_shares" in tables and lease["github_uid"] is not None:
-        share = conn.execute(
-            "SELECT 1 FROM reward_shares WHERE pool_id = ? AND github_uid = ?",
-            (lease["reward_pool_id"], lease["github_uid"]),
-        ).fetchone()
+        if scoped and "desk" in {r[1] for r in conn.execute("PRAGMA table_info(reward_shares)")}:
+            share = conn.execute(
+                "SELECT 1 FROM reward_shares WHERE desk = ? AND pool_id = ? AND github_uid = ?",
+                (desk, lease["reward_pool_id"], lease["github_uid"]),
+            ).fetchone()
+        else:
+            share = conn.execute(
+                "SELECT 1 FROM reward_shares WHERE pool_id = ? AND github_uid = ?",
+                (lease["reward_pool_id"], lease["github_uid"]),
+            ).fetchone()
         if share is not None:
             return "account already holds posted shared-reward points for this pool"
     return None
