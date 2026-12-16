@@ -8,11 +8,27 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Callable, Container, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
+
+from .lean_source import (
+    Cursor,
+    LeanSource,
+    SourceFacts,
+    has_theorem,
+    iter_options,
+    line_spans,
+    parse_import_line,
+    strip_allowed_attributes,
+    strip_allowed_options,
+    strip_comments,
+    tactic_bomb_line,
+    temporary_text,
+)
 
 POLICY_VERSION = "v3.2"
 LEAN_TOOLCHAIN = "leanprover/lean4:v4.36.0"
@@ -22,6 +38,10 @@ MAX_BUNDLE_BYTES = 16 * 1024 * 1024    # 16 MiB total for folder/archive submiss
 MAX_BUNDLE_FILES = 128                 # Up to 128 .lean files per submission
 MAX_DECOMPRESSED_BYTES = 18 * 1024 * 1024
 EXTENDED_DECOMPRESSED_BYTES = 20 * 1024 * 1024
+MAX_BUNDLE_ARCHIVE_BYTES = 100 * 1024 * 1024
+DEFAULT_MAX_BUNDLE_ARCHIVE_BYTES = 24 * 1024 * 1024
+LARGE_BUNDLE_BYTES = 2 * 1024 * 1024 * 1024
+PRECOMPILED_SUFFIXES = (".olean.server", ".olean.private", ".olean")
 MAX_SUBDIR_DEPTH = 3                   # Up to 3 subdirectory levels under entry[:-5]/
 MAX_OUTSIDE_CLOSURE = 1024             # Transitive external Conjectures.* closure cap
 MAX_STATEMENT_CHARS = 8000
@@ -31,6 +51,13 @@ MAX_CUT_DEPTH = 8
 MAX_LIVE_CUTS_PER_PARENT = 3
 
 
+class BundleProfile(str, Enum):
+    STANDARD = "standard"
+    EXTENDED = "extended"
+    PUBLISH = "publish"
+    ADMIN = "admin"
+
+
 @dataclass(frozen=True)
 class BundleLimits:
     profile: str
@@ -38,16 +65,25 @@ class BundleLimits:
     max_file_bytes: int | None
     max_source_bytes: int
     max_decompressed_bytes: int
+    max_bundle_archive_bytes: int = DEFAULT_MAX_BUNDLE_ARCHIVE_BYTES
+    allow_precompiled: bool = False
 
 
 STANDARD_BUNDLE_LIMITS = BundleLimits(
-    "standard", MAX_BUNDLE_FILES, MAX_FILE_BYTES, MAX_BUNDLE_BYTES, MAX_DECOMPRESSED_BYTES,
+    BundleProfile.STANDARD.value, MAX_BUNDLE_FILES, MAX_FILE_BYTES,
+    MAX_BUNDLE_BYTES, MAX_DECOMPRESSED_BYTES,
 )
 EXTENDED_BUNDLE_LIMITS = BundleLimits(
-    "extended", None, MAX_FILE_BYTES, EXTENDED_DECOMPRESSED_BYTES, EXTENDED_DECOMPRESSED_BYTES,
+    BundleProfile.EXTENDED.value, None, MAX_FILE_BYTES,
+    EXTENDED_DECOMPRESSED_BYTES, EXTENDED_DECOMPRESSED_BYTES,
+)
+PUBLISH_BUNDLE_LIMITS = BundleLimits(
+    BundleProfile.PUBLISH.value, None, MAX_FILE_BYTES,
+    LARGE_BUNDLE_BYTES, LARGE_BUNDLE_BYTES, MAX_BUNDLE_ARCHIVE_BYTES,
 )
 ADMIN_BUNDLE_LIMITS = BundleLimits(
-    "admin", None, None, EXTENDED_DECOMPRESSED_BYTES, EXTENDED_DECOMPRESSED_BYTES,
+    BundleProfile.ADMIN.value, None, None,
+    LARGE_BUNDLE_BYTES, LARGE_BUNDLE_BYTES, MAX_BUNDLE_ARCHIVE_BYTES, True,
 )
 
 
@@ -55,9 +91,32 @@ def bundle_limits_for_scopes(scopes: Iterable[str] | None) -> BundleLimits:
     permissions = set(scopes or ())
     if permissions & {"admin", "super_admin"}:
         return ADMIN_BUNDLE_LIMITS
-    if permissions & {"publish", "priority_queue"}:
+    if "publish" in permissions:
+        return PUBLISH_BUNDLE_LIMITS
+    if "priority_queue" in permissions:
         return EXTENDED_BUNDLE_LIMITS
     return STANDARD_BUNDLE_LIMITS
+
+
+def normalize_bundle_path(relpath: Any, *, directory: bool = False) -> str:
+    """Return a canonical relative archive path or reject ambiguous paths."""
+    raw = str(relpath or "").replace("\\", "/")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    if directory and raw.endswith("/"):
+        raw = raw[:-1]
+    if not raw or raw.startswith("/") or "\x00" in raw:
+        raise ValueError(f"unsafe relative path: {relpath!r}")
+    if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
+        raise ValueError(f"unsafe relative path: {relpath!r}")
+    parts = raw.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"unsafe relative path: {relpath!r}")
+    return "/".join(parts)
+
+
+def is_precompiled_path(relpath: str) -> bool:
+    return relpath.endswith(PRECOMPILED_SUFFIXES)
 
 
 COMPILE_PROFILES = (
@@ -146,7 +205,7 @@ ROUTE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 PROOF_MODULE_RE = re.compile(r"^Conjectures(?:\.[A-Z][A-Za-z0-9_]*){2,6}$")
 MODULE_RE = PROOF_MODULE_RE
 HELPER_RELPATH_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*(?:/[A-Z][A-Za-z0-9_]*)*\.lean$")
-IMPORT_LINE_RE = re.compile(r"^\s*import\s+([A-Za-z0-9_.]+)\s*$")
+IMPORT_LINE_RE = re.compile(r"^\s*(?:public\s+)?import\s+([A-Za-z0-9_.]+)\s*$")
 THEOREM_DECL_RE = re.compile(r"(?m)^\s*(?:private\s+|protected\s+)?theorem\s+([A-Za-z0-9_.']+)")
 
 
@@ -165,13 +224,38 @@ def safe_join(base_dir: Path, relpath: str) -> Path:
     return target
 
 
-def extract_theorem_name(source: str, fallback_module: str) -> str:
+def extract_theorem_name(source: str | Path, fallback_module: str) -> str:
     """Extract the last top-level theorem identifier from Lean source (qualified if needed)."""
+    if isinstance(source, Path):
+        from .lean_source import Cursor, LF_RE, SPACE_RE
+
+        name_pattern = re.compile(r"[A-Za-z0-9_.']+")
+        name = fallback_module
+        with source.open("r", encoding="utf-8", newline="") as stream:
+            cursor = Cursor(stream)
+            while cursor.peek():
+                cursor.skip(SPACE_RE)
+                token = cursor.mark()
+                has_prefix = cursor.literal("private") or cursor.literal("protected")
+                prefix_ok = not has_prefix or bool(cursor.skip(SPACE_RE))
+                matched = False
+                if prefix_ok and cursor.literal("theorem") and cursor.skip(SPACE_RE):
+                    first = cursor.mark()
+                    if cursor.skip(name_pattern):
+                        name = cursor.excerpt(first, cursor.mark(), limit=None)
+                        matched = True
+                if not matched:
+                    cursor.restore(token)
+                if cursor.search(LF_RE) is None:
+                    break
+                cursor.advance(1)
+        return name
     matches = THEOREM_DECL_RE.findall(source)
     if not matches:
         return fallback_module
     name = matches[-1]
     return name
+
 
 ALWAYS_ALLOWED_IMPORT_PREFIXES = (
     "Mathlib",
@@ -279,6 +363,14 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def sha256_text(text: str) -> str:
     return sha256_bytes(text.encode("utf-8"))
 
@@ -384,19 +476,15 @@ def extract_imports(source: str) -> tuple[list[str], list[str]]:
     imports: list[str] = []
     errors: list[str] = []
     in_header = True
-    in_block_comment = False
-    for lineno, raw_line in enumerate(source.splitlines(), start=1):
+    header_started = False
+    for lineno, raw_line in enumerate(strip_lean_comments(source).splitlines(), start=1):
         stripped = raw_line.strip()
-        if in_block_comment:
-            if "-/" in stripped:
-                in_block_comment = False
+        if not stripped:
             continue
-        if stripped.startswith("/-"):
-            if "-/" not in stripped[2:]:
-                in_block_comment = True
+        if stripped == "module" and not header_started:
+            header_started = True
             continue
-        if not stripped or stripped.startswith("--"):
-            continue
+        header_started = True
         m = IMPORT_LINE_RE.match(raw_line)
         if m:
             if not in_header:
@@ -405,7 +493,7 @@ def extract_imports(source: str) -> tuple[list[str], list[str]]:
                 imports.append(m.group(1))
         else:
             in_header = False
-            if re.match(r"^\s*import\b", raw_line):
+            if re.match(r"^\s*(?:public\s+)?import\b", raw_line):
                 errors.append(f"line {lineno}: malformed or body import statement")
     return imports, errors
 
@@ -432,8 +520,85 @@ def is_import_allowed(
     return False
 
 
+@dataclass
+class _LeanScan:
+    facts: SourceFacts
+    imports: list[str] = field(default_factory=list)
+    import_errors: list[str] = field(default_factory=list)
+    option_errors: list[str] = field(default_factory=list)
+    forbidden: str | None = None
+    bomb_line: int | None = None
+    theorem: bool = False
+
+
+def _scan_lean_source(content: bytes | bytearray | Path) -> _LeanScan:
+    with LeanSource(content) as source:
+        scan = _LeanScan(source.inspect(INVISIBLE_CHAR_RE))
+        if scan.facts.invalid_utf8 is not None:
+            return scan
+        with temporary_text(content) as stripped:
+            strip_comments(source.text, stripped)
+            cursor = Cursor(stripped)
+            in_header = True
+            header_started = False
+            for number, first, last, _following in line_spans(cursor, splitlines=True):
+                kind, module = parse_import_line(cursor, first, last, IMPORT_LINE_RE)
+                if kind == "empty":
+                    continue
+                if kind == "module" and not header_started:
+                    header_started = True
+                    continue
+                header_started = True
+                if kind == "import":
+                    if in_header:
+                        scan.imports.append(module)
+                    else:
+                        scan.import_errors.append(f"line {number}: import statement must appear only in file header")
+                else:
+                    in_header = False
+                    if kind == "malformed":
+                        scan.import_errors.append(f"line {number}: malformed or body import statement")
+            scan.bomb_line = tactic_bomb_line(stripped)
+
+        max_hb_count = 0
+        for option in iter_options(source.text, tuple(SET_OPTION_BOUNDS)):
+            lo, hi = SET_OPTION_BOUNDS[option.name]
+            if option.value is None or not lo <= option.value <= hi:
+                scan.option_errors.append(
+                    f"set_option {option.name} {option.display} in is out of allowed range [{lo}, {hi}]"
+                )
+            if option.name == "maxHeartbeats":
+                max_hb_count += 1
+        if scan.facts.size <= MAX_FILE_BYTES and max_hb_count > MAX_HEARTBEATS_OPTION_OCCURRENCES_PER_FILE:
+            scan.option_errors.append(
+                f"contains {max_hb_count} set_option maxHeartbeats lines "
+                f"(max {MAX_HEARTBEATS_OPTION_OCCURRENCES_PER_FILE})"
+            )
+
+        # Preserve the two ordered substitutions, including words joined by a deletion.
+        with temporary_text(content) as attributes_removed, temporary_text(content) as cleaned:
+            strip_allowed_attributes(source.text, attributes_removed)
+            strip_allowed_options(attributes_removed, cleaned, tuple(SET_OPTION_BOUNDS))
+            attributes_removed.close()
+            cursor = Cursor(cleaned)
+            # The hash-command suffix is consumed separately so even its diagnostic
+            # cannot retain an arbitrarily long run of lowercase characters.
+            bounded_forbidden = re.compile(FORBIDDEN_RE.pattern.replace(r"#[a-z_]{3,}", r"#[a-z_]{3}"))
+            match = cursor.search(bounded_forbidden)
+            if match is not None:
+                if match.group(0).startswith("#"):
+                    first = cursor.mark()
+                    cursor.advance(1)
+                    cursor.skip(re.compile(r"[a-z_]+"))
+                    scan.forbidden = cursor.excerpt(first, cursor.mark())
+                else:
+                    scan.forbidden = match.group(0)
+        scan.theorem = has_theorem(source.text)
+        return scan
+
+
 def static_guard_files(
-    files: dict[str, bytes],
+    files: dict[str, bytes | Path],
     *,
     entry_file: str,
     kind: str,
@@ -460,10 +625,10 @@ def static_guard_files(
     total_bytes = 0
     bundle_modules: set[str] = set()
     for relpath, content in files.items():
-        if not isinstance(content, (bytes, bytearray)):
-            errors.append(f"{relpath}: content must be bytes")
+        if not isinstance(content, (bytes, bytearray, Path)):
+            errors.append(f"{relpath}: content must be bytes or a Path")
             continue
-        size = len(content)
+        size = content.stat().st_size if isinstance(content, Path) else len(content)
         total_bytes += size
         if size == 0:
             errors.append(f"{relpath}: file is empty")
@@ -495,17 +660,16 @@ def static_guard_files(
     deferred_imports: dict[int, str] = {}
     uses_grh = False
 
-    for relpath, raw in sorted(files.items()):
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            errors.append(f"{relpath}: invalid UTF-8 ({exc})")
+    for relpath, content in sorted(files.items()):
+        scan = _scan_lean_source(content)
+        if scan.facts.invalid_utf8 is not None:
+            errors.append(f"{relpath}: invalid UTF-8 ({scan.facts.invalid_utf8})")
             continue
-        if INVISIBLE_CHAR_RE.search(text):
+        if scan.facts.invisible:
             errors.append(f"{relpath}: contains forbidden control or invisible Unicode characters")
-        imports, imp_errors = extract_imports(text)
-        for e in imp_errors:
-            errors.append(f"{relpath}: {e}")
+        imports = scan.imports
+        for error in scan.import_errors:
+            errors.append(f"{relpath}: {error}")
         try:
             cur_mod = relpath_to_module(relpath)
         except ValueError:
@@ -527,37 +691,15 @@ def static_guard_files(
             if any(mod == p or (p.endswith(".") and mod.startswith(p)) for p in GRH_IMPORT_PREFIXES):
                 uses_grh = True
 
-        max_hb_count = 0
-        for opt_match in ALLOWED_SET_OPTION_RE.finditer(text):
-            opt_name = opt_match.group(1)
-            opt_val = int(opt_match.group(2))
-            lo, hi = SET_OPTION_BOUNDS[opt_name]
-            if opt_val < lo or opt_val > hi:
-                errors.append(f"{relpath}: set_option {opt_name} {opt_val} in is out of allowed range [{lo}, {hi}]")
-            if opt_name == "maxHeartbeats":
-                max_hb_count += 1
-        if len(raw) <= MAX_FILE_BYTES and max_hb_count > MAX_HEARTBEATS_OPTION_OCCURRENCES_PER_FILE:
+        errors.extend(f"{relpath}: {error}" for error in scan.option_errors)
+        if scan.forbidden is not None:
+            errors.append(f"{relpath}: forbidden syntax/identifier {scan.forbidden!r}")
+        if scan.bomb_line is not None:
             errors.append(
-                f"{relpath}: contains {max_hb_count} set_option maxHeartbeats lines "
-                f"(max {MAX_HEARTBEATS_OPTION_OCCURRENCES_PER_FILE})"
+                f"{relpath}:{scan.bomb_line}: disallowed proof-bomb pattern 'interval_cases/fin_cases <;> try decide' "
+                "(without +kernel): filter invalid cases first (e.g. omega/norm_num) or use 'decide +kernel'"
             )
-
-        cleaned = ALLOWED_SET_OPTION_RE.sub("", ALLOWED_ATTR_RE.sub("", text))
-        match = FORBIDDEN_RE.search(cleaned)
-        if match:
-            errors.append(f"{relpath}: forbidden syntax/identifier {match.group(0)!r}")
-
-        if ("interval_cases" in text or "fin_cases" in text) and "decide" in text:
-            stripped_text = strip_lean_comments(text)
-            bomb_match = TACTIC_BOMB_RE.search(stripped_text)
-            if bomb_match:
-                line_no = stripped_text[: bomb_match.start()].count("\n") + 1
-                errors.append(
-                    f"{relpath}:{line_no}: disallowed proof-bomb pattern 'interval_cases/fin_cases <;> try decide' "
-                    "(without +kernel): filter invalid cases first (e.g. omega/norm_num) or use 'decide +kernel'"
-                )
-
-        if relpath == entry_file and not THEOREM_DECL_RE.search(text):
+        if relpath == entry_file and not scan.theorem:
             errors.append(f"{relpath}: entry file must declare at least one theorem")
 
     # Resolve the whole bundle in one batch, retaining the original diagnostic
@@ -946,8 +1088,10 @@ def export_policy_document(
         "bundle_profile": limits.profile,
         "max_file_bytes": limits.max_file_bytes or limits.max_source_bytes,
         "max_bundle_bytes": limits.max_source_bytes,
+        "max_bundle_archive_bytes": limits.max_bundle_archive_bytes,
         "max_bundle_files": max_files,
         "max_bundle_decompressed_bytes": limits.max_decompressed_bytes,
+        "allow_precompiled": limits.allow_precompiled,
         "max_subdir_depth": MAX_SUBDIR_DEPTH,
         "max_outside_closure": MAX_OUTSIDE_CLOSURE,
         "max_statement_chars": MAX_STATEMENT_CHARS,

@@ -457,6 +457,23 @@ def atomic_write_bytes(path: Path, data: bytes) -> _FileVersion:
         Path(tmp_name).unlink(missing_ok=True)
 
 
+def atomic_copy_path(path: Path, source: Path) -> _FileVersion:
+    """Atomically copy a large input file without loading it into memory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as out, source.open("rb") as inp:
+            while chunk := inp.read(1024 * 1024):
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+            version = _file_version(os.fstat(out.fileno()))
+        os.replace(tmp_name, path)
+        return version
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+
+
 def _conn_has_desk_profiles(conn: sqlite3.Connection) -> bool:
     return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_profiles'").fetchone())
 
@@ -3082,7 +3099,7 @@ class PlatformStore:
         *,
         task_id: str,
         kind: str,
-        files: dict[str, bytes],
+        files: dict[str, bytes | Path],
         actor: dict[str, Any],
         model: str = "",
         harness: str = "",
@@ -3199,16 +3216,83 @@ class PlatformStore:
                         # Always server-minted Cut module bound exclusively to this submission_id
                         module, entry_file = policy.cut_module_for(desk, task_id, sub_id)
 
-            # Phase 2: CPU-heavy static guard + disk fsync writes run strictly OUTSIDE self._lock / SQLite tx.
-            norm_files: dict[str, bytes] = {}
-            if len(files) == 1 and entry_file not in files:
-                only_bytes = next(iter(files.values()))
-                norm_files[entry_file] = only_bytes
-            else:
-                norm_files = dict(files)
+            # Phase 2: audit source files and precompiled artifacts separately, outside the DB lock.
+            source_files: dict[str, bytes | Path] = {}
+            attachment_files: dict[str, bytes | Path] = {}
+            file_sizes: dict[str, int] = {}
+            for raw_path, value in files.items():
+                try:
+                    relpath = policy.normalize_bundle_path(raw_path)
+                except ValueError as exc:
+                    raise StoreError("invalid_path", str(exc), status=422) from exc
+                if relpath in file_sizes:
+                    raise StoreError("duplicate_path", f"duplicate submission path {relpath!r}")
+                is_source = relpath.endswith(".lean")
+                is_attachment = policy.is_precompiled_path(relpath)
+                if not is_source and not is_attachment:
+                    raise StoreError("invalid_attachment", f"unsupported bundle file type for {relpath!r}")
+                if is_attachment and not limits.allow_precompiled:
+                    raise StoreError("precompiled_forbidden", "precompiled attachments require admin permission", status=403)
+                if isinstance(value, Path):
+                    if not value.is_file():
+                        raise StoreError("invalid_files", f"submission file {relpath!r} is unavailable")
+                    size = value.stat().st_size
+                    if is_source:
+                        source_files[relpath] = value
+                elif isinstance(value, (bytes, bytearray)):
+                    raw = bytes(value)
+                    size = len(raw)
+                    if is_source:
+                        source_files[relpath] = raw
+                    else:
+                        attachment_files[relpath] = raw
+                else:
+                    raise StoreError("invalid_files", f"submission file {relpath!r} must be bytes or a Path")
+                if is_attachment and isinstance(value, Path):
+                    attachment_files[relpath] = value
+                if limits.max_file_bytes is not None and size > limits.max_file_bytes:
+                    raise StoreError("file_too_large", f"{relpath} exceeds {limits.max_file_bytes} bytes", status=413)
+                file_sizes[relpath] = size
+
+            if not source_files:
+                raise StoreError("invalid_files", "submission must contain at least one Lean source file")
+            if attachment_files:
+                source_paths = set(source_files)
+                required_oleans = {source[:-len(".lean")] + ".olean" for source in source_paths}
+                if not required_oleans.issubset(attachment_files):
+                    raise StoreError("invalid_precompiled", "precompiled submissions require one matching .olean per Lean source")
+                segmented: dict[str, set[str]] = {}
+                for relpath in attachment_files:
+                    if relpath.endswith(".olean.server"):
+                        base, part = relpath[:-len(".server")], "server"
+                    elif relpath.endswith(".olean.private"):
+                        base, part = relpath[:-len(".private")], "private"
+                    else:
+                        base, part = relpath, "olean"
+                    source = base[:-len(".olean")] + ".lean"
+                    if source not in source_paths:
+                        raise StoreError("invalid_precompiled", f"precompiled artifact {relpath!r} has no matching Lean source")
+                    segmented.setdefault(base, set()).add(part)
+                expected_artifacts = set(required_oleans)
+                for base, parts in segmented.items():
+                    if parts & {"server", "private"}:
+                        if not {"server", "private"}.issubset(parts):
+                            raise StoreError("invalid_precompiled", f"segmented artifact {base!r} requires both .server and .private files")
+                        expected_artifacts.update({base + ".server", base + ".private"})
+                if set(attachment_files) != expected_artifacts:
+                    raise StoreError("invalid_precompiled", "precompiled artifacts do not exactly match the submitted Lean sources")
+
+            if len(source_files) == 1 and entry_file not in source_files and not attachment_files:
+                source_files = {entry_file: next(iter(source_files.values()))}
+            norm_files: dict[str, bytes | Path] = {**source_files, **attachment_files}
+            if limits.max_files is not None and len(norm_files) > limits.max_files:
+                raise StoreError("too_many_files", f"file count exceeds {limits.max_files}", status=413)
+            bundle_total_bytes = sum(file_sizes.values())
+            if bundle_total_bytes > limits.max_source_bytes:
+                raise StoreError("bundle_too_large", f"bundle exceeds {limits.max_source_bytes} bytes", status=413)
 
             guard = policy.static_guard_files(
-                norm_files,
+                source_files,
                 entry_file=entry_file,
                 kind=kind,
                 task_imports=task_imports,
@@ -3224,11 +3308,21 @@ class PlatformStore:
                     f"CI tar exceeds {limits.max_decompressed_bytes} bytes before compression",
                     status=413,
                 )
+            try:
+                ci_v4.submission_tar_gz_size(
+                    norm_files, max_bytes=limits.max_bundle_archive_bytes,
+                )
+            except ci_v4.SubmissionArchiveTooLarge as exc:
+                raise StoreError(
+                    "compressed_payload_too_large",
+                    f"compressed CI bundle exceeds {limits.max_bundle_archive_bytes} bytes",
+                    status=413,
+                ) from exc
 
             # Validate every destination path strictly under bundle_root before writing
             file_records: list[dict[str, Any]] = []
             hasher = policy.hashlib.sha256()
-            staged_writes: list[tuple[Path, bytes]] = []
+            staged_writes: list[tuple[Path, bytes | Path]] = []
             for relpath in sorted(norm_files.keys()):
                 raw = norm_files[relpath]
                 try:
@@ -3236,14 +3330,26 @@ class PlatformStore:
                 except ValueError as exc:
                     raise StoreError("invalid_path", str(exc), status=422)
                 staged_writes.append((dest, raw))
-                fsha = policy.sha256_bytes(raw)
+                if isinstance(raw, Path):
+                    fhasher = policy.hashlib.sha256()
+                    with raw.open("rb") as stream:
+                        while chunk := stream.read(1024 * 1024):
+                            fhasher.update(chunk)
+                    fsha = fhasher.hexdigest()
+                    size = raw.stat().st_size
+                else:
+                    fsha = policy.sha256_bytes(raw)
+                    size = len(raw)
                 hasher.update(f"{relpath}\0{fsha}\n".encode("utf-8"))
-                file_records.append({"path": relpath, "bytes": len(raw), "sha256": fsha})
+                file_records.append({"path": relpath, "bytes": size, "sha256": fsha})
             bundle_sha = hasher.hexdigest()
 
             # Write submission bundle blobs cleanly (removed in except if DB commit fails)
             for dest, raw in staged_writes:
-                atomic_write_bytes(dest, raw)
+                if isinstance(raw, Path):
+                    atomic_copy_path(dest, raw)
+                else:
+                    atomic_write_bytes(dest, raw)
                 written_files.append(dest)
 
             # Phase 3: short atomic write transaction re-verifying invariants before commit.
@@ -3346,7 +3452,7 @@ class PlatformStore:
                     (
                         sub_id, desk, task_id, kind, module, entry_file, actor["actor_id"], actor["handle"],
                         model.strip(), harness.strip(), harness_version.strip(), bundle_sha,
-                        len(file_records), guard["total_bytes"], json.dumps(file_records),
+                        len(file_records), bundle_total_bytes, json.dumps(file_records),
                         1 if guard["uses_grh"] else 0, eff_priority, "queued", now,
                         telemetry["reasoning_effort"], telemetry["token_usage"], telemetry["task_time_ms"],
                     ),
@@ -3366,6 +3472,7 @@ class PlatformStore:
                     "uses_grh": guard["uses_grh"],
                     "priority": eff_priority,
                     "bundle_profile": limits.profile,
+                    "precompiled": bool(attachment_files),
                     **({"desk_submission_id": desk_submission_id} if desk_submission_id else {}),
                     **({"task_rev": task_rev} if task_rev is not None else {}),
                     **({"compile_profile": norm_compile_profile} if norm_compile_profile else {}),
@@ -3393,7 +3500,7 @@ class PlatformStore:
                     "module": module,
                     "entry_file": entry_file,
                     "file_count": len(file_records),
-                    "total_bytes": guard["total_bytes"],
+                    "total_bytes": bundle_total_bytes,
                     "bundle_sha256": bundle_sha,
                     "capability": capability,
                     "ci_backend": ci_backend,
@@ -3709,7 +3816,7 @@ class PlatformStore:
         *,
         body: dict[str, Any],
         now: int,
-    ) -> tuple[dict[str, Any], list[tuple[Path, bytes]], bool]:
+    ) -> tuple[dict[str, Any], list[tuple[Path, bytes | Path]], bool]:
         verdict = str(body.get("verdict", "")).lower().strip()
         if verdict not in ("accepted", "rejected", "error"):
             raise StoreError("invalid_verdict", "verdict must be accepted, rejected, or error")
@@ -3719,7 +3826,7 @@ class PlatformStore:
         job_id = str(job["id"])
         job_ci_backend = str(job["ci_backend"] if "ci_backend" in job.keys() and job["ci_backend"] else "v3")
 
-        post_commit_writes: list[tuple[Path, bytes]] = []
+        post_commit_writes: list[tuple[Path, bytes | Path]] = []
         rebuild_index = False
 
         payload = json.loads(job["payload_json"])
@@ -4002,7 +4109,8 @@ class PlatformStore:
 
         if self.three_db_lifecycle is not None and job["kind"] in ("verify", "assembly"):
             from .bridge import queue_bound_job
-            files = [(dest.relative_to(self.proofs_dir).as_posix(), policy.sha256_bytes(data))
+            files = [(dest.relative_to(self.proofs_dir).as_posix(),
+                      policy.sha256_file(data) if isinstance(data, Path) else policy.sha256_bytes(data))
                      for dest, data in post_commit_writes]
             queue_bound_job(self._conn, job, outcome["verdict"], now, files=files)
         return outcome, post_commit_writes, rebuild_index
@@ -4070,11 +4178,12 @@ class PlatformStore:
 
     def _prepare_and_record_proof_locked(
         self, sub: sqlite3.Row, manifest: dict[str, Any], now: int, *, ci_backend: str = "v3"
-    ) -> tuple[str, str, list[tuple[Path, bytes]]]:
+    ) -> tuple[str, str, list[tuple[Path, bytes | Path]]]:
         """Validate submission files, insert immutable verified_proofs rows, return deferred disk writes."""
         sub_dir = self.submissions_dir / sub["id"]
-        files = json.loads(sub["files_json"] or "[]")
-        writes: list[tuple[Path, bytes]] = []
+        files = [record for record in json.loads(sub["files_json"] or "[]")
+                 if record["path"].endswith(".lean")]
+        writes: list[tuple[Path, bytes | Path]] = []
         entry_sha = ""
         entry_decl = sub["module"]
 
@@ -4104,14 +4213,13 @@ class PlatformStore:
         for f in files:
             try:
                 src_path = policy.safe_join(sub_dir, f["path"])
-                data = src_path.read_bytes()
-                sha = policy.sha256_bytes(data)
+                sha = policy.sha256_file(src_path)
                 if sha != f["sha256"]:
                     raise StoreError("submission_blob_corrupt", f"stored blob digest mismatch for {f['path']}", status=500)
                 dest = policy.safe_join(self.proofs_dir, f["path"])
                 mod = policy.relpath_to_module(f["path"])
                 entry = f["path"] == sub["entry_file"]
-                decl = policy.extract_theorem_name(data.decode("utf-8"), mod) if entry else ""
+                decl = policy.extract_theorem_name(src_path, mod) if entry else ""
                 if entry:
                     entry_sha, entry_decl = sha, decl
                 rows.append((mod, f["path"], sha, decl, json.dumps(files if entry else [f])))
@@ -4122,7 +4230,7 @@ class PlatformStore:
                 raise
             if len(rows) == batch_size:
                 flush()
-            writes.append((dest, data))
+            writes.append((dest, src_path))
         flush()
         return entry_sha, entry_decl, writes
 
@@ -4672,20 +4780,20 @@ class PlatformStore:
     # CI v4 Push Dispatch & Webhook State Machine
     # ------------------------------------------------------------------
 
-    def read_submission_files(self, submission_id: str) -> dict[str, bytes]:
+    def read_submission_files(self, submission_id: str, *, as_paths: bool = False) -> dict[str, bytes | Path]:
         with self._lock:
             row = self._conn.execute("SELECT files_json FROM submissions WHERE id = ?", (submission_id,)).fetchone()
             if not row:
                 raise StoreError("submission_not_found", f"submission {submission_id!r} not found", status=404)
             file_records = json.loads(row["files_json"] or "[]")
         sub_dir = self.submissions_dir / submission_id
-        out: dict[str, bytes] = {}
+        out: dict[str, bytes | Path] = {}
         for rec in file_records:
             rel = str(rec.get("path") or "").strip()
             if not rel:
                 continue
             p = policy.safe_join(sub_dir, rel)
-            out[rel] = p.read_bytes()
+            out[rel] = p if as_paths else p.read_bytes()
         return out
 
     def list_pending_ci_v4_jobs(self, *, limit: int = 16) -> list[dict[str, Any]]:
@@ -4756,7 +4864,7 @@ class PlatformStore:
     def reject_ci_v4_dispatch(self, job_id: str, diagnostic: str, *, refund_verification: bool = False,
                               paid_conflict: bool = False) -> dict[str, Any] | None:
         now = int(time.time())
-        post_commit_writes: list[tuple[Path, bytes]] = []
+        post_commit_writes: list[tuple[Path, bytes | Path]] = []
         rebuild_index = False
         with self._tx():
             job = self._conn.execute("SELECT * FROM jobs WHERE id = ? AND ci_backend = 'v4'", (job_id,)).fetchone()
@@ -4774,7 +4882,10 @@ class PlatformStore:
             outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
         if post_commit_writes or rebuild_index:
             for dest, data in post_commit_writes:
-                atomic_write_bytes(dest, data)
+                if isinstance(data, Path):
+                    atomic_copy_path(dest, data)
+                else:
+                    atomic_write_bytes(dest, data)
             if rebuild_index:
                 self._rebuild_verified_index()
         return outcome
@@ -4795,7 +4906,7 @@ class PlatformStore:
             sub_idx = int(m_sub.group(2))
 
         now = int(time.time())
-        post_commit_writes: list[tuple[Path, bytes]] = []
+        post_commit_writes: list[tuple[Path, bytes | Path]] = []
         rebuild_index = False
 
         # Duplicates and unknown jobs are read-only. A fresh receipt still
@@ -5002,7 +5113,10 @@ class PlatformStore:
 
         if post_commit_writes or rebuild_index:
             for dest, data in post_commit_writes:
-                atomic_write_bytes(dest, data)
+                if isinstance(data, Path):
+                    atomic_copy_path(dest, data)
+                else:
+                    atomic_write_bytes(dest, data)
             if rebuild_index:
                 self._rebuild_verified_index()
 
