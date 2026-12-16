@@ -909,3 +909,164 @@ class ZhihuLinkTests(unittest.TestCase):
             "POST", self.home + "/bind", {"csrf": csrf, "gist": self.gist, "public": "yes"}, cookie)
         self.assertEqual(status, 303)
         self.assertIn("alice", self.app.public_profiles())
+
+    def test_callback_replayed_with_signed_in_session_redirects_to_destination(self):
+        import sponsors
+        status, headers, body = self.request("GET", sponsors.DESK, {"lang": "zh", "entry": "home"})
+        self.assertEqual(status, 200)
+        self.assertIn("<h1>知乎登录</h1>", body.decode())
+        self.assertIn('name="next" value="home"', body.decode())
+        cookie = headers["Set-Cookie"].split(";", 1)[0]
+        csrf = re.search(r'name="csrf" value="([^"]+)"', body.decode())[1]
+
+        status, headers, _ = self.request("POST", self.home + "/start", {"csrf": csrf, "next": "home"}, cookie)
+        self.assertEqual(status, 303)
+        state = parse_qs(urlsplit(headers["Location"]).query)["state"][0]
+        code = "android-home-code"
+
+        status, headers, _ = self.request("GET", self.callback, {"state": state, "authorization_code": code}, cookie)
+        self.assertEqual((status, headers["Location"]), (303, "/?lang=zh"))
+        rotated = headers["Set-Cookie"].split(";", 1)[0]
+        self.exchange.assert_called_once_with(self.config, code)
+
+        # Duplicate callback after the signed-in cookie is committed (e.g. Android double-tap or Back)
+        # must land cleanly on the destination instead of showing a 400 error page.
+        status, headers, _ = self.request("GET", self.callback, {"state": state, "authorization_code": code}, rotated)
+        self.assertEqual((status, headers["Location"]), (303, "/?lang=zh"))
+        self.assertNotIn("Set-Cookie", headers)
+        self.assertEqual(self.exchange.call_count, 1)
+
+        # Replaying with the retired pre-login cookie must still fail closed with mobile recovery links.
+        status, _, err_body = self.request("GET", self.callback, {"state": state, "authorization_code": code}, cookie)
+        self.assertEqual(status, 400)
+        self.assertIn('/auth/zhihu/sponsors?lang=zh&entry=home', err_body.decode())
+        self.assertEqual(self.exchange.call_count, 1)
+
+    def test_concurrent_double_tap_callback_coalesces_single_exchange(self):
+        import threading
+        import sponsors
+        status, headers, body = self.request("GET", sponsors.DESK, {"lang": "zh", "entry": "home"})
+        self.assertEqual(status, 200)
+        cookie = headers["Set-Cookie"].split(";", 1)[0]
+        csrf = re.search(r'name="csrf" value="([^"]+)"', body.decode())[1]
+        status, headers, _ = self.request("POST", self.home + "/start", {"csrf": csrf, "next": "home"}, cookie)
+        self.assertEqual(status, 303)
+        state = parse_qs(urlsplit(headers["Location"]).query)["state"][0]
+        code = "double-tap-code"
+
+        entered = threading.Event()
+        release = threading.Event()
+        def slow_exchange(config, auth_code):
+            entered.set()
+            self.assertTrue(release.wait(timeout=5))
+            return {"subject": "999", "name": "并发测试", "avatar_url": "", "profile_url": ""}
+
+        with patch.object(oauth, "exchange_profile", side_effect=slow_exchange) as mocked:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(self.request, "GET", self.callback,
+                                    {"state": state, "authorization_code": code}, cookie)
+                self.assertTrue(entered.wait(timeout=5))
+                second = pool.submit(self.request, "GET", self.callback,
+                                     {"state": state, "authorization_code": code}, cookie)
+                # Give the duplicate request time to join the in-flight entry before releasing.
+                threading.Event().wait(0.05)
+                release.set()
+                res1, res2 = first.result(timeout=5), second.result(timeout=5)
+            mocked.assert_called_once_with(self.config, code)
+
+        self.assertEqual((res1[0], res1[1]["Location"]), (303, "/?lang=zh"))
+        self.assertEqual((res2[0], res2[1]["Location"]), (303, "/?lang=zh"))
+        self.assertEqual(res1[1]["Set-Cookie"], res2[1]["Set-Cookie"])
+        signed_in = res2[1]["Set-Cookie"].split(";", 1)[0]
+        self.assertTrue(self.app.can_upload_sponsor({"Host": "www.goldbach.tech", "Cookie": signed_in}))
+        self.assertFalse(self.app._inflight_callbacks)
+
+        # After completion, a subsequent replay with the old cookie still returns 400.
+        status, _, _ = self.request("GET", self.callback, {"state": state, "authorization_code": code}, cookie)
+        self.assertEqual(status, 400)
+
+    def test_concurrent_double_tap_callback_propagates_provider_error(self):
+        import threading
+        cookie, state = self.start()
+        code = "failing-double-tap-code"
+        entered = threading.Event()
+        release = threading.Event()
+        def failing_exchange(config, auth_code):
+            entered.set()
+            self.assertTrue(release.wait(timeout=5))
+            raise ValueError("provider unavailable")
+
+        with patch.object(oauth, "exchange_profile", side_effect=failing_exchange) as mocked:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(self.request, "GET", self.callback,
+                                    {"state": state, "authorization_code": code}, cookie)
+                self.assertTrue(entered.wait(timeout=5))
+                second = pool.submit(self.request, "GET", self.callback,
+                                     {"state": state, "authorization_code": code}, cookie)
+                threading.Event().wait(0.05)
+                release.set()
+                res1, res2 = first.result(timeout=5), second.result(timeout=5)
+            mocked.assert_called_once_with(self.config, code)
+
+        self.assertEqual((res1[0], res2[0]), (502, 502))
+        self.assertFalse(self.app._inflight_callbacks)
+
+    def test_mobile_post_origin_fallback_requires_same_origin_signal_and_csrf(self):
+        cookie, csrf = self.page()
+        base_headers = {"Host": "www.goldbach.tech", "Cookie": cookie}
+
+        # Missing Origin with Sec-Fetch-Site: same-origin succeeds.
+        status, _, _ = self.app.handle(
+            "POST", self.home + "/start", {"csrf": csrf, "next": "home"},
+            {**base_headers, "Sec-Fetch-Site": "same-origin"},
+        )
+        self.assertEqual(status, 303)
+
+        # Origin: null with same-origin Referer succeeds.
+        status, _, _ = self.app.handle(
+            "POST", self.home + "/start", {"csrf": csrf, "next": "home"},
+            {**base_headers, "Origin": "null",
+             "Referer": "https://www.goldbach.tech/auth/zhihu/sponsors?lang=zh&entry=home"},
+        )
+        self.assertEqual(status, 303)
+
+        # Missing/null Origin without same-origin signal, cross-site Fetch Metadata, evil Origin/Referer,
+        # or bad CSRF must all fail closed with 403 and link back to the login entry when next=home.
+        rejected_cases = [
+            ({}, csrf),
+            ({"Origin": "null"}, csrf),
+            ({"Origin": "null", "Sec-Fetch-Site": "cross-site",
+              "Referer": "https://www.goldbach.tech/auth/zhihu/sponsors"}, csrf),
+            ({"Origin": "https://evil.example", "Sec-Fetch-Site": "same-origin"}, csrf),
+            ({"Referer": "https://www.goldbach.tech.evil.example/auth/zhihu"}, csrf),
+            ({"Sec-Fetch-Site": "same-origin"}, "wrong-csrf"),
+        ]
+        for extra_headers, token in rejected_cases:
+            with self.subTest(headers=extra_headers, valid_csrf=(token == csrf)):
+                status, _, body = self.app.handle(
+                    "POST", self.home + "/start", {"csrf": token, "next": "home"},
+                    {**base_headers, **extra_headers},
+                )
+                self.assertEqual(status, 403)
+                self.assertIn(b"/auth/zhihu/sponsors?lang=zh&entry=home", body)
+
+    def test_oauth_response_csp_allows_zhihu_redirect_chain(self):
+        from web.handler_auth import AuthAndSponsorMixin
+        sent = {}
+        class StubHandler(AuthAndSponsorMixin):
+            command = "GET"
+            headers = {}
+            def __init__(self):
+                self.wfile = io.BytesIO()
+            def send_response(self, status):
+                sent["status"] = status
+            def send_header(self, name, value):
+                sent[name] = value
+            def end_headers(self):
+                pass
+            def renew_zhihu_session(self):
+                pass
+
+        StubHandler().oauth_response("/auth/zhihu/sponsors", (200, {"Content-Type": "text/html"}, b"ok"))
+        csp = sent["Content-Security-Policy"]
+        self.assertIn("form-action 'self' https://openapi.zhihu.com http://openapi.zhihu.com https://www.zhihu.com https://*.zhihu.com;", csp)
