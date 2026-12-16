@@ -3,6 +3,7 @@ import json
 import unittest
 import subprocess
 import sys
+import tempfile
 import traceback
 import uuid
 from pathlib import Path
@@ -113,6 +114,19 @@ class CertificateCopyTests(unittest.TestCase):
         self.assert_rejected(result)
         self.assertIn('缺少 MINIMAX_MPLAN_API_KEY', result[2])
         self.connect.assert_not_called()
+
+    def test_credential_file_takes_precedence_over_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            key_file = Path(directory) / 'minimax-api-key'
+            key_file.write_text(self.api_key + '\n', encoding='utf-8')
+            self.env.update(MINIMAX_MPLAN_API_KEY_FILE=str(key_file), MINIMAX_MPLAN_API_KEY='old-key')
+            status, _, stderr = self.run_cli()
+            self.assertEqual((status, stderr), (0, ''))
+            self.assertEqual(self.connection.request.call_args.kwargs['headers']['x-api-key'], self.api_key)
+            key_file.unlink()
+            self.connection.reset_mock()
+            self.assert_rejected(self.run_cli())
+            self.connection.request.assert_not_called()
 
     def test_environment_overrides_request_configuration(self):
         self.env.update(MINIMAX_MPLAN_MODEL=' MiniMax-Mock ', MINIMAX_MPLAN_EFFORT=' medium ',

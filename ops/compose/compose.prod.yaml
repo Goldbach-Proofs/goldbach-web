@@ -64,7 +64,7 @@ services:
       RELEASE_ROOT: /receipt
       STATE_DIRECTORY: /state
       CREDENTIALS_DIRECTORY: /credentials
-      MINIMAX_MPLAN_API_KEY: ${MINIMAX_MPLAN_API_KEY:-}
+      MINIMAX_MPLAN_API_KEY_FILE: /minimax-credentials/minimax-api-key
       MINIMAX_MPLAN_BASE_URL: ${MINIMAX_MPLAN_BASE_URL:-https://api.minimax.cn/anthropic}
       MINIMAX_MPLAN_MODEL: ${MINIMAX_MPLAN_MODEL:-MiniMax-M4}
       MINIMAX_MPLAN_EFFORT: ${MINIMAX_MPLAN_EFFORT:-high}
@@ -107,6 +107,10 @@ services:
       - ${RECEIPT_ROOT:?}:/receipt:ro
       - ${STATE_DIRECTORY:?}:/state:rw
       - ${CREDENTIALS_DIRECTORY:?}:/credentials:ro
+      - type: bind
+        source: ${PROD_MINIMAX_CREDENTIALS_DIRECTORY:-/run/goldbach-minimax-disabled}
+        target: /minimax-credentials
+        read_only: true
       - ${SLOT_PATH:?}:/socket:rw
       - ${COMPOSE_ROOT:-/opt/goldbach-web-compose}:/routing:ro
       - ${PROD_ANALYTICS_CREDENTIALS_DIRECTORY:-/run/goldbach-analytics-disabled}:/analytics-credentials:ro

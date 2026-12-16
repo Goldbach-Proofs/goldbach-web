@@ -287,7 +287,7 @@ if ANALYTICS is None:
 
 CERTIFICATE_JOBS = (_certificate_jobs.CertificateJobs(STATE_ROOT / 'certificate-copy.sqlite3',
                                                      _certificate_copy.generate_copy)
-                    if os.getenv('MINIMAX_MPLAN_API_KEY', '').strip() else None)
+                    if _certificate_copy.read_api_key().strip() else None)
 _CERTIFICATE_THREAD = None
 
 

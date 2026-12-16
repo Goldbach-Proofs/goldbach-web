@@ -5,6 +5,7 @@ import json
 import os
 import re
 import unicodedata
+from pathlib import Path
 from urllib.parse import urlsplit
 
 DEFAULT_BASE_URL = 'https://api.minimax.cn/anthropic'
@@ -50,8 +51,18 @@ def load_json(text):
     return json.loads(text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
 
 
+def read_api_key():
+    path = os.environ.get('MINIMAX_MPLAN_API_KEY_FILE', '').strip()
+    if not path:
+        return os.environ.get('MINIMAX_MPLAN_API_KEY', '')
+    try:
+        return Path(path).read_text(encoding='utf-8').strip()
+    except (OSError, UnicodeError):
+        return ''
+
+
 def _read_config(public_values):
-    api_key = os.environ.get('MINIMAX_MPLAN_API_KEY', '')
+    api_key = read_api_key()
     if not api_key.strip():
         raise ValueError('缺少 MINIMAX_MPLAN_API_KEY。')
     if any(not 33 <= ord(char) <= 126 for char in api_key):
