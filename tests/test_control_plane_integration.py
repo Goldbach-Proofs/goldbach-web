@@ -157,6 +157,13 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             ("goldbach-swarm-kit", "https://github.com/top-ace/goldbach-swarm-kit"),
             ("goldbach-tech-community-analytics", "https://github.com/goldbach-proofs-resources/goldbach-tech-community-analytics"),
             ("Relic · Goldbach Campaign", "https://github.com/Hongyi-Du/Relic-Plugins/tree/main/plugins/relic/templates/goldbach-campaign"),
+            ("LoomMode-Math", "https://github.com/zluer7/LoomMode-Math"),
+            ("哥德巴赫猜想 · 生命游戏", "https://timtim00214.github.io/goldbach-in-life/"),
+            ("点实验｜无三点共线的 133 种最优摆法", "https://yizhiqingfeng.github.io/grid-check/"),
+            ("两个哥德巴赫筛窗的七类证书（Lean 4）", "https://github.com/CGandGameEngineLearner/goldbach-proofs/discussions/7453#discussioncomment-20294355"),
+            ("fragment-tools", "https://github.com/SZULIN02/fragment-tools"),
+            ("0.94 · 邦友の酒", "https://github.com/Lucifer-St/goldbach-bangyou"),
+            ("AI4SCI Community", "https://github.com/Li2O0577/AI4SCI-Community"),
         )
         # The mirror proxy strips /goldbach/ before dispatching to the runtime.
         for host in ("www.goldbach.tech", "www.movan.tech"):
