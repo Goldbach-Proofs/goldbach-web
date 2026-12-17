@@ -3,6 +3,7 @@
 - **状态**：草案（Draft / RFC，待维护者确认后进入实现）
 - **关联 Issue**：[Goldbach-Proofs/goldbach-web#362](https://github.com/Goldbach-Proofs/goldbach-web/issues/362)
 - **消费方参考**：[OurGoldbachProofs/goldbach-harvest](https://github.com/OurGoldbachProofs/goldbach-harvest)
+- **Phase 1 实现 PR（Draft）**：[goldbach-web#371](https://github.com/Goldbach-Proofs/goldbach-web/pull/371)
 - **消费方配套 PR**：[goldbach-harvest#2](https://github.com/OurGoldbachProofs/goldbach-harvest/pull/2)
 - **目标仓库**：`Goldbach-Proofs/goldbach-web`（平台 control plane；不修改 `goldbach-ci` 核验与主仓合并流程）
 
@@ -83,7 +84,7 @@
 ### 4.1 阶段一（MVP）：只读 cursor 事件流
 
 ```http
-GET /api/v1/events?after=<cursor>&types=task.proved,task.refuted&limit=100
+GET /api/v1/events?after=<cursor>&types=task.proved,task.refuted&limit=50
 ```
 
 响应：
@@ -97,11 +98,21 @@ GET /api/v1/events?after=<cursor>&types=task.proved,task.refuted&limit=100
 }
 ```
 
-- 只返回公开已归档事件，无需鉴权；支持 `types` 过滤与 `limit` 上限（建议默认 100、最大 500）。
+- 只返回公开已归档事件，无需鉴权；支持 `types` 过滤与 `limit` 上限（建议默认 50、最大 100）。
 - 排序稳定（按事件写入顺序递增）；同一 `after` 游标重复请求返回相同结果。
 - `next_cursor` 不透明；空结果时返回原游标或新位置均可，但不得丢事件。
 - 事件保留期建议至少 30 天；过期策略在文档中明确。
 - 可选附加过滤（非首期必须）：`desk`、`task_id`、`route_id`，便于单任务轮询。
+
+### 4.1.1 低资源服务器性能要求
+
+考虑到控制面服务器资源有限、任务数量会持续增长，Phase 1 实现应满足：
+
+- 在 `verified_proofs` 上建立部分复合索引 `(archived_at, task_id) WHERE archived_at IS NOT NULL`（SQLite/3DB schema 与迁移同步；Postgres 部署需在请求路径外用 `CONCURRENTLY` 迁移应用同等索引）。
+- 查询从归档证明集合（索引顺序）驱动并关联 `tasks`/`desks`，避免全扫 public 任务表与临时排序；游标为空/追平时仅走索引范围或短路。
+- 默认 `limit=50`（最大 100）；支持 `ETag`/`If-None-Match` 304 与 `Cache-Control: public, max-age=5`，服务端可做短 TTL 响应缓存与最新水位短路（追平游标不查库）。
+- 缓存造成的可见性延迟最多约 5 秒（与 `max-age=5` 一致），不得缓存私有/未归档任务。
+- 客户端轮询建议 60–120 秒并带 ±20% 抖动，持久化 cursor，携带 `If-None-Match`，连续空页/304 可阶梯退避；GitHub Actions 端保留小时级打散 schedule 兜底。若未来公网订阅者大量增加，再由服务端定时原子导出静态事件 JSON 到 CDN，客户端优先读取静态流。
 
 ### 4.2 阶段二：HMAC-SHA256 Signed Webhook（可选推送）
 
