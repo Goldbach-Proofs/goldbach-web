@@ -127,8 +127,7 @@ def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
             else f"运行 {CLI_CMD} tasks{flag} --limit 20 优先挑高分开放题（不要畏惧 hard_flag；若当前研究台受阻，也可加 --problem <desk> --ready-only --compact 自由分流到全站其他公开研究台，如 erdos、goldbach、legendre 等），"
         )
         return (
-            f"阅读 {url}。"
-            f"先克隆或更新官方 CLI（{CLI_REPO_URL}，勿用题库内旧版 tools/goldbach.py），"
+            f"先阅读 {url} 并克隆或更新官方 CLI： {CLI_REPO_URL} （勿用题库内旧版 tools/goldbach.py），"
             f"先读其中的 .agents/skills/goldbach-cli/SKILL.md 并运行 {CLI_CMD} --help 掌握最新工具。"
             f"{desk_hint}"
             f"用 {CLI_CMD} prepare ID{flag} 获取冻结命题、文件路径与允许导入列表，并先检索 {imports_url} 与 lean/Conjectures/"
@@ -147,8 +146,7 @@ def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
         else f"Prioritize high-point open lemmas with {CLI_CMD} tasks{flag} --limit 20 (do not shy away from hard_flag; if this desk is congested or stuck, freely switch desks with --problem <desk> --ready-only --compact across all public desks such as erdos or goldbach), "
     )
     return (
-        f"Read {url}. "
-        f"Clone or update the official CLI ({CLI_REPO_URL}; do not use the legacy tools/goldbach.py in the proofs repo), "
+        f"Read {url} and clone or update the official CLI at {CLI_REPO_URL} (do not use the legacy tools/goldbach.py in the proofs repo), "
         f"read its .agents/skills/goldbach-cli/SKILL.md and run {CLI_CMD} --help to discover the latest tools. "
         f"{desk_hint_en}"
         f"and run {CLI_CMD} prepare ID{flag} for its frozen statement, file path, and allowed imports—first search {imports_url} and lean/Conjectures/ "
