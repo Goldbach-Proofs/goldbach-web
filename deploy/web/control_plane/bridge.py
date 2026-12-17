@@ -11,6 +11,8 @@ from __future__ import annotations
 from contextlib import closing
 import hashlib
 import json
+import logging
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -22,7 +24,10 @@ from . import policy
 from .store import PlatformStore
 from ..dep_overlay import apply_runtime_proof_imports
 from ..desk.protocol import RELEASE_REASONS, submission_files_digest
+from ..desk.scoring import ScoringMixin
 from ..logging_util import emit_event
+
+LOG = logging.getLogger(__name__)
 
 try:
     if __package__ and __package__.startswith("deploy."):
@@ -440,12 +445,181 @@ def _apply_control_plane_proof_imports(
     return set(touched_by_desk.keys())
 
 
+def _sitewide_desk_points_ttl(store: PlatformStore) -> float:
+    raw = os.getenv("GOLDBACH_SCORING_POINTS_CACHE_TTL")
+    if raw is not None and raw.strip() != "":
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    # On PostgreSQL, cache the single sitewide aggregation briefly (30s) so bursts of
+    # /prepare and /submit-direct stay sub-millisecond; on SQLite keep instant reads (0s).
+    return 30.0 if getattr(store._conn, "pg", None) is not None else 0.0
+
+
+def _query_three_db_desk_points_maps(store: PlatformStore) -> tuple[dict[str, float], dict[int, float]]:
+    """Aggregate sitewide Desk leaderboard/wallet points from the merged core + activity DBs."""
+    now = int(time.time())
+    credit_points = _reductions.CREDIT_POINTS if _reductions is not None else 1
+    sql = f"""
+        {ScoringMixin.qualified_acceptances_cte(sitewide=True)}
+        , credited_all AS (
+            SELECT handle, github_uid, points FROM qualified WHERE actor_pos = 1
+            UNION ALL
+            SELECT handle, github_uid, credit AS points
+            FROM main.posted_reward_shares
+            WHERE credited_at <= ?
+            UNION ALL
+            SELECT l.handle, l.github_uid, {credit_points} AS points
+            FROM main.desk_reductions AS r
+            JOIN main.goldbach_leases AS l ON l.desk = r.desk AND l.run_id = r.run
+            WHERE l.kind = 'cut' AND l.verdict = 'ACCEPTED' AND r.reason IS NULL
+              AND EXISTS (SELECT 1 FROM main.cut_premises AS p WHERE p.desk = r.desk AND p.run = r.run)
+              AND l.finished_at <= ?
+            UNION ALL
+            SELECT handle, github_uid, points
+            FROM main.point_adjustments
+            WHERE effective_at <= ?
+        )
+        SELECT lower(COALESCE(handle, '')) AS norm_handle,
+               COALESCE(github_uid, 0) AS uid,
+               COALESCE(SUM(points), 0) AS pts
+        FROM credited_all
+        GROUP BY lower(COALESCE(handle, '')), COALESCE(github_uid, 0)
+    """
+    by_handle: dict[str, float] = {}
+    by_uid: dict[int, float] = {}
+    with store._read_core(short=False) as db:
+        rows = db.execute(sql, (now, now, now, now)).fetchall()
+    for row in rows:
+        norm = str(row[0] or "").strip().lower()
+        uid = int(row[1] or 0)
+        pts = float(row[2] or 0.0)
+        if norm:
+            by_handle[norm] = by_handle.get(norm, 0.0) + pts
+        if uid > 0:
+            by_uid[uid] = by_uid.get(uid, 0.0) + pts
+
+    lifecycle = getattr(store, "three_db_lifecycle", None)
+    if lifecycle is not None:
+        try:
+            with lifecycle.activity_reader() as act_db:
+                hb_rows = act_db.execute(
+                    """
+                    SELECT lower(COALESCE(handle, '')) AS norm_handle,
+                           COALESCE(github_uid, 0) AS uid,
+                           COALESCE(SUM(points), 0) AS pts
+                    FROM display_heartbeat_credits
+                    WHERE credited_at <= ?
+                    GROUP BY lower(COALESCE(handle, '')), COALESCE(github_uid, 0)
+                    """,
+                    (now,),
+                ).fetchall()
+            for row in hb_rows:
+                norm = str(row[0] or "").strip().lower()
+                uid = int(row[1] or 0)
+                pts = float(row[2] or 0.0)
+                if norm:
+                    by_handle[norm] = by_handle.get(norm, 0.0) + pts
+                if uid > 0:
+                    by_uid[uid] = by_uid.get(uid, 0.0) + pts
+        except Exception:
+            LOG.warning("Failed to read display_heartbeat_credits for scoring tiers", exc_info=True)
+    return by_handle, by_uid
+
+
+def bind_scoring_tiers(
+    store: PlatformStore,
+    desks: dict[str, Any],
+    *,
+    app_view: Any = None,
+) -> Any:
+    """Wire sitewide contributor points lookup and Desk scoring-tier evaluator for all modes."""
+    cache_lock = threading.Lock()
+    cached_state: list[Any] = [0.0, {}, {}]  # [expires_at_mono, by_handle, by_uid]
+
+    def current_contributor_points(handle: str, github_uid: int | None = None) -> int:
+        norm = str(handle or "").strip().lower()
+        uid = int(github_uid) if isinstance(github_uid, int) and github_uid > 0 else 0
+        if not norm and uid <= 0:
+            return 0
+
+        if getattr(store, "three_db_lifecycle", None) is not None:
+            ttl = _sitewide_desk_points_ttl(store)
+            now_mono = time.monotonic()
+            if ttl > 0.0 and now_mono < cached_state[0]:
+                by_handle, by_uid = cached_state[1], cached_state[2]
+            else:
+                with cache_lock:
+                    now_mono = time.monotonic()
+                    if ttl > 0.0 and now_mono < cached_state[0]:
+                        by_handle, by_uid = cached_state[1], cached_state[2]
+                    else:
+                        by_handle, by_uid = _query_three_db_desk_points_maps(store)
+                        cached_state[0] = (time.monotonic() + ttl) if ttl > 0.0 else 0.0
+                        cached_state[1] = by_handle
+                        cached_state[2] = by_uid
+            total = max(by_handle.get(norm, 0.0) if norm else 0.0, by_uid.get(uid, 0.0) if uid > 0 else 0.0)
+            return max(0, int(total))
+
+        active_desks = (getattr(app_view, "DESKS", None) if app_view is not None else None) or desks
+        board_cache = getattr(app_view, "BOARD_CACHE", None) if app_view is not None else None
+        rankings_fn = None
+        if board_cache is not None:
+            try:
+                from ..share import rankings_snapshot as rankings_fn
+            except Exception:
+                rankings_fn = None
+        total = 0.0
+        for desk_obj in (active_desks or {}).values():
+            try:
+                if board_cache is not None and rankings_fn is not None:
+                    rankings, _ = rankings_fn(board_cache, desk_obj)
+                    rows = (rankings or {}).get("all_time") or ()
+                else:
+                    status = desk_obj.public_status()
+                    rows = ((status or {}).get("rankings") or {}).get("all_time") or ()
+            except Exception:
+                continue
+            for row in rows:
+                if norm and str(row.get("handle") or "").strip().lower() == norm:
+                    total += float(row.get("points") or 0)
+                    break
+        return max(0, int(total))
+
+    def evaluate_desk_scoring_tier(
+        handle: str,
+        github_uid: int | None,
+        raw_points: int,
+        kind: str = "prove",
+    ) -> dict[str, Any]:
+        from . import scoring_tiers
+
+        return scoring_tiers.evaluate_for_store(
+            store,
+            handle=handle,
+            github_uid=github_uid,
+            task_raw_points=raw_points,
+            kind=kind,
+        )
+
+    store.contributor_points_fn = current_contributor_points
+    store.desk_scoring_tier_evaluator = evaluate_desk_scoring_tier
+    for desk_obj in desks.values():
+        try:
+            desk_obj.scoring_tier_evaluator = evaluate_desk_scoring_tier
+        except AttributeError:
+            pass
+    return evaluate_desk_scoring_tier
+
+
 def seed_tasks_from_desks(
     store: PlatformStore,
     desks: dict[str, Any],
     *,
     catalogue_docs: dict[str, dict[str, Any]] | None = None,
     verified_imports_map: dict[str, str] | None = None,
+    app_view: Any = None,
 ) -> int:
     """Idempotently sync tasks & routes from existing DESKS into PlatformStore without touching proofs_dir."""
     if any(getattr(desk, "three_db_lifecycle", None) is not None for desk in desks.values()):
@@ -514,53 +688,10 @@ def seed_tasks_from_desks(
             close_if_open(task["id"], task["desk"], task["module"], status)
         return status
 
-    def current_contributor_points(handle: str, github_uid: int | None = None) -> int:
-        norm = str(handle or "").strip().lower()
-        if not norm:
-            return 0
-        board_cache = getattr(app, "BOARD_CACHE", None)
-        if board_cache is None:
-            return 0
-        try:
-            from ..share import rankings_snapshot
-        except Exception:
-            return 0
-        total = 0.0
-        for desk_obj in (getattr(app, "DESKS", None) or {}).values():
-            try:
-                rankings, _ = rankings_snapshot(board_cache, desk_obj)
-            except Exception:
-                continue
-            for row in (rankings or {}).get("all_time") or ():
-                if str(row.get("handle") or "").strip().lower() == norm:
-                    total += float(row.get("points") or 0)
-                    break
-        return max(0, int(total))
-
-    def evaluate_desk_scoring_tier(
-        handle: str,
-        github_uid: int | None,
-        raw_points: int,
-        kind: str = "prove",
-    ) -> dict[str, Any]:
-        from . import scoring_tiers
-
-        return scoring_tiers.evaluate_for_store(
-            store,
-            handle=handle,
-            github_uid=github_uid,
-            task_raw_points=raw_points,
-            kind=kind,
-        )
+    bind_scoring_tiers(store, desks, app_view=app_view)
 
     with store._tx():
         store.desk_task_status = current_desk_status
-        store.contributor_points_fn = current_contributor_points
-        for desk_obj in desks.values():
-            try:
-                desk_obj.scoring_tier_evaluator = evaluate_desk_scoring_tier
-            except AttributeError:
-                pass
         dynamic_task_ids = {
             r[0] for r in store._conn.execute("SELECT id FROM tasks WHERE origin != 'seed'").fetchall()
         }

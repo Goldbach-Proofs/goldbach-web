@@ -10,15 +10,22 @@ from __future__ import annotations
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 import graphlib
 import json
+import logging
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
+
+LOG = logging.getLogger(__name__)
+PRECOMPILED_ARTIFACT_SUFFIXES: tuple[str, ...] = (".olean.server", ".olean.private", ".olean", ".ilean")
+DEFAULT_FAILED_SUBMISSION_GC_RETENTION_SECONDS = 86400
+TERMINAL_FAILED_SUBMISSION_STATES = frozenset({"rejected", "superseded", "cancelled", "error"})
 
 from ..core_pool import NoSpareSession
 from ..desk.models import submission_telemetry
@@ -538,6 +545,7 @@ class PlatformStore:
                  three_db_dir: Path | str | None = None):
         self.desk_task_status: Callable[[sqlite3.Row], str] | None = None
         self.contributor_points_fn: Callable[[str, int | None], int] | None = None
+        self.desk_scoring_tier_evaluator: Callable[..., dict[str, Any]] | None = None
         self.state_dir = Path(state_dir).resolve()
         from ..three_db_guard import reject_three_db_target
         from ..desk.three_db_lifecycle import Lifecycle
@@ -3726,12 +3734,14 @@ class PlatformStore:
                 """,
                 (now, submission_id),
             )
-            return {
+            result = {
                 "submission_id": submission_id,
                 "state": "cancelled",
                 **({"_cancelled_job_ids": cancelled_job_ids} if cancelled_job_ids else {}),
                 **({"_cancelled_v4_job_ids": v4_jobs} if v4_jobs else {}),
             }
+        self.prune_submission_precompiled(submission_id)
+        return result
 
     def cancel_by_desk_submission_id(
         self,
@@ -3788,10 +3798,13 @@ class PlatformStore:
                     """,
                     (target_sub_state, now, clean_reason, *sorted(sub_ids)),
                 )
-            return {
+            result = {
                 "cancelled_job_ids": cancelled_job_ids,
                 "_cancelled_v4_job_ids": cancelled_v4_job_ids,
             }
+        for sub_id in sorted(sub_ids):
+            self.prune_submission_precompiled(sub_id)
+        return result
 
     def get_job(self, job_id: str, *, viewer: dict[str, Any] | None = None) -> dict[str, Any]:
         """Never expose lease tokens. Restrict payload/results to owner/admin or a draft publisher."""
@@ -4888,6 +4901,8 @@ class PlatformStore:
                     atomic_write_bytes(dest, data)
             if rebuild_index:
                 self._rebuild_verified_index()
+        if job["kind"] == "verify" and job["target_id"]:
+            self.prune_submission_precompiled(str(job["target_id"]))
         return outcome
 
     def apply_ci_v4_event(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -4908,6 +4923,8 @@ class PlatformStore:
         now = int(time.time())
         post_commit_writes: list[tuple[Path, bytes | Path]] = []
         rebuild_index = False
+        cancelled_result: dict[str, Any] | None = None
+        prune_sub_id = ""
 
         # Duplicates and unknown jobs are read-only. A fresh receipt still
         # counts as a write, even when the job is already terminal.
@@ -5033,83 +5050,91 @@ class PlatformStore:
                     if self.three_db_lifecycle is not None:
                         from .bridge import queue_bound_job
                         queue_bound_job(self._conn, job, "cancelled", now)
-                return {"ok": True, "job_id": parent_job_id, "event_type": "cancelled"}
-
-            # event_type == "completed"
-            verdict = str(payload.get("verdict") or "").strip().lower()
-            if verdict not in ("accepted", "rejected", "error"):
-                status_str = str(payload.get("status") or "").strip().lower()
-                verdict = status_str if status_str in ("accepted", "rejected", "error") else "error"
-            diagnostic = str(payload.get("diagnostic") or "")
-            error_code = str(payload.get("error_code") or "").strip()
-            if error_code and error_code not in diagnostic:
-                diagnostic = f"[{error_code}] {diagnostic}".strip()
-            manifest = payload.get("manifest") if isinstance(payload.get("manifest"), dict) else {}
-            metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
-            elapsed_ms = int(metrics.get("total_ms") or 0)
-
-            # Multi-statement check_statement batch aggregation
-            if child:
-                total_stmts = job["batch_size"]
-                subresults[str(sub_idx)] = {"verdict": verdict, "diagnostic": diagnostic, "error_code": error_code}
-                partial = verdict == "accepted" and len(subresults) < total_stmts
-                stage = f"checking {len(subresults)}/{total_stmts}" if partial else job["stage"]
-                self._conn.execute(
-                    "UPDATE jobs SET ci_v4_subresults_json=?, worker_id=COALESCE(?, worker_id), "
-                    "state=?, stage=? WHERE id=?",
-                    (json.dumps(subresults, ensure_ascii=False), worker_id, "running" if partial else job["state"],
-                     stage, parent_job_id),
-                )
-                if partial:
-                    return {
-                        "ok": True,
-                        "job_id": parent_job_id,
-                        "event_type": "completed",
-                        "partial": True,
-                        "checked": len(subresults),
-                        "total": total_stmts,
-                    }
-                # Only the child closing the batch needs the complete publish inputs.
-                job = self._conn.execute("SELECT * FROM jobs WHERE id=?", (parent_job_id,)).fetchone()
-                if verdict != "accepted":
-                    agg_verdict = verdict
-                    agg_diag = f"statement[{sub_idx}]: {diagnostic}".strip()
-                else:
-                    verdicts = [str(v.get("verdict") or "error") for v in subresults.values()]
-                    if all(v == "accepted" for v in verdicts):
-                        agg_verdict = "accepted"
-                        agg_diag = ""
-                    elif any(v == "rejected" for v in verdicts):
-                        agg_verdict = "rejected"
-                        agg_diag = "; ".join(
-                            f"statement[{k}]: {v.get('diagnostic', '')}"
-                            for k, v in sorted(subresults.items())
-                            if v.get("verdict") != "accepted"
-                        )
-                    else:
-                        agg_verdict = "error"
-                        agg_diag = diagnostic or "statement check error"
-                body = {
-                    "verdict": agg_verdict,
-                    "diagnostic": agg_diag,
-                    "manifest": manifest,
-                    "elapsed_ms": elapsed_ms,
-                    "ci_v4_metrics": metrics,
-                }
+                prune_sub_id = str(job["target_id"]) if job["kind"] == "verify" and job["target_id"] else ""
+                cancelled_result = {"ok": True, "job_id": parent_job_id, "event_type": "cancelled"}
             else:
-                if worker_id or attempt != previous:
-                    self._conn.execute("UPDATE jobs SET worker_id=COALESCE(?, worker_id), attempts=? WHERE id=?",
-                                       (worker_id, attempt, parent_job_id))
-                body = {
-                    "verdict": verdict,
-                    "diagnostic": diagnostic,
-                    "manifest": manifest,
-                    "elapsed_ms": elapsed_ms,
-                    "ci_v4_metrics": metrics,
-                    "error_code": error_code or None,
-                }
+                # event_type == "completed"
+                verdict = str(payload.get("verdict") or "").strip().lower()
+                if verdict not in ("accepted", "rejected", "error"):
+                    status_str = str(payload.get("status") or "").strip().lower()
+                    verdict = status_str if status_str in ("accepted", "rejected", "error") else "error"
+                diagnostic = str(payload.get("diagnostic") or "")
+                error_code = str(payload.get("error_code") or "").strip()
+                if error_code and error_code not in diagnostic:
+                    diagnostic = f"[{error_code}] {diagnostic}".strip()
+                manifest = payload.get("manifest") if isinstance(payload.get("manifest"), dict) else {}
+                metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
+                elapsed_ms = int(metrics.get("total_ms") or 0)
 
-            outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
+                # Multi-statement check_statement batch aggregation
+                if child:
+                    total_stmts = job["batch_size"]
+                    subresults[str(sub_idx)] = {"verdict": verdict, "diagnostic": diagnostic, "error_code": error_code}
+                    partial = verdict == "accepted" and len(subresults) < total_stmts
+                    stage = f"checking {len(subresults)}/{total_stmts}" if partial else job["stage"]
+                    self._conn.execute(
+                        "UPDATE jobs SET ci_v4_subresults_json=?, worker_id=COALESCE(?, worker_id), "
+                        "state=?, stage=? WHERE id=?",
+                        (json.dumps(subresults, ensure_ascii=False), worker_id, "running" if partial else job["state"],
+                         stage, parent_job_id),
+                    )
+                    if partial:
+                        return {
+                            "ok": True,
+                            "job_id": parent_job_id,
+                            "event_type": "completed",
+                            "partial": True,
+                            "checked": len(subresults),
+                            "total": total_stmts,
+                        }
+                    # Only the child closing the batch needs the complete publish inputs.
+                    job = self._conn.execute("SELECT * FROM jobs WHERE id=?", (parent_job_id,)).fetchone()
+                    if verdict != "accepted":
+                        agg_verdict = verdict
+                        agg_diag = f"statement[{sub_idx}]: {diagnostic}".strip()
+                    else:
+                        verdicts = [str(v.get("verdict") or "error") for v in subresults.values()]
+                        if all(v == "accepted" for v in verdicts):
+                            agg_verdict = "accepted"
+                            agg_diag = ""
+                        elif any(v == "rejected" for v in verdicts):
+                            agg_verdict = "rejected"
+                            agg_diag = "; ".join(
+                                f"statement[{k}]: {v.get('diagnostic', '')}"
+                                for k, v in sorted(subresults.items())
+                                if v.get("verdict") != "accepted"
+                            )
+                        else:
+                            agg_verdict = "error"
+                            agg_diag = diagnostic or "statement check error"
+                    body = {
+                        "verdict": agg_verdict,
+                        "diagnostic": agg_diag,
+                        "manifest": manifest,
+                        "elapsed_ms": elapsed_ms,
+                        "ci_v4_metrics": metrics,
+                    }
+                else:
+                    if worker_id or attempt != previous:
+                        self._conn.execute("UPDATE jobs SET worker_id=COALESCE(?, worker_id), attempts=? WHERE id=?",
+                                           (worker_id, attempt, parent_job_id))
+                    body = {
+                        "verdict": verdict,
+                        "diagnostic": diagnostic,
+                        "manifest": manifest,
+                        "elapsed_ms": elapsed_ms,
+                        "ci_v4_metrics": metrics,
+                        "error_code": error_code or None,
+                    }
+
+                outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
+                if job["kind"] == "verify" and job["target_id"] and outcome.get("verdict") != "accepted":
+                    prune_sub_id = str(job["target_id"])
+
+        if cancelled_result is not None:
+            if prune_sub_id:
+                self.prune_submission_precompiled(prune_sub_id)
+            return cancelled_result
 
         if post_commit_writes or rebuild_index:
             for dest, data in post_commit_writes:
@@ -5119,8 +5144,139 @@ class PlatformStore:
                     atomic_write_bytes(dest, data)
             if rebuild_index:
                 self._rebuild_verified_index()
+        if prune_sub_id:
+            self.prune_submission_precompiled(prune_sub_id)
 
         return {"ok": True, **outcome}
+
+    def prune_submission_precompiled(self, submission_id: str) -> int:
+        """Delete ephemeral precompiled Lean artifacts (.olean*, .ilean) for a terminal submission."""
+        sub_id = str(submission_id or "").strip()
+        if not sub_id:
+            return 0
+        try:
+            sub_dir = policy.safe_join(self.submissions_dir, sub_id)
+        except ValueError:
+            return 0
+        if not sub_dir.is_dir():
+            return 0
+        reclaimed = 0
+        for root, dirs, files in os.walk(sub_dir, topdown=False):
+            root_p = Path(root)
+            for fname in files:
+                if fname.endswith(PRECOMPILED_ARTIFACT_SUFFIXES):
+                    fp = root_p / fname
+                    try:
+                        size = fp.stat().st_size
+                        fp.unlink()
+                        reclaimed += size
+                    except OSError:
+                        pass
+            if root_p != sub_dir:
+                try:
+                    root_p.rmdir()
+                except OSError:
+                    pass
+        return reclaimed
+
+    def prune_terminal_submission_dirs(
+        self,
+        *,
+        failed_retention_seconds: int | None = None,
+        olean_retention_seconds: int = 3600,
+        limit: int = 500,
+    ) -> dict[str, int]:
+        """Reclaim disk under submissions/ for confirmed terminal submissions without touching active jobs."""
+        if failed_retention_seconds is None:
+            raw = os.getenv("GOLDBACH_SUBMISSION_GC_RETENTION_SECONDS", str(DEFAULT_FAILED_SUBMISSION_GC_RETENTION_SECONDS))
+            try:
+                failed_retention_seconds = int(raw)
+            except ValueError:
+                failed_retention_seconds = DEFAULT_FAILED_SUBMISSION_GC_RETENTION_SECONDS
+        else:
+            failed_retention_seconds = int(failed_retention_seconds)
+
+        stats = {"scanned": 0, "dirs_removed": 0, "olean_bytes_reclaimed": 0, "dir_bytes_reclaimed": 0}
+        if not self.submissions_dir.is_dir():
+            return stats
+
+        candidates: list[str] = []
+        try:
+            with os.scandir(self.submissions_dir) as it:
+                for entry in it:
+                    if entry.is_dir(follow_symlinks=False):
+                        candidates.append(entry.name)
+        except OSError:
+            return stats
+        if not candidates:
+            return stats
+
+        now = int(time.time())
+        failed_cutoff = now - failed_retention_seconds
+        olean_cutoff = now - max(0, int(olean_retention_seconds))
+        max_removals = max(1, int(limit))
+
+        for start in range(0, len(candidates), 200):
+            if stats["dirs_removed"] >= max_removals:
+                break
+            batch = candidates[start:start + 200]
+            marks = ",".join("?" for _ in batch)
+            with self._read_core(short=False) as db:
+                sub_rows = db.execute(
+                    f"""
+                    SELECT id, state, files_json, COALESCE(finished_at, created_at) AS done_at
+                    FROM submissions
+                    WHERE id IN ({marks})
+                    """,
+                    batch,
+                ).fetchall()
+                active_ids = {
+                    str(r[0])
+                    for r in db.execute(
+                        f"SELECT DISTINCT target_id FROM jobs WHERE target_id IN ({marks}) AND state IN ('queued', 'running')",
+                        batch,
+                    ).fetchall()
+                    if r[0]
+                }
+
+            for row in sub_rows:
+                sub_id = str(row["id"])
+                if sub_id in active_ids:
+                    continue
+                stats["scanned"] += 1
+                state = str(row["state"] or "")
+                done_at = int(row["done_at"] or 0)
+                if state in TERMINAL_FAILED_SUBMISSION_STATES:
+                    if failed_retention_seconds >= 0 and done_at <= failed_cutoff:
+                        try:
+                            sub_dir = policy.safe_join(self.submissions_dir, sub_id)
+                        except ValueError:
+                            continue
+                        if sub_dir.is_dir():
+                            dir_bytes = 0
+                            for rpath, _, fnames in os.walk(sub_dir):
+                                for fn in fnames:
+                                    try:
+                                        dir_bytes += (Path(rpath) / fn).stat().st_size
+                                    except OSError:
+                                        pass
+                            try:
+                                shutil.rmtree(sub_dir)
+                                stats["dirs_removed"] += 1
+                                stats["dir_bytes_reclaimed"] += dir_bytes
+                            except OSError:
+                                pass
+                        if stats["dirs_removed"] >= max_removals:
+                            break
+                    elif done_at <= olean_cutoff:
+                        files_raw = str(row["files_json"] or "")
+                        if ".olean" in files_raw or ".ilean" in files_raw:
+                            stats["olean_bytes_reclaimed"] += self.prune_submission_precompiled(sub_id)
+                elif state == "accepted" and done_at <= olean_cutoff:
+                    files_raw = str(row["files_json"] or "")
+                    if ".olean" in files_raw or ".ilean" in files_raw:
+                        stats["olean_bytes_reclaimed"] += self.prune_submission_precompiled(sub_id)
+        return stats
 
     def archived_proof_desks(self, modules: list[str]) -> set[str]:
         """Resolve entry and helper ownership from persisted proofs, never webhook desk hints."""
@@ -5278,6 +5434,7 @@ class PlatformStore:
             try:
                 desk_pts = max(0, int(self.contributor_points_fn(handle, github_uid) or 0))
             except Exception:
+                LOG.warning("contributor_points_fn failed inside _get_contributor_total_points_locked", exc_info=True)
                 desk_pts = 0
         return max(cp_pts, desk_pts)
 
@@ -5289,6 +5446,7 @@ class PlatformStore:
             try:
                 desk_pts = max(0, int(self.contributor_points_fn(handle, github_uid) or 0))
             except Exception:
+                LOG.warning("contributor_points_fn failed inside get_contributor_total_points", exc_info=True)
                 desk_pts = 0
         return max(cp_pts, desk_pts)
 

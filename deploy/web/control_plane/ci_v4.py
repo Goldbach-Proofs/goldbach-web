@@ -45,6 +45,8 @@ DEFAULT_RECONCILE_INTERVAL_S = 300.0
 DEFAULT_RECONCILE_STALE_AFTER_S = 1800
 DEFAULT_RECONCILE_MISSING_AFTER_S = 7200
 DEFAULT_RECONCILE_BATCH_LIMIT = 16
+DEFAULT_SUBMISSION_GC_INTERVAL_S = 1800.0
+DEFAULT_SUBMISSION_GC_BATCH_LIMIT = 500
 _LOG_TIMEOUT_S = 2.5
 _LOG_CONCURRENCY = 4
 _BUNDLE_SUBMIT_TIMEOUT_S = 300.0
@@ -134,6 +136,10 @@ def get_ci_v4_reconcile_stale_after_s() -> int:
 
 def get_ci_v4_reconcile_missing_after_s() -> int:
     return _env_int("GOLDBACH_CI_V4_RECONCILE_MISSING_AFTER_SECONDS", DEFAULT_RECONCILE_MISSING_AFTER_S, minimum=300)
+
+
+def get_ci_v4_submission_gc_interval_s() -> float:
+    return max(0.0, _env_float("GOLDBACH_SUBMISSION_GC_INTERVAL_SECONDS", DEFAULT_SUBMISSION_GC_INTERVAL_S))
 
 
 def _is_ci_v4_job_not_found(exc: "CiV4HttpError") -> bool:
@@ -613,6 +619,7 @@ class CiV4Dispatcher:
         reconcile_interval_s: float | None = None,
         reconcile_stale_after_s: int | None = None,
         reconcile_missing_after_s: int | None = None,
+        submission_gc_interval_s: float | None = None,
     ):
         self.store = store
         self.public_origin = public_origin
@@ -637,6 +644,11 @@ class CiV4Dispatcher:
             if reconcile_missing_after_s is not None
             else get_ci_v4_reconcile_missing_after_s()
         )
+        self.submission_gc_interval_s = (
+            max(0.0, float(submission_gc_interval_s))
+            if submission_gc_interval_s is not None
+            else get_ci_v4_submission_gc_interval_s()
+        )
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -646,6 +658,11 @@ class CiV4Dispatcher:
         self._next_reconcile_at = (
             time.monotonic() + min(60.0, self.reconcile_interval_s)
             if self.reconcile_interval_s > 0
+            else float("inf")
+        )
+        self._next_submission_gc_at = (
+            time.monotonic() + min(120.0, self.submission_gc_interval_s)
+            if self.submission_gc_interval_s > 0
             else float("inf")
         )
 
@@ -742,8 +759,39 @@ class CiV4Dispatcher:
                 except Exception:
                     LOG.exception("CI v4 stale-job reconciler error")
                     self._next_reconcile_at = time.monotonic() + self.reconcile_interval_s
+            if (
+                not self._stop.is_set()
+                and self.submission_gc_interval_s > 0
+                and time.monotonic() >= self._next_submission_gc_at
+            ):
+                try:
+                    gc_stats = self.run_submission_gc_once()
+                    if gc_stats.get("dirs_removed", 0) >= DEFAULT_SUBMISSION_GC_BATCH_LIMIT:
+                        self._next_submission_gc_at = time.monotonic() + min(30.0, self.submission_gc_interval_s)
+                    else:
+                        self._next_submission_gc_at = time.monotonic() + self.submission_gc_interval_s
+                except Exception:
+                    LOG.exception("Control-plane submission GC error")
+                    self._next_submission_gc_at = time.monotonic() + self.submission_gc_interval_s
             if not self._stop.is_set():
                 self._wake.wait(timeout=self.poll_interval_s)
+
+    def run_submission_gc_once(self, *, limit: int = DEFAULT_SUBMISSION_GC_BATCH_LIMIT) -> dict[str, int]:
+        """Reclaim disk space from terminal failed submission directories and leftover precompiled artifacts."""
+        if self._stop.is_set() or not hasattr(self.store, "prune_terminal_submission_dirs"):
+            return {"scanned": 0, "dirs_removed": 0, "olean_bytes_reclaimed": 0, "dir_bytes_reclaimed": 0}
+        stats = self.store.prune_terminal_submission_dirs(limit=limit)
+        reclaimed = int(stats.get("olean_bytes_reclaimed", 0)) + int(stats.get("dir_bytes_reclaimed", 0))
+        if stats.get("dirs_removed", 0) > 0 or reclaimed > 0:
+            LOG.info(
+                "Submission GC reclaimed %.2f MB (dirs_removed=%d, olean_bytes=%d, dir_bytes=%d, scanned=%d)",
+                reclaimed / (1024 * 1024),
+                int(stats.get("dirs_removed", 0)),
+                int(stats.get("olean_bytes_reclaimed", 0)),
+                int(stats.get("dir_bytes_reclaimed", 0)),
+                int(stats.get("scanned", 0)),
+            )
+        return stats
 
     def _remote_ids_for_stale_item(self, item: dict[str, Any]) -> list[str]:
         job_id = str(item["id"])

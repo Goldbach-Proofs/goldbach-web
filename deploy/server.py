@@ -410,9 +410,12 @@ def _publish_desks(desks, problems, routes):
     # Swap collections, so requests already iterating the previous view can finish.
     # A fresh cache also drops cross-desk graph edges, rankings and cached claims.
     cache = _board.BoardCache()
+    tier_eval = getattr(CONTROL_PLANE.store, "desk_scoring_tier_evaluator", None)
     for slug, desk in desks.items():
         _board.bind_dependencies(cache, desks, desk)
         desk.external_pending_fn = lambda s=slug: CONTROL_PLANE.store.pending_v3_only_counts(s)
+        if tier_eval is not None:
+            desk.scoring_tier_evaluator = tier_eval
     globals().update(
         DESKS=desks, PROBLEMS=problems, TASK_ROUTE=routes,
         GAP_DESKS={gid: slug for slug, desk in desks.items() for gid in desk.gaps},
