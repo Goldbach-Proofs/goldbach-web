@@ -551,15 +551,97 @@ class ProofMeshConservationTests(unittest.TestCase):
             self.assertEqual(status, "no_credit")
             self.assertEqual(awards, [])
 
+        # Per-desk public leaderboard aggregates by `handle` with HAVING SUM(points) > 0:
+        # the offset row must carry the lease owner's real handle (never `uid:<id>`),
+        # otherwise the lease owner keeps 100 while members get 100 (2x inflation).
+        board = {
+            row["handle"]: row["points"]
+            for row in self.desk.public_status()["rankings"]["all_time"]
+        }
+        self.assertEqual(board, {"alice": 50, "bob": 25, "carol": 25})
+        self.assertNotIn("uid:101", board)
+        self.assertEqual(sum(board.values()), 100)
+
+        # Reversing the batch cancels both awards and the offset on the real handle.
+        with self.desk.transaction(write=True) as conn:
+            rev = receiver.reverse_batch(conn, "D1", "S1", now + 10)
+            self.assertEqual(rev["status"], "reversed")
+        board_after = {
+            row["handle"]: row["points"]
+            for row in self.desk.public_status()["rankings"]["all_time"]
+        }
+        self.assertEqual(board_after, {"alice": 100})
+
+    def test_leaderboard_conservation_when_lease_owner_gets_zero_share(self):
+        # Lease owner `dave` (uid 101) delegates 100% of the split to bob and carol.
+        now = NOW
+        split = dict(
+            BATCH,
+            submission_id="S-delegated",
+            total=100,
+            members=[
+                {"uid": 102, "login": "bob", "weight": 50},
+                {"uid": 103, "login": "carol", "weight": 50},
+            ],
+        )
+        batch = receiver.parse_batch(split)
+        with self.desk.transaction(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO goldbach_leases (
+                    token_hash, gap, statement_sha256, handle, github_uid, ip_key, claimed_at,
+                    expires_at, absolute_expires_at, run_id, finished_at, verdict, points, kind
+                ) VALUES ('t42', 'L-g1', 'h', 'dave', 101, 'net', 0, 0, 0, 42, ?, 'ACCEPTED', 100, 'prove')
+                """,
+                (now - 100,),
+            )
+            conn.commit()
+            status, awards = receiver.claim_batch(
+                conn, batch, json.dumps(split).encode("utf-8"), now, 101
+            )
+            self.assertEqual(status, "posted")
+            self.assertEqual(awards, [(102, 50), (103, 50)])
+            self.assertEqual(self.desk.wallet_earnings(conn, 101, now), 0)
+            self.assertEqual(self.desk.wallet_earnings(conn, 102, now), 50)
+            self.assertEqual(self.desk.wallet_earnings(conn, 103, now), 50)
+
+        board = {
+            row["handle"]: row["points"]
+            for row in self.desk.public_status()["rankings"]["all_time"]
+        }
+        self.assertEqual(board.get("bob"), 50)
+        self.assertEqual(board.get("carol"), 50)
+        self.assertEqual(board.get("dave", 0), 0)
+        self.assertNotIn("uid:101", board)
+        self.assertEqual(sum(board.values()), 100)
+
 
 class _FakeHandler(PostRoutesMixin, GetRoutesMixin):
     """Minimal request surface; inherits the real route methods so the
     production handler code (not a hand-rolled duplicate) is what gets tested."""
 
-    def __init__(self, db_path, path, headers, raw=b"", *, use_db_attr=False, rate_limiter=None):
+    def __init__(
+        self,
+        db_path,
+        path,
+        headers,
+        raw=b"",
+        *,
+        use_db_attr=False,
+        rate_limiter=None,
+        desks=None,
+        invalidate_desk_cache=None,
+        board_cache=None,
+    ):
         app_attrs = {"DB": str(db_path)} if use_db_attr else {"ADMIN_DB_PATH": str(db_path)}
         if rate_limiter is not None:
             app_attrs["RATE_LIMITER"] = rate_limiter
+        if desks is not None:
+            app_attrs["DESKS"] = desks
+        if invalidate_desk_cache is not None:
+            app_attrs["invalidate_desk_cache"] = invalidate_desk_cache
+        if board_cache is not None:
+            app_attrs["BOARD_CACHE"] = board_cache
         self.APP = SimpleNamespace(**app_attrs)
         self.path = path
         self.headers = headers
@@ -773,6 +855,141 @@ class ProofMeshRouteTests(unittest.TestCase):
         )
         GetRoutesMixin.proofmesh_credit_status_get(swapped)
         self.assertEqual(swapped.replies[0][0], 401)
+
+    def test_post_route_invalidates_real_desk_object_and_site_rankings_cache(self):
+        from deploy.web.board import BoardCache
+
+        class _DummyTarget:
+            def __init__(self, slug):
+                self.slug = slug
+
+        desk_obj = _DummyTarget("D1")
+        site_rankings_obj = _DummyTarget("site_rankings")
+        cache = BoardCache()
+        cache.site_rankings = site_rankings_obj
+        cache.rankings_snapshots[desk_obj] = (9999999999.0, {"stale": True})
+        cache.rankings_snapshots[site_rankings_obj] = (9999999999.0, {"stale": True})
+        cache.snapshots[desk_obj] = (9999999999.0, {"stale": True})
+
+        calls = []
+
+        def invalidate(target, *, verdicts=False, soft=False):
+            calls.append((target, verdicts))
+            cache.invalidate(target, verdicts=verdicts, desks={"D1": desk_obj}, soft=soft)
+
+        raw = json.dumps(BATCH).encode("utf-8")
+        path = "/api/internal/proofmesh/distributions"
+        post = _FakeHandler(
+            self.db_path,
+            path,
+            _signed_headers("POST", path, raw),
+            raw,
+            use_db_attr=True,
+            desks={"D1": desk_obj},
+            invalidate_desk_cache=invalidate,
+            board_cache=cache,
+        )
+        PostRoutesMixin.proofmesh_distributions_post(post)
+        self.assertEqual(post.replies[0][0], 200)
+        self.assertEqual(json.loads(post.replies[0][1])["status"], "posted")
+        self.assertEqual(calls, [(desk_obj, False), (site_rankings_obj, False)])
+        self.assertNotIn(desk_obj, cache.rankings_snapshots)
+        self.assertNotIn(site_rankings_obj, cache.rankings_snapshots)
+        self.assertNotIn(desk_obj, cache.snapshots)
+
+
+class ProofMeshCliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_cli_provision_key_with_db_and_state_dir(self):
+        import contextlib
+
+        db_path = self.root / "legacy.sqlite3"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = receiver.main(["--db", str(db_path), "provision-key", "--uid", "101"])
+        self.assertEqual(rc, 0)
+        secret = out.getvalue().strip()
+        self.assertTrue(secret)
+        conn = credit_points.open_verdicts(db_path)
+        try:
+            self.assertEqual(receiver.lookup_signing_secret(conn, 101), secret.encode("utf-8"))
+        finally:
+            conn.close()
+
+        state_dir = self.root / "legacy_state"
+        state_dir.mkdir()
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            rc2 = receiver.main(["--state-dir", str(state_dir), "provision-key", "--uid", "202"])
+        self.assertEqual(rc2, 0)
+        secret2 = out2.getvalue().strip()
+        conn2 = credit_points.open_verdicts(state_dir / "verdicts.sqlite3")
+        try:
+            self.assertEqual(receiver.lookup_signing_secret(conn2, 202), secret2.encode("utf-8"))
+        finally:
+            conn2.close()
+
+        # Verify reverse subcommand works end-to-end with --db as well.
+        conn = credit_points.open_verdicts(db_path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS goldbach_leases (
+                    run_id INTEGER, gap TEXT, target TEXT, kernel_verified_at INTEGER,
+                    finished_at INTEGER, kind TEXT, verdict TEXT, reward_pool_id INTEGER,
+                    github_uid INTEGER, handle TEXT, points INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS goldbach_resolution_targets (gap TEXT);
+                """
+            )
+            conn.execute(
+                "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, handle, points, finished_at)"
+                " VALUES (42, 'L-g1', 'prove', 'ACCEPTED', 101, 'alice', 100, 1000000)"
+            )
+            conn.commit()
+            batch = receiver.parse_batch(BATCH)
+            status, _ = receiver.claim_batch(conn, batch, json.dumps(BATCH).encode("utf-8"), NOW, 101)
+            self.assertEqual(status, "posted")
+        finally:
+            conn.close()
+
+        rev_out = io.StringIO()
+        with contextlib.redirect_stdout(rev_out):
+            rc3 = receiver.main(["--db", str(db_path), "reverse", "--desk", "D1", "--submission-id", "S1"])
+        self.assertEqual(rc3, 0)
+        self.assertEqual(json.loads(rev_out.getvalue())["status"], "reversed")
+
+    def test_cli_rejects_conflicting_missing_and_three_db_flags(self):
+        import contextlib
+        from unittest.mock import patch
+
+        db_path = self.root / "legacy.sqlite3"
+        state_dir = self.root / "state"
+        state_dir.mkdir()
+        managed_dir = self.root / "managed"
+        managed_dir.mkdir()
+        (managed_dir / "goldbach.sqlite3").write_bytes(b"")
+
+        cases = [
+            ["--environment", "production", "--db", str(db_path), "provision-key", "--uid", "101"],
+            ["--db", str(db_path), "--state-dir", str(state_dir), "provision-key", "--uid", "101"],
+            ["provision-key", "--uid", "101"],
+            ["--db", str(managed_dir / "verdicts.sqlite3"), "provision-key", "--uid", "101"],
+            ["--state-dir", str(managed_dir), "provision-key", "--uid", "101"],
+        ]
+        with patch.dict("os.environ", {}, clear=False) as env:
+            env.pop("STATE_DIRECTORY", None)
+            for argv in cases:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                    receiver.main(argv)
+                self.assertEqual(cm.exception.code, 2, (argv, err.getvalue()))
 
 
 class ProofMeshMergedThreeDbTests(unittest.TestCase):

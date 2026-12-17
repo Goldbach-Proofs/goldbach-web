@@ -600,10 +600,26 @@ class PostRoutesMixin:
                 return self.reply(409, b'{"error":"batch_conflict"}')
             invalidate = getattr(app, "invalidate_desk_cache", None)
             if invalidate is not None and status == "posted":
-                try:
-                    invalidate(batch.get("desk") or None, verdicts=False)
-                except Exception:  # noqa: BLE001 - best-effort
-                    pass
+                desks = getattr(app, "DESKS", None) or {}
+                desk_slug = batch.get("desk") or ""
+                desk_obj = desks.get(desk_slug)
+                board_cache = getattr(app, "BOARD_CACHE", None)
+                site_rankings = (
+                    getattr(board_cache, "site_rankings", None)
+                    if board_cache is not None
+                    else None
+                )
+                for target in (desk_obj, site_rankings):
+                    if target is None:
+                        continue
+                    try:
+                        invalidate(target, verdicts=False)
+                    except Exception:  # noqa: BLE001 - best-effort
+                        emit_event(
+                            "proofmesh_cache_invalidate_failed",
+                            level="WARN",
+                            desk=desk_slug,
+                        )
             if status == "pending":
                 return self.reply(200, b'{"status":"pending"}')
             if status == "no_credit":
