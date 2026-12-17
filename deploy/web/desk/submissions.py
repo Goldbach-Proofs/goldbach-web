@@ -13,9 +13,12 @@
 from contextlib import nullcontext
 import hmac
 import json
+import logging
 import re
 import secrets
 import time
+
+LOG = logging.getLogger(__name__)
 
 if __package__ and __package__.startswith("deploy."):
     from ... import reductions
@@ -322,6 +325,7 @@ class SubmissionsMixin:
                     )
                     points = int(scoring_preview["expected_points"])
                 except Exception:
+                    LOG.warning("Desk scoring_tier_evaluator failed on private submit", exc_info=True)
                     scoring_preview = None
         expires = now + SUBMISSION_SECONDS
         conn.execute("""
@@ -401,6 +405,7 @@ class SubmissionsMixin:
                 )
                 points = int(scoring_preview["expected_points"])
             except Exception:
+                LOG.warning("Desk scoring_tier_evaluator failed on PR submit", exc_info=True)
                 scoring_preview = None
         # A submitted proof waits for a hosted runner independently of its authoring lease.
         expires = now + SUBMISSION_SECONDS

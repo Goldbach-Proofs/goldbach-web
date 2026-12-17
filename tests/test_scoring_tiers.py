@@ -444,5 +444,223 @@ class ScoringTiersIntegrationTest(unittest.TestCase):
         self.assertEqual(saved["note"], "recreated-on-sqlite")
 
 
+class ScoringTiersModeBindingTest(unittest.TestCase):
+    def test_three_db_init_binds_sitewide_points_and_enforces_desk_tiers(self):
+        import hashlib
+        import time
+        from types import SimpleNamespace
+
+        from deploy.desk import Desk
+        from deploy.web.control_plane import init_control_plane
+        from deploy.web.desk.protocol import contributor_pass
+        from deploy.web.desk.three_db_lifecycle import ACTIVITY, CORE
+        from tests.test_sqlite_3db_lifecycle import bootstrap, database, raw_copy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            work = root / "working"
+            vault = root / "cp-vault"
+            work.mkdir()
+            raw_copy(work)
+            now = int(time.time())
+            stmt_g = "True"
+            stmt_sha = hashlib.sha256(stmt_g.encode("utf-8")).hexdigest()
+            with database(work / CORE) as db:
+                db.execute(
+                    "INSERT OR IGNORE INTO desk_sequences(desk, entity, last_id) VALUES ('goldbach', 'goldbach_leases', 200), ('erdos', 'goldbach_leases', 200)"
+                )
+                db.execute(
+                    "UPDATE tasks SET statement=?, statement_sha256=?, module=?, file=?, opened_at=?, points_base=50 WHERE id='g'",
+                    (stmt_g, stmt_sha, "Conjectures.Goldbach.G", "Conjectures/Goldbach/G.lean", now - 3600),
+                )
+                db.execute("UPDATE goldbach_task_openings SET opened_at=? WHERE desk='goldbach' AND gap='g'", (now - 3600,))
+                # Historical accepted proofs across two desks totaling 20,500 points for top-solver (uid 9001).
+                db.execute(
+                    """
+                    INSERT INTO goldbach_leases(
+                        desk, lease_seq, token_hash, gap, statement_sha256, handle, github_uid,
+                        ip_key, claimed_at, expires_at, absolute_expires_at, pr, head, kind,
+                        target_module, submitted_at, run_id, finished_at, verdict, points
+                    ) VALUES
+                        ('goldbach', 101, 'hist-1', 'hist-g', 'sha-hg', 'top-solver', 9001, 'ip',
+                         ?, ?, ?, 0, 'a1', 'prove', 'M1', ?, 1001, ?, 'ACCEPTED', 12000),
+                        ('erdos', 102, 'hist-2', 'hist-h', 'sha-hh', 'top-solver', 9001, 'ip',
+                         ?, ?, ?, 0, 'a2', 'prove', 'M2', ?, 1002, ?, 'ACCEPTED', 8500)
+                    """,
+                    (
+                        now - 7200, now - 3600, now - 3600, now - 7000, now - 6900,
+                        now - 7200, now - 3600, now - 3600, now - 7000, now - 6900,
+                    ),
+                )
+            with database(work / ACTIVITY) as db:
+                db.execute(
+                    """
+                    INSERT INTO display_heartbeat_credits(
+                        desk, lease_id, hour_index, github_uid, handle, gap, points, credited_at
+                    ) VALUES ('goldbach', 99, 1, 9001, 'top-solver', 'hist-g', 500, ?)
+                    """,
+                    (now - 3600,),
+                )
+            bootstrap(work)
+
+            secret = b"three-db-scoring-tier-secret"
+            gap_g = {
+                "id": "g",
+                "statement": stmt_g,
+                "module": "Conjectures.Goldbach.G",
+                "file": "Conjectures/Goldbach/G.lean",
+                "points_base": 50,
+            }
+            gap_h = {
+                "id": "h",
+                "statement": "h",
+                "module": "Conjectures.Erdos.H",
+                "file": "Conjectures/Erdos/H.lean",
+                "points_base": 50,
+            }
+            desk_g = Desk.from_three_db(work, [gap_g], secret, slug="goldbach")
+            desk_h = Desk.from_three_db(work, [gap_h], secret, slug="erdos")
+            desks = {"goldbach": desk_g, "erdos": desk_h}
+
+            cp = init_control_plane(
+                vault,
+                desks=desks,
+                public_origin="http://127.0.0.1",
+                app_view=SimpleNamespace(DESKS=desks, BOARD_CACHE=None),
+                three_db_dir=work,
+            )
+            self.addCleanup(cp.close)
+
+            # 1. Both store.contributor_points_fn and every desk's scoring_tier_evaluator are wired.
+            self.assertIsNotNone(cp.store.contributor_points_fn)
+            self.assertIsNotNone(cp.store.desk_scoring_tier_evaluator)
+            self.assertIs(desk_g.scoring_tier_evaluator, cp.store.desk_scoring_tier_evaluator)
+            self.assertIs(desk_h.scoring_tier_evaluator, cp.store.desk_scoring_tier_evaluator)
+
+            # Sitewide points = 12000 (goldbach) + 8500 (erdos) + 500 (heartbeat) = 21000 (L4 tier).
+            self.assertEqual(cp.store.contributor_points_fn("top-solver", 9001), 21000)
+            self.assertEqual(cp.store.contributor_points_fn("renamed-alias", 9001), 21000)
+            self.assertEqual(cp.store.contributor_points_fn("junior-solver", 9002), 0)
+
+            # 2. Desk submit_direct applies L4 discount (small task < 1000 pts -> 0 pts) without deadlock.
+            src_sha = "a" * 64
+            high_auth = contributor_pass(secret, 9001, "top-solver", now + 3600)
+            st_hi, resp_hi = desk_g.submit_direct(
+                {
+                    "gap": "g",
+                    "kind": "prove",
+                    "module": gap_g["module"],
+                    "statement_sha256": stmt_sha,
+                    "source_sha256": src_sha,
+                    "agent": {"model": "claude-opus-4-6", "harness": "claude-code"},
+                },
+                "Bearer " + "1" * 43,
+                high_auth,
+                "127.0.0.1",
+                now,
+            )
+            self.assertEqual(st_hi, 200, msg=resp_hi)
+            self.assertEqual(resp_hi["points"], 0)
+            self.assertGreater(resp_hi["raw_points"], 0)
+            self.assertTrue(resp_hi["scoring_preview"]["reduced"])
+            self.assertIn("scoring_warning", resp_hi)
+            with desk_g.transaction() as conn:
+                row = conn.execute(
+                    "SELECT points FROM goldbach_leases WHERE handle='top-solver' AND gap='g' AND direct_submission=1"
+                ).fetchone()
+            self.assertEqual(int(row["points"]), 0)
+
+            # 3. Junior solver still receives full raw points with no reduction.
+            low_auth = contributor_pass(secret, 9002, "junior-solver", now + 3600)
+            st_lo, resp_lo = desk_g.submit_direct(
+                {
+                    "gap": "g",
+                    "kind": "prove",
+                    "module": gap_g["module"],
+                    "statement_sha256": stmt_sha,
+                    "source_sha256": src_sha,
+                    "agent": {"model": "claude-opus-4-6", "harness": "claude-code"},
+                },
+                "Bearer " + "2" * 43,
+                low_auth,
+                "127.0.0.2",
+                now,
+            )
+            self.assertEqual(st_lo, 200, msg=resp_lo)
+            self.assertEqual(resp_lo["points"], resp_lo["raw_points"])
+            self.assertFalse(resp_lo["scoring_preview"]["reduced"])
+            self.assertNotIn("scoring_warning", resp_lo)
+
+            # 4. Refute submissions remain exempt under default config.
+            ref_mod = "Conjectures.Cuts.Refute" + hashlib.sha256(b"g").hexdigest()[:24]
+            st_ref, resp_ref = desk_g.submit_direct(
+                {
+                    "gap": "g",
+                    "kind": "refute",
+                    "module": ref_mod,
+                    "statement_sha256": stmt_sha,
+                    "source_sha256": src_sha,
+                    "agent": {"model": "claude-opus-4-6", "harness": "claude-code"},
+                },
+                "Bearer " + "3" * 43,
+                high_auth,
+                "127.0.0.3",
+                now,
+            )
+            self.assertEqual(st_ref, 200, msg=resp_ref)
+            self.assertEqual(resp_ref["points"], resp_ref["raw_points"])
+            self.assertEqual(resp_ref["scoring_preview"]["reason"], "exempt_refute")
+
+            # 5. Dynamically mounted desk receives the stored evaluator when published.
+            late_desk = Desk.from_three_db(work, [gap_h], secret, slug="erdos")
+            self.assertIsNone(getattr(late_desk, "scoring_tier_evaluator", None))
+            late_desk.scoring_tier_evaluator = cp.store.desk_scoring_tier_evaluator
+            ev_late = late_desk.scoring_tier_evaluator("top-solver", 9001, 200, "prove")
+            self.assertEqual(ev_late["expected_points"], 0)
+            self.assertTrue(ev_late["reduced"])
+
+    def test_legacy_init_binds_scoring_tiers_without_name_error(self):
+        import time
+        from types import SimpleNamespace
+
+        from deploy.desk import Desk
+        from deploy.web.control_plane import init_control_plane
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            now = int(time.time())
+            secret = b"legacy-tier-secret"
+            desk_g = Desk(root / "goldbach.sqlite3", [], secret, slug="goldbach")
+            desk_e = Desk(root / "erdos.sqlite3", [], secret, slug="erdos")
+            for desk_obj, pts, run_id in ((desk_g, 7000, 101), (desk_e, 8000, 102)):
+                with desk_obj.transaction(write=True) as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO goldbach_leases(
+                            token_hash, gap, statement_sha256, handle, github_uid,
+                            ip_key, claimed_at, expires_at, absolute_expires_at, pr, head, kind,
+                            target_module, submitted_at, run_id, finished_at, verdict, points
+                        ) VALUES (?, 'hist', 'sha', 'veteran', 555, 'ip', ?, ?, ?, 0, 'aa', 'prove', 'M', ?, ?, ?, 'ACCEPTED', ?)
+                        """,
+                        (f"tok-{run_id}", now - 3600, now, now, now - 3500, run_id, now - 3400, pts),
+                    )
+            desks = {"goldbach": desk_g, "erdos": desk_e}
+            cp = init_control_plane(
+                root / "cp",
+                desks=desks,
+                public_origin="http://127.0.0.1",
+                app_view=SimpleNamespace(DESKS=desks, BOARD_CACHE=None),
+            )
+            self.addCleanup(cp.close)
+
+            # Previously threw NameError: name 'app' is not defined and silently returned 0.
+            self.assertEqual(cp.store.contributor_points_fn("veteran"), 15000)
+            ev = desks["goldbach"].scoring_tier_evaluator("veteran", None, 150, "prove")
+            self.assertEqual(ev["expected_points"], 0)
+            self.assertTrue(ev["user_tier"].startswith("L3"))
+            ev_mid = desks["goldbach"].scoring_tier_evaluator("veteran", None, 300, "prove")
+            self.assertEqual(ev_mid["expected_points"], 30)
+
+
 if __name__ == "__main__":
     unittest.main()
