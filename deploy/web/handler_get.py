@@ -33,7 +33,7 @@ from .pages import (
     problem_join_txt,
     research_changes_page,
 )
-from .share import RANKINGS_PAGE_SIZE
+from .share import RANKINGS_PAGE_SIZE, SiteRankings
 
 TASK_SUMMARY_FIELDS = frozenset({
     "id", "track", "role", "challenge_only", "takes_cuts", "cut_reason",
@@ -505,7 +505,8 @@ class GetRoutesMixin:
     def _get_api_rankings(self, desk, url):
         app = self.APP
         query = parse_qs(url.query, keep_blank_values=True)
-        if not set(query) <= {"mode", "offset", "limit"}:
+        scope = query.get("scope", ["desk"])
+        if scope not in (["desk"], ["site"]) or not set(query) <= {"mode", "offset", "limit", "scope"}:
             return self.reply(400, b'{"error":"invalid rankings query"}')
         mode_param = query.get("mode", ["all_time"])
         offset_param = query.get("offset", ["0"])
@@ -523,6 +524,15 @@ class GetRoutesMixin:
         if not 1 <= limit <= 50:
             return self.reply(400, b'{"error":"invalid rankings query"}')
         try:
+            if scope == ["site"]:
+                if mode_param[0] not in {"hour", "all_time"}:
+                    return self.reply(400, b'{"error":"invalid rankings query"}')
+                if desk.three_db_lifecycle is None:
+                    return self.reply(503, b'{"error":"site rankings unavailable"}')
+                with app.BOARD_CACHE.refresh_lock:
+                    if not hasattr(app.BOARD_CACHE, "site_rankings"):
+                        app.BOARD_CACHE.site_rankings = SiteRankings(desk)
+                    desk = app.BOARD_CACHE.site_rankings
             payload = app.rankings_page(desk, mode_param[0], int(offset_param[0]), limit)
         except sqlite3.Error:
             return self.reply(503, b'{"error":"rankings unavailable"}')

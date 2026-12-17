@@ -600,6 +600,28 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
         prepare_three_db(merged, work)
         return work, snapshot_dir, root
 
+    def test_site_rankings_across_desks(self):
+        from deploy.desk import Desk
+        from deploy.web.desk.wallet import raw_core
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work, snapshot, _ = self._build_three_db_fixture(Path(tmp).resolve())
+            task = json.loads((snapshot / 'gaps.json').read_bytes())['gaps'][0]
+            desk = Desk.from_three_db(work, [task], b'test-secret')
+            with closing(sqlite3.connect(work / convert.CORE)) as db, db:
+                db.executemany("""
+                    INSERT INTO point_adjustments
+                    (desk, id, handle, github_uid, points, reason, effective_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, 'test', ?, 1)
+                """, [('goldbach', 1, 'old', 11, 12, 1), ('erdos', 2, 'alice', 11, 4, 6400),
+                      ('goldbach', 3, 'bob', 12, 8, 9999), ('goldbach', 4, 'alice', 11, -1, 9900),
+                      ('goldbach', 5, 'future', 13, 100, 10001)])
+            data = desk.site_rankings(10000)
+            self.assertEqual([(x['handle'], x['points']) for x in data['all_time']], [('alice', 15), ('bob', 8)])
+            self.assertEqual([(x['handle'], x['points']) for x in data['hour']], [('bob', 8), ('alice', 3)])
+            with desk.transaction() as conn:
+                self.assertEqual(desk.site_wallet_earnings(raw_core(conn), 11, 10000), data['all_time'][0]['points'])
+
     def _boot_three_db_server(self, parent: Path, work: Path, snapshot_dir: Path, mod_name: str):
         state_dir = parent / "runtime-state"
         creds_dir = parent / "creds"
