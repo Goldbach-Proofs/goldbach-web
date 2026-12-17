@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -21,17 +22,19 @@ from deploy.web.control_plane.store import PlatformStore, StoreError
 
 
 class _FakeHandler:
-    def __init__(self, method: str, path: str):
+    def __init__(self, method: str, path: str, headers: dict | None = None):
         self.command = method
         self.path = path
         self.rfile = io.BytesIO(b"")
-        self.headers = {"Content-Length": "0"}
+        self.headers = {"Content-Length": "0", **(headers or {})}
         self.status = 0
         self.resp_body = b""
+        self.kwargs: dict = {}
 
     def reply(self, status, body, content_type="application/json", **kwargs):
         self.status = status
         self.resp_body = body if isinstance(body, bytes) else str(body).encode("utf-8")
+        self.kwargs = kwargs
 
     def json(self):
         return json.loads(self.resp_body.decode("utf-8"))
@@ -193,6 +196,39 @@ class OutboundTaskEventTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, code)
                 self.assertEqual(ctx.exception.status, 400)
 
+    def test_cache_and_watermark_short_circuit_db_queries(self):
+        self._seed("L-cache-1", archived_at=100)
+        self._seed("L-cache-2", archived_at=200)
+        calls = []
+        original = events._query_events
+
+        def counted(*args, **kwargs):
+            calls.append(1)
+            return original(*args, **kwargs)
+
+        with mock.patch.object(events, "_query_events", side_effect=counted):
+            first = events.list_task_events(self.store)
+            self.assertEqual([e["task_id"] for e in first["events"]], ["L-cache-1", "L-cache-2"])
+            self.assertEqual(len(calls), 1)
+            # Identical request within TTL is served from the response cache.
+            self.assertEqual(events.list_task_events(self.store), first)
+            self.assertEqual(len(calls), 1)
+            # A different query key whose cursor is caught up to the cached
+            # latest watermark returns an empty page without touching the DB.
+            caught_up = events.list_task_events(
+                self.store, after=first["next_cursor"], types="task.proved",
+            )
+            self.assertEqual(caught_up["events"], [])
+            self.assertFalse(caught_up["has_more"])
+            self.assertEqual(len(calls), 1)
+            # A cold query after the watermark with a filter that cannot match
+            # still short-circuits via the watermark.
+            filtered = events.list_task_events(
+                self.store, after=first["next_cursor"], desk="no-such-desk",
+            )
+            self.assertEqual(filtered["events"], [])
+            self.assertEqual(len(calls), 1)
+
     def test_http_endpoint_public_read(self):
         self._seed("L-http-1", archived_at=200, archived_commit_sha="e" * 40)
         self._seed("L-http-private", visibility="reserve", archived_at=201)
@@ -211,11 +247,24 @@ class OutboundTaskEventTests(unittest.TestCase):
             handler = _FakeHandler("GET", "/api/v1/events?limit=10&types=task.proved")
             router.handle_request(handler, "GET")
             self.assertEqual(handler.status, 200)
+            self.assertIn("max-age=5", handler.kwargs.get("cache", ""))
+            etag = handler.kwargs.get("etag")
+            self.assertTrue(etag)
             payload = handler.json()
             self.assertEqual(payload["schema_version"], 1)
             self.assertEqual([e["task_id"] for e in payload["events"]], ["L-http-1"])
             self.assertTrue(payload["next_cursor"])
             self.assertFalse(payload["has_more"])
+
+            # Conditional GET with matching ETag returns 304 and no body.
+            handler_304 = _FakeHandler(
+                "GET", "/api/v1/events?limit=10&types=task.proved",
+                headers={"If-None-Match": etag},
+            )
+            router.handle_request(handler_304, "GET")
+            self.assertEqual(handler_304.status, 304)
+            self.assertEqual(handler_304.resp_body, b"")
+            self.assertEqual(handler_304.kwargs.get("etag"), etag)
 
             handler2 = _FakeHandler("GET", "/api/v1/events?after=bad")
             router.handle_request(handler2, "GET")

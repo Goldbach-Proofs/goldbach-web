@@ -902,7 +902,11 @@ class ControlPlane:
                     self._send_json(handler, 200, res)
                     return
                 if path == "/api/v1/events":
-                    res = events.list_task_events(
+                    inm = None
+                    headers = getattr(handler, "headers", None)
+                    if headers is not None:
+                        inm = headers.get("If-None-Match")
+                    status, raw, etag = events.event_feed_response(
                         self.store,
                         after=q1("after") or None,
                         types=q1("types") or None,
@@ -910,8 +914,12 @@ class ControlPlane:
                         desk=q1("desk") or None,
                         task_id=q1("task_id") or None,
                         route_id=q1("route_id") or None,
+                        if_none_match=inm,
                     )
-                    self._send_json(handler, 200, res)
+                    try:
+                        handler.reply(status, raw, "application/json", cache=events.CACHE_CONTROL, etag=etag)
+                    except TypeError:
+                        handler.reply(status, raw, "application/json")
                     return
                 if path == "/api/v1/tasks":
                     for_console = q1("view") == "console"

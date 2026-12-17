@@ -264,6 +264,8 @@ CREATE TABLE IF NOT EXISTS verified_proofs (
     archived_pr_url     TEXT,
     archived_at         INTEGER
 );
+CREATE INDEX IF NOT EXISTS idx_verified_proofs_archived
+    ON verified_proofs(archived_at, task_id) WHERE archived_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS workers (
     worker_id          TEXT PRIMARY KEY,
@@ -648,6 +650,10 @@ class PlatformStore:
         for col, ddl in migrations:
             if col not in cols:
                 self._conn.execute(ddl)
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_verified_proofs_archived "
+            "ON verified_proofs(archived_at, task_id) WHERE archived_at IS NOT NULL"
+        )
 
     def _ensure_governance_columns_locked(self) -> None:
         desk_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(desks)").fetchall()}
