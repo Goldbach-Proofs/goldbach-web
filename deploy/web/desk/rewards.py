@@ -26,6 +26,8 @@ from .protocol import HEAD, error, positive_id
 
 class RewardsMixin:
     def reward_pool(self, conn, gap, *, allocate=False):
+        if gap.get("non_official") or gap.get("points_base") == 0:
+            return None
         target = self.refutation_targets.get(gap["id"], gap["id"])
         version = self.statement_hashes.get(target) or reductions.digest(gap["statement"])
         key = (target, version)

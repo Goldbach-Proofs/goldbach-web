@@ -32,12 +32,15 @@ from .protocol import positive_id
 class ScoringMixin:
     def points(self, gap, now, conn=None):
         target = self.refutation_targets.get(gap, gap)
+        gap_meta = self.gaps.get(target) or {}
+        if gap_meta.get("non_official") or gap_meta.get("points_base") == 0:
+            return 0
         opened_at = self.openings.get(target)
         if opened_at is None:
             with (nullcontext(conn) if conn is not None else self.transaction()) as db:
                 opened_at, = db.execute("SELECT opened_at FROM goldbach_task_openings WHERE gap=?", (target,)).fetchone()
             self.openings[target] = opened_at
-        base = max(1, int((self.gaps.get(target) or {}).get("points_base") or 1))
+        base = max(1, int(gap_meta.get("points_base") or 1))
         return base + max(0, now - opened_at) // 180
 
     # Approval order is unique within each target. Reuse its position when
@@ -66,7 +69,8 @@ class ScoringMixin:
             )
         ), qualified AS (
             SELECT target_key, gap, handle, github_uid, model, harness, pr, head, finished_at,
-                   CASE WHEN position=1 THEN locked_points
+                   CASE WHEN locked_points <= 0 THEN 0
+                        WHEN position=1 THEN locked_points
                         ELSE MAX(1, CAST(locked_points AS INTEGER) / 2) END AS points,
                    position,
                    ROW_NUMBER() OVER (
@@ -88,7 +92,7 @@ class ScoringMixin:
             SELECT model, harness, credit, pr, head, 1, 0, reward_pool_id, NULL, handle, credited_at
             FROM posted_reward_shares WHERE credited_at <= ?
             UNION ALL
-            SELECT l.model, l.harness, {reductions.CREDIT_POINTS}, l.pr, l.head,
+            SELECT l.model, l.harness, CASE WHEN l.points = 0 THEN 0 ELSE {reductions.CREDIT_POINTS} END, l.pr, l.head,
                    0, 1, NULL, NULL, l.handle, l.finished_at
             {reductions.AWARDED_CUTS} AND l.finished_at <= ?
         ), agents AS (
@@ -108,7 +112,7 @@ class ScoringMixin:
             SELECT numerator, denominator FROM posted_reward_shares
             WHERE github_uid = ? AND credited_at <= ?
             UNION ALL
-            SELECT {reductions.CREDIT_POINTS}, 1
+            SELECT CASE WHEN l.points = 0 THEN 0 ELSE {reductions.CREDIT_POINTS} END, 1
             {reductions.AWARDED_CUTS} AND l.github_uid = ? AND l.finished_at <= ?
             UNION ALL
             SELECT points, 1 FROM point_adjustments WHERE github_uid = ? AND effective_at <= ?
@@ -134,7 +138,7 @@ class ScoringMixin:
             SELECT numerator, denominator FROM main.posted_reward_shares
             WHERE github_uid = ? AND credited_at <= ?
             UNION ALL
-            SELECT {reductions.CREDIT_POINTS}, 1
+            SELECT CASE WHEN l.points = 0 THEN 0 ELSE {reductions.CREDIT_POINTS} END, 1
             FROM main.desk_reductions AS r
             JOIN main.goldbach_leases AS l ON l.desk = r.desk AND l.run_id = r.run
             WHERE l.kind = 'cut' AND l.verdict = 'ACCEPTED' AND r.reason IS NULL

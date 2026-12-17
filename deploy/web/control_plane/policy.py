@@ -167,6 +167,7 @@ HARD_FLAG_SOURCE_CHANNELS = frozenset({"web", "cli", "mcp", "api"})
 AGENT_EXCHANGE_SETTING_KEY = "agent_exchange_enabled"
 SCORING_TIERS_SETTING_KEY = "scoring_tiers_config"
 TASK_RATING_CONFIG_SETTING_KEY = "task_rating_label_config"
+OPEN_GOVERNANCE_SETTING_KEY = "open_governance_config"
 TASK_RATING_MIN_STARS = 1
 TASK_RATING_MAX_STARS = 5
 TASK_RATING_FEEDBACK_MAX_CHARS = 100

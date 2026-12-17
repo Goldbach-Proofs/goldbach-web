@@ -85,11 +85,18 @@ class ClaimMixin:
             },
             "active_claims": active,
             "pending_verifications": pending,
-            "gap": {**gap, "points": reductions.CREDIT_POINTS if kind == "cut" else self.points(selected, now, conn)},
+            "gap": {
+                **gap,
+                "points": (
+                    0
+                    if (gap.get("non_official") or gap.get("points_base") == 0)
+                    else (reductions.CREDIT_POINTS if kind == "cut" else self.points(selected, now, conn))
+                ),
+            },
             "kind": kind,
             "lease": {"token": token, "expires_at": expires, "absolute_expires_at": absolute},
         }
-        if kind != "cut" and (pool := self.reward_pool(conn, gap)):
+        if kind != "cut" and not gap.get("non_official") and (pool := self.reward_pool(conn, gap)):
             receipt["arbitration"] = {
                 "other_active_leases": active,
                 "first_accepted_proof_wins": False,
@@ -431,6 +438,10 @@ class ClaimMixin:
                     return "refutation_" + refutation["status"]
                 if gap.get("claims_closed"):
                     return "claims_closed"
+                if gap.get("bounty_opens_at") and now < int(gap["bounty_opens_at"]):
+                    return "bounty_public_preview_window"
+                if gap.get("bounty_expires_at") and now >= int(gap["bounty_expires_at"]):
+                    return "bounty_expired"
                 if bound is not None and bound.get(gap_id) != reductions.digest(gap["statement"]):
                     return "task_closed"
                 if kind == "cut":
@@ -528,7 +539,11 @@ class ClaimMixin:
                 failure = self._claim_priority(conn, selected, gap, github_uid, now, selected in occupied)
                 if failure is not None:
                     return failure
-            pool = self.reward_pool(conn, gap, allocate=True) if kind != "cut" and not gap.get("answer_review") else None
+            pool = (
+                self.reward_pool(conn, gap, allocate=True)
+                if kind != "cut" and not gap.get("answer_review") and not gap.get("non_official")
+                else None
+            )
             conn.execute("""
                 INSERT INTO goldbach_leases
                     (token_hash, gap, statement_sha256, handle, ip_key, claimed_at, expires_at, absolute_expires_at, kind, target_module, github_uid, reward_pool_id)

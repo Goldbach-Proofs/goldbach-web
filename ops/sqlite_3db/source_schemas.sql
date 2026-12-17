@@ -566,6 +566,212 @@ CREATE INDEX IF NOT EXISTS idx_task_ratings_identity
 CREATE INDEX IF NOT EXISTS idx_task_ratings_rater_channel
     ON task_ratings(rater_type, source_channel, updated_at DESC);
 
+-- [open-governance]
+CREATE TABLE IF NOT EXISTS point_wallets (
+    identity_key TEXT PRIMARY KEY,
+    handle TEXT NOT NULL DEFAULT '',
+    github_uid INTEGER,
+    spendable_balance INTEGER NOT NULL DEFAULT 0 CHECK (spendable_balance >= 0),
+    escrow_locked INTEGER NOT NULL DEFAULT 0 CHECK (escrow_locked >= 0),
+    bounty_earned_total INTEGER NOT NULL DEFAULT 0 CHECK (bounty_earned_total >= 0),
+    reputation_thanks INTEGER NOT NULL DEFAULT 0,
+    reputation_self_claim INTEGER NOT NULL DEFAULT 0,
+    synced_official_pts INTEGER NOT NULL DEFAULT 0 CHECK (synced_official_pts >= 0),
+    voucher_milestone_bucket INTEGER NOT NULL DEFAULT 0 CHECK (voucher_milestone_bucket >= 0),
+    self_claim_milestone_bucket INTEGER NOT NULL DEFAULT 0 CHECK (self_claim_milestone_bucket >= 0),
+    self_claim_credits INTEGER NOT NULL DEFAULT 0 CHECK (self_claim_credits >= 0),
+    self_claim_frozen_until INTEGER NOT NULL DEFAULT 0,
+    max_open_bounties_override INTEGER CHECK (max_open_bounties_override IS NULL OR max_open_bounties_override >= 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS point_ledger (
+    id TEXT PRIMARY KEY,
+    business_event_id TEXT NOT NULL,
+    entry_leg TEXT NOT NULL,
+    identity_key TEXT NOT NULL,
+    handle TEXT NOT NULL DEFAULT '',
+    ledger_type TEXT NOT NULL CHECK (ledger_type IN ('spendable', 'escrow', 'reputation', 'burn')),
+    delta INTEGER NOT NULL CHECK (delta <> 0),
+    reason TEXT NOT NULL,
+    ref_type TEXT NOT NULL,
+    ref_id TEXT NOT NULL,
+    reversal_of_event_id TEXT NOT NULL DEFAULT '',
+    idempotency_key TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    UNIQUE (business_event_id, entry_leg)
+);
+CREATE INDEX IF NOT EXISTS idx_point_ledger_identity_created
+    ON point_ledger(identity_key, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_point_ledger_ref
+    ON point_ledger(ref_type, ref_id);
+CREATE TABLE IF NOT EXISTS bounties (
+    id TEXT PRIMARY KEY,
+    task_id TEXT UNIQUE,
+    draft_job_id TEXT UNIQUE,
+    desk TEXT NOT NULL,
+    route_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    creator_identity_key TEXT NOT NULL,
+    creator_handle TEXT NOT NULL,
+    creator_stake INTEGER NOT NULL CHECK (creator_stake >= 50),
+    total_escrow INTEGER NOT NULL CHECK (total_escrow >= 50),
+    settled_payout INTEGER NOT NULL DEFAULT 0 CHECK (settled_payout >= 0),
+    settled_refund INTEGER NOT NULL DEFAULT 0 CHECK (settled_refund >= 0),
+    settled_burn INTEGER NOT NULL DEFAULT 0 CHECK (settled_burn >= 0),
+    status TEXT NOT NULL CHECK (status IN (
+        'lean_checking', 'pending_open', 'open',
+        'settled_proved', 'settled_refuted',
+        'self_resolved', 'expired_refunded', 'rejected_check'
+    )),
+    settlement_event_id TEXT UNIQUE,
+    opens_at INTEGER,
+    expires_at INTEGER NOT NULL,
+    winner_identity_key TEXT NOT NULL DEFAULT '',
+    winner_handle TEXT NOT NULL DEFAULT '',
+    winning_submission_id TEXT NOT NULL DEFAULT '',
+    settled_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    CHECK (
+        status IN ('lean_checking', 'pending_open', 'open')
+        OR (settlement_event_id IS NOT NULL AND total_escrow = settled_payout + settled_refund + settled_burn)
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_bounties_status_expires
+    ON bounties(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_bounties_creator_status
+    ON bounties(creator_identity_key, status);
+CREATE TABLE IF NOT EXISTS bounty_pledges (
+    id TEXT PRIMARY KEY,
+    bounty_id TEXT NOT NULL REFERENCES bounties(id),
+    identity_key TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    is_creator_stake INTEGER NOT NULL DEFAULT 0 CHECK (is_creator_stake IN (0, 1)),
+    amount INTEGER NOT NULL CHECK (amount >= 20),
+    refunded_amount INTEGER NOT NULL DEFAULT 0 CHECK (refunded_amount >= 0),
+    burned_amount INTEGER NOT NULL DEFAULT 0 CHECK (burned_amount >= 0),
+    idempotency_key TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    CHECK (refunded_amount + burned_amount <= amount)
+);
+CREATE INDEX IF NOT EXISTS idx_bounty_pledges_bounty
+    ON bounty_pledges(bounty_id, created_at ASC);
+CREATE TABLE IF NOT EXISTS community_routes (
+    id TEXT PRIMARY KEY,
+    desk TEXT NOT NULL,
+    route_id TEXT NOT NULL,
+    title_zh TEXT NOT NULL,
+    title_en TEXT NOT NULL DEFAULT '',
+    description_zh TEXT NOT NULL DEFAULT '',
+    description_en TEXT NOT NULL DEFAULT '',
+    owner_identity_key TEXT NOT NULL,
+    owner_handle TEXT NOT NULL,
+    admission_path TEXT NOT NULL CHECK (admission_path IN ('regular_rating', 'cold_start_proposal')),
+    human_rating_count INTEGER NOT NULL DEFAULT 0,
+    human_rating_avg_x100 INTEGER NOT NULL DEFAULT 0,
+    sample_tasks_json TEXT NOT NULL DEFAULT '[]',
+    tier TEXT NOT NULL DEFAULT 'community' CHECK (tier IN ('community', 'official')),
+    status TEXT NOT NULL CHECK (status IN ('pending_review', 'active', 'promoted', 'archived', 'rejected')),
+    max_open_tasks INTEGER NOT NULL DEFAULT 30 CHECK (max_open_tasks >= 1),
+    reviewed_by TEXT NOT NULL DEFAULT '',
+    review_note TEXT NOT NULL DEFAULT '',
+    promoted_by TEXT NOT NULL DEFAULT '',
+    promoted_at INTEGER,
+    last_activity_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (desk, route_id)
+);
+CREATE INDEX IF NOT EXISTS idx_community_routes_owner_status
+    ON community_routes(owner_identity_key, status);
+CREATE TABLE IF NOT EXISTS thanks_vouchers (
+    voucher_id TEXT PRIMARY KEY,
+    owner_identity_key TEXT NOT NULL,
+    owner_handle TEXT NOT NULL DEFAULT '',
+    face_value INTEGER NOT NULL CHECK (face_value BETWEEN 10 AND 20),
+    milestone_bucket INTEGER NOT NULL CHECK (milestone_bucket >= 1),
+    status TEXT NOT NULL CHECK (status IN ('available', 'spent', 'expired')),
+    expires_at INTEGER NOT NULL,
+    spent_at INTEGER,
+    created_at INTEGER NOT NULL,
+    UNIQUE (owner_identity_key, milestone_bucket)
+);
+CREATE INDEX IF NOT EXISTS idx_thanks_vouchers_owner_status
+    ON thanks_vouchers(owner_identity_key, status, expires_at);
+CREATE TABLE IF NOT EXISTS thanks_pair_cooldowns (
+    pair_low TEXT NOT NULL,
+    pair_high TEXT NOT NULL,
+    last_transfer_id TEXT NOT NULL,
+    last_transfer_at INTEGER NOT NULL,
+    PRIMARY KEY (pair_low, pair_high),
+    CHECK (pair_low < pair_high)
+);
+CREATE TABLE IF NOT EXISTS thanks_transfers (
+    id TEXT PRIMARY KEY,
+    voucher_id TEXT NOT NULL UNIQUE REFERENCES thanks_vouchers(voucher_id),
+    from_identity_key TEXT NOT NULL,
+    from_handle TEXT NOT NULL DEFAULT '',
+    to_identity_key TEXT NOT NULL,
+    to_handle TEXT NOT NULL DEFAULT '',
+    pair_low TEXT NOT NULL,
+    pair_high TEXT NOT NULL,
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('lemma', 'exchange', 'community_work')),
+    target_id TEXT NOT NULL,
+    points INTEGER NOT NULL CHECK (points BETWEEN 10 AND 20),
+    reason TEXT NOT NULL CHECK (length(trim(reason)) >= 10),
+    created_at INTEGER NOT NULL,
+    CHECK (from_identity_key <> to_identity_key),
+    CHECK (pair_low < pair_high),
+    CHECK ((pair_low = from_identity_key AND pair_high = to_identity_key)
+        OR (pair_low = to_identity_key AND pair_high = from_identity_key))
+);
+CREATE INDEX IF NOT EXISTS idx_thanks_transfers_pair_created
+    ON thanks_transfers(pair_low, pair_high, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_thanks_transfers_to_created
+    ON thanks_transfers(to_identity_key, created_at DESC);
+CREATE TABLE IF NOT EXISTS self_claims (
+    id TEXT PRIMARY KEY,
+    identity_key TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    desk TEXT NOT NULL,
+    parent_task_id TEXT NOT NULL,
+    month_bucket TEXT NOT NULL,
+    slot_no INTEGER NOT NULL CHECK (slot_no IN (1, 2)),
+    submission_id TEXT NOT NULL UNIQUE,
+    module_name TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('checking', 'accepted', 'revoked', 'promoted')),
+    reputation_reward INTEGER NOT NULL DEFAULT 30 CHECK (reputation_reward >= 0),
+    promotion_event_id TEXT UNIQUE,
+    promotion_official_pts INTEGER NOT NULL DEFAULT 0 CHECK (promotion_official_pts >= 0),
+    promoted_by TEXT NOT NULL DEFAULT '',
+    promoted_at INTEGER,
+    revoked_by TEXT NOT NULL DEFAULT '',
+    revoke_reason TEXT NOT NULL DEFAULT '',
+    revoked_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_self_claims_month_slot
+    ON self_claims(identity_key, month_bucket, slot_no)
+    WHERE status <> 'revoked';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_self_claims_parent_once
+    ON self_claims(identity_key, parent_task_id)
+    WHERE status <> 'revoked';
+CREATE TABLE IF NOT EXISTS lemma_citation_observations (
+    citing_submission_id TEXT NOT NULL,
+    citing_identity_key TEXT NOT NULL,
+    target_module TEXT NOT NULL,
+    target_sha256 TEXT NOT NULL,
+    target_identity_key TEXT,
+    evidence_level TEXT NOT NULL CHECK (evidence_level IN ('manifest_rests_on', 'decl_used_constant')),
+    observed_at INTEGER NOT NULL,
+    PRIMARY KEY (citing_submission_id, target_module, target_sha256, evidence_level),
+    CHECK (target_identity_key IS NULL OR target_identity_key <> citing_identity_key)
+);
+CREATE INDEX IF NOT EXISTS idx_lemma_citations_target
+    ON lemma_citation_observations(target_module, evidence_level);
+
 -- [task-display]
 CREATE TABLE display_heartbeat_credits (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

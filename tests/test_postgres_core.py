@@ -264,6 +264,24 @@ class PostgresTelemetryTests(unittest.TestCase):
                 self.assertEqual(sl.execute(f"SELECT {TELEMETRY} FROM {table}").fetchall(), [expected])
         self.web_telemetry(*self.import_core(output), expected)
 
+    def test_open_governance_migration_replay_and_app_grants(self):
+        from ops.postgres_core.transfer import migrate_open_governance
+
+        with patch("ops.postgres_core.transfer.add_open_governance_tables", return_value=[]):
+            schema, _ = self.import_core(self.template)
+        generation = self.pg.execute(
+            f"SELECT generation FROM {ident(schema)}.core_authority WHERE singleton"
+        ).fetchone()[0]
+        # Migration must be idempotent across repeated replays and grant DML to the app role.
+        for _ in range(2):
+            migrate_open_governance(self.pg, schema, self.role, generation=generation)
+        for tbl in ("point_wallets", "point_ledger", "bounties", "bounty_pledges", "self_claims", "thanks_vouchers"):
+            self.assertTrue(
+                self.pg.execute(
+                    f"SELECT has_table_privilege(%s, '{schema}.{tbl}', 'INSERT')", (self.role,)
+                ).fetchone()[0]
+            )
+
 
 class PostgresFixture:
     def configure_core(self, creds):
@@ -348,6 +366,154 @@ class PostgresHTTPTests(PostgresFixture, http.ThreeDatabaseHTTPTests):
             finally:
                 pg.execute("DROP SCHEMA IF EXISTS " + ident("scope_" + second[5:]) + " CASCADE")
                 pg.execute("DROP SCHEMA IF EXISTS " + ident(second) + " CASCADE")
+
+    def test_open_governance_pg17_end_to_end_and_parallel_transactions(self):
+        import threading
+        import time
+        import psycopg
+        from deploy.web.control_plane import open_governance as og
+        from tests.test_open_governance import _BaseOpenGovernanceTest as Kit
+
+        cp = self.rt.current_app.CONTROL_PLANE
+        store = cp.store
+        orig_points_fn = store.contributor_points_fn
+        self.addCleanup(setattr, store, "contributor_points_fn", orig_points_fn)
+
+        def req(method, path, body=None, *, token="", headers=None):
+            from tests.test_open_governance import _FakeHandler
+            h = _FakeHandler(method, path, body, token=token, headers=headers)
+            cp.handle_request(h, method)
+            return h.status, h.json()
+
+        def complete_job(job_id, body):
+            with store._tx():
+                job_row = store._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+                outcome, _, _ = store._complete_job_locked(job_row, body=body, now=int(time.time()))
+                return outcome
+
+        store.contributor_points_fn = lambda h, uid=None: 25000
+        a = store.issue_token("pg-alice", ["submit"])
+        c = store.issue_token("pg-carol", ["submit"])
+        adm = store.issue_token("pg-admin", ["admin", "publish", "submit"])
+
+        # 1. Disabled by default: wallet & voucher GET MUST return 503 and write ZERO rows!
+        st_dis, err_dis = req("GET", "/api/v1/wallet", token=a["token"])
+        self.assertEqual(st_dis, 503)
+        self.assertEqual(err_dis["error"], "open_governance_disabled")
+        self.assertEqual(store._conn.execute("SELECT COUNT(*) FROM point_wallets").fetchone()[0], 0)
+        self.assertEqual(store._conn.execute("SELECT COUNT(*) FROM point_ledger").fetchone()[0], 0)
+
+        # 2. Partial config merge preserves cap=100 and leaves unmentioned sub-flags False!
+        og.save_settings(store, {"initial_spendable_cap": 100, "bounty_publish_delay_sec": 0}, actor_handle="pg-admin")
+        saved = og.save_settings(store, {"enabled": True, "bounties_enabled": True}, actor_handle="pg-admin")
+        self.assertEqual(saved["initial_spendable_cap"], 100)
+        self.assertFalse(saved["thanks_enabled"])
+        self.assertFalse(saved["self_claims_enabled"])
+
+        # Both equal users get identical 100 spendable balance (no early-query leakage)
+        _, wa = req("GET", "/api/v1/wallet", token=a["token"])
+        _, wc = req("GET", "/api/v1/wallet", token=c["token"])
+        self.assertEqual(wa["ledgers"]["spendable_balance"], 100)
+        self.assertEqual(wc["ledgers"]["spendable_balance"], 100)
+
+        # 3. Bounty create + strict Idempotency-Key conflict on changed task or TTL
+        t1 = Kit._sample_bounty_task(self, "pglocal")
+        st_b, b = req("POST", "/api/v1/bounties", {"desk": "goldbach", "stake": 80, "task": t1},
+                      token=a["token"], headers={"Idempotency-Key": "pg-idem-1"})
+        self.assertEqual(st_b, 201)
+        st_rep, rep = req("POST", "/api/v1/bounties", {"desk": "goldbach", "stake": 80, "task": t1},
+                          token=a["token"], headers={"Idempotency-Key": "pg-idem-1"})
+        self.assertEqual(st_rep, 200)
+        self.assertTrue(rep["idempotent_replay"])
+        st_conf, _ = req("POST", "/api/v1/bounties",
+                         {"desk": "goldbach", "stake": 80, "ttl_days": 2, "task": Kit._sample_bounty_task(self, "pgdiff")},
+                         token=a["token"], headers={"Idempotency-Key": "pg-idem-1"})
+        self.assertEqual(st_conf, 409)
+
+        # 4. Real parallel independent PostgreSQL 17 transactions racing CAS on bounties!
+        chk = complete_job(b["bounty"]["draft_job_id"], {"verdict": "accepted"})
+        bid = b["bounty"]["id"]
+        barrier = threading.Barrier(2)
+        cas_wins = []
+
+        def _pg_cas_worker(ev_id: str, new_status: str):
+            with closing(psycopg.connect(TEST_DSN)) as conn:
+                barrier.wait(timeout=5)
+                with conn.transaction():
+                    cur = conn.execute(
+                        f"UPDATE {ident(self.schema)}.bounties "
+                        "SET status=%s, settled_payout=total_escrow, settled_refund=0, settled_burn=0, "
+                        "settlement_event_id=%s, settled_at=1, updated_at=1 "
+                        "WHERE id=%s AND status IN ('pending_open','open')",
+                        (new_status, ev_id, bid),
+                    )
+                    cas_wins.append(cur.rowcount)
+
+        w1 = threading.Thread(target=_pg_cas_worker, args=(f"pg:race:1:{bid}", "settled_proved"))
+        w2 = threading.Thread(target=_pg_cas_worker, args=(f"pg:race:2:{bid}", "settled_refuted"))
+        w1.start(); w2.start(); w1.join(timeout=10); w2.join(timeout=10)
+        self.assertEqual(sorted(cas_wins), [0, 1])
+
+        # 5. BountyExpirySweeper automatic catch-up on PostgreSQL 17
+        og.save_settings(store, {"initial_spendable_cap": 500}, actor_handle="pg-admin")
+        st_e, be = req("POST", "/api/v1/bounties",
+                       {"desk": "goldbach", "stake": 80, "task": Kit._sample_bounty_task(self, "pgexp")},
+                       token=c["token"], headers={"Idempotency-Key": "pg-exp-1"})
+        self.assertEqual(st_e, 201)
+        chke = complete_job(be["bounty"]["draft_job_id"], {"verdict": "accepted"})
+        with store._tx():
+            store._conn.execute("UPDATE bounties SET expires_at = ? WHERE id = ?", (int(time.time()) - 5, be["bounty"]["id"]))
+        cp.bounty_expiry_sweeper.sweep_once()
+        be_row = store._conn.execute(
+            "SELECT status, settled_refund, settled_burn FROM bounties WHERE id = ?",
+            (be["bounty"]["id"],),
+        ).fetchone()
+        self.assertEqual(be_row["status"], "expired_refunded")
+        self.assertEqual(int(be_row["settled_refund"]), 76)
+        self.assertEqual(int(be_row["settled_burn"]), 4)
+        self.assertEqual(store._conn.execute("SELECT status FROM tasks WHERE id = ?", (chke["bounty"]["task_id"],)).fetchone()[0], "closed")
+
+        # 6. Self-claim promote (+50 on 1950 base) -> NO voucher minted; revoke -> point_adjustments net 0 & 1950 restored!
+        ts = int(time.time())
+        store.contributor_points_fn = lambda h, uid=None: 0
+        d = store.issue_token("pg-dave", ["submit"])
+        ident_d = {"actor_id": d["actor_id"], "handle": "pg-dave"}
+        with store._tx():
+            for idx, pts, mod in ((1, 1950, "Conjectures.Goldbach.PgSample1"), (2, 0, "Community.SelfClaims.PgSample2")):
+                fn = "lean/" + mod.replace(".", "/") + ".lean"
+                store._conn.execute(
+                    """INSERT INTO tasks(id,desk,route_id,module,file,statement,statement_sha256,
+                       origin,status,points_base,opened_at,created_at,updated_at)
+                       VALUES(?,'goldbach','default',?,?,?,?,'dynamic','open',1,?,?,?)""",
+                    (f"pg_fix_{idx}", mod, fn, f"{idx} = {idx}", str(idx) * 64, ts, ts, ts),
+                )
+                store._conn.execute(
+                    """INSERT INTO submissions(id,desk,task_id,kind,module,entry_file,actor_id,handle,
+                       bundle_sha256,file_count,total_bytes,files_json,uses_grh,state,points_awarded,created_at)
+                       VALUES(?,'goldbach',?,'prove',?,?,?,'pg-dave',?,1,10,'[]',0,'accepted',?,?)""",
+                    (f"pg_sub_{idx}", f"pg_fix_{idx}", mod, fn, d["actor_id"], str(idx) * 64, pts, ts),
+                )
+        og.save_settings(store, {"thanks_enabled": True, "self_claims_enabled": True}, actor_handle="pg-admin")
+        pre = og.get_wallet_snapshot(store, ident_d)
+        self.assertEqual(pre["ledgers"]["official_points"], 1950)
+        self.assertEqual(pre["thanks"]["available_vouchers"], 0)
+        cl = og.submit_self_claim(store, ident=ident_d, desk="goldbach", parent_task_id="pg_fix_1",
+                                  submission_id="pg_sub_2", module_name="Community.SelfClaims.PgSample2")
+        og.promote_self_claim(store, claim_id=cl["id"], actor_handle="pg-admin", official_bonus_points=50)
+        post = og.get_wallet_snapshot(store, ident_d)
+        self.assertEqual(post["ledgers"]["official_points"], 2000)
+        self.assertEqual(post["thanks"]["available_vouchers"], 0)  # Promotion MUST NOT mint voucher!
+        og.revoke_self_claim(store, claim_id=cl["id"], actor_handle="pg-admin", reason="incorrect assumption")
+        rev = og.get_wallet_snapshot(store, ident_d)
+        self.assertEqual(rev["ledgers"]["official_points"], 1950)
+        self.assertEqual(rev["ledgers"]["reputation_self_claim"], 0)
+        adj = store._conn.execute(
+            "SELECT points FROM point_adjustments WHERE handle = 'pg-dave' ORDER BY id ASC"
+        ).fetchall()
+        self.assertEqual([int(r[0]) for r in adj], [50, -50])
+        # Reset bounty escrow on the directly-CAS'd PG bounty row so FK/integrity checks remain spotless.
+        with store._tx():
+            store._conn.execute("UPDATE point_wallets SET escrow_locked = 0 WHERE identity_key = ?", (wa["identity_key"],))
 
 
 @unittest.skipUnless(TEST_DSN, "requires a disposable PostgreSQL test database")

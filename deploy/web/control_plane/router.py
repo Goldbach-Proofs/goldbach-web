@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import agent_exchange, bridge, ci_v4, console, mcp_http, policy, scoring_tiers, task_ratings
+from . import agent_exchange, bridge, ci_v4, console, mcp_http, open_governance, policy, scoring_tiers, task_ratings
 from ..metrics import read_body_chunk
 from .bundles import (
     bounded_gzip_decompress as _bounded_gzip_decompress,
@@ -75,6 +75,8 @@ class ControlPlane:
         app_view: Any = None,
         ci_v4_client: ci_v4.CiV4Client | None = None,
         start_ci_v4_dispatcher: bool = True,
+        start_bounty_sweeper: bool | None = None,
+        bounty_sweep_interval_sec: float | None = None,
     ):
         self.store = store
         self.public_origin = public_origin.rstrip("/")
@@ -98,8 +100,33 @@ class ControlPlane:
             on_event_applied=self._handle_ci_v4_event_outcome,
             on_archived_applied=self._handle_ci_v4_archived_outcome,
         )
+        if bounty_sweep_interval_sec is None:
+            raw_iv = os.environ.get("GOLDBACH_BOUNTY_SWEEP_INTERVAL_SEC", "").strip()
+            try:
+                sweep_iv = float(raw_iv) if raw_iv else 60.0
+            except ValueError:
+                sweep_iv = 60.0
+        else:
+            sweep_iv = float(bounty_sweep_interval_sec)
+        self.bounty_expiry_sweeper = open_governance.BountyExpirySweeper(
+            self.store,
+            interval_sec=sweep_iv,
+            on_expired=self._handle_bounties_expired,
+        )
         if start_ci_v4_dispatcher:
             self.ci_v4_dispatcher.start()
+        if start_bounty_sweeper if start_bounty_sweeper is not None else start_ci_v4_dispatcher:
+            self.bounty_expiry_sweeper.start()
+
+    def _handle_bounties_expired(self, res: dict[str, Any]) -> None:
+        if self.app_view is None or not res.get("expired_count"):
+            return
+        touched = {str(it["desk"]) for it in (res.get("items") or []) if it.get("desk")}
+        tids = [str(it["task_id"]) for it in (res.get("items") or []) if it.get("task_id")]
+        if tids:
+            bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=tids)
+        if touched:
+            bridge.invalidate_desk_views(self.app_view, touched)
 
     def dispatch_mode(self) -> str:
         return self.store.current_dispatch_mode()
@@ -396,8 +423,9 @@ class ControlPlane:
         return count
 
     def close(self) -> None:
-        # Drain any running dispatch before allowing maintenance to copy the database.
+        # Drain any running dispatch and background sweeper before allowing maintenance to copy the database.
         self.ci_v4_dispatcher.stop(timeout=None)
+        self.bounty_expiry_sweeper.stop(timeout=None)
         self.store.close()
 
     @staticmethod
@@ -1193,6 +1221,71 @@ class ControlPlane:
                     require_auth("admin")
                     self._send_json(handler, 200, task_ratings.get_label_settings(self.store, include_admin_meta=True))
                     return
+                if path == "/api/v1/open-governance/settings":
+                    self._send_json(handler, 200, open_governance.get_settings(self.store, include_admin_meta=False))
+                    return
+                if path == "/api/v1/admin/open-governance/settings":
+                    require_auth("admin")
+                    self._send_json(handler, 200, open_governance.get_settings(self.store, include_admin_meta=True))
+                    return
+                if path == "/api/v1/wallet":
+                    ident = self._authenticate_hard_flag_user(handler, require_csrf=False)
+                    self._send_json(handler, 200, open_governance.get_wallet_snapshot(self.store, ident))
+                    return
+                if path == "/api/v1/bounties":
+                    res = open_governance.list_bounties(
+                        self.store,
+                        status=q1("status") or None,
+                        desk=q1("desk") or None,
+                        limit=self._parse_query_int(q1("limit"), 50, field="limit"),
+                    )
+                    self._send_json(handler, 200, {"bounties": res})
+                    return
+                m = re.fullmatch(r"/api/v1/bounties/([^/]+)", path)
+                if m:
+                    self._send_json(handler, 200, open_governance.get_bounty(self.store, unquote(m.group(1))))
+                    return
+                if path == "/api/v1/community-routes":
+                    viewer = optional_auth()
+                    is_admin = bool(viewer and "admin" in viewer.get("scopes", ()))
+                    res = open_governance.list_community_routes(
+                        self.store,
+                        desk=q1("desk") or None,
+                        status=q1("status") or None,
+                        include_all=is_admin,
+                    )
+                    self._send_json(handler, 200, {"community_routes": res})
+                    return
+                if path == "/api/v1/citations/report":
+                    res = open_governance.build_citations_report(
+                        self.store,
+                        limit=self._parse_query_int(q1("limit"), 20, field="limit"),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+                if path == "/api/v1/thanks/vouchers":
+                    ident = self._authenticate_hard_flag_user(handler, require_csrf=False)
+                    self._send_json(handler, 200, {"vouchers": open_governance.list_thanks_vouchers(self.store, ident)})
+                    return
+                if path == "/api/v1/self-claims":
+                    requested_key = (q1("identity_key") or "").strip() or None
+                    viewer = optional_auth()
+                    is_admin = bool(viewer and "admin" in viewer.get("scopes", ()))
+                    if is_admin:
+                        ident_key = requested_key
+                    else:
+                        ident = self._authenticate_hard_flag_user(handler, require_csrf=False)
+                        canon_key = open_governance.resolve_caller_identity_key(self.store, ident)
+                        if requested_key and requested_key not in (canon_key, ident.get("identity_key")):
+                            raise StoreError("forbidden", "cannot query another user's self-claims", status=403)
+                        ident_key = canon_key
+                    res = open_governance.list_self_claims(
+                        self.store,
+                        identity_key=ident_key,
+                        status=q1("status") or None,
+                    )
+                    self._send_json(handler, 200, {"self_claims": res})
+                    return
                 if path == "/api/v1/admin/tokens":
                     require_token_manager()
                     self._send_json(handler, 200, {"tokens": self.store.list_tokens()})
@@ -1513,6 +1606,195 @@ class ControlPlane:
                         200,
                         scoring_tiers.evaluate(cfg, user_points=u_pts, task_raw_points=t_pts, kind=kind),
                     )
+                    return
+
+                if path == "/api/v1/admin/open-governance/settings":
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    raw_cfg = body.get("config") if isinstance(body.get("config"), dict) else body
+                    res = open_governance.save_settings(
+                        self.store,
+                        raw_cfg,
+                        actor_handle=actor["handle"],
+                        note=str(body.get("note", "")),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+
+                if path == "/api/v1/bounties":
+                    ident = self._authenticate_hard_flag_user(handler, require_csrf=True)
+                    bearer = self._bearer_token(handler)
+                    if bearer:
+                        ident["scopes"] = list(self.store.authenticate_token(bearer).get("scopes") or ())
+                    body = self._read_json(handler)
+                    raw_idem = handler.headers.get("Idempotency-Key")
+                    if raw_idem is None:
+                        raw_idem = body.get("idempotency_key")
+                    if raw_idem is not None and not isinstance(raw_idem, str):
+                        raise StoreError("invalid_idempotency_key", "idempotency_key must be a string", status=400)
+                    idem = (raw_idem or "").strip()
+                    desk = str(body.get("desk") or "goldbach").strip()
+                    task_spec = body.get("task") if isinstance(body.get("task"), dict) else body
+                    stake = body.get("stake")
+                    ttl_days = body.get("ttl_days")
+                    skip_check = bool(body.get("skip_lean_check"))
+                    res = open_governance.create_bounty(
+                        self.store,
+                        ident=ident,
+                        desk=desk,
+                        task_spec=task_spec,
+                        stake=stake,
+                        ttl_days=ttl_days,
+                        idempotency_key=idem,
+                        skip_lean_check=skip_check,
+                    )
+                    if not res.get("idempotent_replay"):
+                        b_tid = (res.get("bounty") or {}).get("task_id")
+                        if skip_check and b_tid and self.app_view is not None:
+                            bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=[str(b_tid)])
+                            bridge.invalidate_desk_views(self.app_view, {desk})
+                        elif res.get("ci_backend") == "v4" and not skip_check:
+                            self.ci_v4_dispatcher.wake()
+                    self._send_json(handler, 200 if res.get("idempotent_replay") else 201, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/bounties/([^/]+)/pledge", path)
+                if m:
+                    ident = self._authenticate_hard_flag_user(handler, require_csrf=True)
+                    body = self._read_json(handler)
+                    raw_idem = handler.headers.get("Idempotency-Key")
+                    if raw_idem is None:
+                        raw_idem = body.get("idempotency_key")
+                    if raw_idem is not None and not isinstance(raw_idem, str):
+                        raise StoreError("invalid_idempotency_key", "idempotency_key must be a string", status=400)
+                    idem = (raw_idem or "").strip()
+                    res = open_governance.pledge_bounty(
+                        self.store,
+                        bounty_id=unquote(m.group(1)),
+                        ident=ident,
+                        amount=body.get("amount"),
+                        idempotency_key=idem,
+                    )
+                    self._send_json(handler, 200 if res.get("idempotent_replay") else 201, res)
+                    return
+
+                if path == "/api/v1/admin/bounties/expire":
+                    require_auth("admin")
+                    self._read_json(handler)
+                    res = open_governance.expire_overdue_bounties(self.store)
+                    self._handle_bounties_expired(res)
+                    self._send_json(handler, 200, res)
+                    return
+
+                if path == "/api/v1/community-routes":
+                    ident = self._authenticate_hard_flag_user(handler, require_csrf=True)
+                    body = self._read_json(handler)
+                    res = open_governance.propose_community_route(
+                        self.store,
+                        ident=ident,
+                        desk=str(body.get("desk") or "goldbach").strip(),
+                        route_id=str(body.get("route_id") or body.get("id") or "").strip(),
+                        title_zh=str(body.get("title_zh") or ""),
+                        title_en=str(body.get("title_en") or ""),
+                        description_zh=str(body.get("description_zh") or ""),
+                        description_en=str(body.get("description_en") or ""),
+                        sample_tasks=body.get("sample_tasks") if isinstance(body.get("sample_tasks"), list) else None,
+                    )
+                    self._send_json(handler, 201, {"community_route": res})
+                    return
+
+                m = re.fullmatch(r"/api/v1/admin/community-routes/([^/]+)/(approve|reject)", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = open_governance.review_community_route(
+                        self.store,
+                        route_pk=unquote(m.group(1)),
+                        approve=(m.group(2) == "approve"),
+                        actor_handle=actor["handle"],
+                        note=str(body.get("note") or ""),
+                    )
+                    if self.app_view is not None:
+                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
+                        bridge.invalidate_desk_views(self.app_view, {res["desk"]})
+                    self._send_json(handler, 200, {"community_route": res})
+                    return
+
+                m = re.fullmatch(r"/api/v1/admin/community-routes/([^/]+)/promote", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = open_governance.promote_community_route(
+                        self.store,
+                        route_pk=unquote(m.group(1)),
+                        actor_handle=actor["handle"],
+                        note=str(body.get("note") or ""),
+                    )
+                    if self.app_view is not None:
+                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
+                        bridge.invalidate_desk_views(self.app_view, {res["desk"]})
+                    self._send_json(handler, 200, {"community_route": res})
+                    return
+
+                if path == "/api/v1/thanks":
+                    ident = self._authenticate_hard_flag_user(handler, require_csrf=True)
+                    body = self._read_json(handler)
+                    res = open_governance.send_thanks(
+                        self.store,
+                        ident=ident,
+                        voucher_id=str(body.get("voucher_id") or "").strip(),
+                        to_identity_key=str(body.get("to_identity_key") or "").strip(),
+                        to_handle=str(body.get("to_handle") or "").strip(),
+                        target_kind=str(body.get("target_kind") or "").strip(),
+                        target_id=str(body.get("target_id") or "").strip(),
+                        reason=str(body.get("reason") or ""),
+                    )
+                    self._send_json(handler, 201, {"transfer": res})
+                    return
+
+                if path == "/api/v1/self-claims":
+                    ident = self._authenticate_hard_flag_user(handler, require_csrf=True)
+                    body = self._read_json(handler)
+                    res = open_governance.submit_self_claim(
+                        self.store,
+                        ident=ident,
+                        desk=str(body.get("desk") or "goldbach").strip(),
+                        parent_task_id=str(body.get("parent_task_id") or "").strip(),
+                        submission_id=str(body.get("submission_id") or "").strip(),
+                        module_name=str(body.get("module_name") or "").strip(),
+                    )
+                    self._send_json(handler, 201, {"self_claim": res})
+                    return
+
+                m = re.fullmatch(r"/api/v1/admin/self-claims/([^/]+)/promote", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = open_governance.promote_self_claim(
+                        self.store,
+                        claim_id=unquote(m.group(1)),
+                        actor_handle=actor["handle"],
+                        official_bonus_points=body.get("official_bonus_points", 0),
+                        note=str(body.get("note") or ""),
+                    )
+                    if self.app_view is not None and res.get("desk"):
+                        bridge.invalidate_desk_views(self.app_view, {str(res["desk"])})
+                    self._send_json(handler, 200, {"self_claim": res})
+                    return
+
+                m = re.fullmatch(r"/api/v1/admin/self-claims/([^/]+)/revoke", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = open_governance.revoke_self_claim(
+                        self.store,
+                        claim_id=unquote(m.group(1)),
+                        actor_handle=actor["handle"],
+                        reason=str(body.get("reason") or ""),
+                    )
+                    if self.app_view is not None and res.get("desk"):
+                        bridge.invalidate_desk_views(self.app_view, {str(res["desk"])})
+                    self._send_json(handler, 200, {"self_claim": res})
                     return
 
                 m = re.fullmatch(r"/api/v1/admin/agent-exchange/entries/([^/]+)/delete", path)

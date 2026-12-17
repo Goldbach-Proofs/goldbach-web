@@ -300,13 +300,25 @@ class SubmissionsMixin:
                 }
             return error(409, "lease_already_submitted")
 
+        if gap.get("bounty_opens_at") and now < int(gap["bounty_opens_at"]):
+            return error(409, "bounty_public_preview_window")
+        if gap.get("bounty_expires_at") and now >= int(gap["bounty_expires_at"]):
+            return error(409, "bounty_expired")
+
         submission_id = secrets.token_hex(20)
         if lease["reward_pool_id"]:
             conn.execute("UPDATE goldbach_leases SET receipt_id=? WHERE token_hash=?", (submission_id, digest))
-        raw_points = reductions.CREDIT_POINTS if lease["kind"] == "cut" else self.points(lease["gap"], now, conn)
+        is_non_official = bool(gap.get("non_official") or gap.get("points_base") == 0)
+        raw_points = (
+            0
+            if is_non_official
+            else (reductions.CREDIT_POINTS if lease["kind"] == "cut" else self.points(lease["gap"], now, conn))
+        )
         points = raw_points
         scoring_preview = None
-        if lease["reward_pool_id"]:
+        if is_non_official:
+            points = 0
+        elif lease["reward_pool_id"]:
             locked, = conn.execute("SELECT points FROM reward_pools WHERE id=?", (lease["reward_pool_id"],)).fetchone()
             if locked is not None:
                 points = locked
@@ -387,11 +399,22 @@ class SubmissionsMixin:
                 return 200, {"submitted": True, **self.lease_times(lease)}
             return error(409, "lease_already_submitted")
 
-        raw_points = reductions.CREDIT_POINTS if lease["kind"] == "cut" else self.points(lease["gap"], now, conn)
+        gap = self.gaps.get(lease["gap"]) or {}
+        if gap.get("bounty_opens_at") and now < int(gap["bounty_opens_at"]):
+            return error(409, "bounty_public_preview_window")
+        if gap.get("bounty_expires_at") and now >= int(gap["bounty_expires_at"]):
+            return error(409, "bounty_expired")
+
+        is_non_official = bool(gap.get("non_official") or gap.get("points_base") == 0)
+        raw_points = (
+            0
+            if is_non_official
+            else (reductions.CREDIT_POINTS if lease["kind"] == "cut" else self.points(lease["gap"], now, conn))
+        )
         points = raw_points
         scoring_preview = None
         tier_eval_fn = getattr(self, "scoring_tier_evaluator", None)
-        if tier_eval_fn is not None:
+        if not is_non_official and tier_eval_fn is not None:
             try:
                 scoring_preview = tier_eval_fn(
                     lease["handle"],
