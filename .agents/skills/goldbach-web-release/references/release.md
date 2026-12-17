@@ -1,5 +1,14 @@
 # goldbach-web 发布运行手册
 
+## 网站流水线
+
+官网前后端均使用 GitHub Actions 的 GitHub 托管运行器。goldbach-ci 承担数学证明核验，不负责网站构建或发布。合入 dev 自动预发，dev 合入 main 自动触发生产发布。GitHub 检查通过后，部署机还需完成资源发布或服务切换。
+
+在相应仓库运行 gh run list --branch main --event push，按提交 SHA 找到运行，再用 gh run view <run-id> --log-failed 查看失败步骤。GitHub 插件的 403 与 gh 的令牌权限分开诊断。API 返回 5xx 时先查是否已有对应 PR，记录 Request ID，再重试。
+
+- [前端工作流](https://github.com/Goldbach-Proofs/goldbach-frontend/blob/main/.github/workflows/frontend.yml) 负责测试、打包和结果核验。部署机下载产物并上传 CDN。预发查 /__staging/frontend.json，生产查 production/live 与 HTML 的 frontend-revision。前端回退遵循[生产入口手册](https://github.com/Goldbach-Proofs/goldbach-frontend/blob/main/deploy/production/README.md)。
+- [后端工作流](../../../../.github/workflows/web-checks.yml) 运行 web/checks。生产机获取通过检查的源码并自动部署。以下命令只适用于后端。排障时先查 sudo journalctl -u goldbach-prod-release.service，再查候选容器最早的失败事件。资产验证失败时同时核对证明和排队提交的文件清单。不要绕过校验或直接修改线上文件。
+
 ## 常用命令
 
 ```bash
