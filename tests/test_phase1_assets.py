@@ -117,6 +117,41 @@ class WriterAssetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Unsafe asset path'):
             self.check()
 
+    def test_pending_precompiled_companions(self):
+        def install(*names):
+            paths = sorted(['lean/X.lean', *names])
+            for name in names:
+                (self.sub.parent.parent / name).write_bytes(b'x')
+            manifest = json.dumps([dict(path=name, bytes=1, sha256=sha(b'x')) for name in paths])
+            bundle = sha(''.join(name + '\0' + sha(b'x') + '\n' for name in paths).encode())
+            with self.db:
+                self.db.execute("UPDATE submissions SET files_json=?,file_count=?,total_bytes=?,bundle_sha256=? "
+                                "WHERE id='sub_1'", (manifest, len(paths), len(paths), bundle))
+            return manifest
+
+        base = 'lean/X.olean'
+        manifest = install(base)
+        self.check()
+        self.sub.with_suffix('.olean').write_bytes(b'y')
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            self.check()
+        install(base, base + '.private', base + '.server')
+        self.check('staging')
+        for names in [(base, base + '.server'), ('lean/Y.olean',), (base, 'lean/X.ilean'),
+                      (base + '.private', base + '.server'), (base, 'lean/Y.lean')]:
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                install(*names)
+                self.check()
+        install(base)
+        with self.db:
+            self.db.execute("UPDATE submissions SET entry_file=? WHERE id='sub_1'", (base,))
+        with self.assertRaisesRegex(ValueError, 'Lean entry'):
+            self.check()
+        with self.db:
+            self.db.execute("UPDATE verified_proofs SET files_json=?", (manifest,))
+        with self.assertRaisesRegex(ValueError, 'manifest entry'):
+            self.check()
+
     def test_pending_jobs_and_bundle_metadata(self):
         with self.db:
             self.db.execute("UPDATE submissions SET state='accepted',bundle_sha256='bad' WHERE id='sub_1'")

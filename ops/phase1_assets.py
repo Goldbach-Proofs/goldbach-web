@@ -51,14 +51,17 @@ def _check_catalogue(catalogue):
              'Invalid or mismatched dependency-overlay.json')
 
 
-def _check_files(state, prefix, manifest, entry_file, checked):
+def _check_files(state, prefix, manifest, entry_file, checked, *, pending=False):
+    # Only queued verification bundles may contain precompiled companions.
+    suffixes = ('.lean', '.olean', '.olean.server', '.olean.private') if pending else ('.lean',)
+    _require(isinstance(entry_file, str) and entry_file.endswith('.lean'), 'Invalid Lean entry file')
     records = json.loads(manifest)
     _require(isinstance(records, list) and records, 'Missing file manifest')
     files = {}
     for item in records:
         _require(isinstance(item, dict), 'Invalid file manifest')
         name, size, digest = item.get('path'), item.get('bytes'), item.get('sha256')
-        _require(isinstance(name, str) and name.startswith('lean/') and name.endswith('.lean')
+        _require(isinstance(name, str) and name.startswith('lean/') and name.endswith(suffixes)
                  and name not in files and type(size) is int and size >= 0
                  and isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest),
                  'Invalid file manifest entry')
@@ -74,6 +77,17 @@ def _check_files(state, prefix, manifest, entry_file, checked):
         _require(checked[relative] == (size, digest), 'Asset size or digest mismatch: ' + relative)
         files[name] = (size, digest)
     _require(entry_file in files, 'Entry file missing from manifest')
+    if pending:
+        # Mirror PlatformStore.create_submission. Never load or execute attachments.
+        sources = {name for name in files if name.endswith('.lean')}
+        attachments = files.keys() - sources
+        if attachments:
+            expected = {name[:-5] + '.olean' for name in sources}
+            for base in tuple(expected):
+                pair = {base + '.server', base + '.private'}
+                if pair & attachments:
+                    expected.update(pair)
+            _require(attachments == expected, 'Invalid precompiled attachment set')
     return files
 
 
@@ -111,7 +125,7 @@ def validate_assets(env: str, state: Path, work: Path, catalogue: Path):
                 SELECT s.id,s.entry_file,s.files_json,s.file_count,s.total_bytes,s.bundle_sha256
                 FROM pending p LEFT JOIN submissions s ON s.id=p.id"""):
             _require(isinstance(sid, str) and '/' not in sid, 'Missing or invalid pending submission')
-            files = _check_files(state, 'control-plane/submissions/' + sid, manifest, entry, checked)
+            files = _check_files(state, 'control-plane/submissions/' + sid, manifest, entry, checked, pending=True)
             # Same canonical byte stream as PlatformStore.create_submission.
             bundle = hashlib.sha256()
             for name in sorted(files):
