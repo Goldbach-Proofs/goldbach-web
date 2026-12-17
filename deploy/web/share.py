@@ -171,6 +171,16 @@ def rankings_snapshot(cache, desk):
     return data
 
 
+class SiteRankings:
+    """One snapshot key for all desks sharing this board cache."""
+
+    def __init__(self, desk):
+        self.desk = desk
+
+    def public_status(self):
+        return {"rankings": self.desk.site_rankings(int(time.time())), "agent_rankings": {}}
+
+
 def rankings_page(cache, zhihu, desk, mode, offset, limit):
     rankings, agent_rankings = rankings_snapshot(cache, desk)
     if mode in ("all_time", "hour"):
