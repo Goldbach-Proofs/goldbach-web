@@ -264,6 +264,7 @@ ALWAYS_ALLOWED_IMPORT_PREFIXES = (
     "Lib.",
     "New.",
     "ResearchSupport.Defs",
+    "ResearchSupport.Numerics.",
 )
 
 GRH_IMPORT_PREFIXES = (
