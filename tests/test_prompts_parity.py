@@ -77,6 +77,16 @@ class PromptsParityTestCase(unittest.TestCase):
                 ):
                     self.assertNotIn(forbidden, guide, f"{forbidden!r} leaked into {slug}/{lang}")
 
+    def test_contributing_uses_the_standalone_cli(self):
+        guide = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        self.assertIn(prompts.CLI_REPO_URL, guide)
+        # The guide keeps the CLI next to the proof checkout to keep git status clean.
+        python, script = prompts.CLI_CMD.split(" ", 1)
+        for command in ("prepare", "submit", "status", "review"):
+            self.assertIn(f"{python} ../{script} {command} ", guide)
+        self.assertNotIn("python tools/goldbach.py", guide)
+        self.assertNotIn("--no-kproof", guide)
+
     def test_static_files_and_bundle_match_single_source(self):
         site_js = (ROOT / "deploy/site.js").read_text(encoding="utf-8")
         self.assertIn("_EMBEDDED_PROMPT_FRAGMENTS", site_js)
