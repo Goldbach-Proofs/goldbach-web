@@ -12,6 +12,12 @@ The independent data timer fetches branch refs into a bare Git store. It publish
 
 `/versions` compares two branches or full commit IDs. Its API exposes paginated file and line statistics, per-file Lean patches and versioned catalogue or source content. Claims, verdicts, points and presence belong to the database and are excluded from snapshots.
 
+## 官网发布
+
+官网前后端均使用 GitHub Actions 的 GitHub 托管运行器。goldbach-ci 承担数学证明核验，不负责网站构建或发布。合入 dev 自动预发，dev 合入 main 自动触发生产发布。GitHub 检查通过后，部署机还需完成资源发布或服务切换。
+
+[前端工作流](https://github.com/Goldbach-Proofs/goldbach-frontend/actions/workflows/frontend.yml) 构建公开站，部署机下载产物并上传 CDN。用 production/live 和首页 frontend-revision 验收。[后端工作流](.github/workflows/web-checks.yml) 检查本仓库，生产机获取通过检查的提交并自动切槽。用 /health 的 site_revision 和 API 验收。详见[发布运行手册](.agents/skills/goldbach-web-release/references/release.md)。
+
 ## 独立前端
 
 [goldbach-frontend](https://github.com/Goldbach-Proofs/goldbach-frontend) 使用 Vite 和 React。目录、研究台资料、账号入口、捐赠、社区和变更记录的只读接口见 [前端 API](docs/frontend-api.md)。原站页面与原有 API 继续可用。
@@ -34,7 +40,7 @@ Keep the token in the server environment only: the web service reconciles in a b
 
 - **2026-12-12｜现状基线。** 官网生产版本为 `bea46d5`，判题由 CI v4 执行。现有 CI 已记录核验阶段耗时和峰值内存；逐作业 CPU、提交解析耗时留存，以及用户侧推理强度、Token 用量和解题耗时仍待补齐。
 
-当前版本可查 [官网健康接口](https://www.goldbach.tech/health) 和 [CI 状态接口](https://monitor.goldbach.tech/api/public/v1/status)；历史实现可查 [Web 提交记录](https://github.com/Goldbach-Proofs/goldbach-web/commits/main/) 和 [CI 发行说明](https://github.com/Goldbach-Proofs/goldbach-ci/releases)。
+后端部署版本可查 [官网健康接口](https://www.goldbach.tech/health)，证明核验服务可查 [CI 状态接口](https://monitor.goldbach.tech/api/public/v1/status)；历史实现可查 [Web 提交记录](https://github.com/Goldbach-Proofs/goldbach-web/commits/main/) 和 [CI 发行说明](https://github.com/Goldbach-Proofs/goldbach-ci/releases)。
 
 - **2026-12-12｜CI 入口计时｜开发中。** 首次成功入队时保存元数据解析耗时 `parse_ms`、入口检查累计耗时 `guard_ms`，单位均为毫秒。`parse_ms` 不含 HTTP 表单解析；`guard_ms` 包含 `parse_ms`，不含入库，不应与 `parse_ms` 相加。旧作业无观测值时返回 `null`，重提或租约重试不覆盖首次记录。
 
