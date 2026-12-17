@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import agent_exchange, bridge, ci_v4, console, mcp_http, policy, scoring_tiers, task_ratings
+from . import agent_exchange, bridge, ci_v4, console, events, mcp_http, policy, scoring_tiers, task_ratings
 from ..metrics import read_body_chunk
 from .bundles import (
     bounded_gzip_decompress as _bounded_gzip_decompress,
@@ -899,6 +899,18 @@ class ControlPlane:
                     res = {"routes": routes}
                     if for_console:
                         res = console.research_list(self.store, "routes", res, include_deleted=access["can_view_deleted"])
+                    self._send_json(handler, 200, res)
+                    return
+                if path == "/api/v1/events":
+                    res = events.list_task_events(
+                        self.store,
+                        after=q1("after") or None,
+                        types=q1("types") or None,
+                        limit=q1("limit") or None,
+                        desk=q1("desk") or None,
+                        task_id=q1("task_id") or None,
+                        route_id=q1("route_id") or None,
+                    )
                     self._send_json(handler, 200, res)
                     return
                 if path == "/api/v1/tasks":
