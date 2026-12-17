@@ -616,6 +616,8 @@ class PlatformStore:
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute("PRAGMA busy_timeout=30000")
             self._conn.executescript(SCHEMA_SQL)
+            from . import open_governance
+            self._conn.executescript(open_governance.OPEN_GOVERNANCE_DDL)
             self._ensure_archive_columns_locked()
             self._ensure_governance_columns_locked()
             self._ensure_ci_v4_columns_locked()
@@ -2886,10 +2888,16 @@ class PlatformStore:
             new_status = "closed" if closed else "open"
             if self.three_db_lifecycle is not None and row["status"] != new_status:
                 self._check_task_idle_locked(task_id)
+            now = int(time.time())
             self._conn.execute(
                 "UPDATE tasks SET status=?, closed_reason=?, updated_at=? WHERE id=?",
-                (new_status, reason if closed else "", int(time.time()), task_id),
+                (new_status, reason if closed else "", now, task_id),
             )
+            if closed:
+                from . import open_governance
+                open_governance.refund_bounty_on_task_closed_or_deleted_locked(
+                    self, task_id=task_id, reason=reason or "task_closed", now=now
+                )
             self._audit_locked("task.close" if closed else "task.reopen", actor_handle, task_id, {"reason": reason})
         return self.get_task(task_id, can_view_reserve=True)
 
@@ -2955,6 +2963,10 @@ class PlatformStore:
                 "reason": reason,
                 "deleted_by_admin": is_admin,
             }
+            from . import open_governance
+            open_governance.refund_bounty_on_task_closed_or_deleted_locked(
+                self, task_id=task_id, reason=reason or "task_deleted", now=int(time.time())
+            )
             self._audit_locked("task.delete", actor_handle, task_id, snapshot)
             self._conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
             return {"deleted": True, "id": task_id, "desk": row["desk"]}
@@ -3169,6 +3181,9 @@ class PlatformStore:
                 if row["status"] != "open":
                     raise StoreError("task_not_open", f"task {task_id!r} is already {row['status']}", status=409)
 
+                from . import open_governance
+                open_governance.validate_bounty_submission_readonly(self._conn, task_id, now)
+
                 self._check_task_compile_error_cooldown_locked(actor=actor, task_id=task_id, now=now)
 
                 desk = row["desk"]
@@ -3361,6 +3376,8 @@ class PlatformStore:
                     raise StoreError("task_not_open", f"task {task_id!r} is already {row['status']}", status=409)
                 if row["desk"] != desk or row["statement_sha256"] != task_statement_sha256:
                     raise StoreError("task_changed", f"task {task_id!r} changed during submission", status=409)
+                from . import open_governance
+                open_governance.open_bounty_on_submission_tx_locked(self._conn, task_id, now)
                 active_asm_parents = {
                     pid for _jid, _dk, pid in self._active_assembly_jobs_locked(desk) if pid
                 }
@@ -3864,6 +3881,16 @@ class PlatformStore:
                 "UPDATE jobs SET state=?, stage=?, result_json=?, finished_at=? WHERE id=?",
                 (job_state, final_verdict, json.dumps(final_body, ensure_ascii=False), now, job_id),
             )
+            from . import open_governance
+            bounty_check_res = open_governance.on_bounty_statement_checked_locked(
+                self,
+                job_id=job_id,
+                final_verdict=final_verdict,
+                published_tasks=published,
+                now=now,
+            )
+            if bounty_check_res is not None:
+                outcome["bounty"] = bounty_check_res
             outcome["verdict"] = final_verdict
             if published:
                 outcome["published_tasks"] = published
@@ -3910,26 +3937,31 @@ class PlatformStore:
                         created_children = self._register_cut_locked(sub, task, norm_children, child_descs, decl_name, now)
                         post_commit_writes.extend(writes)
                         rebuild_index = True
-                        points_awarded = 1
+                        from . import open_governance
+                        points_awarded = 0 if open_governance.is_non_official_task_locked(self._conn, task) else 1
                         outcome["children"] = created_children
                         outcome["parent_id"] = task["id"]
                 elif sub["kind"] == "prove":
-                    from . import scoring_tiers
+                    from . import open_governance, scoring_tiers
 
                     entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(
                         sub, manifest, now, ci_backend=job_ci_backend
                     )
-                    raw_points = self._task_points(task, now)
-                    tier_cfg, _ = scoring_tiers.get_config_on_conn(self._conn)
-                    user_pts = self._get_contributor_total_points_locked(handle=str(sub["handle"] or ""))
-                    tier_eval = scoring_tiers.evaluate(
-                        tier_cfg,
-                        user_points=user_pts,
-                        task_raw_points=raw_points,
-                        kind="prove",
-                    )
-                    points_awarded = int(tier_eval["expected_points"])
-                    outcome["scoring_preview"] = tier_eval
+                    if open_governance.is_non_official_task_locked(self._conn, task):
+                        # Three-ledger firewall: bounty/community tasks never mint Ledger A official points.
+                        points_awarded = 0
+                    else:
+                        raw_points = self._task_points(task, now)
+                        tier_cfg, _ = scoring_tiers.get_config_on_conn(self._conn)
+                        user_pts = self._get_contributor_total_points_locked(handle=str(sub["handle"] or ""))
+                        tier_eval = scoring_tiers.evaluate(
+                            tier_cfg,
+                            user_points=user_pts,
+                            task_raw_points=raw_points,
+                            kind="prove",
+                        )
+                        points_awarded = int(tier_eval["expected_points"])
+                        outcome["scoring_preview"] = tier_eval
                     self._conn.execute(
                         """
                         UPDATE tasks
@@ -3939,6 +3971,11 @@ class PlatformStore:
                         """,
                         (sub["module"], entry_sha, decl_name, sub_id, now, task["id"]),
                     )
+                    bounty_res = open_governance.settle_bounty_on_verify_locked(
+                        self, task=task, sub=sub, kind="prove", now=now
+                    )
+                    if bounty_res is not None:
+                        outcome["bounty"] = bounty_res
                     self._supersede_pending_hard_flags_locked(task["id"], now)
                     sup_cur = self._conn.execute(
                         "UPDATE reductions SET state='superseded' WHERE parent_id=? AND state='live'",
@@ -3953,22 +3990,26 @@ class PlatformStore:
                     rebuild_index = True
                     self._check_ready_assemblies_locked(task["id"], now)
                 elif sub["kind"] == "refute":
-                    from . import scoring_tiers
+                    from . import open_governance, scoring_tiers
 
                     entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(
                         sub, manifest, now, ci_backend=job_ci_backend
                     )
-                    raw_points = self._task_points(task, now)
-                    tier_cfg, _ = scoring_tiers.get_config_on_conn(self._conn)
-                    user_pts = self._get_contributor_total_points_locked(handle=str(sub["handle"] or ""))
-                    tier_eval = scoring_tiers.evaluate(
-                        tier_cfg,
-                        user_points=user_pts,
-                        task_raw_points=raw_points,
-                        kind="refute",
-                    )
-                    points_awarded = int(tier_eval["expected_points"])
-                    outcome["scoring_preview"] = tier_eval
+                    if open_governance.is_non_official_task_locked(self._conn, task):
+                        # Three-ledger firewall: bounty/community tasks never mint Ledger A official points.
+                        points_awarded = 0
+                    else:
+                        raw_points = self._task_points(task, now)
+                        tier_cfg, _ = scoring_tiers.get_config_on_conn(self._conn)
+                        user_pts = self._get_contributor_total_points_locked(handle=str(sub["handle"] or ""))
+                        tier_eval = scoring_tiers.evaluate(
+                            tier_cfg,
+                            user_points=user_pts,
+                            task_raw_points=raw_points,
+                            kind="refute",
+                        )
+                        points_awarded = int(tier_eval["expected_points"])
+                        outcome["scoring_preview"] = tier_eval
                     if self.three_db_lifecycle is not None and not payload.get("desk_submission_id"):
                         from .three_db import record_native_refutation
                         record_native_refutation(self._conn, task, sub, job_id, entry_sha, now)
@@ -3981,6 +4022,11 @@ class PlatformStore:
                         """,
                         (sub["module"], entry_sha, decl_name, sub_id, now, task["id"]),
                     )
+                    bounty_res = open_governance.settle_bounty_on_verify_locked(
+                        self, task=task, sub=sub, kind="refute", now=now
+                    )
+                    if bounty_res is not None:
+                        outcome["bounty"] = bounty_res
                     self._supersede_pending_hard_flags_locked(task["id"], now)
                     affected_parents = [
                         r["parent_id"]
@@ -4089,6 +4135,12 @@ class PlatformStore:
                         """,
                         (asm_mod, sha, decl, sub_ref, now, parent_id),
                     )
+                    from . import open_governance
+                    bounty_asm_res = open_governance.settle_bounty_on_assembly_locked(
+                        self, parent=parent, reduction=red, sub_ref=sub_ref, now=now
+                    )
+                    if bounty_asm_res is not None:
+                        outcome["bounty"] = bounty_asm_res
                     self._supersede_pending_hard_flags_locked(parent_id, now)
                     outcome["parent_id"] = parent_id
                     outcome["affected_parents"] = [parent_id]
@@ -5033,6 +5085,15 @@ class PlatformStore:
                     if self.three_db_lifecycle is not None:
                         from .bridge import queue_bound_job
                         queue_bound_job(self._conn, job, "cancelled", now)
+                elif job["kind"] == "check_statement":
+                    from . import open_governance
+                    open_governance.on_bounty_statement_checked_locked(
+                        self,
+                        job_id=parent_job_id,
+                        final_verdict="rejected",
+                        published_tasks=[],
+                        now=now,
+                    )
                 return {"ok": True, "job_id": parent_job_id, "event_type": "cancelled"}
 
             # event_type == "completed"
@@ -5269,6 +5330,19 @@ class PlatformStore:
                 (norm,),
             ).fetchone()
             pts += int(hf_row["pts"] or 0) if hf_row else 0
+        has_sc = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='self_claims'"
+        ).fetchone()
+        if has_sc:
+            sc_row = db.execute(
+                """
+                SELECT COALESCE(SUM(promotion_official_pts), 0) AS pts
+                FROM self_claims
+                WHERE status = 'promoted' AND promotion_official_pts > 0 AND lower(handle) = ?
+                """,
+                (norm,),
+            ).fetchone()
+            pts += int(sc_row["pts"] or 0) if sc_row else 0
         return max(0, pts)
 
     def _get_contributor_total_points_locked(self, *, handle: str = "", github_uid: int | None = None) -> int:
@@ -5596,6 +5670,13 @@ class PlatformStore:
             ).fetchone()
             if not task or task["visibility"] != "public" or task["desk_visibility"] != "public":
                 raise StoreError("task_not_found", f"task {tid!r} not found", status=404)
+            from . import open_governance
+            if open_governance.is_non_official_task_locked(self._conn, task):
+                raise StoreError(
+                    "non_official_task_hard_flag_forbidden",
+                    "ultra-hard problem flags (Ledger A reward) are only allowed on official tasks",
+                    status=403,
+                )
 
             live_status = task["status"]
             if live_status == "open" and self.desk_task_status is not None:
@@ -5975,6 +6056,13 @@ class PlatformStore:
                 )
                 superseded_conflict = True
             elif dec == "approve":
+                from . import open_governance
+                if task is not None and open_governance.is_non_official_task_locked(self._conn, task):
+                    raise StoreError(
+                        "non_official_task_hard_flag_forbidden",
+                        "cannot approve Ledger A hard-flag reward on a non-official bounty or community-route task",
+                        status=409,
+                    )
                 points = policy.HARD_FLAG_REWARD_POINTS
                 run_id = -(policy.HARD_FLAG_RUN_ID_BASE + fid)
                 adj_reason = f"hard_flag:{fid}:approved"

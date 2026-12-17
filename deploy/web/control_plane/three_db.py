@@ -301,6 +301,8 @@ TASK_RATINGS_STATEMENTS = (
 )
 TASK_RATINGS_DDL = ";\n".join(TASK_RATINGS_STATEMENTS) + ";\n"
 
+from .open_governance import OPEN_GOVERNANCE_DDL, OPEN_GOVERNANCE_STATEMENTS  # noqa: E402,F401
+
 
 def connect_store(service):
     from ..core_postgres import connect
@@ -402,6 +404,7 @@ def bind_submission(db, task, revision, head, handle, kind, module, files, now, 
 
 def record_native_refutation(db, task, sub, job_id, entry_sha, now):
     """Keep the Desk's refutation index for bearer submissions with no ticket."""
+    from . import open_governance
     from .bridge import _deterministic_run_id
     run = _deterministic_run_id(
         f"v3:{job_id}:{task['id']}:{sub['module']}:{entry_sha}", timestamp=now
@@ -410,12 +413,13 @@ def record_native_refutation(db, task, sub, job_id, entry_sha, now):
         WHERE desk=? AND entity='goldbach_leases' RETURNING last_id""", (task['desk'],)).fetchone()
     if not sequence:
         raise LifecycleError('缺少正式租约序列')
+    pts = 0 if open_governance.is_non_official_task_locked(db, task) else None
     db.execute("""INSERT INTO goldbach_leases(
         desk,lease_seq,task_rev,token_hash,gap,statement_sha256,handle,ip_key,
-        claimed_at,expires_at,absolute_expires_at,run_id,kind,target_module,finished_at,verdict)
-        VALUES(?,?,?,?,?,?,?,'v3-worker',?,?,?,?,'refute',?,?,'ACCEPTED')""",
+        claimed_at,expires_at,absolute_expires_at,run_id,kind,target_module,finished_at,verdict,points)
+        VALUES(?,?,?,?,?,?,?,'v3-worker',?,?,?,?,'refute',?,?,'ACCEPTED',?)""",
         (task['desk'], sequence[0], task['task_rev'], f'v3ref:{run}', task['id'], task['statement_sha256'],
-         sub['handle'], now, now, now, run, sub['module'], now))
+         sub['handle'], now, now, now, run, sub['module'], now, pts))
 
 
 def archive_job(store, job_id, module, payload, now):

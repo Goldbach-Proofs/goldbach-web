@@ -283,6 +283,8 @@ def verify(root, merged, report):
             global_tables["platform"].update(schema.AGENT_EXCHANGE_TABLES)
         if schema.has_task_ratings(plat_tables):
             global_tables["platform"].update(schema.TASK_RATING_TABLES)
+        if schema.has_open_governance(plat_tables):
+            global_tables["platform"].update(schema.OPEN_GOVERNANCE_TABLES)
     for name, (target, _) in GLOBAL.items():
         expected[target].update(global_tables[name])
     expected[CORE] |= (DESK_TABLES - {"reductions"}) | {"desk_reductions"} | DYNAMIC | REPLAYS | RECOVERY
@@ -300,6 +302,8 @@ def verify(root, merged, report):
                 expected[CORE].update(schema.TASK_RATING_TABLES)
             if name == CORE and schema.validate_proofmesh(db):
                 expected[CORE].update(schema.PROOFMESH_TABLES)
+            if name == CORE and schema.validate_open_governance(db):
+                expected[CORE].update(schema.OPEN_GOVERNANCE_TABLES)
             require(tables == expected[name] | AUX[name], f"{name} 业务表或辅助表清单不符")
             require(views == (VIEWS if name == CORE else set()), f"{name} 视图清单不符")
             require(sequence_map(db).keys() == (GLOBAL_IDS.keys() & tables), f"{name} 全局序列清单异常")

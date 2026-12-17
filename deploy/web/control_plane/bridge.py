@@ -1466,13 +1466,23 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goldbach_leases'"
                 ).fetchone():
                     now_ref = int(time.time())
+                    gap_meta = desk_obj.gaps.get(task_id) or {}
+                    ref_points = (
+                        0
+                        if (
+                            gap_meta.get("non_official")
+                            or str(task["origin"] or "") == "bounty"
+                            or int(task["points_base"] if task["points_base"] is not None else 1) == 0
+                        )
+                        else None
+                    )
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO goldbach_leases (
                             token_hash, gap, statement_sha256, handle, ip_key,
                             claimed_at, expires_at, absolute_expires_at,
-                            run_id, kind, target_module, finished_at, verdict
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'refute', ?, ?, 'ACCEPTED')
+                            run_id, kind, target_module, finished_at, verdict, points
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'refute', ?, ?, 'ACCEPTED', ?)
                         """,
                         (
                             f"v3ref:{run_id}",
@@ -1486,6 +1496,7 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
                             run_id,
                             module,
                             now_ref,
+                            ref_points,
                         ),
                     )
                 if external_state is not None:
@@ -2247,6 +2258,26 @@ def sync_dynamic_tasks_to_desks(
                 """,
                 params,
             ).fetchall()
+        active_community_routes: set[tuple[str, str]] = set()
+        bounty_by_task: dict[str, dict[str, Any]] = {}
+        try:
+            from . import open_governance
+            if open_governance.conn_has_tables(store._conn):
+                active_community_routes = {
+                    (str(r["desk"]), str(r["route_id"]))
+                    for r in store._conn.execute(
+                        "SELECT desk, route_id FROM community_routes WHERE status = 'active' AND tier = 'community'"
+                    ).fetchall()
+                }
+                bounty_by_task = {
+                    str(r["task_id"]): dict(r)
+                    for r in store._conn.execute(
+                        "SELECT id, task_id, status, opens_at, expires_at FROM bounties WHERE task_id IS NOT NULL"
+                    ).fetchall()
+                }
+        except Exception:
+            active_community_routes = set()
+            bounty_by_task = {}
 
     touched_desks: set[str] = set()
     synced = 0
@@ -2416,11 +2447,38 @@ def sync_dynamic_tasks_to_desks(
             else:
                 gap.pop("claims_closed", None)
                 gap.pop("claims_closed_reason", None)
-            points_base = max(1, int(row["points_base"] or 1))
-            if points_base > 1:
-                gap["points_base"] = points_base
+            row_route = str(row["route_id"] or "").strip()
+            binfo = bounty_by_task.get(tid)
+            is_non_official = (
+                str(row["origin"] or "") == "bounty"
+                or binfo is not None
+                or (slug, row_route) in active_community_routes
+            )
+            if is_non_official:
+                gap["non_official"] = True
+                gap["points_base"] = 0
             else:
-                gap.pop("points_base", None)
+                gap.pop("non_official", None)
+                points_base = max(1, int(row["points_base"] or 1))
+                if points_base > 1:
+                    gap["points_base"] = points_base
+                else:
+                    gap.pop("points_base", None)
+            if binfo is not None:
+                if binfo["status"] == "pending_open" and binfo.get("opens_at"):
+                    gap["bounty_opens_at"] = int(binfo["opens_at"])
+                else:
+                    gap.pop("bounty_opens_at", None)
+                if binfo.get("expires_at"):
+                    gap["bounty_expires_at"] = int(binfo["expires_at"])
+                else:
+                    gap.pop("bounty_expires_at", None)
+                if binfo["status"] not in ("pending_open", "open"):
+                    gap["claims_closed"] = True
+                    gap["claims_closed_reason"] = f"bounty_{binfo['status']}"
+            else:
+                gap.pop("bounty_opens_at", None)
+                gap.pop("bounty_expires_at", None)
             desk_obj.gaps[tid] = gap
             desk_obj.statement_hashes[tid] = hashlib.sha256(gap["statement"].encode("utf-8")).hexdigest()
             if service is not None:
@@ -2469,9 +2527,27 @@ def sync_dynamic_tasks_to_desks(
             gap["claims_closed"] = True
             if closed_reason:
                 gap["claims_closed_reason"] = closed_reason
-        points_base = max(1, int(row["points_base"] or 1))
-        if points_base > 1:
-            gap["points_base"] = points_base
+        binfo = bounty_by_task.get(tid)
+        is_non_official = (
+            str(row["origin"] or "") == "bounty"
+            or binfo is not None
+            or (slug, str(row["route_id"] or "").strip()) in active_community_routes
+        )
+        if is_non_official:
+            gap["non_official"] = True
+            gap["points_base"] = 0
+        else:
+            points_base = max(1, int(row["points_base"] or 1))
+            if points_base > 1:
+                gap["points_base"] = points_base
+        if binfo is not None:
+            if binfo["status"] == "pending_open" and binfo.get("opens_at"):
+                gap["bounty_opens_at"] = int(binfo["opens_at"])
+            if binfo.get("expires_at"):
+                gap["bounty_expires_at"] = int(binfo["expires_at"])
+            if binfo["status"] not in ("pending_open", "open"):
+                gap["claims_closed"] = True
+                gap["claims_closed_reason"] = f"bounty_{binfo['status']}"
         desk_obj.gaps[tid] = gap
         desk_obj.statement_hashes[tid] = hashlib.sha256(stmt.encode("utf-8")).hexdigest()
         if isinstance(gap_desks, dict):

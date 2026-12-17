@@ -86,6 +86,33 @@ PROOFMESH_TABLES = frozenset({
     "proofmesh_distribution_awards",
 })
 PROOFMESH_OBJECTS = frozenset({*(("table", table) for table in PROOFMESH_TABLES)})
+OPEN_GOVERNANCE_TABLES = frozenset({
+    "point_wallets",
+    "point_ledger",
+    "bounties",
+    "bounty_pledges",
+    "community_routes",
+    "thanks_vouchers",
+    "thanks_pair_cooldowns",
+    "thanks_transfers",
+    "self_claims",
+    "lemma_citation_observations",
+})
+OPEN_GOVERNANCE_OBJECTS = frozenset({
+    *(("table", table) for table in OPEN_GOVERNANCE_TABLES),
+    ("index", "idx_point_ledger_identity_created"),
+    ("index", "idx_point_ledger_ref"),
+    ("index", "idx_bounties_status_expires"),
+    ("index", "idx_bounties_creator_status"),
+    ("index", "idx_bounty_pledges_bounty"),
+    ("index", "idx_community_routes_owner_status"),
+    ("index", "idx_thanks_vouchers_owner_status"),
+    ("index", "idx_thanks_transfers_pair_created"),
+    ("index", "idx_thanks_transfers_to_created"),
+    ("index", "idx_self_claims_month_slot"),
+    ("index", "idx_self_claims_parent_once"),
+    ("index", "idx_lemma_citations_target"),
+})
 SHARED_STORES = frozenset({"actor-moderation", "github-device", "contributor-links",
                            "task-display", "page-views", "link-clicks"})
 
@@ -148,6 +175,20 @@ def create_proofmesh(conn):
             conn.execute(statement)
 
 
+def has_open_governance(tables):
+    """Open governance tables upgrade atomically."""
+    present = OPEN_GOVERNANCE_TABLES.intersection(tables)
+    if present and present != OPEN_GOVERNANCE_TABLES:
+        raise ValueError(f"platform 开放治理表缺失 {sorted(OPEN_GOVERNANCE_TABLES - present)}")
+    return bool(present)
+
+
+def create_open_governance(conn):
+    for statement in _sections()["open-governance"].split(";"):
+        if statement.strip():
+            conn.execute(statement)
+
+
 @lru_cache(maxsize=1)
 def _sections():
     sql = Path(__file__).with_name("source_schemas.sql").read_text(encoding="utf-8")
@@ -176,8 +217,8 @@ def has_telemetry(conn, table):
 
 def create_empty(conn, name, *, include_recovery=False, include_click_targets=False,
                  include_mirrored_logos=False, include_desk_profiles=False, include_hard_flags=False,
-                 include_agent_exchange=False, include_task_ratings=False, include_open_gap=False,
-                 include_telemetry=False):
+                 include_agent_exchange=False, include_task_ratings=False, include_open_governance=False,
+                 include_open_gap=False, include_telemetry=False):
     """Create a schema-only fixture matching the 2026-12-08 source or its dev upgrade."""
     if name not in ALL_SOURCES:
         raise ValueError(f"未知源库 {name}")
@@ -195,6 +236,8 @@ def create_empty(conn, name, *, include_recovery=False, include_click_targets=Fa
             conn.executescript(_sections()["agent-exchange"])
         if name == "platform" and include_task_ratings:
             conn.executescript(_sections()["task-ratings"])
+        if name == "platform" and include_open_governance:
+            conn.executescript(_sections()["open-governance"])
         if name == "platform" and include_telemetry:
             conn.executescript(_sections()["submission-telemetry"])
         return
@@ -246,7 +289,7 @@ def _signature(kind, sql):
 
 
 def _catalog(conn, *, points_only=False, agent_exchange_only=False, task_ratings_only=False,
-             proofmesh_only=False):
+             proofmesh_only=False, open_governance_only=False):
     result = {}
     # Implicit autoindexes (SQL NULL) follow from the checked UNIQUE/PK clauses.
     for kind, name, owner, sql in conn.execute(
@@ -265,6 +308,9 @@ def _catalog(conn, *, points_only=False, agent_exchange_only=False, task_ratings
             continue
         if (proofmesh_only and key not in PROOFMESH_OBJECTS
                 and owner not in PROOFMESH_TABLES and name not in PROOFMESH_TABLES):
+            continue
+        if (open_governance_only and key not in OPEN_GOVERNANCE_OBJECTS
+                and owner not in OPEN_GOVERNANCE_TABLES and name not in OPEN_GOVERNANCE_TABLES):
             continue
         if key in result:
             raise ValueError(f"重复结构对象 {kind} {name}")
@@ -317,6 +363,15 @@ def validate_proofmesh(conn):
         return False
     if actual != _expected(("proofmesh-distributions",)):
         raise ValueError("ProofMesh 分账表结构不符")
+    return True
+
+
+def validate_open_governance(conn):
+    actual = _catalog(conn, open_governance_only=True)
+    if not actual:
+        return False
+    if actual != _expected(("open-governance",)):
+        raise ValueError("开放治理表结构不符")
     return True
 
 
@@ -378,6 +433,8 @@ def validate(conn, name):
         sections.append("agent-exchange")
     if name == "platform" and has_task_ratings(t for kind, t in actual if kind == "table"):
         sections.append("task-ratings")
+    if name == "platform" and has_open_governance(t for kind, t in actual if kind == "table"):
+        sections.append("open-governance")
     if name == "platform" and has_telemetry(conn, "submissions"):
         sections.append("submission-telemetry")
     unopened = False
