@@ -589,28 +589,51 @@ def authoritative_pool(conn, batch: dict) -> int | None:
     return None
 
 
-def collective_uid(conn, batch: dict) -> int | None:
-    """The account that holds the run's first-solution credit (lease owner).
+def collective_owner(conn, batch: dict) -> tuple[int, str] | None:
+    """Return ``(github_uid, handle)`` for the account holding first-solution credit.
 
     The distribution posts the members' shares and books an equal negative
     offset against this account so the site total stays at the pool instead of
-    double-crediting (the lease already added the pool here).
+    double-crediting (the lease already added the pool here). Using the lease's
+    real ``handle`` (falling back to the matching batch member login, and only
+    lastly ``uid:<id>``) ensures per-desk leaderboards (grouped by ``handle``)
+    and site-wide rankings (latest ``handle`` per UID) stay accurate.
     """
     tables = _existing_tables(conn)
     if "goldbach_leases" not in tables:
         return None
-    if _has_desk_column(conn, "goldbach_leases"):
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(goldbach_leases)")}
+    select_cols = "github_uid, handle" if "handle" in cols else "github_uid"
+    if "desk" in cols:
         row = conn.execute(
-            "SELECT github_uid FROM goldbach_leases WHERE desk = ? AND run_id = ?",
+            f"SELECT {select_cols} FROM goldbach_leases WHERE desk = ? AND run_id = ?",
             (batch["desk"], batch["run_id"]),
         ).fetchone()
     else:
         row = conn.execute(
-            "SELECT github_uid FROM goldbach_leases WHERE run_id = ?", (batch["run_id"],)
+            f"SELECT {select_cols} FROM goldbach_leases WHERE run_id = ?",
+            (batch["run_id"],),
         ).fetchone()
-    if row is not None and row[0] is not None:
-        return int(row[0])
-    return None
+    if row is None or row[0] is None:
+        return None
+    uid = int(row[0])
+    handle = str(row[1]).strip() if "handle" in cols and row[1] else ""
+    if not handle:
+        handle = next(
+            (
+                str(m["login"]).strip()
+                for m in batch.get("members", ())
+                if m.get("uid") == uid and m.get("login")
+            ),
+            "",
+        )
+    return uid, (handle or f"uid:{uid}")
+
+
+def collective_uid(conn, batch: dict) -> int | None:
+    """The account UID that holds the run's first-solution credit (lease owner)."""
+    owner = collective_owner(conn, batch)
+    return owner[0] if owner is not None else None
 
 
 def _commit(conn) -> None:
@@ -822,14 +845,15 @@ def _record_posted(conn, batch: dict, awards: list[tuple[int, int]], now: int, s
         )
     # Book the equal negative offset against the account that holds the
     # first-solution credit so the site total stays at the pool (1x), not 2x.
-    collective = collective_uid(conn, batch)
+    owner = collective_owner(conn, batch)
     pool_total = sum(points for _, points in awards)
-    if collective is not None and pool_total > 0:
+    if owner is not None and pool_total > 0:
+        owner_uid, owner_handle = owner
         insert_point_adjustment(
             conn,
             batch,
-            f"uid:{collective}",
-            collective,
+            owner_handle,
+            owner_uid,
             -pool_total,
             reason + OFFSET_REASON_SUFFIX,
             None,
@@ -987,6 +1011,8 @@ def main(argv=None) -> int:
             )
 
     if args.environment:
+        if args.db:
+            parser.error("三库模式不允许 --db，请使用 --state-dir 搭配 --environment")
         # Three-DB mode goes through the scoped lifecycle, never a raw path.
         # `admin_db.connection` reads `args.list` even when the subcommand has
         # no list flag (X4); both commands below are writes, so it is False.
@@ -994,7 +1020,14 @@ def main(argv=None) -> int:
         with admin_db.connection(args, parser, credit_points.open_verdicts, desk=False) as conn:
             run(conn)
     else:
-        conn = credit_points.open_verdicts(args.db)
+        if args.db and args.state_dir:
+            parser.error("--db 与 --state-dir 不能同时指定")
+        raw_target = args.db or (admin_db.state_dir(args, parser) / "verdicts.sqlite3")
+        try:
+            target = admin_db.legacy_path(raw_target)
+        except ValueError as exc:
+            parser.error(str(exc))
+        conn = credit_points.open_verdicts(target)
         try:
             run(conn)
         finally:

@@ -72,6 +72,7 @@ _AUTH_PROTECTED_PREFIXES = (
     "/api/v1/",
     "/api/verdict",
     "/api/desk/",
+    "/api/internal/",
     "/internal/",
 )
 _KNOWN_MIRROR_APEX = {
