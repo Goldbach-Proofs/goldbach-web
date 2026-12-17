@@ -92,10 +92,14 @@ class _BaseOpenGovernanceTest(unittest.TestCase):
         }
         self.store.contributor_points_fn = lambda handle, uid=None: self.official_points.get(str(handle or "").lower(), 0)
 
-        # Enable all open governance pilot flags for tests
+        # Enable all open governance pilot flags explicitly for full-suite tests
         cfg = open_governance.default_config()
         cfg["enabled"] = True
+        cfg["bounties_enabled"] = True
+        cfg["community_routes_enabled"] = True
+        cfg["thanks_enabled"] = True
         cfg["self_claims_enabled"] = True
+        cfg["citations_enabled"] = True
         cfg["bounty_publish_delay_sec"] = 600
         open_governance.save_settings(self.store, cfg, actor_handle="admin-root", note="enable test pilot")
 
@@ -1323,15 +1327,460 @@ class OpenGovernanceAdversarialRegressionTest(_BaseOpenGovernanceTest):
         )
         self.assertEqual(st_pr, 200)
         self.assertEqual(self.store._cp_contributor_points_on_conn(self.store._conn, "dave"), 50)
-        # Attempting to revoke a promoted self-claim MUST fail (409)!
-        st_rv, err_rv = self._req(
+        # RFC v1.1 §634 & AC-6: Promoted self-claims MUST be revocable with full official-point & reputation reversal!
+        st_rv, rv = self._req(
             "POST",
             f"/api/v1/admin/self-claims/{cid}/revoke",
-            {"reason": "should fail on promoted"},
+            {"reason": "incorrect assumption discovered post-promotion"},
             token=self.admin_token,
         )
-        self.assertEqual(st_rv, 409)
-        self.assertEqual(err_rv["error"], "invalid_state")
+        self.assertEqual(st_rv, 200)
+        self.assertEqual(rv["self_claim"]["status"], "revoked")
+        self.assertEqual(self.store._cp_contributor_points_on_conn(self.store._conn, "dave"), 0)
+        # Second revoke must fail cleanly with 409 already_revoked
+        st_rv2, err_rv2 = self._req(
+            "POST",
+            f"/api/v1/admin/self-claims/{cid}/revoke",
+            {"reason": "duplicate revoke attempt"},
+            token=self.admin_token,
+        )
+        self.assertEqual(st_rv2, 409)
+        self.assertEqual(err_rv2["error"], "already_revoked")
+
+    def test_codex_1_disabled_queries_create_zero_wallets_and_uniform_initial_cap(self):
+        # Reset to conservative default config (ALL feature flags False).
+        defaults = open_governance.default_config()
+        for flag in ("enabled", "bounties_enabled", "community_routes_enabled",
+                     "thanks_enabled", "self_claims_enabled", "citations_enabled"):
+            self.assertFalse(defaults[flag], f"default {flag} must be False")
+        open_governance.save_settings(self.store, defaults, actor_handle="admin-root", note="reset to defaults")
+
+        # Two equal 25,000-pt users. Alice queries wallet & vouchers while disabled -> MUST return 503 and write ZERO rows!
+        self.official_points["alice"] = 25000
+        self.official_points["bob"] = 25000
+        st_w, err_w = self._req("GET", "/api/v1/wallet", token=self.alice_token)
+        self.assertEqual(st_w, 503)
+        self.assertEqual(err_w["error"], "open_governance_disabled")
+        st_v, err_v = self._req("GET", "/api/v1/thanks/vouchers", token=self.alice_token)
+        self.assertEqual(st_v, 503)
+        self.assertEqual(err_v["error"], "open_governance_disabled")
+        self.assertEqual(self.store._conn.execute("SELECT COUNT(*) FROM point_wallets").fetchone()[0], 0)
+        self.assertEqual(self.store._conn.execute("SELECT COUNT(*) FROM point_ledger").fetchone()[0], 0)
+        self.assertEqual(self.store._conn.execute("SELECT COUNT(*) FROM thanks_vouchers").fetchone()[0], 0)
+
+        # Now admin sets initial_spendable_cap=100 and enables ONLY Phase 1 (enabled + bounties_enabled).
+        st_cfg, saved = self._req(
+            "POST",
+            "/api/v1/admin/open-governance/settings",
+            {"config": {"enabled": True, "bounties_enabled": True, "initial_spendable_cap": 100}},
+            token=self.admin_token,
+        )
+        self.assertEqual(st_cfg, 200)
+        self.assertTrue(saved["enabled"])
+        self.assertTrue(saved["bounties_enabled"])
+        self.assertFalse(saved["thanks_enabled"])
+        self.assertFalse(saved["community_routes_enabled"])
+        self.assertFalse(saved["self_claims_enabled"])
+
+        # Both Alice and Bob query wallet -> BOTH receive IDENTICAL 100 spendable balance (zero timing bias) & 0 vouchers!
+        _, aw = self._req("GET", "/api/v1/wallet", token=self.alice_token)
+        _, bw = self._req("GET", "/api/v1/wallet", token=self.bob_token)
+        self.assertEqual(aw["ledgers"]["spendable_balance"], 100)
+        self.assertEqual(bw["ledgers"]["spendable_balance"], 100)
+        self.assertEqual(aw["thanks"]["available_vouchers"], 0)
+        self.assertEqual(bw["thanks"]["available_vouchers"], 0)
+
+    def test_codex_2_partial_config_update_preserves_existing_settings(self):
+        # Start from defaults, set cap=100 & bounties_enabled=True
+        defaults = open_governance.default_config()
+        open_governance.save_settings(self.store, defaults, actor_handle="admin-root")
+        open_governance.save_settings(
+            self.store, {"initial_spendable_cap": 100, "bounties_enabled": True}, actor_handle="admin-root"
+        )
+        # Partial update touching only enabled + self_claims_enabled MUST preserve cap=100 and bounties_enabled=True,
+        # and MUST NOT silently turn on thanks_enabled / community_routes_enabled / citations_enabled!
+        st, out = self._req(
+            "POST",
+            "/api/v1/admin/open-governance/settings",
+            {"config": {"enabled": True, "self_claims_enabled": False}},
+            token=self.admin_token,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(out["enabled"])
+        self.assertTrue(out["bounties_enabled"])
+        self.assertEqual(out["initial_spendable_cap"], 100)
+        self.assertFalse(out["community_routes_enabled"])
+        self.assertFalse(out["thanks_enabled"])
+        self.assertFalse(out["citations_enabled"])
+        self.assertFalse(out["self_claims_enabled"])
+
+        # Unknown key rejected with 400
+        st_bad, err_bad = self._req(
+            "POST",
+            "/api/v1/admin/open-governance/settings",
+            {"config": {"bounty_enabled": True}},
+            token=self.admin_token,
+        )
+        self.assertEqual(st_bad, 400)
+        self.assertEqual(err_bad["error"], "invalid_open_governance_config")
+
+    def test_codex_3_end_to_end_self_claim_promotion_no_voucher_and_3db_reversal(self):
+        # Real end-to-end flow: user submits real Lean proof on an active community route (0 Ledger A pts),
+        # verifies via CI callback, submits self-claim, gets promoted (+50 official pts on 1,950 base -> 2,000),
+        # MUST NOT mint any thanks voucher or spendable balance, and then admin revokes it with full reversal!
+        dave_info = self.store.issue_token("e2e-dave", ["submit"])
+        dave = {"actor_id": dave_info["actor_id"], "handle": "e2e-dave"}
+        dave_tok = dave_info["token"]
+
+        # Create an active community route (while Alice still has 25k T4 points) so the isolated
+        # Community.SelfClaims.* proof scores 0 Ledger A points.
+        st_cr, cr_res = self._req(
+            "POST",
+            "/api/v1/community-routes",
+            {"desk": "goldbach", "route_id": "comm-self-e2e", "title_zh": "自研测试路线", "sample_tasks": [{"id": "s1"}]},
+            token=self.alice_token,
+        )
+        self.assertEqual(st_cr, 201)
+        self._req("POST", f"/api/v1/admin/community-routes/{cr_res['community_route']['id']}/approve", {"note": "ok"}, token=self.admin_token)
+
+        # Give e2e-dave 1,950 official points via a real official submission (no contributor_points_fn override).
+        self.store.contributor_points_fn = None
+        now = int(time.time())
+        self.store._conn.execute(
+            """INSERT INTO tasks(id, desk, route_id, module, file, statement, statement_sha256,
+               origin, status, points_base, opened_at, created_at, updated_at)
+               VALUES('T_OFF_1950', 'goldbach', 'default', 'Conjectures.Goldbach.Off1950',
+               'Conjectures/Goldbach/Off1950.lean', 'True', ?, 'dynamic', 'proved', 1, ?, ?, ?)""",
+            ("7" * 64, now, now, now),
+        )
+        self.store._conn.execute(
+            """INSERT INTO submissions(id, desk, task_id, kind, module, entry_file, actor_id, handle,
+               bundle_sha256, file_count, total_bytes, files_json, uses_grh, state, points_awarded, created_at)
+               VALUES('sub_off_1950', 'goldbach', 'T_OFF_1950', 'prove', 'Conjectures.Goldbach.Off1950',
+               'Conjectures/Goldbach/Off1950.lean', ?, 'e2e-dave', ?, 1, 10, '[]', 0, 'accepted', 1950, ?)""",
+            (dave["actor_id"], "7" * 64, now),
+        )
+
+        # Insert a real open task under Community.SelfClaims.* on that community route & submit via store.create_submission!
+        self.store._conn.execute(
+            """INSERT INTO tasks(id, desk, route_id, module, file, statement, statement_sha256,
+               origin, status, points_base, opened_at, created_at, updated_at)
+               VALUES('T_SC_E2E', 'goldbach', 'comm-self-e2e', 'Community.SelfClaims.E2ELemma',
+               'lean/Community/SelfClaims/E2ELemma.lean', '∀ n : Nat, n + 0 = n', ?, 'dynamic', 'open', 0, ?, ?, ?)""",
+            ("6" * 64, now, now, now),
+        )
+        sub_res = self.store.create_submission(
+            task_id="T_SC_E2E",
+            kind="prove",
+            files={"lean/Community/SelfClaims/E2ELemma.lean": b"theorem t (n : Nat) : n + 0 = n := by omega\n"},
+            actor={**dave, "scopes": ("submit",)},
+        )
+        v_out = self._complete_job(
+            sub_res["job_id"],
+            {
+                "verdict": "accepted",
+                "diagnostic": "ok",
+                "manifest": {
+                    "entry_module": "Community.SelfClaims.E2ELemma",
+                    "entry_file": "lean/Community/SelfClaims/E2ELemma.lean",
+                    "module": "Community.SelfClaims.E2ELemma",
+                    "rests_on": [],
+                    "defs": [],
+                },
+            },
+        )
+        self.assertEqual(v_out["points_awarded"], 0)
+
+        # Check pre-promotion wallet: 1950 official pts, 0 vouchers, 1950 spendable
+        _, w_pre = self._req("GET", "/api/v1/wallet", token=dave_tok)
+        self.assertEqual(w_pre["ledgers"]["official_points"], 1950)
+        self.assertEqual(w_pre["ledgers"]["spendable_balance"], 1950)
+        self.assertEqual(w_pre["thanks"]["available_vouchers"], 0)
+
+        # Submit self-claim through HTTP API
+        st_sc, sc_res = self._req(
+            "POST",
+            "/api/v1/self-claims",
+            {
+                "desk": "goldbach",
+                "parent_task_id": "T_OFF_1950",
+                "submission_id": sub_res["submission_id"],
+                "module_name": "Community.SelfClaims.E2ELemma",
+            },
+            token=dave_tok,
+        )
+        self.assertEqual(st_sc, 201)
+        cid = sc_res["self_claim"]["id"]
+
+        # Create 3DB point_adjustments + desk_sequences tables to verify both +50 and -50 adjustment rows!
+        self.store._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS desk_sequences (desk TEXT, entity TEXT, last_id INTEGER, PRIMARY KEY (desk, entity));
+            CREATE TABLE IF NOT EXISTS point_adjustments (
+                desk TEXT, id INTEGER, handle TEXT, github_uid INTEGER, points INTEGER,
+                reason TEXT, gap TEXT, run_id INTEGER, effective_at INTEGER, created_at INTEGER
+            );
+        """)
+        # Promote with +50 official points -> crosses 2,000 official points, MUST mint 0 vouchers and 0 spendable!
+        st_p, _ = self._req(
+            "POST",
+            f"/api/v1/admin/self-claims/{cid}/promote",
+            {"official_bonus_points": 50, "note": "math-group approved"},
+            token=self.admin_token,
+        )
+        self.assertEqual(st_p, 200)
+        _, w_post = self._req("GET", "/api/v1/wallet", token=dave_tok)
+        self.assertEqual(w_post["ledgers"]["official_points"], 2000)
+        self.assertEqual(w_post["ledgers"]["spendable_balance"], 1950)  # NO derivative spendable!
+        self.assertEqual(w_post["thanks"]["available_vouchers"], 0)  # NO voucher minted on promotion!
+        _, v_list = self._req("GET", "/api/v1/thanks/vouchers", token=dave_tok)
+        self.assertEqual(len(v_list["vouchers"]), 0)
+
+        # Revoke promoted self-claim -> reverses BOTH official +50 (via point_adjustments -50 & status='revoked')
+        # AND reputation +30 (via append-only point_ledger reversal), freezes for 60d!
+        st_r, r_res = self._req(
+            "POST",
+            f"/api/v1/admin/self-claims/{cid}/revoke",
+            {"reason": "hidden axiom discovered"},
+            token=self.admin_token,
+        )
+        self.assertEqual(st_r, 200)
+        self.assertEqual(r_res["self_claim"]["status"], "revoked")
+        _, w_rev = self._req("GET", "/api/v1/wallet", token=dave_tok)
+        self.assertEqual(w_rev["ledgers"]["official_points"], 1950)
+        self.assertEqual(w_rev["ledgers"]["reputation_self_claim"], 0)
+        self.assertEqual(w_rev["thanks"]["available_vouchers"], 0)
+        self.assertTrue(w_rev["has_active_strike"])
+
+        adj_rows = self.store._conn.execute(
+            "SELECT points, reason FROM point_adjustments WHERE handle = 'e2e-dave' ORDER BY id ASC"
+        ).fetchall()
+        self.assertEqual([(int(r["points"]), r["reason"]) for r in adj_rows], [
+            (50, f"self_claim:{cid}:promoted"),
+            (-50, f"self_claim:{cid}:revoked_reversal"),
+        ])
+
+    def test_codex_4_bounty_expiry_sweeper_automatic_catchup_and_idempotency(self):
+        cfg = open_governance.get_settings(self.store)
+        cfg["bounty_publish_delay_sec"] = 0
+        open_governance.save_settings(self.store, cfg, actor_handle="admin-root")
+
+        _, r = self._req(
+            "POST",
+            "/api/v1/bounties",
+            {"desk": "goldbach", "stake": 80, "task": self._sample_bounty_task("autosweep")},
+            token=self.alice_token,
+            headers={"Idempotency-Key": "bounty-autosweep-1"},
+        )
+        bid = r["bounty"]["id"]
+        out = self._complete_job(r["bounty"]["draft_job_id"], {"verdict": "accepted"})
+        tid = out["bounty"]["task_id"]
+
+        # Simulate downtime where bounty expires in the past while sweeper is stopped
+        self.store._conn.execute("UPDATE bounties SET expires_at = ? WHERE id = ?", (int(time.time()) - 5, bid))
+
+        # Start sweeper -> immediate catch-up automatically refunds 76, burns 4, closes task!
+        sweeper = open_governance.BountyExpirySweeper(self.store, interval_sec=0.05)
+        sweeper.start()
+        try:
+            deadline = time.monotonic() + 3.0
+            status = "open"
+            while time.monotonic() < deadline:
+                row = self.store._conn.execute("SELECT status, settled_refund, settled_burn FROM bounties WHERE id = ?", (bid,)).fetchone()
+                status = row["status"]
+                if status == "expired_refunded":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(status, "expired_refunded")
+            self.assertEqual(row["settled_refund"], 76)
+            self.assertEqual(row["settled_burn"], 4)
+            t_status = self.store._conn.execute("SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()["status"]
+            self.assertEqual(t_status, "closed")
+            # Repeated sweep is strictly idempotent
+            rep = sweeper.sweep_once()
+            self.assertEqual(rep["expired_count"], 0)
+            _, aw = self._req("GET", "/api/v1/wallet", token=self.alice_token)
+            self.assertEqual(aw["ledgers"]["escrow_locked"], 0)
+        finally:
+            sweeper.stop(timeout=2.0)
+
+    def test_codex_5_bounty_idempotency_key_conflict_on_different_task_or_ttl(self):
+        t1 = self._sample_bounty_task("idemorig")
+        st1, b1 = self._req(
+            "POST",
+            "/api/v1/bounties",
+            {"desk": "goldbach", "stake": 80, "ttl_days": 14, "task": t1},
+            token=self.alice_token,
+            headers={"Idempotency-Key": "strict-idem-1"},
+        )
+        self.assertEqual(st1, 201)
+        # Exact identical retry -> 200 idempotent_replay=True
+        st_same, b_same = self._req(
+            "POST",
+            "/api/v1/bounties",
+            {"desk": "goldbach", "stake": 80, "ttl_days": 14, "task": t1},
+            token=self.alice_token,
+            headers={"Idempotency-Key": "strict-idem-1"},
+        )
+        self.assertEqual(st_same, 200)
+        self.assertTrue(b_same["idempotent_replay"])
+        self.assertEqual(b_same["bounty"]["id"], b1["bounty"]["id"])
+
+        # Same key + different task -> 409 idempotency_key_conflict!
+        st_diff_task, err1 = self._req(
+            "POST",
+            "/api/v1/bounties",
+            {"desk": "goldbach", "stake": 80, "ttl_days": 14, "task": self._sample_bounty_task("idemother")},
+            token=self.alice_token,
+            headers={"Idempotency-Key": "strict-idem-1"},
+        )
+        self.assertEqual(st_diff_task, 409)
+        self.assertEqual(err1["error"], "idempotency_key_conflict")
+
+        # Same key + same task + different ttl_days -> 409 idempotency_key_conflict!
+        st_diff_ttl, err2 = self._req(
+            "POST",
+            "/api/v1/bounties",
+            {"desk": "goldbach", "stake": 80, "ttl_days": 2, "task": t1},
+            token=self.alice_token,
+            headers={"Idempotency-Key": "strict-idem-1"},
+        )
+        self.assertEqual(st_diff_ttl, 409)
+        self.assertEqual(err2["error"], "idempotency_key_conflict")
+
+    def test_codex_6_real_multithreaded_concurrency_races(self):
+        import threading
+
+        cfg = open_governance.get_settings(self.store)
+        cfg["bounty_publish_delay_sec"] = 0
+        open_governance.save_settings(self.store, cfg, actor_handle="admin-root")
+
+        # Race 1: Two concurrent solver verification callbacks on the SAME bounty at a barrier.
+        _, r1 = self._req(
+            "POST",
+            "/api/v1/bounties",
+            {"desk": "goldbach", "stake": 200, "task": self._sample_bounty_task("mtrace1")},
+            token=self.alice_token,
+            headers={"Idempotency-Key": "mt-race-1"},
+        )
+        out1 = self._complete_job(r1["bounty"]["draft_job_id"], {"verdict": "accepted"})
+        tid1 = out1["bounty"]["task_id"]
+        trow1 = self.store._conn.execute("SELECT module, file FROM tasks WHERE id = ?", (tid1,)).fetchone()
+        sub_b = self.store.create_submission(
+            task_id=tid1, kind="prove", files={trow1["file"]: b"theorem t (n : Nat) : n + 1 = 1 + n := by omega\n"},
+            actor={**self.bob, "scopes": ("submit",)},
+        )
+        sub_c = self.store.create_submission(
+            task_id=tid1, kind="prove", files={trow1["file"]: b"theorem t (n : Nat) : n + 1 = 1 + n := by omega\n"},
+            actor={**self.carol, "scopes": ("submit",)},
+        )
+        _, bob_w0 = self._req("GET", "/api/v1/wallet", token=self.bob_token)
+        _, carol_w0 = self._req("GET", "/api/v1/wallet", token=self.carol_token)
+        manifest1 = {"entry_module": trow1["module"], "entry_file": trow1["file"], "module": trow1["module"], "rests_on": [], "defs": []}
+
+        barrier1 = threading.Barrier(2)
+        results1: list[dict] = []
+        errors1: list[Exception] = []
+        def _run_verify(jid: str):
+            try:
+                barrier1.wait(timeout=5)
+                results1.append(self._complete_job(jid, {"verdict": "accepted", "diagnostic": "ok", "manifest": manifest1}))
+            except Exception as exc:
+                errors1.append(exc)
+
+        t_b = threading.Thread(target=_run_verify, args=(sub_b["job_id"],))
+        t_c = threading.Thread(target=_run_verify, args=(sub_c["job_id"],))
+        t_b.start(); t_c.start(); t_b.join(timeout=5); t_c.join(timeout=5)
+        self.assertEqual(errors1, [])
+        self.assertEqual(len(results1), 2)
+        settled = [x for x in results1 if x.get("bounty", {}).get("status") == "settled_proved"]
+        superseded = [x for x in results1 if x.get("submission_state") == "superseded"]
+        self.assertEqual(len(settled), 1)
+        self.assertEqual(len(superseded), 1)
+        _, bob_w1 = self._req("GET", "/api/v1/wallet", token=self.bob_token)
+        _, carol_w1 = self._req("GET", "/api/v1/wallet", token=self.carol_token)
+        # Exactly 200 total credited across both solvers (zero double-pay)!
+        total_gain = (bob_w1["ledgers"]["spendable_balance"] - bob_w0["ledgers"]["spendable_balance"]) + (
+            carol_w1["ledgers"]["spendable_balance"] - carol_w0["ledgers"]["spendable_balance"]
+        )
+        self.assertEqual(total_gain, 200)
+
+        # Race 2: Concurrent verify vs expire_overdue_bounties at a barrier on the SAME bounty.
+        _, r2 = self._req(
+            "POST",
+            "/api/v1/bounties",
+            {"desk": "goldbach", "stake": 200, "task": self._sample_bounty_task("mtrace2")},
+            token=self.alice_token,
+            headers={"Idempotency-Key": "mt-race-2"},
+        )
+        bid2 = r2["bounty"]["id"]
+        out2 = self._complete_job(r2["bounty"]["draft_job_id"], {"verdict": "accepted"})
+        tid2 = out2["bounty"]["task_id"]
+        trow2 = self.store._conn.execute("SELECT module, file FROM tasks WHERE id = ?", (tid2,)).fetchone()
+        sub_b2 = self.store.create_submission(
+            task_id=tid2, kind="prove", files={trow2["file"]: b"theorem t (n : Nat) : n + 1 = 1 + n := by omega\n"},
+            actor={**self.bob, "scopes": ("submit",)},
+        )
+        exp_ts = int(r2["bounty"]["expires_at"]) + 10
+        manifest2 = {"entry_module": trow2["module"], "entry_file": trow2["file"], "module": trow2["module"], "rests_on": [], "defs": []}
+        barrier2 = threading.Barrier(2)
+        errors2: list[Exception] = []
+        def _race_verify():
+            try:
+                barrier2.wait(timeout=5)
+                self._complete_job(sub_b2["job_id"], {"verdict": "accepted", "diagnostic": "ok", "manifest": manifest2})
+            except Exception as exc:
+                errors2.append(exc)
+        def _race_expire():
+            try:
+                barrier2.wait(timeout=5)
+                open_governance.expire_overdue_bounties(self.store, now=exp_ts)
+            except Exception as exc:
+                errors2.append(exc)
+        tv = threading.Thread(target=_race_verify)
+        te = threading.Thread(target=_race_expire)
+        tv.start(); te.start(); tv.join(timeout=5); te.join(timeout=5)
+        self.assertEqual(errors2, [])
+        b2_final = self.store._conn.execute("SELECT * FROM bounties WHERE id = ?", (bid2,)).fetchone()
+        self.assertIn(b2_final["status"], ("settled_proved", "expired_refunded"))
+        self.assertEqual(
+            int(b2_final["settled_payout"]) + int(b2_final["settled_refund"]) + int(b2_final["settled_burn"]),
+            int(b2_final["total_escrow"]),
+        )
+        _, aw_final = self._req("GET", "/api/v1/wallet", token=self.alice_token)
+        self.assertEqual(aw_final["ledgers"]["escrow_locked"], 0)
+
+        # Race 3: Concurrent thanks voucher double-spend race on the SAME voucher!
+        self._req("GET", "/api/v1/wallet", token=self.alice_token)
+        self.official_points["alice"] += 1000
+        _, av = self._req("GET", "/api/v1/thanks/vouchers", token=self.alice_token)
+        vid = av["vouchers"][0]["voucher_id"]
+        bob_key = self.store._conn.execute("SELECT identity_key FROM point_wallets WHERE lower(handle)='bob'").fetchone()["identity_key"]
+        _, bob_rep0 = self._req("GET", "/api/v1/wallet", token=self.bob_token)
+
+        barrier3 = threading.Barrier(2)
+        statuses3: list[int] = []
+        def _race_thanks():
+            barrier3.wait(timeout=5)
+            st_t, _ = self._req(
+                "POST",
+                "/api/v1/thanks",
+                {
+                    "voucher_id": vid,
+                    "to_identity_key": bob_key,
+                    "to_handle": "bob",
+                    "target_kind": "lemma",
+                    "target_id": "M_RACE",
+                    "reason": "concurrent double spend test on same voucher",
+                },
+                token=self.alice_token,
+            )
+            statuses3.append(st_t)
+        tt1 = threading.Thread(target=_race_thanks)
+        tt2 = threading.Thread(target=_race_thanks)
+        tt1.start(); tt2.start(); tt1.join(timeout=5); tt2.join(timeout=5)
+        self.assertEqual(sorted(statuses3), [201, 409])
+        _, bob_rep1 = self._req("GET", "/api/v1/wallet", token=self.bob_token)
+        self.assertEqual(bob_rep1["ledgers"]["reputation_thanks"], bob_rep0["ledgers"]["reputation_thanks"] + 15)
 
 
 if __name__ == "__main__":

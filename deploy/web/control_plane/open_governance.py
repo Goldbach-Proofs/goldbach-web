@@ -29,12 +29,16 @@ from collections import defaultdict
 import copy
 import datetime
 import json
+import logging
 import secrets
 import sqlite3
+import threading
 import time
 from typing import Any
 
 from . import policy, scoring_tiers
+
+LOG = logging.getLogger("goldbach.open_governance")
 
 
 OPEN_GOVERNANCE_TABLE_NAMES: tuple[str, ...] = (
@@ -261,13 +265,14 @@ OPEN_GOVERNANCE_DDL = ";\n".join(OPEN_GOVERNANCE_STATEMENTS) + ";\n"
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    # Feature flags default conservatively so deployments can hot-enable by phase.
+    # All feature flags default conservatively to False so deployments must explicitly
+    # opt in per phase (e.g., Phase 1 enables only enabled + bounties_enabled + citations_enabled).
     "enabled": False,
-    "bounties_enabled": True,
-    "community_routes_enabled": True,
-    "thanks_enabled": True,
+    "bounties_enabled": False,
+    "community_routes_enabled": False,
+    "thanks_enabled": False,
     "self_claims_enabled": False,
-    "citations_enabled": True,
+    "citations_enabled": False,
     # Governance tier thresholds (Ledger A official points; completely decoupled from scoring_tiers).
     "tier_t1_points": 1000,
     "tier_t2_points": 3000,
@@ -344,10 +349,13 @@ def _has_settings_table(db: Any) -> bool:
     return row is not None
 
 
-def validate_config(raw: Any) -> dict[str, Any]:
+def validate_config(raw: Any, *, base: dict[str, Any] | None = None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("open governance config must be a JSON object")
-    cfg = default_config()
+    unknown = sorted(set(raw.keys()) - set(DEFAULT_CONFIG.keys()) - {"tables_ready", "meta"})
+    if unknown:
+        raise ValueError(f"unknown open governance config keys: {', '.join(unknown)}")
+    cfg = copy.deepcopy(base) if base is not None else default_config()
     for key in ("enabled", "bounties_enabled", "community_routes_enabled",
                 "thanks_enabled", "self_claims_enabled", "citations_enabled"):
         if key in raw:
@@ -444,10 +452,9 @@ def get_settings(store: Any, *, include_admin_meta: bool = False) -> dict[str, A
 
 
 def save_settings(store: Any, raw_config: Any, *, actor_handle: str, note: str = "") -> dict[str, Any]:
-    try:
-        cfg = validate_config(raw_config)
-    except ValueError as exc:
-        raise _store_error("invalid_open_governance_config", str(exc), status=400) from exc
+    """Merge a partial or full open_governance config update onto currently persisted settings."""
+    if not isinstance(raw_config, dict):
+        raise _store_error("invalid_open_governance_config", "open governance config must be a JSON object", status=400)
     clean_note = str(note or "").strip()[:500]
     now = int(time.time())
     with store._tx():
@@ -457,6 +464,11 @@ def save_settings(store: Any, raw_config: Any, *, actor_handle: str, note: str =
                 "control_plane_settings table requires migration",
                 status=503,
             )
+        current_cfg, _ = get_config_on_conn(store._conn)
+        try:
+            cfg = validate_config(raw_config, base=current_cfg)
+        except ValueError as exc:
+            raise _store_error("invalid_open_governance_config", str(exc), status=400) from exc
         store._conn.execute(
             """
             INSERT INTO control_plane_settings(key, value_json, note, updated_by, updated_at)
@@ -477,6 +489,11 @@ def save_settings(store: Any, raw_config: Any, *, actor_handle: str, note: str =
         )
         store._audit_locked("open_governance.settings.update", actor_handle, policy.OPEN_GOVERNANCE_SETTING_KEY, {
             "enabled": cfg["enabled"],
+            "bounties_enabled": cfg["bounties_enabled"],
+            "community_routes_enabled": cfg["community_routes_enabled"],
+            "thanks_enabled": cfg["thanks_enabled"],
+            "self_claims_enabled": cfg["self_claims_enabled"],
+            "citations_enabled": cfg["citations_enabled"],
             "note": clean_note,
         })
     return get_settings(store, include_admin_meta=True)
@@ -752,10 +769,37 @@ def _append_ledger_locked(
     return led_id
 
 
+def _promoted_self_claim_official_pts_on_conn(
+    db: Any,
+    *,
+    handle: str,
+    identity_key: str = "",
+) -> int:
+    """Sum official bonus points from currently promoted self-claims.
+
+    RFC v1.1 §634: one-time math-group promotion awards official points ONLY — they MUST NOT
+    derive new thanks vouchers, spendable balance, or self-claim credits.
+    """
+    if not _table_exists(db, "self_claims"):
+        return 0
+    norm = str(handle or "").strip().lower()
+    row = db.execute(
+        """
+        SELECT COALESCE(SUM(promotion_official_pts), 0) AS pts
+        FROM self_claims
+        WHERE status = 'promoted' AND promotion_official_pts > 0
+          AND (identity_key = ? OR (? <> '' AND lower(handle) = ?))
+        """,
+        (identity_key, norm, norm),
+    ).fetchone()
+    return max(0, int(row["pts"] or 0)) if row else 0
+
+
 def _wallet_needs_sync(
+    db: Any,
     row: Any,
     *,
-    official_pts: int,
+    organic_official_pts: int,
     handle: str,
     github_uid: int | None,
     cfg: dict[str, Any],
@@ -766,14 +810,23 @@ def _wallet_needs_sync(
     sc_step = max(100, int(cfg["self_claim_milestone_step"]))
     t1_pts = int(cfg["tier_t1_points"])
     prev_synced = int(row["synced_official_pts"])
-    if official_pts > prev_synced:
+    if organic_official_pts > prev_synced:
         return True
-    if (official_pts // v_step) > int(row["voucher_milestone_bucket"]):
+    if (organic_official_pts // v_step) > int(row["voucher_milestone_bucket"]):
         return True
-    if (official_pts // sc_step) > int(row["self_claim_milestone_bucket"]):
+    if (organic_official_pts // sc_step) > int(row["self_claim_milestone_bucket"]):
         return True
-    if official_pts >= t1_pts and prev_synced < t1_pts:
-        return True
+    if cfg.get("self_claims_enabled") and organic_official_pts >= t1_pts:
+        if prev_synced < t1_pts:
+            return True
+        starter = int(cfg["self_claim_starter_credit"])
+        if starter > 0 and int(row["self_claim_credits"]) == 0:
+            has_any_claim = db.execute(
+                "SELECT 1 FROM self_claims WHERE identity_key = ? LIMIT 1",
+                (row["identity_key"],),
+            ).fetchone()
+            if has_any_claim is None:
+                return True
     if handle and str(row["handle"] or "") != handle:
         return True
     if github_uid is not None and row["github_uid"] is None:
@@ -790,23 +843,28 @@ def sync_wallet_locked(
     cfg: dict[str, Any],
     now: int,
 ) -> dict[str, Any]:
-    """Ensure wallet exists and monotonically sync Ledger A official points -> Ledger B + vouchers/credits.
+    """Ensure wallet exists and monotonically sync organic Ledger A points -> Ledger B + vouchers/credits.
 
-    Never mutates Ledger A. Uses monotonic watermarks to prevent duplicate minting.
+    Never mutates Ledger A. Uses organic_official_pts (= official_pts - promoted_self_claim_pts)
+    so one-time self-claim promotions NEVER mint vouchers, spendable balance, or self-claim credits.
     """
     conn = store._conn
     official_pts = max(0, int(store._get_contributor_total_points_locked(handle=handle, github_uid=github_uid)))
+    promoted_sc_pts = _promoted_self_claim_official_pts_on_conn(conn, handle=handle, identity_key=identity_key)
+    organic_pts = max(0, official_pts - promoted_sc_pts)
     v_step = max(100, int(cfg["thanks_milestone_step"]))
     sc_step = max(100, int(cfg["self_claim_milestone_step"]))
     t1_pts = int(cfg["tier_t1_points"])
+    thanks_on = bool(cfg.get("thanks_enabled"))
+    self_claims_on = bool(cfg.get("self_claims_enabled"))
 
     row = conn.execute("SELECT * FROM point_wallets WHERE identity_key = ?", (identity_key,)).fetchone()
     if row is None:
         init_cap = int(cfg["initial_spendable_cap"])
-        init_spendable = min(official_pts, init_cap)
-        init_v_bucket = official_pts // v_step
-        init_sc_bucket = official_pts // sc_step
-        starter_credits = int(cfg["self_claim_starter_credit"]) if official_pts >= t1_pts else 0
+        init_spendable = min(organic_pts, init_cap)
+        init_v_bucket = organic_pts // v_step
+        init_sc_bucket = organic_pts // sc_step
+        starter_credits = int(cfg["self_claim_starter_credit"]) if (self_claims_on and organic_pts >= t1_pts) else 0
         conn.execute(
             """
             INSERT INTO point_wallets(
@@ -819,7 +877,7 @@ def sync_wallet_locked(
             """,
             (
                 identity_key, handle, github_uid, init_spendable,
-                official_pts, init_v_bucket, init_sc_bucket, starter_credits, now, now,
+                organic_pts, init_v_bucket, init_sc_bucket, starter_credits, now, now,
             ),
         )
         if init_spendable > 0:
@@ -842,17 +900,25 @@ def sync_wallet_locked(
         prev_synced = int(row["synced_official_pts"])
         prev_v_bucket = int(row["voucher_milestone_bucket"])
         prev_sc_bucket = int(row["self_claim_milestone_bucket"])
-        delta_official = max(0, official_pts - prev_synced)
+        delta_official = max(0, organic_pts - prev_synced)
 
-        new_v_bucket = official_pts // v_step
-        new_sc_bucket = official_pts // sc_step
+        new_v_bucket = organic_pts // v_step
+        new_sc_bucket = organic_pts // sc_step
         add_sc_credits = 0
-        if official_pts >= t1_pts:
+        if self_claims_on and organic_pts >= t1_pts:
             bucket_gain = max(0, new_sc_bucket - prev_sc_bucket)
+            starter = int(cfg["self_claim_starter_credit"])
             if prev_synced < t1_pts:
-                add_sc_credits = max(int(cfg["self_claim_starter_credit"]), bucket_gain)
+                add_sc_credits = max(starter, bucket_gain)
             else:
                 add_sc_credits = bucket_gain
+                if add_sc_credits == 0 and starter > 0 and int(row["self_claim_credits"]) == 0:
+                    has_any_claim = conn.execute(
+                        "SELECT 1 FROM self_claims WHERE identity_key = ? LIMIT 1",
+                        (identity_key,),
+                    ).fetchone()
+                    if has_any_claim is None:
+                        add_sc_credits = starter
 
         needs_row_update = (
             delta_official > 0
@@ -878,14 +944,14 @@ def sync_wallet_locked(
                 """,
                 (
                     handle, handle, github_uid, delta_official,
-                    official_pts, official_pts,
+                    organic_pts, organic_pts,
                     new_v_bucket, new_v_bucket,
                     new_sc_bucket, new_sc_bucket,
                     add_sc_credits, now, identity_key,
                 ),
             )
             if delta_official > 0:
-                ev = f"wallet:sync:{identity_key}:{prev_synced}:{official_pts}"
+                ev = f"wallet:sync:{identity_key}:{prev_synced}:{organic_pts}"
                 _append_ledger_locked(
                     conn,
                     business_event_id=ev,
@@ -900,8 +966,8 @@ def sync_wallet_locked(
                     idempotency_key=ev,
                     now=now,
                 )
-        # Mint vouchers for every newly crossed 1,000-point official milestone above prev_v_bucket.
-        if official_pts >= t1_pts and new_v_bucket > prev_v_bucket:
+        # Mint vouchers ONLY when thanks_enabled is active and organic official points cross a new milestone.
+        if thanks_on and organic_pts >= t1_pts and new_v_bucket > prev_v_bucket:
             ttl_sec = int(cfg["thanks_voucher_ttl_days"]) * 86400
             face_value = int(cfg["thanks_voucher_value"])
             for bucket in range(prev_v_bucket + 1, new_v_bucket + 1):
@@ -920,7 +986,7 @@ def sync_wallet_locked(
                 )
 
     wallet_row = conn.execute("SELECT * FROM point_wallets WHERE identity_key = ?", (identity_key,)).fetchone()
-    return {**dict(wallet_row), "official_points": official_pts}
+    return {**dict(wallet_row), "official_points": official_pts, "organic_official_points": organic_pts}
 
 
 def _build_wallet_snapshot_on_conn(
@@ -996,16 +1062,21 @@ def get_wallet_snapshot(store: Any, ident: dict[str, Any]) -> dict[str, Any]:
     raw_uid = ident.get("github_uid")
     raw_actor_id = ident.get("actor_id")
 
-    # Fast read-only path: avoid write lock unless initial wallet creation or incremental sync is needed.
+    # Fast read-only path: when disabled, NEVER create wallets, ledger entries, or vouchers.
     with store._read_core(short=True) as db:
         _require_tables(db)
         cfg, _ = get_config_on_conn(db)
+        _require_feature_enabled(cfg)
         canon_key, canon_handle, canon_uid = resolve_canonical_identity_on_conn(
             db, identity_key=raw_key, handle=raw_handle, github_uid=raw_uid, actor_id=raw_actor_id
         )
         official_pts = _compute_official_points_on_conn(store, db, handle=canon_handle, github_uid=canon_uid)
+        promoted_sc_pts = _promoted_self_claim_official_pts_on_conn(db, handle=canon_handle, identity_key=canon_key)
+        organic_pts = max(0, official_pts - promoted_sc_pts)
         row = db.execute("SELECT * FROM point_wallets WHERE identity_key = ?", (canon_key,)).fetchone()
-        if not _wallet_needs_sync(row, official_pts=official_pts, handle=canon_handle, github_uid=canon_uid, cfg=cfg):
+        if not _wallet_needs_sync(
+            db, row, organic_official_pts=organic_pts, handle=canon_handle, github_uid=canon_uid, cfg=cfg
+        ):
             return _build_wallet_snapshot_on_conn(
                 db, w=dict(row), identity_key=canon_key, handle=canon_handle, official_pts=official_pts, cfg=cfg, now=now
             )
@@ -1013,6 +1084,7 @@ def get_wallet_snapshot(store: Any, ident: dict[str, Any]) -> dict[str, Any]:
     with store._tx():
         _require_tables(store._conn)
         cfg, _ = get_config_on_conn(store._conn)
+        _require_feature_enabled(cfg)
         canon_key, canon_handle, canon_uid = resolve_canonical_identity_on_conn(
             store._conn, identity_key=raw_key, handle=raw_handle, github_uid=raw_uid, actor_id=raw_actor_id
         )
@@ -1046,6 +1118,94 @@ def _public_pledge(row: Any) -> dict[str, Any]:
     out.pop("identity_key", None)
     out.pop("idempotency_key", None)
     return out
+
+
+def _bounty_replay_matches_locked(
+    conn: Any,
+    *,
+    existing_bounty: Any,
+    existing_amount: int,
+    desk: str,
+    stake: int,
+    eff_ttl: int,
+    task_spec: dict[str, Any],
+) -> bool:
+    """Compare full canonical bounty request parameters against an existing bounty on Idempotency-Key replay."""
+    if int(existing_amount) != int(stake):
+        return False
+    if str(existing_bounty["desk"]) != str(desk):
+        return False
+    stored_ttl = max(1, round((int(existing_bounty["expires_at"]) - int(existing_bounty["created_at"])) / 86400))
+    if stored_ttl != int(eff_ttl):
+        return False
+
+    req_route = str(task_spec.get("route_id") or "default").strip() or "default"
+    stored_route = str(existing_bounty["route_id"] or "default").strip() or "default"
+    if req_route != stored_route:
+        return False
+
+    # Inspect canonical stored task specification from tasks (if published) or pending_task_drafts.
+    stored_task: dict[str, Any] | None = None
+    if existing_bounty["task_id"]:
+        trow = conn.execute(
+            "SELECT id, module, file, route_id, statement_sha256, imports_json FROM tasks WHERE id = ?",
+            (existing_bounty["task_id"],),
+        ).fetchone()
+        if trow is not None:
+            stored_task = {
+                "id": str(trow["id"]),
+                "module": str(trow["module"]),
+                "file": str(trow["file"]),
+                "statement_sha256": str(trow["statement_sha256"]),
+                "imports": sorted(str(x).strip() for x in json.loads(trow["imports_json"] or "[]") if str(x).strip()),
+            }
+    if stored_task is None and existing_bounty["draft_job_id"]:
+        drow = conn.execute(
+            "SELECT tasks_json FROM pending_task_drafts WHERE job_id = ?",
+            (existing_bounty["draft_job_id"],),
+        ).fetchone()
+        if drow is not None:
+            try:
+                items = json.loads(drow["tasks_json"] or "[]")
+                if items and isinstance(items[0], dict):
+                    it = items[0]
+                    st_sha = str(it.get("statement_sha256") or "")
+                    if not st_sha and it.get("statement"):
+                        st_sha = policy.sha256_text(policy.normalize_statement(str(it["statement"])))
+                    stored_task = {
+                        "id": str(it.get("id") or ""),
+                        "module": str(it.get("module") or ""),
+                        "file": str(it.get("file") or ""),
+                        "statement_sha256": st_sha,
+                        "imports": sorted(str(x).strip() for x in (it.get("imports") or []) if str(x).strip()),
+                    }
+            except Exception:
+                stored_task = None
+
+    if stored_task is None:
+        return False
+
+    req_id = str(task_spec.get("id") or "").strip()
+    if req_id and req_id != stored_task["id"]:
+        return False
+    req_mod = str(task_spec.get("module") or "").strip()
+    if req_mod and req_mod != stored_task["module"]:
+        return False
+    req_file = str(task_spec.get("file") or "").strip().lstrip("/")
+    stored_file = stored_task["file"].strip().lstrip("/")
+    if req_file and req_file.removeprefix("lean/") != stored_file.removeprefix("lean/"):
+        return False
+
+    req_stmt_raw = str(task_spec.get("statement") or "")
+    req_stmt_sha = policy.sha256_text(policy.normalize_statement(req_stmt_raw)) if req_stmt_raw.strip() else ""
+    if req_stmt_sha != stored_task["statement_sha256"]:
+        return False
+
+    raw_imports = task_spec.get("imports")
+    req_imports = sorted(str(x).strip() for x in raw_imports if str(x).strip()) if isinstance(raw_imports, list) else []
+    if req_imports != stored_task["imports"]:
+        return False
+    return True
 
 
 def create_bounty(
@@ -1093,14 +1253,24 @@ def create_bounty(
         )
         scoped_idem = f"create:{identity_key}:{idem}"
 
-        # Idempotent replay check before mutating anything (scoped to caller + endpoint).
+        eff_ttl = int(cfg["bounty_default_ttl_days"]) if ttl_days is None else int(ttl_days)
+
+        # Idempotent replay check before mutating anything (compare full canonical request payload).
         existing_pledge = store._conn.execute(
             "SELECT bounty_id, amount FROM bounty_pledges WHERE idempotency_key = ?",
             (scoped_idem,),
         ).fetchone()
         if existing_pledge is not None:
             row = store._conn.execute("SELECT * FROM bounties WHERE id = ?", (existing_pledge["bounty_id"],)).fetchone()
-            if int(existing_pledge["amount"]) != stake or (row is not None and str(row["desk"]) != desk):
+            if row is None or not _bounty_replay_matches_locked(
+                store._conn,
+                existing_bounty=row,
+                existing_amount=int(existing_pledge["amount"]),
+                desk=desk,
+                stake=stake,
+                eff_ttl=eff_ttl,
+                task_spec=task_spec,
+            ):
                 raise _store_error(
                     "idempotency_key_conflict",
                     "idempotency_key was already used with different bounty parameters",
@@ -1140,7 +1310,6 @@ def create_bounty(
         if int(w["spendable_balance"]) < stake:
             raise _store_error("insufficient_spendable_balance", "insufficient Ledger B spendable balance", status=409)
 
-        eff_ttl = int(cfg["bounty_default_ttl_days"]) if ttl_days is None else int(ttl_days)
         if not (1 <= eff_ttl <= int(cfg["bounty_max_ttl_days"])):
             raise _store_error("invalid_ttl", f"ttl_days must be between 1 and {cfg['bounty_max_ttl_days']}", status=400)
 
@@ -2446,12 +2615,17 @@ def list_thanks_vouchers(store: Any, ident: dict[str, Any]) -> list[dict[str, An
     with store._read_core(short=True) as db:
         _require_tables(db)
         cfg, _ = get_config_on_conn(db)
+        _require_feature_enabled(cfg, "thanks_enabled")
         canon_key, canon_handle, canon_uid = resolve_canonical_identity_on_conn(
             db, identity_key=raw_key, handle=raw_handle, github_uid=raw_uid, actor_id=raw_actor_id
         )
         official_pts = _compute_official_points_on_conn(store, db, handle=canon_handle, github_uid=canon_uid)
+        promoted_sc_pts = _promoted_self_claim_official_pts_on_conn(db, handle=canon_handle, identity_key=canon_key)
+        organic_pts = max(0, official_pts - promoted_sc_pts)
         row = db.execute("SELECT * FROM point_wallets WHERE identity_key = ?", (canon_key,)).fetchone()
-        if not _wallet_needs_sync(row, official_pts=official_pts, handle=canon_handle, github_uid=canon_uid, cfg=cfg):
+        if not _wallet_needs_sync(
+            db, row, organic_official_pts=organic_pts, handle=canon_handle, github_uid=canon_uid, cfg=cfg
+        ):
             rows = db.execute(
                 "SELECT * FROM thanks_vouchers WHERE owner_identity_key = ? ORDER BY milestone_bucket DESC",
                 (canon_key,),
@@ -2461,6 +2635,7 @@ def list_thanks_vouchers(store: Any, ident: dict[str, Any]) -> list[dict[str, An
     with store._tx():
         _require_tables(store._conn)
         cfg, _ = get_config_on_conn(store._conn)
+        _require_feature_enabled(cfg, "thanks_enabled")
         canon_key, canon_handle, canon_uid = resolve_canonical_identity_on_conn(
             store._conn, identity_key=raw_key, handle=raw_handle, github_uid=raw_uid, actor_id=raw_actor_id
         )
@@ -3101,7 +3276,7 @@ def promote_self_claim(
         if cur.rowcount != 1:
             raise _store_error("already_promoted", "self claim promoted concurrently", status=409)
 
-        if official_bonus_points > 0 and getattr(store, "three_db_lifecycle", None) is not None:
+        if official_bonus_points > 0 and _table_exists(store._conn, "point_adjustments") and _table_exists(store._conn, "desk_sequences"):
             w = store._conn.execute(
                 "SELECT github_uid FROM point_wallets WHERE identity_key = ?",
                 (row["identity_key"],),
@@ -3150,7 +3325,12 @@ def revoke_self_claim(
     reason: str,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """AC-6: Revoke a low-quality/invalid accepted self-claim with append-only negative reversal ledger entry + 60d freeze."""
+    """AC-6: Revoke an accepted OR promoted self-claim with append-only negative reversals + 60d freeze.
+
+    If the self-claim was promoted with official_bonus_points > 0, also appends a negative
+    point_adjustments reversal entry (in 3DB/PG) and transitions status='revoked' so main
+    leaderboard, point_adjustments, wallets, and audit log remain strictly consistent.
+    """
     clean_reason = str(reason or "").strip()
     if len(clean_reason) < 5:
         raise _store_error("reason_required", "revoke reason must be at least 5 characters", status=400)
@@ -3164,18 +3344,21 @@ def revoke_self_claim(
             raise _store_error("self_claim_not_found", f"self claim {claim_id!r} not found", status=404)
         if row["status"] == "revoked":
             raise _store_error("already_revoked", "self claim is already revoked", status=409)
-        if row["status"] != "accepted":
+        if row["status"] not in ("accepted", "promoted"):
             raise _store_error(
                 "invalid_state",
-                f"only accepted self-claims can be revoked (current status: {row['status']})",
+                f"only accepted or promoted self-claims can be revoked (current status: {row['status']})",
                 status=409,
             )
+
+        was_promoted = str(row["status"]) == "promoted"
+        promo_pts = int(row["promotion_official_pts"] or 0) if was_promoted else 0
 
         cur = store._conn.execute(
             """
             UPDATE self_claims
             SET status = 'revoked', revoked_by = ?, revoke_reason = ?, revoked_at = ?, updated_at = ?
-            WHERE id = ? AND status = 'accepted'
+            WHERE id = ? AND status IN ('accepted', 'promoted')
             """,
             (actor_handle, clean_reason[:500], ts, ts, claim_id),
         )
@@ -3211,9 +3394,51 @@ def revoke_self_claim(
                 idempotency_key=ev,
                 now=ts,
             )
+
+        reversal_adj_id: int | None = None
+        if promo_pts > 0 and _table_exists(store._conn, "point_adjustments") and _table_exists(store._conn, "desk_sequences"):
+            w = store._conn.execute(
+                "SELECT github_uid FROM point_wallets WHERE identity_key = ?",
+                (row["identity_key"],),
+            ).fetchone()
+            gh_uid = (
+                int(w["github_uid"])
+                if (w is not None and w["github_uid"] is not None)
+                else _parse_github_uid_from_key(str(row["identity_key"]))
+            )
+            store._conn.execute(
+                "INSERT OR IGNORE INTO desk_sequences(desk, entity, last_id) VALUES (?, 'point_adjustments', 0)",
+                (row["desk"],),
+            )
+            seq = store._conn.execute(
+                """
+                UPDATE desk_sequences SET last_id = last_id + 1
+                WHERE desk = ? AND entity = 'point_adjustments'
+                RETURNING last_id
+                """,
+                (row["desk"],),
+            ).fetchone()
+            if not seq:
+                raise _store_error("sequence_error", "unable to allocate point_adjustments sequence", status=500)
+            reversal_adj_id = int(seq[0])
+            store._conn.execute(
+                """
+                INSERT INTO point_adjustments(
+                    desk, id, handle, github_uid, points, reason, gap, run_id, effective_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                """,
+                (
+                    row["desk"], reversal_adj_id, row["handle"], gh_uid, -promo_pts,
+                    f"self_claim:{claim_id}:revoked_reversal", row["parent_task_id"], ts, ts,
+                ),
+            )
+
         store._audit_locked("open_governance.self_claim.revoke", actor_handle, claim_id, {
             "reason": clean_reason[:500],
             "freeze_until": freeze_until,
+            "was_promoted": was_promoted,
+            "reversed_official_pts": promo_pts,
+            "reversal_adjustment_id": reversal_adj_id,
         })
         out = store._conn.execute("SELECT * FROM self_claims WHERE id = ?", (claim_id,)).fetchone()
         return dict(out)
@@ -3236,3 +3461,86 @@ def list_self_claims(store: Any, *, identity_key: str | None = None, status: str
             params,
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+class BountyExpirySweeper:
+    """Periodic background sweeper that automatically refunds overdue and stuck lean_checking bounties.
+
+    Runs an immediate catch-up pass on startup (covering any bounties that expired during downtime),
+    uses a read-only fast precheck to avoid write locks when idle, and stops cleanly on ControlPlane.close().
+    """
+
+    def __init__(
+        self,
+        store: Any,
+        *,
+        interval_sec: float = 60.0,
+        on_expired: Any = None,
+        checking_timeout_sec: int = 3600,
+    ):
+        self.store = store
+        self.interval_sec = max(0.05, float(interval_sec))
+        self.on_expired = on_expired
+        self.checking_timeout_sec = max(60, int(checking_timeout_sec))
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="open-governance-bounty-sweeper",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self, *, timeout: float | None = 5.0) -> None:
+        self._stop.set()
+        self._wake.set()
+        with self._lock:
+            t = self._thread
+            self._thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=timeout)
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def sweep_once(self, *, now: int | None = None) -> dict[str, Any]:
+        ts = int(time.time()) if now is None else int(now)
+        with self.store._read_core(short=True) as db:
+            if not conn_has_tables(db):
+                return {"expired_count": 0, "items": []}
+            due = db.execute(
+                """
+                SELECT 1 FROM bounties
+                WHERE (status IN ('pending_open', 'open') AND expires_at <= ?)
+                   OR (status = 'lean_checking' AND (created_at <= ? OR expires_at <= ?))
+                LIMIT 1
+                """,
+                (ts, ts - self.checking_timeout_sec, ts),
+            ).fetchone()
+            if due is None:
+                return {"expired_count": 0, "items": []}
+        res = expire_overdue_bounties(self.store, now=ts, checking_timeout_sec=self.checking_timeout_sec)
+        if res.get("expired_count") and self.on_expired is not None:
+            try:
+                self.on_expired(res)
+            except Exception:
+                LOG.exception("bounty expiry post-sweep callback failed")
+        return res
+
+    def _run_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.sweep_once()
+            except Exception:
+                if not self._stop.is_set():
+                    LOG.exception("bounty expiry sweeper tick failed")
+            self._wake.wait(self.interval_sec)
+            self._wake.clear()

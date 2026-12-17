@@ -75,6 +75,8 @@ class ControlPlane:
         app_view: Any = None,
         ci_v4_client: ci_v4.CiV4Client | None = None,
         start_ci_v4_dispatcher: bool = True,
+        start_bounty_sweeper: bool | None = None,
+        bounty_sweep_interval_sec: float | None = None,
     ):
         self.store = store
         self.public_origin = public_origin.rstrip("/")
@@ -98,8 +100,33 @@ class ControlPlane:
             on_event_applied=self._handle_ci_v4_event_outcome,
             on_archived_applied=self._handle_ci_v4_archived_outcome,
         )
+        if bounty_sweep_interval_sec is None:
+            raw_iv = os.environ.get("GOLDBACH_BOUNTY_SWEEP_INTERVAL_SEC", "").strip()
+            try:
+                sweep_iv = float(raw_iv) if raw_iv else 60.0
+            except ValueError:
+                sweep_iv = 60.0
+        else:
+            sweep_iv = float(bounty_sweep_interval_sec)
+        self.bounty_expiry_sweeper = open_governance.BountyExpirySweeper(
+            self.store,
+            interval_sec=sweep_iv,
+            on_expired=self._handle_bounties_expired,
+        )
         if start_ci_v4_dispatcher:
             self.ci_v4_dispatcher.start()
+        if start_bounty_sweeper if start_bounty_sweeper is not None else start_ci_v4_dispatcher:
+            self.bounty_expiry_sweeper.start()
+
+    def _handle_bounties_expired(self, res: dict[str, Any]) -> None:
+        if self.app_view is None or not res.get("expired_count"):
+            return
+        touched = {str(it["desk"]) for it in (res.get("items") or []) if it.get("desk")}
+        tids = [str(it["task_id"]) for it in (res.get("items") or []) if it.get("task_id")]
+        if tids:
+            bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=tids)
+        if touched:
+            bridge.invalidate_desk_views(self.app_view, touched)
 
     def dispatch_mode(self) -> str:
         return self.store.current_dispatch_mode()
@@ -396,8 +423,9 @@ class ControlPlane:
         return count
 
     def close(self) -> None:
-        # Drain any running dispatch before allowing maintenance to copy the database.
+        # Drain any running dispatch and background sweeper before allowing maintenance to copy the database.
         self.ci_v4_dispatcher.stop(timeout=None)
+        self.bounty_expiry_sweeper.stop(timeout=None)
         self.store.close()
 
     @staticmethod
@@ -1654,13 +1682,7 @@ class ControlPlane:
                     require_auth("admin")
                     self._read_json(handler)
                     res = open_governance.expire_overdue_bounties(self.store)
-                    if self.app_view is not None and res.get("expired_count"):
-                        touched = {str(it["desk"]) for it in (res.get("items") or []) if it.get("desk")}
-                        tids = [str(it["task_id"]) for it in (res.get("items") or []) if it.get("task_id")]
-                        if tids:
-                            bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=tids)
-                        if touched:
-                            bridge.invalidate_desk_views(self.app_view, touched)
+                    self._handle_bounties_expired(res)
                     self._send_json(handler, 200, res)
                     return
 
@@ -1755,6 +1777,8 @@ class ControlPlane:
                         official_bonus_points=body.get("official_bonus_points", 0),
                         note=str(body.get("note") or ""),
                     )
+                    if self.app_view is not None and res.get("desk"):
+                        bridge.invalidate_desk_views(self.app_view, {str(res["desk"])})
                     self._send_json(handler, 200, {"self_claim": res})
                     return
 
@@ -1768,6 +1792,8 @@ class ControlPlane:
                         actor_handle=actor["handle"],
                         reason=str(body.get("reason") or ""),
                     )
+                    if self.app_view is not None and res.get("desk"):
+                        bridge.invalidate_desk_views(self.app_view, {str(res["desk"])})
                     self._send_json(handler, 200, {"self_claim": res})
                     return
 
