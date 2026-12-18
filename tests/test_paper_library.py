@@ -18,6 +18,7 @@ class LibraryTests(unittest.TestCase):
             CREATE TABLE sessions(subject TEXT,sid TEXT,expires INTEGER);
             INSERT INTO sessions VALUES('1','a',5000000000),('2','b',5000000000),('3','c',5000000000);
         """)
+        self.db.execute("ALTER TABLE sessions ADD COLUMN profile TEXT")
         paper_schema.install_sqlite(self.db)
 
     def call(self, uid, action="", csrf=True, **kw):
@@ -54,6 +55,36 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(len({paper_sources.identify(u)[:2] for u in links}), 27)
         self.assertTrue(all(p["authors"] and p["title"] and p["abstract"] for p in items))
         self.assertNotIn("overrides", items[0])
+
+    def test_direct_uid_and_revoke(self):
+        uid = "817512398918406145"
+        self.assertEqual(self.call("1", "invite", target=uid), 200)
+        self.assertEqual(library.role(self.db, uid), "admin")
+        self.assertEqual(self.call("1", "invite", target=uid), 409)
+        self.assertEqual(self.call("1", "invite", target="1"), 409)
+        library.activate(self.db, dict(subject=uid, name="A", profile_url=""))
+        self.assertEqual(self.db.execute("SELECT name FROM site_admin_profiles WHERE subject=?", (uid,)).fetchone()[0], "A")
+        self.assertEqual(self.call("1", "revoke", target=uid), 200)
+        self.assertIsNone(library.role(self.db, uid))
+        for bad in ("0", "01", "9"*21, "https://evil.test/people/test", ""):
+            self.assertEqual(self.call("1", "invite", target=bad), 400)
+
+    def test_verified_url_and_manual_pending(self):
+        url = "https://www.zhihu.com/people/test-user"
+        profile = dict(subject="2", profile_url=url, name="A")
+        self.db.execute("UPDATE sessions SET profile=? WHERE subject='2'", (json.dumps(profile),))
+        self.assertEqual(self.call("1", "invite", target=url + "/?a=b"), 200)
+        self.assertEqual(library.role(self.db, "2"), "admin")
+        other = "https://www.zhihu.com/people/another"
+        self.assertEqual(self.call("1", "invite", target=other), 200)
+        self.assertEqual(self.call("2", "invite", target="3", pending=other), 409)
+        self.assertEqual(self.call("1", "invite", target="2", pending=other), 409)
+        self.assertEqual(self.call("1", "invite", target="3", pending=other), 200)
+        self.assertEqual(library.role(self.db, "3"), "admin")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM site_admin_invites").fetchone()[0], 0)
+        self.assertEqual(self.call("1", "invite", target="4", pending=other), 409)
+        library.activate(self.db, dict(subject="3", name="B", profile_url=""))
+        self.assertEqual(self.db.execute("SELECT profile_url FROM site_admin_profiles WHERE subject='3'").fetchone()[0], other)
 
     def test_missing_profile_cannot_activate(self):
         self.assertEqual(self.call("1","invite",target="abc"),200)
