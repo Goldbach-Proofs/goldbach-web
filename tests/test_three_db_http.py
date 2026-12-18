@@ -413,6 +413,28 @@ class CertificateWorkerHTTPTests(ThreeDatabaseHTTPFixture):
                          [(failed_desk, (0, 0)), (healthy_desk, (0, 0))])
         consume.assert_called_once()
 
+    def test_worker_loop_survives_unexpected_exception(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        app = self.rt.current_app
+        app.stop_background_threads()
+        stop = threading.Event()
+        calls = []
+
+        def consume(**kwargs):
+            calls.append(len(calls))
+            if len(calls) == 1:
+                raise RuntimeError('unexpected transient boom')
+            stop.set()
+            return False
+
+        with patch.dict(app._APP._ns, DESKS={}, CERTIFICATE_JOBS=SimpleNamespace(run_once=consume),
+                        _PRESENCE_STOP=stop), patch.object(stop, 'wait', return_value=False) as waiter:
+            app._run_certificate_jobs()
+        self.assertEqual(calls, [0, 1])
+        waiter.assert_any_call(5)
+
     def test_updated_public_context_does_not_serve_the_previous_copy(self):
         from time import monotonic, sleep
 

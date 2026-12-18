@@ -52,40 +52,98 @@ def audit(db, uid, action, target, before=None, after=None):
                (secrets.token_hex(16), uid, action, target, json.dumps(before), json.dumps(after), int(time.time())))
 
 
+def grant(db, actor, subject, name, url):
+    now = int(time.time())
+    db.execute("INSERT INTO site_admins(subject) VALUES (?)", (subject,))
+    db.execute("INSERT INTO site_admin_profiles VALUES (?,?,?,?,?)",
+               (subject, name, url, actor, now))
+    if url:
+        db.execute("DELETE FROM site_admin_invites WHERE profile_url=?", (url,))
+    audit(db, actor, "grant", subject, after=url)
+
+
 def activate(db, profile):
-    uid, url = profile["subject"], profile.get("profile_url")
-    if not url or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='site_admin_profiles'").fetchone():
+    uid, url = profile["subject"], profile.get("profile_url") or ""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='site_admin_profiles'").fetchone():
         return
     if role(db, uid):
         db.execute("""INSERT INTO site_admin_profiles VALUES (?,?,?,?,?)
-                      ON CONFLICT(subject) DO UPDATE SET name=excluded.name,profile_url=excluded.profile_url""",
+                      ON CONFLICT(subject) DO UPDATE SET name=excluded.name,
+                      profile_url=COALESCE(NULLIF(excluded.profile_url,''),site_admin_profiles.profile_url)""",
                    (uid, profile["name"], url, uid, int(time.time())))
+        return
+    if not url:
         return
     invite = db.execute("""SELECT i.added_by FROM site_admin_invites i JOIN site_admins a ON a.subject=i.added_by
                           WHERE i.profile_url=? AND i.expires>?""", (url, int(time.time()))).fetchone()
     if invite:
-        db.execute("INSERT INTO site_admins(subject) VALUES (?)", (uid,))
-        db.execute("INSERT INTO site_admin_profiles VALUES (?,?,?,?,?)",
-                   (uid, profile["name"], url, invite[0], int(time.time())))
-        db.execute("DELETE FROM site_admin_invites WHERE profile_url=?", (url,))
-        audit(db, invite[0], "grant", uid, after=url)
+        grant(db, invite[0], uid, profile["name"], url)
+
+
+def signed_in(db, subject, url, now):
+    # Only the server-side OAuth session can establish a UID/profile match.
+    sql = "SELECT subject,profile FROM sessions WHERE expires>? AND subject IS NOT NULL"
+    args = (now,)
+    if subject:
+        sql += " AND subject=?"
+        args += (subject,)
+    matches = {}
+    for uid, raw in db.execute(sql + " ORDER BY expires DESC", args):
+        if not raw:
+            continue
+        profile = json.loads(raw)
+        if profile.get("subject") != uid or not profile.get("name"):
+            continue
+        if subject or (url and profile.get("profile_url") == url):
+            matches.setdefault(uid, profile)
+    if len(matches) > 1:
+        return None
+    return next(iter(matches.values()), {})
+
+
+def invite_admin(db, actor, root, target, pending):
+    now = int(time.time())
+    subject = target if re.fullmatch(r"[1-9][0-9]{0,19}", target) else ""
+    url = ""
+    if pending:
+        if not subject:
+            return response(400, error="uid")
+        row = db.execute("SELECT added_by FROM site_admin_invites WHERE profile_url=? AND expires>?",
+                         (pending, now)).fetchone()
+        if not row or (not root and row[0] != actor):
+            return response(409, error="stale")
+        url = pending
+    elif not subject:
+        match = re.fullmatch(r"(?:https://(?:www\.)?zhihu\.com/people/)?([\w-]{1,120})/?(?:[?#].*)?", target)
+        if not match or target.isdecimal() or (target[0] in "+-" and target[1:].isdecimal()):
+            return response(400, error="profile")
+        url = "https://www.zhihu.com/people/" + match[1]
+    profile = signed_in(db, subject, url, now)
+    if profile is None:
+        return response(409, error="identity")
+    verified = profile.get("profile_url")
+    if verified and url and verified != url:
+        return response(409, error="identity")
+    subject = subject or profile.get("subject")
+    url = verified or url
+    if ((subject and role(db, subject)) or
+            (url and db.execute("SELECT 1 FROM site_admin_profiles WHERE profile_url=?", (url,)).fetchone())):
+        return response(409, error="duplicate")
+    if subject:
+        grant(db, actor, subject, profile.get("name", ""), url)
+        return response(200, ok=True, granted=True)
+    db.execute("DELETE FROM site_admin_invites WHERE expires<=?", (now,))
+    if db.execute("SELECT 1 FROM site_admin_invites WHERE profile_url=?", (url,)).fetchone():
+        return response(409, error="duplicate")
+    db.execute("INSERT INTO site_admin_invites VALUES (?,?,?,?)", (url, actor, now, now + 7*86400))
+    audit(db, actor, "invite", url)
+    return response(200, ok=True, granted=False)
 
 
 def member_action(db, uid, root, action, p):
     target = p.get("target", "").strip().rstrip("/")
     if action == "invite":
-        slug = re.fullmatch(r"(?:https://(?:www\.)?zhihu\.com/people/)?([\w-]{1,120})(?:\?[^#]*)?", target)
-        if not slug:
-            return response(400, error="profile")
-        url = "https://www.zhihu.com/people/" + slug[1]
-        now = int(time.time())
-        if db.execute("SELECT 1 FROM site_admin_profiles WHERE profile_url=?", (url,)).fetchone():
-            return response(409, error="duplicate")
-        db.execute("DELETE FROM site_admin_invites WHERE expires<=?", (now,))
-        if db.execute("SELECT 1 FROM site_admin_invites WHERE profile_url=?", (url,)).fetchone():
-            return response(409, error="duplicate")
-        db.execute("INSERT INTO site_admin_invites VALUES (?,?,?,?)", (url, uid, now, now + 7*86400))
-        audit(db, uid, action, url)
+        return invite_admin(db, uid, root, target, p.get("pending", ""))
     elif not root:
         return response(403, error="root")
     elif action == "revoke":
@@ -193,12 +251,14 @@ def handle(db, row, method, p, valid_csrf):
         members = [dict(zip(("subject", "slot", "name", "url", "added_by"), r)) for r in db.execute(
             """SELECT a.subject,a.slot,p.name,p.profile_url,p.added_by FROM site_admins a
                LEFT JOIN site_admin_profiles p ON p.subject=a.subject ORDER BY a.slot IS NULL,p.created_at""")]
-        invites = [r[0] for r in db.execute("SELECT profile_url FROM site_admin_invites WHERE expires>?",
-                                          (int(time.time()),))]
+        pending = list(db.execute("SELECT profile_url,added_by FROM site_admin_invites WHERE expires>?",
+                                  (int(time.time()),)))
+        invites = [url for url, _ in pending]
+        bindable = [url for url, actor in pending if root or actor == uid]
         logs = [list(r) for r in db.execute("SELECT actor,action,target,created_at FROM site_admin_logs "
                                            "ORDER BY created_at DESC LIMIT 100")] if root else []
         return response(200, role=role(db, uid), csrf=row["csrf"], members=members, invites=invites,
-                        logs=logs, papers=catalogue(db, True))
+                        bindable=bindable, logs=logs, papers=catalogue(db, True))
     if method != "POST" or not valid_csrf(row):
         return response(403, error="csrf")
     action = p.get("action")
