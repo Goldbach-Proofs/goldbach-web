@@ -3,8 +3,10 @@ from pathlib import Path
 import sqlite3
 
 
-def connect_service(path, *, timeout=10, read_only=False, pooled_read=False):
+def connect_service(path, *, timeout=10, read_only=False, pooled_read=False, pooled_write=False):
     """Open a shared service DB without recreating missing managed files."""
+    if pooled_write and (read_only or pooled_read):
+        raise ValueError('pooled_write cannot be combined with read_only or pooled_read')
     file = Path(path)
     if file.name not in ('goldbach.sqlite3', 'activity.sqlite3'):
         if read_only:
@@ -22,6 +24,10 @@ def connect_service(path, *, timeout=10, read_only=False, pooled_read=False):
         # Use the same PostgreSQL reader (including its timeout) as Lifecycle.
         # Preserve the caller's authority check and the existing SQLite mode.
         pg = core_postgres.connect(file, read_only=True, pooled=True, require_active=not read_only)
+    elif pooled_write:
+        # Share the bounded PostgreSQL write session pool with Desk transactions.
+        # Callers must open explicit transactions (BEGIN IMMEDIATE) for writes.
+        pg = core_postgres.connect(file, read_only=False, pooled=True, implicit=False)
     else:
         pg = core_postgres.connect(file, read_only=read_only, implicit=not read_only, timeout=timeout)
     if pg is not None:

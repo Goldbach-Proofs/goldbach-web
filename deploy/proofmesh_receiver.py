@@ -21,11 +21,13 @@ Design notes (tmp/507-s3b-spec.md):
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import sqlite3
 import time
 
 SIGNATURE_WINDOW_SECONDS = 300
+_HEX_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 ADJUSTMENT_REASON_PREFIX = "proofmesh:distributions:"
 # Suffix for the negative offset row that cancels the lease's first-solution
 # credit so a posted split does not double the site total.
@@ -276,6 +278,24 @@ def signature_message(method: str, path: str, unix_time: str, raw_body: bytes) -
     return b"\n".join([method.encode("utf-8"), path.encode("utf-8"), unix_time.encode("utf-8"), raw_body])
 
 
+def signature_headers_valid(
+    unix_time: str,
+    supplied: str,
+    now: int | None = None,
+    window: int = SIGNATURE_WINDOW_SECONDS,
+) -> bool:
+    """Fast pre-DB check of X-PM-Time replay window and X-PM-Signature hex shape."""
+    if now is None:
+        now = int(time.time())
+    try:
+        timestamp = int(unix_time)
+    except (TypeError, ValueError):
+        return False
+    if abs(now - timestamp) > window:
+        return False
+    return isinstance(supplied, str) and _HEX_SHA256_RE.fullmatch(supplied) is not None
+
+
 def verify_signature(
     secret: bytes,
     method: str,
@@ -287,13 +307,7 @@ def verify_signature(
     window: int = SIGNATURE_WINDOW_SECONDS,
 ) -> bool:
     """Constant-time check of X-PM-Signature plus the replay window on X-PM-Time."""
-    if now is None:
-        now = int(time.time())
-    try:
-        timestamp = int(unix_time)
-    except (TypeError, ValueError):
-        return False
-    if abs(now - timestamp) > window:
+    if not signature_headers_valid(unix_time, supplied, now=now, window=window):
         return False
     expected = hmac.new(secret, signature_message(method, path, unix_time, raw_body), hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, supplied or "")
@@ -383,93 +397,101 @@ def reverse_batch(conn, desk: str, submission_id: str, now: int | None = None) -
     existing negative rows.
     """
     ensure_signing_keys(conn)
+    started_tx = _begin_write_transaction(conn)
     batch = {"desk": desk, "submission_id": submission_id}
-    stored = _load_batch(conn, batch)
-    if stored is None:
-        raise KeyError(batch_key(batch))
-    reason = reversal_reason(batch)
-    adj_has_desk = _has_desk_column(conn, "point_adjustments")
-    if adj_has_desk:
-        existing = [
+    try:
+        stored = _load_batch(conn, batch)
+        if stored is None:
+            raise KeyError(batch_key(batch))
+        reason = reversal_reason(batch)
+        adj_has_desk = _has_desk_column(conn, "point_adjustments")
+        if adj_has_desk:
+            existing = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT github_uid, handle, points FROM point_adjustments"
+                    " WHERE desk = ? AND reason = ? ORDER BY github_uid",
+                    (desk, reason),
+                )
+            ]
+        else:
+            existing = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT github_uid, handle, points FROM point_adjustments WHERE reason = ? ORDER BY github_uid",
+                    (reason,),
+                )
+            ]
+        if existing:
+            if started_tx:
+                _rollback(conn)
+            return {
+                "status": "reversed",
+                "reason": reason,
+                "reversal": [
+                    {"uid": row["github_uid"], "handle": row["handle"], "points": row["points"]}
+                    for row in existing
+                ],
+            }
+        if stored["status"] != "posted":
+            raise ValueError(f"batch {batch_key(batch)} is not posted (status {stored['status']})")
+        awards = [
             dict(row)
             for row in conn.execute(
+                "SELECT github_uid, handle, points FROM proofmesh_distribution_awards"
+                " WHERE desk = ? AND submission_id = ? ORDER BY github_uid",
+                (desk, submission_id),
+            )
+        ]
+        if not awards:
+            raise ValueError("posted batch has no awards to reverse")
+        now = int(time.time()) if now is None else now
+        rev_batch = {"desk": desk, "submission_id": submission_id, "gap": stored["gap"]}
+        for row in awards:
+            insert_point_adjustment(
+                conn, rev_batch, row["handle"], row["github_uid"], -int(row["points"]), reason, None, now
+            )
+        # Cancel the negative first-solution offset too, so a reversal restores the
+        # site total to zero rather than leaving the offset behind.
+        if adj_has_desk:
+            offset_rows = conn.execute(
                 "SELECT github_uid, handle, points FROM point_adjustments"
                 " WHERE desk = ? AND reason = ? ORDER BY github_uid",
-                (desk, reason),
+                (desk, adjustment_reason(batch) + OFFSET_REASON_SUFFIX),
+            ).fetchall()
+        else:
+            offset_rows = conn.execute(
+                "SELECT github_uid, handle, points FROM point_adjustments"
+                " WHERE reason = ? ORDER BY github_uid",
+                (adjustment_reason(batch) + OFFSET_REASON_SUFFIX,),
+            ).fetchall()
+        for row in offset_rows:
+            insert_point_adjustment(
+                conn, rev_batch, row["handle"], row["github_uid"], -int(row["points"]),
+                reason + OFFSET_REASON_SUFFIX, None, now,
             )
-        ]
-    else:
-        existing = [
-            dict(row)
-            for row in conn.execute(
-                "SELECT github_uid, handle, points FROM point_adjustments WHERE reason = ? ORDER BY github_uid",
-                (reason,),
-            )
-        ]
-    if existing:
+        conn.execute(
+            "UPDATE proofmesh_distribution_batches SET status = 'reversed'"
+            " WHERE desk = ? AND submission_id = ?",
+            (desk, submission_id),
+        )
+        _commit(conn)
         return {
             "status": "reversed",
             "reason": reason,
             "reversal": [
-                {"uid": row["github_uid"], "handle": row["handle"], "points": row["points"]}
-                for row in existing
+                {"uid": row["github_uid"], "handle": row["handle"], "points": -int(row["points"])}
+                for row in awards
+            ]
+            + [
+                {"uid": row["github_uid"], "handle": row["handle"], "points": -int(row["points"])}
+                for row in offset_rows
             ],
         }
-    if stored["status"] != "posted":
-        raise ValueError(f"batch {batch_key(batch)} is not posted (status {stored['status']})")
-    awards = [
-        dict(row)
-        for row in conn.execute(
-            "SELECT github_uid, handle, points FROM proofmesh_distribution_awards"
-            " WHERE desk = ? AND submission_id = ? ORDER BY github_uid",
-            (desk, submission_id),
-        )
-    ]
-    if not awards:
-        raise ValueError("posted batch has no awards to reverse")
-    now = int(time.time()) if now is None else now
-    rev_batch = {"desk": desk, "submission_id": submission_id, "gap": stored["gap"]}
-    for row in awards:
-        insert_point_adjustment(
-            conn, rev_batch, row["handle"], row["github_uid"], -int(row["points"]), reason, None, now
-        )
-    # Cancel the negative first-solution offset too, so a reversal restores the
-    # site total to zero rather than leaving the offset behind.
-    if adj_has_desk:
-        offset_rows = conn.execute(
-            "SELECT github_uid, handle, points FROM point_adjustments"
-            " WHERE desk = ? AND reason = ? ORDER BY github_uid",
-            (desk, adjustment_reason(batch) + OFFSET_REASON_SUFFIX),
-        ).fetchall()
-    else:
-        offset_rows = conn.execute(
-            "SELECT github_uid, handle, points FROM point_adjustments"
-            " WHERE reason = ? ORDER BY github_uid",
-            (adjustment_reason(batch) + OFFSET_REASON_SUFFIX,),
-        ).fetchall()
-    for row in offset_rows:
-        insert_point_adjustment(
-            conn, rev_batch, row["handle"], row["github_uid"], -int(row["points"]),
-            reason + OFFSET_REASON_SUFFIX, None, now,
-        )
-    conn.execute(
-        "UPDATE proofmesh_distribution_batches SET status = 'reversed'"
-        " WHERE desk = ? AND submission_id = ?",
-        (desk, submission_id),
-    )
-    _commit(conn)
-    return {
-        "status": "reversed",
-        "reason": reason,
-        "reversal": [
-            {"uid": row["github_uid"], "handle": row["handle"], "points": -int(row["points"])}
-            for row in awards
-        ]
-        + [
-            {"uid": row["github_uid"], "handle": row["handle"], "points": -int(row["points"])}
-            for row in offset_rows
-        ],
-    }
+    except BaseException:
+        if started_tx:
+            _rollback(conn)
+        raise
 
 
 def _load_batch(conn, batch: dict):
@@ -515,7 +537,10 @@ def run_verdict(conn, batch: dict) -> str:
         return "no_lease_evidence"
     if lease["kind"] == "cut":
         return "cut_kind"
-    if lease["verdict"] != "ACCEPTED":
+    verdict = lease["verdict"]
+    if verdict is None or not str(verdict).strip():
+        return "verdict_pending"
+    if verdict != "ACCEPTED":
         return "not_accepted"
     if lease["gap"] is not None and lease["gap"] != batch["gap"]:
         return "gap_mismatch"
@@ -636,11 +661,49 @@ def collective_uid(conn, batch: dict) -> int | None:
     return owner[0] if owner is not None else None
 
 
+def _in_transaction(conn) -> bool:
+    """Return True when conn (or its underlying DeskConnection DB) is inside a transaction."""
+    direct = getattr(conn, "in_transaction", None)
+    if direct is not None:
+        return bool(direct)
+    inner = getattr(conn, "_db", None)
+    if inner is not None:
+        return bool(getattr(inner, "in_transaction", False))
+    return False
+
+
+def _begin_write_transaction(conn) -> bool:
+    """Start an explicit serialized write transaction (BEGIN IMMEDIATE) when not already in one.
+
+    On PostgreSQL this acquires `pg_advisory_xact_lock` BEFORE any pre-checks or
+    `SAVEPOINT`, eliminating read-before-lock races and `25P01` savepoint failures.
+    Lock timeouts and connection failures propagate instead of running unlocked.
+    """
+    if _in_transaction(conn):
+        return False
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        return True
+    except sqlite3.OperationalError as exc:
+        if "within a transaction" in str(exc).lower():
+            return False
+        raise
+
+
 def _commit(conn) -> None:
     """Commit when the connection exposes commit(); scoped/PG cursors may not."""
     commit = getattr(conn, "commit", None)
     if commit is not None:
         commit()
+
+
+def _rollback(conn) -> None:
+    """Rollback an active transaction when the connection exposes rollback()."""
+    if not _in_transaction(conn):
+        return
+    rollback = getattr(conn, "rollback", None)
+    if rollback is not None:
+        rollback()
 
 
 def owner_binding(conn, batch: dict, signer_uid: int) -> bool:
@@ -730,81 +793,126 @@ def claim_batch(conn, batch: dict, raw: bytes, now: int, signer_uid: int) -> tup
     """
     ensure_signing_keys(conn)
     digest = body_digest(raw)
-    existing = _load_batch(conn, batch)
-    if existing is not None:
-        if existing["body_digest"] != digest:
-            raise BatchConflict(batch_key(batch))
-        # A `pending` batch is not settled: re-evaluate the verdict on every
-        # retry so a shared pool that later finalizes can still post, instead
-        # of parking the batch forever (X3-A).
-        if existing["status"] == "pending":
-            status = batch_status(conn, batch, now)
-            pool = authoritative_pool(conn, batch) if status == "posted" else 0
-            awards = plan_awards(batch, pool) if status == "posted" else []
-            conn.execute(
-                "UPDATE proofmesh_distribution_batches SET status=?, total_units=?,"
-                " reserved_units=?, created_at=? WHERE desk=? AND submission_id=?",
-                (status, pool, pool - sum(points for _, points in awards), now,
-                 batch["desk"], batch["submission_id"]),
-            )
-            if status == "posted":
-                _record_posted(conn, batch, awards, now, signer_uid)
-            _commit(conn)
-            return status, awards
-        awards = [
-            (row["github_uid"], row["points"])
-            for row in _load_awards(conn, batch)
-        ]
-        return existing["status"], awards
-    status = batch_status(conn, batch, now)
-    if cross_desk_run_taken(conn, batch):
-        return "no_credit", []
-    if status != "no_credit" and not owner_binding(conn, batch, signer_uid):
-        # An unauthorized signer trying to claim an existing accepted run must
-        # fail closed without occupying UNIQUE(desk, run_id) and blocking the
-        # real lease owner's subsequent submission.
-        return "no_credit", []
-    pool = authoritative_pool(conn, batch) if status == "posted" else 0
-    awards = plan_awards(batch, pool) if status == "posted" else []
-    sp = _try_savepoint(conn, "pm_claim")
+    started_tx = _begin_write_transaction(conn)
     try:
-        conn.execute(
-            """
-            INSERT INTO proofmesh_distribution_batches (
-                desk, submission_id, run_id, version, gap, body_digest, weight_total,
-                total_units, reserved_units, status, signer_uid, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                batch["desk"],
-                batch["submission_id"],
-                batch["run_id"],
-                batch["version"],
-                batch["gap"],
-                digest,
-                batch["weight_total"],
-                pool,
-                pool - sum(points for _, points in awards),
-                status,
-                signer_uid,
-                now,
-            ),
-        )
-        if sp:
-            conn.execute("RELEASE SAVEPOINT pm_claim")
-    except sqlite3.IntegrityError as exc:  # concurrent same-key delivery
-        if sp:
-            try:
-                conn.execute("ROLLBACK TO SAVEPOINT pm_claim")
+        existing = _load_batch(conn, batch)
+        if existing is not None:
+            if existing["signer_uid"] is not None and int(existing["signer_uid"]) != int(signer_uid):
+                if started_tx:
+                    _rollback(conn)
+                raise BatchForbidden(batch_key(batch))
+            if existing["body_digest"] != digest:
+                if started_tx:
+                    _rollback(conn)
+                raise BatchConflict(batch_key(batch))
+            # A `pending` batch is not settled: re-evaluate the verdict on every
+            # retry so a shared pool that later finalizes can still post, instead
+            # of parking the batch forever (X3-A).
+            if existing["status"] == "pending":
+                if not owner_binding(conn, batch, signer_uid):
+                    if started_tx:
+                        _rollback(conn)
+                    return "no_credit", []
+                status = batch_status(conn, batch, now)
+                if status == "pending":
+                    if started_tx:
+                        _rollback(conn)
+                    return "pending", []
+                pool = authoritative_pool(conn, batch) if status == "posted" else 0
+                awards = plan_awards(batch, pool) if status == "posted" else []
+                cur = conn.execute(
+                    "UPDATE proofmesh_distribution_batches SET status=?, total_units=?,"
+                    " reserved_units=?, created_at=? WHERE desk=? AND submission_id=? AND status='pending'",
+                    (status, pool, pool - sum(points for _, points in awards), now,
+                     batch["desk"], batch["submission_id"]),
+                )
+                if cur.rowcount == 1:
+                    if status == "posted":
+                        _record_posted(conn, batch, awards, now, signer_uid)
+                    _commit(conn)
+                    return status, awards
+                reloaded = _load_batch(conn, batch)
+                reloaded_awards = [
+                    (row["github_uid"], row["points"])
+                    for row in _load_awards(conn, batch)
+                ]
+                if started_tx:
+                    _rollback(conn)
+                return (reloaded["status"] if reloaded is not None else status), reloaded_awards
+            awards = [
+                (row["github_uid"], row["points"])
+                for row in _load_awards(conn, batch)
+            ]
+            if started_tx:
+                _rollback(conn)
+            return existing["status"], awards
+
+        if cross_desk_run_taken(conn, batch):
+            if started_tx:
+                _rollback(conn)
+            return "no_credit", []
+        # Enforce lease ownership unconditionally BEFORE persisting any batch row:
+        # otherwise a non-owner could pre-occupy UNIQUE(desk, run_id) with a
+        # `no_credit` row before CI finishes and permanently DoS the real owner.
+        if not owner_binding(conn, batch, signer_uid):
+            if started_tx:
+                _rollback(conn)
+            return "no_credit", []
+        # Do not burn UNIQUE(desk, run_id) with a terminal `no_credit` row while
+        # the run's CI verdict is still pending or the reported gap mismatches.
+        verdict_state = run_verdict(conn, batch)
+        if verdict_state in ("no_lease_evidence", "verdict_pending", "gap_mismatch"):
+            if started_tx:
+                _rollback(conn)
+            return "no_credit", []
+
+        status = batch_status(conn, batch, now)
+        pool = authoritative_pool(conn, batch) if status == "posted" else 0
+        awards = plan_awards(batch, pool) if status == "posted" else []
+        sp = _try_savepoint(conn, "pm_claim")
+        try:
+            conn.execute(
+                """
+                INSERT INTO proofmesh_distribution_batches (
+                    desk, submission_id, run_id, version, gap, body_digest, weight_total,
+                    total_units, reserved_units, status, signer_uid, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    batch["desk"],
+                    batch["submission_id"],
+                    batch["run_id"],
+                    batch["version"],
+                    batch["gap"],
+                    digest,
+                    batch["weight_total"],
+                    pool,
+                    pool - sum(points for _, points in awards),
+                    status,
+                    signer_uid,
+                    now,
+                ),
+            )
+            if sp:
                 conn.execute("RELEASE SAVEPOINT pm_claim")
-            except Exception:  # noqa: BLE001
-                pass
+        except sqlite3.IntegrityError as exc:  # concurrent same-key delivery
+            if sp:
+                try:
+                    conn.execute("ROLLBACK TO SAVEPOINT pm_claim")
+                    conn.execute("RELEASE SAVEPOINT pm_claim")
+                except Exception:  # noqa: BLE001
+                    pass
+            if started_tx:
+                _rollback(conn)
+            raise BatchConflict(batch_key(batch)) from exc
+        if status == "posted":
+            _record_posted(conn, batch, awards, now, signer_uid)
         _commit(conn)
-        raise BatchConflict(batch_key(batch)) from exc
-    if status == "posted":
-        _record_posted(conn, batch, awards, now, signer_uid)
-    _commit(conn)
-    return status, awards
+        return status, awards
+    except BaseException:
+        if started_tx:
+            _rollback(conn)
+        raise
 
 
 def _record_posted(conn, batch: dict, awards: list[tuple[int, int]], now: int, signer_uid: int) -> None:

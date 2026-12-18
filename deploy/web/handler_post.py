@@ -573,71 +573,82 @@ class PostRoutesMixin:
             signer_uid = int(self.headers.get("X-PM-Uid", ""))
         except ValueError:
             return self.reply(401, b'{"error":"bad_signer"}')
+        if signer_uid <= 0:
+            return self.reply(401, b'{"error":"bad_signer"}')
         unix_time = self.headers.get("X-PM-Time", "")
         signature = self.headers.get("X-PM-Signature", "")
+        if not receiver.signature_headers_valid(unix_time, signature):
+            return self.reply(401, b'{"error":"bad_signature"}')
         db_path = getattr(self.APP, "ADMIN_DB_PATH", None) or getattr(self.APP, "DB", None)
         if db_path is None:
             return self.reply(503, b'{"error":"storage_unavailable"}')
-        with closing(connect_service(db_path, timeout=30)) as db, db:
-            db.row_factory = sqlite3.Row
-            self._proofmesh_distributions(db, receiver, raw, unix_time, signature, signer_uid, app)
-
-    def _proofmesh_distributions(self, db, receiver, raw, unix_time, signature, signer_uid, app):
+        # Phase 1: verify HMAC on a bounded pooled read-only connection before
+        # acquiring any write lock or write connection (prevents unauthenticated
+        # RDS connection exhaustion).
+        with closing(connect_service(db_path, timeout=30, read_only=True, pooled_read=True)) as rdb:
+            rdb.row_factory = sqlite3.Row
+            secret = receiver.lookup_signing_secret(rdb, signer_uid)
+        if secret is None or not receiver.verify_signature(
+            secret, "POST", "/api/internal/proofmesh/distributions", unix_time, raw, signature
+        ):
+            return self.reply(401, b'{"error":"bad_signature"}')
         try:
-            secret = receiver.lookup_signing_secret(db, signer_uid)
-            if secret is None or not receiver.verify_signature(
-                secret, "POST", "/api/internal/proofmesh/distributions", unix_time, raw, signature
-            ):
-                return self.reply(401, b'{"error":"bad_signature"}')
-            try:
-                batch = receiver.parse_batch(json.loads(raw.decode("utf-8")))
-            except (ValueError, UnicodeDecodeError):
-                return self.reply(400, b'{"error":"params incomplete"}')
-            now = int(time.time())
-            try:
+            batch = receiver.parse_batch(json.loads(raw.decode("utf-8")))
+        except (ValueError, UnicodeDecodeError):
+            return self.reply(400, b'{"error":"params incomplete"}')
+
+        # Phase 2: queue writers in-process before checking out a pooled write
+        # session, and run claim_batch inside an explicit BEGIN IMMEDIATE tx.
+        from .desk.sqlite_util import db_write_lock
+
+        now = int(time.time())
+        try:
+            with db_write_lock(db_path), closing(connect_service(db_path, timeout=30, pooled_write=True)) as db, db:
+                db.row_factory = sqlite3.Row
                 status, awards = receiver.claim_batch(db, batch, raw, now, signer_uid)
-            except receiver.BatchConflict:
-                return self.reply(409, b'{"error":"batch_conflict"}')
-            invalidate = getattr(app, "invalidate_desk_cache", None)
-            if invalidate is not None and status == "posted":
-                desks = getattr(app, "DESKS", None) or {}
-                desk_slug = batch.get("desk") or ""
-                desk_obj = desks.get(desk_slug)
-                board_cache = getattr(app, "BOARD_CACHE", None)
-                site_rankings = (
-                    getattr(board_cache, "site_rankings", None)
-                    if board_cache is not None
-                    else None
-                )
-                for target in (desk_obj, site_rankings):
-                    if target is None:
-                        continue
-                    try:
-                        invalidate(target, verdicts=False)
-                    except Exception:  # noqa: BLE001 - best-effort
-                        emit_event(
-                            "proofmesh_cache_invalidate_failed",
-                            level="WARN",
-                            desk=desk_slug,
-                        )
-            if status == "pending":
-                return self.reply(200, b'{"status":"pending"}')
-            if status == "no_credit":
-                return self.reply(200, b'{"status":"no_credit","awards":[]}')
-            if status == "reversed":
-                return self.reply(
-                    200,
-                    json.dumps({"status": "reversed", "awards": []}).encode("utf-8"),
-                )
-            payload = json.dumps(
-                {
-                    "status": "posted",
-                    "awards": [{"uid": uid, "points": points} for uid, points in awards],
-                }
-            ).encode("utf-8")
-            return self.reply(200, payload)
-        finally:
-            pass
+        except receiver.BatchForbidden:
+            return self.reply(403, b'{"error":"forbidden"}')
+        except receiver.BatchConflict:
+            return self.reply(409, b'{"error":"batch_conflict"}')
+
+        invalidate = getattr(app, "invalidate_desk_cache", None)
+        if invalidate is not None and status == "posted":
+            desks = getattr(app, "DESKS", None) or {}
+            desk_slug = batch.get("desk") or ""
+            desk_obj = desks.get(desk_slug)
+            board_cache = getattr(app, "BOARD_CACHE", None)
+            site_rankings = (
+                getattr(board_cache, "site_rankings", None)
+                if board_cache is not None
+                else None
+            )
+            for target in (desk_obj, site_rankings):
+                if target is None:
+                    continue
+                try:
+                    invalidate(target, verdicts=False)
+                except Exception:  # noqa: BLE001 - best-effort
+                    emit_event(
+                        "proofmesh_cache_invalidate_failed",
+                        level="WARN",
+                        desk=desk_slug,
+                    )
+        if status == "pending":
+            return self.reply(200, b'{"status":"pending"}')
+        if status == "no_credit":
+            return self.reply(200, b'{"status":"no_credit","awards":[]}')
+        if status == "reversed":
+            return self.reply(
+                200,
+                json.dumps({"status": "reversed", "awards": []}).encode("utf-8"),
+            )
+        payload = json.dumps(
+            {
+                "status": "posted",
+                "awards": [{"uid": uid, "points": points} for uid, points in awards],
+            }
+        ).encode("utf-8")
+        return self.reply(200, payload)
 
 
     def do_POST(self):

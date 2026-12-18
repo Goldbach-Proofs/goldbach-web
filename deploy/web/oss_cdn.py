@@ -74,6 +74,27 @@ IMMUTABLE_ASSET_KEY_RE = re.compile(r"assets/site/[0-9a-f]{64}/[a-z0-9-]+\.(?:js
 SPONSOR_LOGO_KEY_RE = re.compile(r"uploads/sponsors/[1-9]\d*-\d+\.png")
 
 
+class CloudOperationError(RuntimeError):
+    """Sanitized OSS/CDN failure carrying only non-sensitive status metadata."""
+
+    def __init__(self, operation, key, status_code=None, code=None):
+        self.operation = operation
+        self.key = key
+        self.status_code = status_code
+        self.code = code
+        detail = " ".join(str(part) for part in (status_code, code) if part) or "unknown"
+        super().__init__(f"{operation} failed for {key} ({detail})")
+
+
+def _oss_error_info(exc):
+    import alibabacloud_oss_v2 as oss
+
+    cause = exc.unwrap() if isinstance(exc, oss.exceptions.OperationError) else exc
+    status_code = getattr(cause, "status_code", None)
+    code = getattr(cause, "code", None) or type(cause).__name__
+    return cause, status_code, code
+
+
 def put(key, body, mime, *, immutable):
     import alibabacloud_oss_v2 as oss
 
@@ -85,10 +106,10 @@ def put(key, body, mime, *, immutable):
             bucket=BUCKET, key=key, body=body, content_type=mime, forbid_overwrite=immutable,
             cache_control=ASSET_CACHE if immutable else LOGO_CACHE))
     except (oss.exceptions.OperationError, oss.exceptions.ServiceError) as exc:
-        cause = exc.unwrap() if isinstance(exc, oss.exceptions.OperationError) else exc
-        if immutable and getattr(cause, "status_code", None) == 409 and getattr(cause, "code", None) == "FileAlreadyExists":
+        cause, status_code, code = _oss_error_info(exc)
+        if immutable and status_code == 409 and getattr(cause, "code", None) == "FileAlreadyExists":
             return
-        raise RuntimeError(f"OSS upload failed for {key} ({getattr(cause, 'status_code', type(cause).__name__)})") from None
+        raise CloudOperationError("OSS upload", key, status_code, code) from None
 
 
 def verify(key, body, mime):
@@ -154,7 +175,13 @@ def delete_logo(key):
 
     if not re.fullmatch(r"uploads/sponsors/[1-9]\d*-\d+\.png", key):
         raise ValueError("Invalid logo key")
-    oss_client("media").delete_object(oss.DeleteObjectRequest(bucket=BUCKET, key=key))
+    try:
+        oss_client("media").delete_object(oss.DeleteObjectRequest(bucket=BUCKET, key=key))
+    except (oss.exceptions.OperationError, oss.exceptions.ServiceError) as exc:
+        cause, status_code, code = _oss_error_info(exc)
+        if status_code == 404 or getattr(cause, "code", None) == "NoSuchKey":
+            return
+        raise CloudOperationError("OSS delete", key, status_code, code) from None
 
 
 def refresh_logo(key):
@@ -167,6 +194,11 @@ def refresh_logo(key):
     check_target()
     client = Client(Config(credential=credentials("media"), protocol="HTTPS", endpoint="cdn.aliyuncs.com",
                            connect_timeout=5000, read_timeout=15000))
-    response = client.refresh_object_caches(RefreshObjectCachesRequest(object_path=f"{ORIGIN}/{key}", object_type="File"))
+    try:
+        response = client.refresh_object_caches(RefreshObjectCachesRequest(object_path=f"{ORIGIN}/{key}", object_type="File"))
+    except Exception as exc:
+        status_code = getattr(exc, "status_code", None) or getattr(exc, "statusCode", None)
+        code = getattr(exc, "code", None) or type(exc).__name__
+        raise CloudOperationError("CDN refresh", key, status_code, code) from None
     if not response.body.refresh_task_id:
         raise RuntimeError("CDN did not accept the refresh task")

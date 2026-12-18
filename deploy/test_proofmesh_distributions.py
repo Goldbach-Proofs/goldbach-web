@@ -157,16 +157,166 @@ class ProofMeshReceiverTests(unittest.TestCase):
 
     def test_claim_batch_is_idempotent_and_detects_body_conflict(self):
         receiver.ensure_signing_keys(self.conn)
+        # Terminal lease owned by 101 that receives no_credit (e.g. REJECTED):
+        # recorded under (desk, submission_id) so a changed body conflicts (X3).
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points, finished_at)"
+            " VALUES (42, 'L-g1', 'prove', 'REJECTED', 101, 100, ?)", (NOW - 10,)
+        )
+        self.conn.commit()
         raw = json.dumps(BATCH).encode("utf-8")
         batch = receiver.parse_batch(BATCH)
         status, awards = receiver.claim_batch(self.conn, batch, raw, NOW, 101)
-        self.assertEqual(status, "no_credit")  # no lease evidence yet
+        self.assertEqual(status, "no_credit")
         self.assertEqual(awards, [])
         # A changed body under the same key is a loud conflict, not a silent
         # return of the prior decision (X3).
         changed = dict(BATCH, version=2)
         with self.assertRaises(receiver.BatchConflict):
             receiver.claim_batch(self.conn, receiver.parse_batch(changed), json.dumps(changed).encode(), NOW, 101)
+
+    def test_pre_acceptance_and_non_owner_no_credit_do_not_squat_unique_run_id(self):
+        receiver.ensure_signing_keys(self.conn)
+
+        # Case A: Non-owner (uid 202) submits before run 42 even has a lease row.
+        evil = dict(BATCH, submission_id="S-evil-pre", run_id=42)
+        status, awards = receiver.claim_batch(
+            self.conn, receiver.parse_batch(evil), json.dumps(evil).encode("utf-8"), NOW, 202
+        )
+        self.assertEqual((status, awards), ("no_credit", []))
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM proofmesh_distribution_batches").fetchone()[0],
+            0,
+        )
+
+        # Case B: Lease 42 exists for uid 101 while CI verdict is still NULL (in-flight).
+        # Neither attacker 202 nor an early-reporting owner 101 may burn UNIQUE(desk, run_id).
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points, finished_at)"
+            " VALUES (42, 'L-g1', 'prove', NULL, 101, 100, NULL)"
+        )
+        self.conn.commit()
+        evil_inflight = dict(BATCH, submission_id="S-evil-inflight", run_id=42)
+        self.assertEqual(
+            receiver.claim_batch(
+                self.conn,
+                receiver.parse_batch(evil_inflight),
+                json.dumps(evil_inflight).encode("utf-8"),
+                NOW,
+                202,
+            ),
+            ("no_credit", []),
+        )
+        early_raw = json.dumps(BATCH).encode("utf-8")
+        self.assertEqual(
+            receiver.claim_batch(self.conn, receiver.parse_batch(BATCH), early_raw, NOW, 101),
+            ("no_credit", []),
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM proofmesh_distribution_batches").fetchone()[0],
+            0,
+        )
+
+        # Once CI marks run 42 ACCEPTED, owner 101's retry must succeed cleanly (no 409 DoS).
+        self.conn.execute(
+            "UPDATE goldbach_leases SET verdict='ACCEPTED', finished_at=? WHERE run_id=42",
+            (NOW - 5,),
+        )
+        self.conn.commit()
+        # Case C: Typo in gap must not burn UNIQUE(desk, run_id) either.
+        typo = dict(BATCH, submission_id="S-typo", gap="L-wrong")
+        self.assertEqual(
+            receiver.claim_batch(
+                self.conn, receiver.parse_batch(typo), json.dumps(typo).encode("utf-8"), NOW, 101
+            ),
+            ("no_credit", []),
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM proofmesh_distribution_batches").fetchone()[0],
+            0,
+        )
+        # Real batch now posts.
+        status_ok, awards_ok = receiver.claim_batch(
+            self.conn, receiver.parse_batch(BATCH), early_raw, NOW, 101
+        )
+        self.assertEqual(status_ok, "posted")
+        self.assertEqual(awards_ok, [(101, 50), (102, 25), (103, 25)])
+
+        # Case D: Non-owner cannot occupy UNIQUE(desk, run_id) for a terminal REJECTED run.
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points, finished_at)"
+            " VALUES (99, 'L-g9', 'prove', 'REJECTED', 101, 100, ?)",
+            (NOW - 5,),
+        )
+        self.conn.commit()
+        evil_rej = dict(BATCH, submission_id="S-evil-rej", run_id=99, gap="L-g9")
+        self.assertEqual(
+            receiver.claim_batch(
+                self.conn, receiver.parse_batch(evil_rej), json.dumps(evil_rej).encode("utf-8"), NOW, 202
+            ),
+            ("no_credit", []),
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM proofmesh_distribution_batches WHERE run_id = 99"
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_claim_batch_forbids_cross_signer_replay_and_uses_tx_before_savepoint(self):
+        receiver.ensure_signing_keys(self.conn)
+        self.conn.execute(
+            "INSERT INTO goldbach_leases (run_id, gap, kind, verdict, github_uid, points, finished_at)"
+            " VALUES (42, 'L-g1', 'prove', 'ACCEPTED', 101, 100, ?)",
+            (NOW - 10,),
+        )
+        self.conn.commit()
+
+        # Wrapper enforcing PostgreSQL transaction rules: SAVEPOINT outside a tx fails (25P01).
+        sql_log = []
+
+        class _StrictPgLikeConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            @property
+            def in_transaction(self):
+                return self._inner.in_transaction
+
+            def execute(self, sql, params=()):
+                cmd = " ".join(sql.strip().upper().split())
+                sql_log.append((cmd, self._inner.in_transaction))
+                if cmd.startswith("SAVEPOINT ") and not self._inner.in_transaction:
+                    raise RuntimeError("25P01: SAVEPOINT can only be used in transaction blocks")
+                return self._inner.execute(sql, params)
+
+            def commit(self):
+                return self._inner.commit()
+
+            def rollback(self):
+                return self._inner.rollback()
+
+        strict = _StrictPgLikeConn(self.conn)
+        raw = json.dumps(BATCH).encode("utf-8")
+        batch = receiver.parse_batch(BATCH)
+        status, awards = receiver.claim_batch(strict, batch, raw, NOW, 101)
+        self.assertEqual(status, "posted")
+        self.assertEqual(awards, [(101, 50), (102, 25), (103, 25)])
+
+        begin_idx = next(i for i, (cmd, _) in enumerate(sql_log) if cmd == "BEGIN IMMEDIATE")
+        sp_idx = next(i for i, (cmd, in_tx) in enumerate(sql_log) if cmd.startswith("SAVEPOINT "))
+        self.assertLess(begin_idx, sp_idx)
+        self.assertTrue(sql_log[sp_idx][1], "SAVEPOINT must execute inside an active transaction")
+
+        # Cross-signer replay of an existing (desk, submission_id) must raise BatchForbidden
+        # (even with a mutated body, closing the submission_id existence oracle).
+        with self.assertRaises(receiver.BatchForbidden):
+            receiver.claim_batch(self.conn, batch, raw, NOW, 202)
+        mutated = dict(BATCH, version=9)
+        with self.assertRaises(receiver.BatchForbidden):
+            receiver.claim_batch(
+                self.conn, receiver.parse_batch(mutated), json.dumps(mutated).encode("utf-8"), NOW, 202
+            )
 
     def test_apply_awards_is_idempotent_and_reports_status(self):
         batch = receiver.parse_batch(BATCH)
@@ -856,6 +1006,95 @@ class ProofMeshRouteTests(unittest.TestCase):
         GetRoutesMixin.proofmesh_credit_status_get(swapped)
         self.assertEqual(swapped.replies[0][0], 401)
 
+    def test_routes_precheck_headers_before_db_and_use_pooled_connections(self):
+        from deploy.web import handler_get as hg, handler_post as hp
+        from deploy.web.three_db_guard import connect_service as real_connect
+
+        calls = []
+
+        def tracked_connect(path, **kwargs):
+            calls.append(dict(kwargs))
+            return real_connect(path, **kwargs)
+
+        raw = json.dumps(BATCH).encode("utf-8")
+        path = "/api/internal/proofmesh/distributions"
+        with patch.object(hp, "connect_service", side_effect=tracked_connect), patch.object(
+            hg, "connect_service", side_effect=tracked_connect
+        ):
+            # 1) Stale timestamp / malformed signature / uid<=0 fail before touching DB.
+            stale_post = _FakeHandler(
+                self.db_path,
+                path,
+                _signed_headers("POST", path, raw, unix_time=int(time.time()) - 600),
+                raw,
+                use_db_attr=True,
+            )
+            PostRoutesMixin.proofmesh_distributions_post(stale_post)
+            self.assertEqual(stale_post.replies[0][0], 401)
+
+            bad_sig_fmt = _FakeHandler(
+                self.db_path,
+                STATUS_PATH + "?desk=D1&submission_id=S1",
+                {"X-PM-Uid": "101", "X-PM-Time": str(int(time.time())), "X-PM-Signature": "not-hex"},
+                use_db_attr=True,
+            )
+            GetRoutesMixin.proofmesh_credit_status_get(bad_sig_fmt)
+            self.assertEqual(bad_sig_fmt.replies[0][0], 401)
+            self.assertEqual(calls, [], "malformed/expired auth headers must not open DB connections")
+
+            # 2) Bad HMAC on POST uses ONLY pooled read-only connection (never opens write session).
+            bad_hmac = _FakeHandler(
+                self.db_path,
+                path,
+                _signed_headers("POST", path, raw, secret=b"wrong-secret"),
+                raw,
+                use_db_attr=True,
+            )
+            PostRoutesMixin.proofmesh_distributions_post(bad_hmac)
+            self.assertEqual(bad_hmac.replies[0][0], 401)
+            self.assertEqual(calls, [{"timeout": 30, "read_only": True, "pooled_read": True}])
+            calls.clear()
+
+            # 3) Valid HMAC + bad JSON body on POST never opens write session.
+            bad_body = b'{"desk": ""}'
+            bad_json = _FakeHandler(
+                self.db_path,
+                path,
+                _signed_headers("POST", path, bad_body),
+                bad_body,
+                use_db_attr=True,
+            )
+            PostRoutesMixin.proofmesh_distributions_post(bad_json)
+            self.assertEqual(bad_json.replies[0][0], 400)
+            self.assertEqual(calls, [{"timeout": 30, "read_only": True, "pooled_read": True}])
+            calls.clear()
+
+            # 4) Valid POST uses pooled read-only auth then pooled write session.
+            good_post = _FakeHandler(
+                self.db_path, path, _signed_headers("POST", path, raw), raw, use_db_attr=True
+            )
+            PostRoutesMixin.proofmesh_distributions_post(good_post)
+            self.assertEqual(good_post.replies[0][0], 200)
+            self.assertEqual(
+                calls,
+                [
+                    {"timeout": 30, "read_only": True, "pooled_read": True},
+                    {"timeout": 30, "pooled_write": True},
+                ],
+            )
+            calls.clear()
+
+            # 5) Valid GET uses pooled read-only session.
+            good_get = _FakeHandler(
+                self.db_path,
+                STATUS_PATH + "?desk=D1&submission_id=S1",
+                _signed_headers("GET", status_target("D1", "S1"), b""),
+                use_db_attr=True,
+            )
+            GetRoutesMixin.proofmesh_credit_status_get(good_get)
+            self.assertEqual(good_get.replies[0][0], 200)
+            self.assertEqual(calls, [{"timeout": 30, "read_only": True, "pooled_read": True}])
+
     def test_post_route_invalidates_real_desk_object_and_site_rankings_cache(self):
         from deploy.web.board import BoardCache
 
@@ -1142,6 +1381,109 @@ class ProofMeshMergedThreeDbTests(unittest.TestCase):
             ddl = pg_schema.table_ddl(table)
             self.assertIn(f"CREATE TABLE {table.name}", ddl)
             self.assertNotIn("INTEGER", ddl)
+
+    def test_connect_service_pooled_write_uses_bounded_pg_pool_and_explicit_tx(self):
+        from deploy.web import core_postgres, three_db_guard
+
+        work_dir = Path(self.tmp.name) / "three_db_work"
+        work_dir.mkdir()
+        core_file = work_dir / "goldbach.sqlite3"
+        core_file.write_bytes(b"")
+        (work_dir / "workspace.json").write_text('{"workspace_id":"ws1"}', encoding="utf-8")
+
+        with self.assertRaises(ValueError):
+            three_db_guard.connect_service(core_file, read_only=True, pooled_write=True)
+        with self.assertRaises(ValueError):
+            three_db_guard.connect_service(core_file, pooled_read=True, pooled_write=True)
+
+        sentinel = object()
+        with patch.object(core_postgres, "connect", return_value=sentinel) as pg_connect:
+            conn = three_db_guard.connect_service(core_file, timeout=30, pooled_write=True)
+            self.assertIs(conn, sentinel)
+            pg_connect.assert_called_once_with(
+                core_file, read_only=False, pooled=True, implicit=False
+            )
+
+    def test_pending_transition_guard_prevents_double_award_insert_on_lost_race(self):
+        import sqlite3
+
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            receiver.ensure_signing_keys(conn)
+            # Start with a pending batch on D1/S1 (no points recorded yet).
+            conn.execute("UPDATE goldbach_leases SET points = NULL WHERE desk='D1' AND run_id=42")
+            conn.commit()
+            raw = json.dumps(BATCH).encode("utf-8")
+            batch = receiver.parse_batch(BATCH)
+            status, _ = receiver.claim_batch(conn, batch, raw, NOW, 101)
+            self.assertEqual(status, "pending")
+
+            # Simulate another writer winning the pending -> posted transition right
+            # before our UPDATE executes: rowcount == 0 must NOT re-insert awards.
+            conn.execute("UPDATE goldbach_leases SET points = 100 WHERE desk='D1' AND run_id=42")
+            conn.commit()
+
+            class _RacingConn:
+                def __init__(self, inner):
+                    self._inner = inner
+                    self._raced = False
+
+                @property
+                def in_transaction(self):
+                    return self._inner.in_transaction
+
+                def execute(self, sql, params=()):
+                    if (
+                        not self._raced
+                        and "UPDATE proofmesh_distribution_batches" in sql
+                        and "status='pending'" in sql
+                    ):
+                        self._raced = True
+                        # Simulate another committed writer updating status & inserting awards beforehand.
+                        self._inner.execute(
+                            "UPDATE proofmesh_distribution_batches SET status='posted', total_units=100"
+                            " WHERE desk='D1' AND submission_id='S1'"
+                        )
+                        self._inner.execute(
+                            "INSERT INTO proofmesh_distribution_awards"
+                            " (desk, submission_id, github_uid, handle, points, weight, created_at)"
+                            " VALUES ('D1','S1',101,'alice',50,2,?), ('D1','S1',102,'bob',25,1,?),"
+                            " ('D1','S1',103,'carol',25,1,?)",
+                            (NOW, NOW, NOW),
+                        )
+                        self._inner.commit()
+                    return self._inner.execute(sql, params)
+
+                def commit(self):
+                    return self._inner.commit()
+
+                def rollback(self):
+                    return self._inner.rollback()
+
+            with patch.object(receiver, "_record_posted", wraps=receiver._record_posted) as record_spy:
+                status2, awards2 = receiver.claim_batch(_RacingConn(conn), batch, raw, NOW + 5, 101)
+            record_spy.assert_not_called()
+            self.assertEqual(status2, "posted")
+            self.assertEqual(awards2, [(101, 50), (102, 25), (103, 25)])
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM proofmesh_distribution_awards").fetchone()[0],
+                3,
+            )
+
+            # Lock timeout on BEGIN IMMEDIATE must propagate (never run unlocked).
+            class _LockedConn:
+                in_transaction = False
+
+                def execute(self, sql, params=()):
+                    if sql == "BEGIN IMMEDIATE":
+                        raise sqlite3.OperationalError("PostgreSQL LockNotAvailable (55P03)")
+                    return conn.execute(sql, params)
+
+            with self.assertRaisesRegex(sqlite3.OperationalError, "55P03"):
+                receiver.claim_batch(_LockedConn(), batch, raw, NOW + 10, 101)
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

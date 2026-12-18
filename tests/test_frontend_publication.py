@@ -280,6 +280,45 @@ class CloudRequestsTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 oss_cdn.refresh_logo(key)
 
+    def test_delete_logo_sanitizes_oss_errors_and_treats_404_as_deleted(self):
+        import alibabacloud_oss_v2 as oss
+
+        key = "uploads/sponsors/17-0.png"
+        denied = oss.exceptions.ServiceError(
+            status_code=403,
+            code="AccessDenied",
+            request_id="req-secret-1",
+            message="You have no right to access this object because of bucket acl.",
+            ec="0003-00000001",
+            timestamp="2026-12-18",
+            request_target="DELETE /uploads/sponsors/17-0.png",
+            snapshot=b"Authorization: OSS4-HMAC-SHA256 SECRET",
+        )
+        missing = oss.exceptions.ServiceError(
+            status_code=404,
+            code="NoSuchKey",
+            request_id="req-2",
+            message="Not found",
+            ec="0026-00000001",
+            timestamp="2026-12-18",
+            request_target="DELETE /uploads/sponsors/17-0.png",
+            snapshot=b"",
+        )
+        with patch.object(oss_cdn, "oss_client") as get:
+            get.return_value.delete_object.side_effect = oss.exceptions.OperationError(
+                name="DeleteObject", error=denied
+            )
+            with self.assertRaises(oss_cdn.CloudOperationError) as cm:
+                oss_cdn.delete_logo(key)
+            self.assertEqual((cm.exception.status_code, cm.exception.code), (403, "AccessDenied"))
+            self.assertNotIn("SECRET", str(cm.exception))
+            self.assertNotIn("Authorization", str(cm.exception))
+
+            get.return_value.delete_object.side_effect = oss.exceptions.OperationError(
+                name="DeleteObject", error=missing
+            )
+            oss_cdn.delete_logo(key)  # Idempotent no-op on 404/NoSuchKey
+
     def test_verification_rejects_wrong_bytes_content_type_and_redirects(self):
         key = "uploads/sponsors/5-2.png"
         url = image_cdn.ORIGIN + "/" + key
