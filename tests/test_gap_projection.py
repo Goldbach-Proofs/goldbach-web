@@ -92,3 +92,65 @@ class GapProjectionTests(unittest.TestCase):
                 gaps = [*prefix, {"id": "a"}, {"id": "a"}]
                 bridge._upsert_gap_list(gaps, "a", {"id": "a", "new": True}, indexes={})
                 self.assertEqual(gaps, [*prefix, {"id": "a", "new": True}, {"id": "a"}])
+
+    def test_proof_import_projection_scans_gap_list_once(self):
+        from pathlib import Path
+
+        ids = [f"t{i:02d}" for i in range(40)]
+        app = self.make_app(ids)
+        app.DESKS["goldbach"].gaps["t00"]["module"] = "Conjectures.Goldbach.Base"
+        proofs_dir = Path(self.store.proofs_dir)
+        gb_dir = proofs_dir / "lean/Conjectures/Goldbach"
+        gb_dir.mkdir(parents=True, exist_ok=True)
+        for i in range(1, len(ids)):
+            tid = ids[i]
+            mod = f"Mod{i:02d}"
+            app.DESKS["goldbach"].gaps[tid]["module"] = f"Conjectures.Goldbach.{mod}"
+            (gb_dir / f"{mod}.lean").write_text(
+                "import Conjectures.Goldbach.Base\ntheorem t : True := trivial\n",
+                encoding="utf-8",
+            )
+        app.GAPS.scans = 0
+        touched = bridge._apply_control_plane_proof_imports(app, self.store)
+        self.assertEqual(touched, {"goldbach"})
+        self.assertEqual(app.GAPS.scans, 1)
+        self.assertEqual(app.DESKS["goldbach"].gaps["t39"]["depends_on"], ["t00"])
+
+    def test_full_sync_bulk_checks_closed_lifecycle_tickets(self):
+        from contextlib import contextmanager
+
+        ids = [f"c{i}" for i in range(10)]
+        app = self.make_app(ids)
+        self.tasks((tid, "goldbach", "public") for tid in ids)
+        with self.store._lock, self.store._tx():
+            self.store._conn.execute("UPDATE tasks SET status='closed', closed_reason='done'")
+
+        mem = sqlite3.connect(":memory:")
+        self.addCleanup(mem.close)
+        mem.execute("CREATE TABLE lifecycle_tasks(desk TEXT, id TEXT, status TEXT, statement_sha256 TEXT)")
+        mem.executemany(
+            "INSERT INTO lifecycle_tasks VALUES ('goldbach', ?, 'closed', 'sha')",
+            [(tid,) for tid in ids],
+        )
+
+        class _FakeLifecycle:
+            core_path = "core"
+
+            @contextmanager
+            def _db(self, _path):
+                yield mem
+
+            def ticket(self, desk, tid):
+                raise AssertionError(f"unexpected per-task ticket lookup for {desk}/{tid}")
+
+        lifecycle = _FakeLifecycle()
+        self.store.three_db_lifecycle = lifecycle
+        app.DESKS["goldbach"].three_db_lifecycle = lifecycle
+        with patch.object(bridge, "_merged_workspace", return_value=SimpleNamespace()):
+            self.assertEqual(bridge.sync_dynamic_tasks_to_desks(app, self.store), len(ids))
+
+        # A closed task missing from lifecycle_tasks must still fall back to lifecycle.ticket and fail closed.
+        mem.execute("DELETE FROM lifecycle_tasks WHERE id='c9'")
+        with patch.object(bridge, "_merged_workspace", return_value=SimpleNamespace()):
+            with self.assertRaisesRegex(AssertionError, "goldbach/c9"):
+                bridge.sync_dynamic_tasks_to_desks(app, self.store)
