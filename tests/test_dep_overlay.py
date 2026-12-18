@@ -18,8 +18,11 @@ from web.dep_overlay import (
     apply_runtime_proof_imports,
     build_dependency_overlay,
     build_dependency_overlay_from_sources,
+    cache_runtime_proof_imports_batch,
+    clear_runtime_proof_imports_cache,
     load_dependency_overlay,
     parse_lean_imports,
+    parse_lean_imports_bytes_prefix,
 )
 from web.graph import (
     build_fact_graph_db,
@@ -497,6 +500,112 @@ theorem foo : True := by
                 {n["id"] for n in sub["nodes"]},
                 {"L-goldbach-dyn-consumer", "L-goldbach-static-base", "L-twin-primes-helper"},
             )
+
+    def test_parse_lean_imports_bytes_prefix_handles_truncation_safely(self):
+        # Complete small buffer parses cleanly.
+        self.assertEqual(
+            parse_lean_imports_bytes_prefix(b"import Mathlib\nimport Conjectures.Goldbach.A\n", complete=True),
+            ("Mathlib", "Conjectures.Goldbach.A"),
+        )
+        # Incomplete buffer where header terminated before truncation parses cleanly.
+        self.assertEqual(
+            parse_lean_imports_bytes_prefix(
+                b"import Conjectures.Goldbach.A\ntheorem x : True := trivial\npartial_tail",
+                complete=False,
+            ),
+            ("Conjectures.Goldbach.A",),
+        )
+        # Incomplete buffer sliced mid-import line must return None instead of falsely terminating.
+        self.assertIsNone(
+            parse_lean_imports_bytes_prefix(b"import Conjectures.Goldbach.A\nimp", complete=False)
+        )
+        # Incomplete buffer with no newline must return None.
+        self.assertIsNone(
+            parse_lean_imports_bytes_prefix(b"import Conjectures.Goldbach.A", complete=False)
+        )
+
+    def test_apply_runtime_proof_imports_uses_primed_cache_and_parallel_deterministic_order(self):
+        import time
+        from types import SimpleNamespace
+        from unittest import mock
+        import web.dep_overlay as dep_mod
+
+        clear_runtime_proof_imports_cache()
+        self.addCleanup(clear_runtime_proof_imports_cache)
+
+        with tempfile.TemporaryDirectory() as folder:
+            proofs_dir = Path(folder)
+            gb_dir = proofs_dir / "lean/Conjectures/Goldbach"
+            gb_dir.mkdir(parents=True)
+
+            # Create 40 files (>= 32 parallel threshold), including a mutual import pair A <-> B
+            # to verify deterministic sorted-path cycle resolution.
+            (gb_dir / "CycA.lean").write_text(
+                "import Conjectures.Goldbach.CycB\ntheorem a : True := trivial\n", encoding="utf-8"
+            )
+            (gb_dir / "CycB.lean").write_text(
+                "import Conjectures.Goldbach.CycA\ntheorem b : True := trivial\n", encoding="utf-8"
+            )
+            for i in range(38):
+                (gb_dir / f"Mod{i:02d}.lean").write_text(
+                    "import Conjectures.Goldbach.CycA\ntheorem m : True := trivial\n", encoding="utf-8"
+                )
+
+            def make_desks():
+                gaps = {
+                    "L-cyc-a": {"id": "L-cyc-a", "module": "Conjectures.Goldbach.CycA", "depends_on": []},
+                    "L-cyc-b": {"id": "L-cyc-b", "module": "Conjectures.Goldbach.CycB", "depends_on": []},
+                }
+                for i in range(38):
+                    gaps[f"L-mod-{i:02d}"] = {
+                        "id": f"L-mod-{i:02d}",
+                        "module": f"Conjectures.Goldbach.Mod{i:02d}",
+                        "depends_on": [],
+                    }
+                return {"goldbach": SimpleNamespace(gaps=gaps)}
+
+            # Cold parallel scan: sorted rel order means CycA is processed before CycB,
+            # so CycA -> CycB is accepted and CycB -> CycA is rejected as a cycle.
+            desks1 = make_desks()
+            touched1 = apply_runtime_proof_imports(desks1, proofs_dir)
+            self.assertEqual(len(touched1["goldbach"]), 39)
+            self.assertEqual(desks1["goldbach"].gaps["L-cyc-a"]["depends_on"], ["L-cyc-b"])
+            self.assertEqual(desks1["goldbach"].gaps["L-cyc-b"]["depends_on"], [])
+            self.assertEqual(desks1["goldbach"].gaps["L-mod-37"]["depends_on"], ["L-cyc-a"])
+
+            # Prime non-racy batch cache and confirm zero disk reads on subsequent full scan.
+            future_ns = time.time_ns() + 10_000_000_000
+            entries = []
+            for p in sorted(gb_dir.glob("*.lean")):
+                rel = f"lean/Conjectures/Goldbach/{p.name}"
+                entries.append((rel, p.stat(), parse_lean_imports(p.read_text(encoding="utf-8"))))
+            self.assertEqual(cache_runtime_proof_imports_batch(proofs_dir, entries, now_ns=future_ns), 40)
+
+            desks2 = make_desks()
+            with mock.patch.object(dep_mod, "parse_lean_imports_file", side_effect=AssertionError("unexpected read")):
+                touched2 = apply_runtime_proof_imports(desks2, proofs_dir)
+            self.assertEqual(touched2, touched1)
+            self.assertEqual(desks2["goldbach"].gaps["L-cyc-a"]["depends_on"], ["L-cyc-b"])
+            self.assertEqual(desks2["goldbach"].gaps["L-cyc-b"]["depends_on"], [])
+
+            # Mutating one file invalidates only that file's stat identity and re-reads only it.
+            (gb_dir / "Mod00.lean").write_text(
+                "import Conjectures.Goldbach.CycB\ntheorem m0 : True := trivial\n", encoding="utf-8"
+            )
+            re_read = []
+            orig_parse = dep_mod.parse_lean_imports_file
+
+            def _track(path):
+                re_read.append(Path(path).name)
+                return orig_parse(path)
+
+            desks3 = make_desks()
+            with mock.patch.object(dep_mod, "parse_lean_imports_file", side_effect=_track):
+                apply_runtime_proof_imports(desks3, proofs_dir)
+            self.assertEqual(re_read, ["Mod00.lean"])
+            self.assertEqual(desks3["goldbach"].gaps["L-mod-00"]["depends_on"], ["L-cyc-b"])
+
+            clear_runtime_proof_imports_cache()
 
 
 if __name__ == "__main__":

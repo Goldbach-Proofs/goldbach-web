@@ -1,11 +1,15 @@
 """Offline checks for the external files used by a phase-one writer."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
+from deploy.web import dep_overlay
 from deploy.web.dep_overlay import empty_overlay
 from ops.phase1_assets import validate_assets
 
@@ -164,3 +168,145 @@ class WriterAssetTests(unittest.TestCase):
             self.db.execute("UPDATE jobs SET target_id='unknown' WHERE state='queued'")
         with self.assertRaisesRegex(ValueError, 'pending submission'):
             self.check()
+
+    def test_racy_recent_files_are_never_cached(self):
+        dep_overlay.clear_runtime_proof_imports_cache()
+        self.addCleanup(dep_overlay.clear_runtime_proof_imports_cache)
+        cache = {}
+        # Files just written in setUp are within the 2-second racy window.
+        validate_assets('production', self.state, self.work, self.catalogue, asset_cache=cache)
+        self.assertEqual(cache, {})
+
+    def test_asset_cache_reuses_non_racy_proofs_and_rejects_mutations(self):
+        dep_overlay.clear_runtime_proof_imports_cache()
+        self.addCleanup(dep_overlay.clear_runtime_proof_imports_cache)
+        conj = self.cp / 'proofs/lean/Conjectures/Goldbach/Cached.lean'
+        conj.parent.mkdir(parents=True)
+        body = b'import Conjectures.Goldbach.Helper\ntheorem ok : True := trivial\n'
+        conj.write_bytes(body)
+        manifest = json.dumps([dict(path='lean/Conjectures/Goldbach/Cached.lean', bytes=len(body), sha256=sha(body))])
+        with self.db:
+            self.db.execute(
+                "INSERT INTO verified_proofs VALUES ('lean/Conjectures/Goldbach/Cached.lean',?,?)",
+                (sha(body), manifest),
+            )
+
+        future_ns = time.time_ns() + 10_000_000_000
+        cache = {}
+        with patch('ops.phase1_assets.time.time_ns', return_value=future_ns):
+            validate_assets('production', self.state, self.work, self.catalogue, asset_cache=cache)
+
+        cached_rels = {rel for (_root, rel) in cache}
+        self.assertIn('control-plane/proofs/lean/X.lean', cached_rels)
+        self.assertIn('control-plane/proofs/lean/Conjectures/Goldbach/Cached.lean', cached_rels)
+        # Pending submission files must never be cached.
+        self.assertFalse(any(rel.startswith('control-plane/submissions/') for rel in cached_rels))
+
+        # Second pass with warm cache must skip opening verified proofs while still reading pending submissions.
+        opened = []
+        orig_open = os.open
+
+        def _spy_open(path, *args, **kwargs):
+            opened.append(str(path))
+            return orig_open(path, *args, **kwargs)
+
+        with patch('ops.phase1_assets.time.time_ns', return_value=future_ns), \
+             patch('ops.phase1_assets.os.open', side_effect=_spy_open):
+            validate_assets('production', self.state, self.work, self.catalogue, asset_cache=cache)
+
+        self.assertFalse(any(p.endswith('Cached.lean') for p in opened))
+        self.assertFalse(any(p.endswith('proofs/lean/X.lean') for p in opened))
+        self.assertTrue(any('submissions/sub_1/lean/X.lean' in p for p in opened))
+
+        # Warm cache must still reject deletion, tampering, symlinks, and hardlinks immediately.
+        conj.unlink()
+        with self.assertRaises(FileNotFoundError):
+            validate_assets('production', self.state, self.work, self.catalogue, asset_cache=cache)
+
+        conj.write_bytes(body.replace(b'trivial', b'rfl    '))
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            validate_assets('production', self.state, self.work, self.catalogue, asset_cache=cache)
+
+        # Symlink parent directory must be rejected even with a warm cache.
+        conj.write_bytes(body)
+        folder = conj.parent
+        moved = folder.rename(self.state / 'moved-goldbach')
+        folder.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'Unsafe asset directory'):
+            validate_assets('production', self.state, self.work, self.catalogue, asset_cache=cache)
+        folder.unlink()
+        moved.rename(folder)
+
+        # Hardlink leaf file (st_nlink > 1) must be rejected even with a warm cache.
+        hard = self.state / 'hardlink.lean'
+        os.link(conj, hard)
+        try:
+            with self.assertRaisesRegex(ValueError, 'Unsafe asset file'):
+                validate_assets('production', self.state, self.work, self.catalogue, asset_cache=cache)
+        finally:
+            hard.unlink()
+
+        # Symlink leaf file must be rejected even with a warm cache.
+        moved_file = conj.rename(self.state / 'moved-cached.lean')
+        conj.symlink_to(moved_file)
+        with self.assertRaisesRegex(ValueError, 'Unsafe asset file'):
+            validate_assets('production', self.state, self.work, self.catalogue, asset_cache=cache)
+        conj.unlink()
+        moved_file.rename(conj)
+
+    def test_parallel_asset_validation_and_dep_overlay_priming(self):
+        from types import SimpleNamespace
+
+        dep_overlay.clear_runtime_proof_imports_cache()
+        self.addCleanup(dep_overlay.clear_runtime_proof_imports_cache)
+        proofs_root = self.cp / 'proofs'
+        gb_dir = proofs_root / 'lean/Conjectures/Goldbach'
+        gb_dir.mkdir(parents=True)
+
+        desks = {'goldbach': SimpleNamespace(gaps={
+            'L-base': {'id': 'L-base', 'module': 'Conjectures.Goldbach.Base', 'depends_on': []},
+        })}
+        rows = []
+        for idx in range(40):
+            mod = f'P{idx:02d}'
+            rel = f'lean/Conjectures/Goldbach/{mod}.lean'
+            content = f'import Conjectures.Goldbach.Base\ntheorem t{idx} : True := trivial\n'.encode('utf-8')
+            (proofs_root / rel).write_bytes(content)
+            manifest = json.dumps([dict(path=rel, bytes=len(content), sha256=sha(content))])
+            rows.append((rel, sha(content), manifest))
+            desks['goldbach'].gaps[f'L-{mod}'] = {
+                'id': f'L-{mod}', 'module': f'Conjectures.Goldbach.{mod}', 'depends_on': [],
+            }
+        with self.db:
+            self.db.executemany('INSERT INTO verified_proofs VALUES (?,?,?)', rows)
+
+        future_ns = time.time_ns() + 10_000_000_000
+        cache = {}
+        with patch('ops.phase1_assets.time.time_ns', return_value=future_ns):
+            validate_assets('production', self.state, self.work, self.catalogue, asset_cache=cache)
+
+        self.assertGreaterEqual(len(cache), 41)
+
+        # dep_overlay must consume the primed header imports without re-opening any of the 40 proofs.
+        with patch.object(dep_overlay, 'parse_lean_imports_file', side_effect=AssertionError('unexpected disk read')):
+            touched = dep_overlay.apply_runtime_proof_imports(desks, proofs_root)
+        self.assertEqual(len(touched['goldbach']), 40)
+        self.assertEqual(desks['goldbach'].gaps['L-P39']['depends_on'], ['L-base'])
+
+        # Parallel cache-hit path skips opening all 40 verified proofs.
+        opened = []
+        orig_open = os.open
+
+        def _spy_open(path, *args, **kwargs):
+            opened.append(str(path))
+            return orig_open(path, *args, **kwargs)
+
+        with patch('ops.phase1_assets.time.time_ns', return_value=future_ns), \
+             patch('ops.phase1_assets.os.open', side_effect=_spy_open):
+            validate_assets('production', self.state, self.work, self.catalogue, asset_cache=cache)
+        self.assertFalse(any('Conjectures/Goldbach/P' in p for p in opened))
+
+        # Tampering with one of the 40 proofs is still detected under parallel validation.
+        (gb_dir / 'P39.lean').write_bytes(b'tampered')
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            validate_assets('production', self.state, self.work, self.catalogue, asset_cache=cache)
