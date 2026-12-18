@@ -298,6 +298,8 @@ def verify(root, merged, report):
                 expected[CORE].update(schema.AGENT_EXCHANGE_TABLES)
             if name == CORE and schema.validate_task_ratings(db):
                 expected[CORE].update(schema.TASK_RATING_TABLES)
+            if name == CORE and schema.validate_papers(db):
+                expected[CORE].update(schema.PAPER_TABLES)
             if name == CORE and schema.validate_proofmesh(db):
                 expected[CORE].update(schema.PROOFMESH_TABLES)
             require(tables == expected[name] | AUX[name], f"{name} 业务表或辅助表清单不符")

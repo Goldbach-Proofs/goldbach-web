@@ -19,6 +19,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 if __package__:
     from . import donations, sponsors
     from .github_identity import GITHUB_DEVICE_URL, GithubProofError, PROOF_FILENAME, new_challenge, proof_text, verify_gist
+    from .web import library, paper_schema
     from .web import community_submissions as community
     from .web.logging_util import emit_event
     from .web.three_db_guard import connect_service
@@ -26,6 +27,7 @@ else:
     import donations
     import sponsors
     from github_identity import GITHUB_DEVICE_URL, GithubProofError, PROOF_FILENAME, new_challenge, proof_text, verify_gist
+    from web import library, paper_schema
     from web import community_submissions as community
     from web.logging_util import emit_event
     from web.three_db_guard import connect_service
@@ -146,6 +148,7 @@ class ZhihuOAuth:
                         db.execute("SELECT logo_id,revision FROM mirrored_cdn_logos LIMIT 0")
                     else:
                         sponsors.logo_publication.setup_mirrored_cdn(db)
+                        paper_schema.install_sqlite(db)
             return
         with closing(self._connect(timeout=30, write=True)) as db:
             db.execute("PRAGMA journal_mode=WAL")
@@ -169,6 +172,7 @@ class ZhihuOAuth:
             sponsors.setup(db)
             donations.setup(db)
             community.setup(db)
+            paper_schema.install_sqlite(db)
 
     def public_profiles(self, handles=None):
         if handles is not None and not handles:
@@ -232,11 +236,12 @@ class ZhihuOAuth:
         sid = self.session_id(headers) if headers.get("Host","").lower() in CANONICAL_HOSTS else ""
         if sid:
             with closing(self._connect()) as db:
-                record = db.execute("SELECT profile FROM sessions WHERE sid=? AND expires>? AND subject IS NOT NULL",
+                record = db.execute("SELECT profile,subject FROM sessions WHERE sid=? AND expires>? AND subject IS NOT NULL",
                                     (sid,int(time.time()))).fetchone()
+                access = library.role(db, record[1]) if record else None
             if record:
                 profile = json.loads(record[0])
-                return {"url": url, "label": "设置" if zh else "Settings",
+                return {**({"admin": access} if access else {}), "url": url, "label": "设置" if zh else "Settings",
                         "name": profile["name"], "avatar_url": profile["avatar_url"]}
         return {"url": url + "&entry=home", "label": "知乎登录" if zh else "Zhihu login"}
 
@@ -535,6 +540,7 @@ class ZhihuOAuth:
                             db.execute("DELETE FROM sessions WHERE sid=?", (sid,))
                             sponsors.bootstrap(db, profile, os.environ.get("GOLDBACH_INITIAL_ADMIN_PROFILE"),
                                                os.environ.get("GOLDBACH_INITIAL_ADMIN_UID"))
+                            library.activate(db, profile)
                             new_token = self.session(db, lang, profile)
                             db.commit()
                             self._remember_destination(digest(new_token), step_code)
@@ -589,6 +595,8 @@ class ZhihuOAuth:
                     return "origin_mismatch"
                 return "csrf_mismatch"
 
+            if path == library.PATH:
+                return library.handle(db, row, method, params, valid_csrf)
             if community.is_route(path):
                 if method == "GET" and path == community.DESK:
                     if row and row["subject"]:
