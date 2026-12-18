@@ -412,6 +412,18 @@ class CiV4Client:
         tok = self.token
         if not tok:
             raise RuntimeError("GOLDBACH_CI_V4_TOKEN is not configured")
+        verification = meta.get("verification")
+        if verification:
+            req = urllib.request.Request(
+                f"{self.base_url}/ci/v4/verification-policy",
+                headers={"Authorization": f"Bearer {tok}", "Accept": "application/json", "Cache-Control": "no-cache"},
+            )
+            status, capabilities = self._open(req, timeout_s=3)
+            identity = verification.get("baseline_id")
+            if status != 200 or not set(verification["flags"]).issubset(capabilities.get("flags", [])):
+                raise RuntimeError("CI v4 does not confirm the requested proof flags")
+            if identity and identity not in capabilities.get("baseline_ids", []):
+                raise RuntimeError("CI v4 does not confirm the requested baseline")
         files: dict[str, tuple[str, bytes, str]] = {}
         if bundle_tar_gz is not None:
             files["bundle"] = ("bundle.tar.gz", bundle_tar_gz, "application/gzip")
@@ -1076,6 +1088,8 @@ class CiV4Dispatcher:
         statement_imports = [str(x).strip() for x in (imports or []) if str(x).strip()]
         if statement_imports:
             meta["statement_imports"] = statement_imports
+        if payload.get("verification"):
+            meta["verification"] = payload["verification"]
         archive, digest = build_tar_gz(files, max_bytes=policy.MAX_BUNDLE_ARCHIVE_BYTES)
         meta.update(module=str(payload["module"]), entry_file=str(payload["entry_file"]),
                     frozen_statement=str(payload["statement"]), statement_sha256=str(payload["statement_sha256"]),
@@ -1131,6 +1145,7 @@ class CiV4Dispatcher:
                 "frozen_statement": text,
                 "statement_sha256": policy.sha256_text(text),
                 "statement_imports": [str(x) for x in (st.get("imports") or []) if str(x).strip()],
+                **({"verification": st["verification"]} if st.get("verification") else {}),
             }, None)
         return True
 

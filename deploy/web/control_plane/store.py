@@ -30,7 +30,7 @@ TERMINAL_FAILED_SUBMISSION_STATES = frozenset({"rejected", "superseded", "cancel
 from ..core_pool import NoSpareSession
 from ..desk.models import submission_telemetry
 from ..desk.schema import ensure_submission_telemetry_columns
-from . import _queue_reads, _task_batch, _task_reads, ci_v4, policy
+from . import _queue_reads, _task_batch, _task_reads, ci_v4, policy, verification
 from ._queue_reads import _PUBLIC_SUBMISSION, _PUBLIC_SUBMISSIONS_SCAN
 
 DEFAULT_DESKS = (
@@ -1372,6 +1372,9 @@ class PlatformStore:
                 rd["feeds"] = json.loads(rd.pop("feeds_json", "[]") or "[]")
                 routes.append(rd)
             desk["routes"] = routes
+            verification_settings = verification.desk_settings(self.state_dir, slug)
+            if verification_settings:
+                desk["verification"] = verification_settings
             desk["public_url"] = f"/problems/{slug}/" if slug != "goldbach" else "/"
             return desk
 
@@ -2219,6 +2222,8 @@ class PlatformStore:
             "opened_at": row["opened_at"],
             "depends_on": deps,
             "imports": imports,
+            **({"proof_flags": meta["verification"]["flags"], "baseline_id": meta["verification"]["baseline_id"]}
+               if meta.get("verification") else {}),
             "readiness": readiness,
             "plain_statement": meta.get("plain_statement", {}),
             "brief": meta.get("brief", {}),
@@ -2363,7 +2368,7 @@ class PlatformStore:
             raise StoreError("cyclic_dependency", f"dependency cycle detected: {exc}")
 
     def _validate_task_batch_locked(
-        self, desk: str, items: list[dict[str, Any]], *, is_admin: bool = False
+        self, desk: str, items: list[dict[str, Any]], *, is_admin: bool = False, checked_draft: bool = False,
     ) -> list[dict[str, Any]]:
         desk_row = self._conn.execute("SELECT visibility FROM desks WHERE slug = ?", (desk,)).fetchone()
         if not desk_row:
@@ -2383,6 +2388,7 @@ class PlatformStore:
             existing_mods.add(module.casefold())
             existing_files.add(path.casefold())
             existing_stmts[digest] = tid
+        desk_settings = {} if checked_draft else verification.desk_settings(self.state_dir, desk)
         unverified = self._unverified_task_imports({m for c in candidates for m in c.imports})
 
         batch_ids: set[str] = set()
@@ -2418,8 +2424,17 @@ class PlatformStore:
                 raise StoreError("duplicate_statement", f"{tid}: duplicate statement inside batch", status=409)
 
             imports = candidate.imports
+            if checked_draft:
+                verify_policy = raw["metadata"].get("verification") or {}
+            else:
+                try:
+                    verify_policy = verification.task_policy(desk_settings, raw.get("proof_flags", []))
+                except ValueError as exc:
+                    raise StoreError("invalid_proof_flags", f"{tid}: {exc}") from exc
+            baseline_modules = verification.baseline_modules(self.state_dir, verify_policy.get("baseline_id", ""))
+            core_only = "without-mathlib" in verify_policy.get("flags", [])
             for m in imports:
-                if m in unverified:
+                if m in unverified and m not in baseline_modules and not (core_only and verification.is_core_import(m)):
                     raise StoreError("unverified_import", f"{tid}: import {m!r} is not in verified-imports.json")
 
             deps = [str(d).strip() for d in (raw.get("depends_on") or []) if str(d).strip()]
@@ -2459,6 +2474,8 @@ class PlatformStore:
                 "program": str(program_val or "").strip(),
                 "role": item_role,
             }
+            if verify_policy:
+                item_meta["verification"] = verify_policy
             if item_challenge_only:
                 item_meta["challenge_only"] = True
             prepared.append(
@@ -2565,6 +2582,9 @@ class PlatformStore:
             prepared = self._validate_task_batch_locked(desk, items, is_admin=is_admin)
             if dry_run:
                 return {"ok": True, "dry_run": True, "validated": len(prepared), "tasks": prepared}
+            if any(item["metadata"].get("verification") for item in prepared):
+                if skip_lean_check or self.current_dispatch_mode() != "v4":
+                    raise StoreError("verification_policy_requires_ci", "proof flags require CI v4 statement verification")
             if skip_lean_check:
                 created = self._insert_validated_tasks_locked(
                     desk, prepared, author_handle=actor["handle"], origin="dynamic", lean_checked_at=None
@@ -2579,7 +2599,8 @@ class PlatformStore:
                 "allow_cross_desk": is_admin,
                 "priority": DEFAULT_PRIORITY_QUEUE_LEVEL,
                 "statements": [
-                    {"id": p["id"], "statement": p["statement"], "imports": p["imports"]}
+                    {"id": p["id"], "statement": p["statement"], "imports": p["imports"],
+                     **({"verification": p["metadata"]["verification"]} if p["metadata"].get("verification") else {})}
                     for p in prepared
                 ],
             }
@@ -2646,6 +2667,10 @@ class PlatformStore:
                     new_desk_vis = str(drow["visibility"])
 
             meta = json.loads(row["metadata_json"] or "{}")
+            if "proof_flags" in patch or "baseline_id" in patch:
+                raise StoreError("immutable_verification_policy", "proof flags and baseline are frozen at publication")
+            if new_desk != old_desk and (meta.get("verification") or verification.desk_settings(self.state_dir, new_desk)):
+                raise StoreError("immutable_verification_policy", "a task with a frozen verification policy cannot change desks")
             route_id = row["route_id"]
             visibility = row["visibility"]
             points_base = int(row["points_base"] or 1)
@@ -2707,7 +2732,13 @@ class PlatformStore:
                     meta["meta_overridden"] = True
             if "imports" in patch:
                 new_imports = [str(m).strip() for m in patch["imports"] if str(m).strip()]
-                unverified = self._unverified_task_imports(set(new_imports))
+                if meta.get("verification") and new_imports != imports:
+                    raise StoreError("immutable_verification_policy", "verification imports are frozen at publication")
+                unverified = self._unverified_task_imports(
+                    set(new_imports) - verification.baseline_modules(
+                        self.state_dir, (meta.get("verification") or {}).get("baseline_id", "")
+                    )
+                )
                 for m in new_imports:
                     if m in unverified:
                         raise StoreError("unverified_import", f"import {m!r} is not verified")
@@ -2978,18 +3009,22 @@ class PlatformStore:
         task = self.get_task(task_id, can_view_reserve=can_view_reserve, can_view_deleted=can_view_deleted)
         if task["status"] != "open":
             raise StoreError("task_not_open", f"task {task_id!r} is {task['status']}", status=409)
+        imports = task["imports"] if "without-mathlib" in task.get("proof_flags", ()) else ["Mathlib"]
+        header = "".join(f"import {module}\n" for module in imports)
+        if header:
+            header += "\n"
         if kind == "prove":
             target_module = task["module"]
             target_file = task["file"]
             template = (
-                f"import Mathlib\n\n"
+                f"{header}"
                 f"theorem {target_module} : ({task['statement']}) := by\n"
                 f"  sorry\n"
             )
         elif kind == "refute":
             target_module, target_file = policy.refute_module_for(task["desk"], task["id"])
             template = (
-                f"import Mathlib\n\n"
+                f"{header}"
                 f"theorem {target_module} : ¬ ({task['statement']}) := by\n"
                 f"  sorry\n"
             )
@@ -3002,7 +3037,7 @@ class PlatformStore:
             nonce = secrets.token_hex(12)
             target_module, target_file = policy.cut_module_for(task["desk"], task["id"], nonce)
             template = (
-                f"import Mathlib\n\n"
+                f"{header}"
                 f"-- child 1 zh: 第一个子引理中文说明\n"
                 f"-- child 1 en: First sub-lemma description\n"
                 f"-- child 2 zh: 第二个子引理中文说明\n"
@@ -3199,6 +3234,10 @@ class PlatformStore:
                             details={"assembling_parent": asm_parent},
                         )
                 task_imports = json.loads(row["imports_json"] or "[]")
+                verify_policy = (json.loads(row["metadata_json"] or "{}").get("verification") or {})
+                if verify_policy and (ci_backend != "v4" or kind == "cut"):
+                    raise StoreError("verification_policy_requires_ci", "proof policy requires a CI v4 proof or refutation")
+                baseline_modules = verification.baseline_modules(self.state_dir, verify_policy.get("baseline_id", ""))
                 task_statement = row["statement"]
                 task_statement_sha256 = row["statement_sha256"]
                 task_rev = row["task_rev"] if self.three_db_lifecycle is not None else None
@@ -3304,7 +3343,8 @@ class PlatformStore:
                 entry_file=entry_file,
                 kind=kind,
                 task_imports=task_imports,
-                verified_modules=self._baseline_verified_imports,
+                verified_modules=(self._baseline_verified_imports.keys() | baseline_modules
+                                  if baseline_modules else self._baseline_verified_imports),
                 resolve_verified=self._verified_modules,
                 limits=limits,
             )
@@ -3369,6 +3409,8 @@ class PlatformStore:
                     raise StoreError("task_not_open", f"task {task_id!r} is already {row['status']}", status=409)
                 if row["desk"] != desk or row["statement_sha256"] != task_statement_sha256:
                     raise StoreError("task_changed", f"task {task_id!r} changed during submission", status=409)
+                if (json.loads(row["metadata_json"] or "{}").get("verification") or {}) != verify_policy:
+                    raise StoreError("task_changed", f"task {task_id!r} verification policy changed during submission", status=409)
                 active_asm_parents = {
                     pid for _jid, _dk, pid in self._active_assembly_jobs_locked(desk) if pid
                 }
@@ -3481,6 +3523,7 @@ class PlatformStore:
                     "priority": eff_priority,
                     "bundle_profile": limits.profile,
                     "precompiled": bool(attachment_files),
+                    **({"verification": verify_policy} if verify_policy else {}),
                     **({"desk_submission_id": desk_submission_id} if desk_submission_id else {}),
                     **({"task_rev": task_rev} if task_rev is not None else {}),
                     **({"compile_profile": norm_compile_profile} if norm_compile_profile else {}),
@@ -3859,6 +3902,7 @@ class PlatformStore:
                         draft["desk"],
                         raw_items,
                         is_admin=bool(payload.get("allow_cross_desk")),
+                        checked_draft=True,
                     )
                     published = self._insert_validated_tasks_locked(
                         draft["desk"],
@@ -4406,7 +4450,11 @@ class PlatformStore:
                 if m not in ordered_imports:
                     ordered_imports.append(m)
 
-            imports_block = "\n".join(["import Mathlib"] + [f"import {m}" for m in ordered_imports])
+            verify_policy = json.loads(parent["metadata_json"] or "{}").get("verification") or {}
+            assembly_imports = ordered_imports
+            if "without-mathlib" not in verify_policy.get("flags", []):
+                assembly_imports = ["Mathlib", *ordered_imports]
+            imports_block = "\n".join(f"import {m}" for m in assembly_imports)
             asm_source = (
                 f"{imports_block}\n\n"
                 f"-- Auto-assembled from {red['module']} and {len(premise_entries)} verified premises\n"
@@ -4430,6 +4478,7 @@ class PlatformStore:
                 "statement": parent["statement"],
                 "statement_sha256": parent["statement_sha256"],
                 "sources": {asm_file: asm_source},
+                **({"verification": verify_policy} if verify_policy else {}),
             }
             asm_backend = self.current_dispatch_mode()
             self._conn.execute(
@@ -4465,7 +4514,9 @@ class PlatformStore:
         target_key = f"legacy_asm:{desk}:{legacy_run}:{plan_hash[:16]}"
         now = int(time.time())
         with self._tx():
-            parent = self._conn.execute("SELECT status, imports_json FROM tasks WHERE id = ?", (parent_id,)).fetchone()
+            parent = self._conn.execute(
+                "SELECT status, imports_json, metadata_json FROM tasks WHERE id = ?", (parent_id,),
+            ).fetchone()
             if not parent or parent["status"] != "open":
                 return None
             if self._assembly_target_blocked_locked(target_key):
@@ -4473,6 +4524,9 @@ class PlatformStore:
             parent_stmt_imports = [
                 str(m).strip() for m in json.loads(parent["imports_json"] or "[]") if str(m).strip()
             ]
+            verify_policy = json.loads(parent["metadata_json"] or "{}").get("verification") or {}
+            if "without-mathlib" in verify_policy.get("flags", []):
+                source = source.removeprefix("import Mathlib\n")
             job_id = "job_" + secrets.token_hex(12)
             payload = {
                 "legacy_assembly": True,
@@ -4491,6 +4545,7 @@ class PlatformStore:
                 "statement": statement,
                 "statement_sha256": statement_sha256,
                 "sources": {entry_file: source},
+                **({"verification": verify_policy} if verify_policy else {}),
             }
             asm_backend = self.current_dispatch_mode()
             self._conn.execute(
