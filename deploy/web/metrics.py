@@ -55,6 +55,10 @@ def classify_route_group(route):
         return "desk_write"
     if route.endswith("/api/overview"):
         return "overview"
+    if route == "/api/atlas":
+        return "atlas"
+    if route == "/api/atlas-delta":
+        return "atlas_delta"
     if route.endswith(("/api/tasks", "/api/task-page", "/api/task-search")):
         return "tasks"
     if route.endswith("/api/task"):
@@ -123,7 +127,7 @@ class Metrics:
     METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS")
     ENDPOINTS = ("/api/presence", "/api/track", "/health")
     ROUTE_GROUPS = (
-        "html", "overview", "tasks", "task_detail", "desk_write",
+        "html", "overview", "atlas", "atlas_delta", "tasks", "task_detail", "desk_write",
         "verdict", "graph", "ops", "internal", "platform", "static", "other",
         "control_plane", "console", "ci_callback",
     )

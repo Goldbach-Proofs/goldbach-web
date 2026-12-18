@@ -127,8 +127,14 @@ class DisplayMixin:
             if status == 200:
                 result["pending_verifications"] += self._external_pending_for(result["gap"])
             return status, result
-        if self.ban_status(uid, handle, now):
-            return error(403, "account_banned")
+        ban = self.ban_status(uid, handle, now)
+        if ban is not None:
+            return 403, {
+                "error": "account_banned",
+                "reason": ban["reason"],
+                "expires_at": ban["expires_at"],
+                "permanent": ban["permanent"],
+            }
         lease_id = body.get("lease_id")
         if action != "register" and not positive_id(lease_id):
             return error(400, "invalid_lease_id")

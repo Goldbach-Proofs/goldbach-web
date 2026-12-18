@@ -10,9 +10,11 @@ from __future__ import annotations
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 import graphlib
 import json
+import logging
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -20,10 +22,15 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+LOG = logging.getLogger(__name__)
+PRECOMPILED_ARTIFACT_SUFFIXES: tuple[str, ...] = (".olean.server", ".olean.private", ".olean", ".ilean")
+DEFAULT_FAILED_SUBMISSION_GC_RETENTION_SECONDS = 86400
+TERMINAL_FAILED_SUBMISSION_STATES = frozenset({"rejected", "superseded", "cancelled", "error"})
+
 from ..core_pool import NoSpareSession
 from ..desk.models import submission_telemetry
 from ..desk.schema import ensure_submission_telemetry_columns
-from . import _queue_reads, _task_batch, _task_reads, ci_v4, policy
+from . import _queue_reads, _task_batch, _task_reads, ci_v4, policy, verification
 from ._queue_reads import _PUBLIC_SUBMISSION, _PUBLIC_SUBMISSIONS_SCAN
 
 DEFAULT_DESKS = (
@@ -332,6 +339,106 @@ CREATE TABLE IF NOT EXISTS actor_hard_flag_permissions (
 
 CREATE INDEX IF NOT EXISTS idx_actor_hard_flag_perm_handle
     ON actor_hard_flag_permissions(handle COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS control_plane_settings (
+    key         TEXT PRIMARY KEY,
+    value_json  TEXT NOT NULL,
+    note        TEXT NOT NULL DEFAULT '',
+    updated_by  TEXT NOT NULL DEFAULT '',
+    updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_exchange_entries (
+    id                  TEXT PRIMARY KEY,
+    task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    desk                TEXT NOT NULL REFERENCES desks(slug),
+    summary             TEXT NOT NULL,
+    pr_url              TEXT NOT NULL,
+    pr_owner            TEXT NOT NULL,
+    pr_repo             TEXT NOT NULL,
+    pr_number           INTEGER NOT NULL CHECK (pr_number > 0),
+    author_identity     TEXT NOT NULL,
+    author_actor_id     INTEGER,
+    author_handle       TEXT NOT NULL,
+    author_github_uid   INTEGER,
+    model               TEXT NOT NULL DEFAULT '',
+    harness             TEXT NOT NULL DEFAULT '',
+    source_channel      TEXT NOT NULL DEFAULT 'mcp',
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    edited_by           TEXT NOT NULL DEFAULT '',
+    edit_reason         TEXT NOT NULL DEFAULT '',
+    deleted_at          INTEGER,
+    deleted_by          TEXT NOT NULL DEFAULT '',
+    delete_reason       TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_exchange_task_active
+    ON agent_exchange_entries(task_id, created_at DESC, id DESC)
+    WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_agent_exchange_desk_created
+    ON agent_exchange_entries(desk, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_exchange_author
+    ON agent_exchange_entries(author_identity, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_exchange_pr
+    ON agent_exchange_entries(pr_owner, pr_repo, pr_number);
+
+CREATE TABLE IF NOT EXISTS agent_exchange_mutes (
+    identity_key     TEXT PRIMARY KEY,
+    handle           TEXT NOT NULL,
+    actor_id         INTEGER,
+    github_uid       INTEGER,
+    muted            INTEGER NOT NULL DEFAULT 1 CHECK (muted IN (0, 1)),
+    reason           TEXT NOT NULL DEFAULT '',
+    expires_at       INTEGER,
+    muted_by         TEXT NOT NULL DEFAULT '',
+    muted_at         INTEGER,
+    unmuted_by       TEXT NOT NULL DEFAULT '',
+    unmute_note      TEXT NOT NULL DEFAULT '',
+    unmuted_at       INTEGER,
+    updated_at       INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_exchange_mutes_handle
+    ON agent_exchange_mutes(handle COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS task_ratings (
+    id                  TEXT PRIMARY KEY,
+    task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    desk                TEXT NOT NULL REFERENCES desks(slug),
+    rater_type          TEXT NOT NULL CHECK (rater_type IN ('human', 'ai')),
+    identity_key        TEXT NOT NULL,
+    model_key           TEXT NOT NULL DEFAULT '',
+    stars               INTEGER NOT NULL CHECK (stars BETWEEN 1 AND 5),
+    feedback            TEXT NOT NULL DEFAULT '',
+    actor_id            INTEGER,
+    zhihu_uid           TEXT NOT NULL DEFAULT '',
+    github_uid          INTEGER,
+    author_handle       TEXT NOT NULL DEFAULT '',
+    display_name        TEXT NOT NULL DEFAULT '',
+    auth_method         TEXT NOT NULL DEFAULT '',
+    source_channel      TEXT NOT NULL DEFAULT 'web',
+    model               TEXT NOT NULL DEFAULT '',
+    harness             TEXT NOT NULL DEFAULT '',
+    client_name         TEXT NOT NULL DEFAULT '',
+    client_version      TEXT NOT NULL DEFAULT '',
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    deleted_at          INTEGER,
+    deleted_by          TEXT NOT NULL DEFAULT '',
+    delete_reason       TEXT NOT NULL DEFAULT '',
+    UNIQUE(task_id, rater_type, identity_key, model_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_ratings_task_active
+    ON task_ratings(task_id, updated_at DESC, id DESC)
+    WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_task_ratings_desk_updated
+    ON task_ratings(desk, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_task_ratings_identity
+    ON task_ratings(identity_key, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_ratings_rater_channel
+    ON task_ratings(rater_type, source_channel, updated_at DESC);
 """
 
 
@@ -357,6 +464,23 @@ def atomic_write_bytes(path: Path, data: bytes) -> _FileVersion:
         Path(tmp_name).unlink(missing_ok=True)
 
 
+def atomic_copy_path(path: Path, source: Path) -> _FileVersion:
+    """Atomically copy a large input file without loading it into memory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as out, source.open("rb") as inp:
+            while chunk := inp.read(1024 * 1024):
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+            version = _file_version(os.fstat(out.fileno()))
+        os.replace(tmp_name, path)
+        return version
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+
+
 def _conn_has_desk_profiles(conn: sqlite3.Connection) -> bool:
     return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_profiles'").fetchone())
 
@@ -366,6 +490,11 @@ def _conn_has_hard_flag_tables(conn: sqlite3.Connection) -> bool:
         "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('task_hard_flags', 'actor_hard_flag_permissions')"
     ).fetchall()
     return len(rows) == 2
+
+
+def _conn_has_agent_exchange_tables(conn: sqlite3.Connection) -> bool:
+    from . import agent_exchange
+    return agent_exchange.conn_has_tables(conn)
 
 
 VALID_TOKEN_SCOPES = frozenset({"submit", "publish", "priority_queue", "worker", "admin", "super_admin"})
@@ -415,6 +544,8 @@ class PlatformStore:
     def __init__(self, state_dir: Path | str, *, baseline_verified_imports: dict[str, str] | None = None,
                  three_db_dir: Path | str | None = None):
         self.desk_task_status: Callable[[sqlite3.Row], str] | None = None
+        self.contributor_points_fn: Callable[[str, int | None], int] | None = None
+        self.desk_scoring_tier_evaluator: Callable[..., dict[str, Any]] | None = None
         self.state_dir = Path(state_dir).resolve()
         from ..three_db_guard import reject_three_db_target
         from ..desk.three_db_lifecycle import Lifecycle
@@ -562,6 +693,7 @@ class PlatformStore:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public'")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_visibility ON tasks(visibility, desk, status)")
         self._ensure_hard_flag_tables_locked()
+        self._ensure_agent_exchange_tables_locked()
 
     def _ensure_ci_v4_columns_locked(self) -> None:
         job_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(jobs)").fetchall()}
@@ -995,11 +1127,24 @@ class PlatformStore:
     # Desks, Routes & Task Catalogue
     # ------------------------------------------------------------------
 
+    @contextmanager
+    def _directory_reader(self):
+        # A burst of small reads usually clears faster than opening independent
+        # transactions. Bound this grace period before trying a spare PG reader.
+        if self._lock.acquire(timeout=0.010):
+            try:
+                yield self._conn
+            finally:
+                self._lock.release()
+        else:
+            with PlatformStore._read_core(self, short=True) as db:
+                yield db
+
     def hidden_desk_slugs(self) -> set[str]:
         """Return desk slugs that must NOT appear on the public frontend (reserve or deleted)."""
-        with self._lock:
-            rows = self._conn.execute("SELECT slug FROM desks WHERE visibility != 'public'").fetchall()
-            return {r["slug"] for r in rows}
+        with self._directory_reader() as db:
+            rows = db.execute("SELECT slug FROM desks WHERE visibility != 'public'").fetchall()
+        return {r["slug"] for r in rows}
 
     def _has_desk_profiles_locked(self) -> bool:
         return _conn_has_desk_profiles(self._conn)
@@ -1017,6 +1162,50 @@ class PlatformStore:
             from .three_db import HARD_FLAGS_STATEMENTS
             for stmt in HARD_FLAGS_STATEMENTS:
                 self._conn.execute(stmt)
+
+    def _has_agent_exchange_tables_locked(self) -> bool:
+        return _conn_has_agent_exchange_tables(self._conn)
+
+    def _ensure_agent_exchange_tables_locked(self) -> None:
+        if self._has_agent_exchange_tables_locked():
+            return
+        if not isinstance(self._conn, sqlite3.Connection):
+            raise StoreError(
+                "agent_exchange_unavailable",
+                "agent exchange tables require PostgreSQL core migration",
+                status=503,
+            )
+        from .three_db import AGENT_EXCHANGE_STATEMENTS
+        for stmt in AGENT_EXCHANGE_STATEMENTS:
+            self._conn.execute(stmt)
+
+    def _ensure_task_ratings_table_locked(self) -> None:
+        from . import task_ratings
+
+        if task_ratings.conn_has_table(self._conn):
+            return
+        if not isinstance(self._conn, sqlite3.Connection):
+            raise StoreError(
+                "task_ratings_unavailable",
+                "task ratings table requires PostgreSQL core migration (migrate-task-ratings)",
+                status=503,
+            )
+        from .three_db import TASK_RATINGS_STATEMENTS
+        for stmt in TASK_RATINGS_STATEMENTS:
+            self._conn.execute(stmt)
+
+    def is_actor_handle_banned(self, handle: str) -> str | None:
+        clean = str(handle or "").strip()
+        if not clean:
+            return None
+        with self._read_core(short=True) as db:
+            row = db.execute(
+                "SELECT ban_reason FROM actors WHERE LOWER(handle) = LOWER(?) AND banned = 1 LIMIT 1",
+                (clean,),
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row["ban_reason"] or "actor banned")
 
     @staticmethod
     def _hydrate_desk_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
@@ -1183,6 +1372,9 @@ class PlatformStore:
                 rd["feeds"] = json.loads(rd.pop("feeds_json", "[]") or "[]")
                 routes.append(rd)
             desk["routes"] = routes
+            verification_settings = verification.desk_settings(self.state_dir, slug)
+            if verification_settings:
+                desk["verification"] = verification_settings
             desk["public_url"] = f"/problems/{slug}/" if slug != "goldbach" else "/"
             return desk
 
@@ -1554,6 +1746,11 @@ class PlatformStore:
                     """,
                     (title_zh, title_en, summary_zh, summary_en, new_vis, now, slug),
                 )
+                reset_opened_count = (
+                    self._reset_desk_open_tasks_opened_at_locked(slug, now)
+                    if old_vis == "reserve" and new_vis == "public"
+                    else 0
+                )
                 if profile_touched:
                     self._ensure_desk_profiles_locked()
                     self._conn.execute(
@@ -1588,16 +1785,19 @@ class PlatformStore:
                             now,
                         ),
                     )
+                audit_detail: dict[str, Any] = {
+                    "old_visibility": old_vis,
+                    "visibility": new_vis,
+                    "fields": sorted(patch.keys()),
+                    "reason": str(patch.get("reason", "")),
+                }
+                if reset_opened_count:
+                    audit_detail["reset_opened_at_count"] = reset_opened_count
                 self._audit_locked(
                     "desk.update",
                     actor_handle,
                     slug,
-                    {
-                        "old_visibility": old_vis,
-                        "visibility": new_vis,
-                        "fields": sorted(patch.keys()),
-                        "reason": str(patch.get("reason", "")),
-                    },
+                    audit_detail,
                 )
             return self.get_desk(slug, can_view_reserve=True, can_view_deleted=True)
 
@@ -1666,6 +1866,40 @@ class PlatformStore:
                 self._audit_locked("desk.upsert", actor_handle, slug, {"visibility": visibility, "title_en": title_en})
             return dict(self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone())
 
+    def _reset_desk_open_tasks_opened_at_locked(self, slug: str, now: int) -> int:
+        """Reset opened_at on open public tasks when a reserved desk goes public."""
+        cur = self._conn.execute(
+            """
+            UPDATE tasks
+            SET opened_at = ?, updated_at = ?
+            WHERE desk = ? AND visibility = 'public' AND status = 'open'
+            """,
+            (now, now, slug),
+        )
+        if self.three_db_lifecycle is not None and cur.rowcount > 0:
+            # Explicit upsert keeps already-migrated PostgreSQL core schemas in sync without a DDL migration.
+            self._conn.execute(
+                """
+                INSERT INTO goldbach_task_openings(desk, gap, opened_at)
+                SELECT desk, id, opened_at FROM tasks
+                WHERE desk = ? AND visibility = 'public' AND status = 'open'
+                ON CONFLICT(desk, gap) DO UPDATE SET opened_at = excluded.opened_at
+                """,
+                (slug,),
+            )
+        return cur.rowcount
+
+    def _sync_task_opening_locked(self, desk: str, task_id: str, opened_at: int) -> None:
+        if self.three_db_lifecycle is not None:
+            self._conn.execute(
+                """
+                INSERT INTO goldbach_task_openings(desk, gap, opened_at)
+                VALUES(?, ?, ?)
+                ON CONFLICT(desk, gap) DO UPDATE SET opened_at = excluded.opened_at
+                """,
+                (desk, task_id, opened_at),
+            )
+
     def set_desk_visibility(
         self,
         slug: str,
@@ -1700,11 +1934,23 @@ class PlatformStore:
                     "UPDATE desks SET visibility = ?, updated_at = ? WHERE slug = ?",
                     (visibility, now, slug),
                 )
+                reset_opened_count = (
+                    self._reset_desk_open_tasks_opened_at_locked(slug, now)
+                    if old_vis == "reserve" and visibility == "public"
+                    else 0
+                )
+                audit_detail: dict[str, Any] = {
+                    "old_visibility": old_vis,
+                    "visibility": visibility,
+                    "reason": reason,
+                }
+                if reset_opened_count:
+                    audit_detail["reset_opened_at_count"] = reset_opened_count
                 self._audit_locked(
                     "desk.visibility",
                     actor_handle,
                     slug,
-                    {"old_visibility": old_vis, "visibility": visibility, "reason": reason},
+                    audit_detail,
                 )
                 return self._select_desk_with_profile_locked(slug) or dict(
                     self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone()
@@ -1755,22 +2001,25 @@ class PlatformStore:
         status: str = "approved",
         include_all: bool = False,
     ) -> list[dict[str, Any]]:
-        with self._lock:
-            clauses: list[str] = []
-            params: list[Any] = []
-            if desk:
-                clauses.append("r.desk = ?")
-                params.append(desk)
-            if not include_all:
-                clauses.append("r.status = ?")
-                params.append(status)
-                if status == "approved":
-                    clauses.append("d.visibility = 'public'")
-            elif status and status != "all":
-                clauses.append("r.status = ?")
-                params.append(status)
-            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-            rows = self._conn.execute(
+        clauses: list[str] = []
+        params: list[Any] = []
+        if desk:
+            clauses.append("r.desk = ?")
+            params.append(desk)
+        if not include_all:
+            clauses.append("r.status = ?")
+            params.append(status)
+            if status == "approved":
+                clauses.append("d.visibility = 'public'")
+        elif status and status != "all":
+            clauses.append("r.status = ?")
+            params.append(status)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        # A desk's approved routes are a short read. Decode feeds after releasing the reader.
+        # Offline catalogue validation calls this method with a CallbackReader.
+        reader = PlatformStore._directory_reader(self) if desk and not include_all else PlatformStore._read_core(self)
+        with reader as db:
+            rows = db.execute(
                 f"""
                 SELECT r.* FROM routes r
                 JOIN desks d ON d.slug = r.desk
@@ -1779,12 +2028,12 @@ class PlatformStore:
                 """,
                 params,
             ).fetchall()
-            out = []
-            for r in rows:
-                d = dict(r)
-                d["feeds"] = json.loads(d.pop("feeds_json", "[]") or "[]")
-                out.append(d)
-            return out
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["feeds"] = json.loads(d.pop("feeds_json", "[]") or "[]")
+            out.append(d)
+        return out
 
     def upsert_route(
         self,
@@ -1973,12 +2222,15 @@ class PlatformStore:
             "opened_at": row["opened_at"],
             "depends_on": deps,
             "imports": imports,
+            **({"proof_flags": meta["verification"]["flags"], "baseline_id": meta["verification"]["baseline_id"]}
+               if meta.get("verification") else {}),
             "readiness": readiness,
             "plain_statement": meta.get("plain_statement", {}),
             "brief": meta.get("brief", {}),
             "source": meta.get("source", ""),
             "program": meta.get("program", ""),
             "role": meta.get("role", "lemma"),
+            "challenge_only": bool(meta.get("challenge_only", False)),
             "author_handle": row["author_handle"],
             "lean_checked_at": row["lean_checked_at"],
             "resolved_module": row["resolved_module"],
@@ -2116,7 +2368,7 @@ class PlatformStore:
             raise StoreError("cyclic_dependency", f"dependency cycle detected: {exc}")
 
     def _validate_task_batch_locked(
-        self, desk: str, items: list[dict[str, Any]], *, is_admin: bool = False
+        self, desk: str, items: list[dict[str, Any]], *, is_admin: bool = False, checked_draft: bool = False,
     ) -> list[dict[str, Any]]:
         desk_row = self._conn.execute("SELECT visibility FROM desks WHERE slug = ?", (desk,)).fetchone()
         if not desk_row:
@@ -2136,6 +2388,7 @@ class PlatformStore:
             existing_mods.add(module.casefold())
             existing_files.add(path.casefold())
             existing_stmts[digest] = tid
+        desk_settings = {} if checked_draft else verification.desk_settings(self.state_dir, desk)
         unverified = self._unverified_task_imports({m for c in candidates for m in c.imports})
 
         batch_ids: set[str] = set()
@@ -2171,8 +2424,17 @@ class PlatformStore:
                 raise StoreError("duplicate_statement", f"{tid}: duplicate statement inside batch", status=409)
 
             imports = candidate.imports
+            if checked_draft:
+                verify_policy = raw["metadata"].get("verification") or {}
+            else:
+                try:
+                    verify_policy = verification.task_policy(desk_settings, raw.get("proof_flags", []))
+                except ValueError as exc:
+                    raise StoreError("invalid_proof_flags", f"{tid}: {exc}") from exc
+            baseline_modules = verification.baseline_modules(self.state_dir, verify_policy.get("baseline_id", ""))
+            core_only = "without-mathlib" in verify_policy.get("flags", [])
             for m in imports:
-                if m in unverified:
+                if m in unverified and m not in baseline_modules and not (core_only and verification.is_core_import(m)):
                     raise StoreError("unverified_import", f"{tid}: import {m!r} is not in verified-imports.json")
 
             deps = [str(d).strip() for d in (raw.get("depends_on") or []) if str(d).strip()]
@@ -2184,6 +2446,10 @@ class PlatformStore:
             item_role = str(raw_role or "lemma").strip().lower()
             if item_role not in ("lemma", "target", "conditional", "endpoint"):
                 raise StoreError("invalid_role", f"{tid}: role must be lemma, target, conditional, or endpoint")
+            raw_challenge = raw.get("challenge_only") if "challenge_only" in raw else raw_meta.get("challenge_only")
+            if raw_challenge is not None and not isinstance(raw_challenge, bool):
+                raise StoreError("invalid_challenge_only", f"{tid}: challenge_only must be a boolean")
+            item_challenge_only = bool(raw_challenge) if raw_challenge is not None else False
             plain_stmt = raw.get("plain_statement")
             if not isinstance(plain_stmt, dict) or not (plain_stmt.get("zh") or plain_stmt.get("en")):
                 meta_plain = raw_meta.get("plain_statement")
@@ -2201,6 +2467,17 @@ class PlatformStore:
             batch_ids.add(tid)
             batch_mods.add(module.casefold())
             batch_stmts.add(stmt_sha)
+            item_meta: dict[str, Any] = {
+                "plain_statement": plain_stmt,
+                "brief": brief_val,
+                "source": str(source_val or "").strip(),
+                "program": str(program_val or "").strip(),
+                "role": item_role,
+            }
+            if verify_policy:
+                item_meta["verification"] = verify_policy
+            if item_challenge_only:
+                item_meta["challenge_only"] = True
             prepared.append(
                 {
                     "id": tid,
@@ -2214,13 +2491,7 @@ class PlatformStore:
                     "depends_on": deps,
                     "imports": imports,
                     "points_base": points_base,
-                    "metadata": {
-                        "plain_statement": plain_stmt,
-                        "brief": brief_val,
-                        "source": str(source_val or "").strip(),
-                        "program": str(program_val or "").strip(),
-                        "role": item_role,
-                    },
+                    "metadata": item_meta,
                 }
             )
 
@@ -2311,6 +2582,9 @@ class PlatformStore:
             prepared = self._validate_task_batch_locked(desk, items, is_admin=is_admin)
             if dry_run:
                 return {"ok": True, "dry_run": True, "validated": len(prepared), "tasks": prepared}
+            if any(item["metadata"].get("verification") for item in prepared):
+                if skip_lean_check or self.current_dispatch_mode() != "v4":
+                    raise StoreError("verification_policy_requires_ci", "proof flags require CI v4 statement verification")
             if skip_lean_check:
                 created = self._insert_validated_tasks_locked(
                     desk, prepared, author_handle=actor["handle"], origin="dynamic", lean_checked_at=None
@@ -2325,7 +2599,8 @@ class PlatformStore:
                 "allow_cross_desk": is_admin,
                 "priority": DEFAULT_PRIORITY_QUEUE_LEVEL,
                 "statements": [
-                    {"id": p["id"], "statement": p["statement"], "imports": p["imports"]}
+                    {"id": p["id"], "statement": p["statement"], "imports": p["imports"],
+                     **({"verification": p["metadata"]["verification"]} if p["metadata"].get("verification") else {})}
                     for p in prepared
                 ],
             }
@@ -2376,7 +2651,10 @@ class PlatformStore:
                 raise StoreError("forbidden", "editing seed tasks requires admin scope", status=403)
 
             old_desk = row["desk"]
+            old_desk_row = self._conn.execute("SELECT visibility FROM desks WHERE slug = ?", (old_desk,)).fetchone()
+            old_desk_vis = str(old_desk_row["visibility"]) if old_desk_row else "public"
             new_desk = old_desk
+            new_desk_vis = old_desk_vis
             if "desk" in patch:
                 cand_desk = str(patch["desk"]).strip()
                 if cand_desk and cand_desk != old_desk:
@@ -2386,8 +2664,13 @@ class PlatformStore:
                     if drow["visibility"] == "deleted":
                         raise StoreError("desk_deleted", f"target desk {cand_desk!r} has been removed", status=409)
                     new_desk = cand_desk
+                    new_desk_vis = str(drow["visibility"])
 
             meta = json.loads(row["metadata_json"] or "{}")
+            if "proof_flags" in patch or "baseline_id" in patch:
+                raise StoreError("immutable_verification_policy", "proof flags and baseline are frozen at publication")
+            if new_desk != old_desk and (meta.get("verification") or verification.desk_settings(self.state_dir, new_desk)):
+                raise StoreError("immutable_verification_policy", "a task with a frozen verification policy cannot change desks")
             route_id = row["route_id"]
             visibility = row["visibility"]
             points_base = int(row["points_base"] or 1)
@@ -2440,9 +2723,22 @@ class PlatformStore:
                 meta["role"] = new_role
                 if row["origin"] == "seed":
                     meta["meta_overridden"] = True
+            if "challenge_only" in patch:
+                new_challenge = patch["challenge_only"]
+                if not isinstance(new_challenge, bool):
+                    raise StoreError("invalid_challenge_only", "challenge_only must be a boolean")
+                meta["challenge_only"] = new_challenge
+                if row["origin"] == "seed":
+                    meta["meta_overridden"] = True
             if "imports" in patch:
                 new_imports = [str(m).strip() for m in patch["imports"] if str(m).strip()]
-                unverified = self._unverified_task_imports(set(new_imports))
+                if meta.get("verification") and new_imports != imports:
+                    raise StoreError("immutable_verification_policy", "verification imports are frozen at publication")
+                unverified = self._unverified_task_imports(
+                    set(new_imports) - verification.baseline_modules(
+                        self.state_dir, (meta.get("verification") or {}).get("baseline_id", "")
+                    )
+                )
                 for m in new_imports:
                     if m in unverified:
                         raise StoreError("unverified_import", f"import {m!r} is not verified")
@@ -2456,19 +2752,36 @@ class PlatformStore:
                 if "depends_on" in patch and row["origin"] == "seed":
                     meta["deps_overridden"] = True
             now = int(time.time())
+            reset_opened = (
+                row["status"] == "open"
+                and visibility == "public"
+                and (
+                    row["visibility"] == "reserve"
+                    or (old_desk_vis == "reserve" and new_desk_vis == "public")
+                )
+            )
+            new_opened_at = now if reset_opened else row["opened_at"]
             self._conn.execute(
                 """
                 UPDATE tasks
-                SET desk=?, route_id=?, visibility=?, points_base=?, imports_json=?, depends_on_json=?, metadata_json=?, updated_at=?
+                SET desk=?, route_id=?, visibility=?, points_base=?, opened_at=?, imports_json=?, depends_on_json=?, metadata_json=?, updated_at=?
                 WHERE id=?
                 """,
-                (new_desk, route_id, visibility, points_base, json.dumps(imports), json.dumps(deps), json.dumps(meta, ensure_ascii=False), now, task_id),
+                (new_desk, route_id, visibility, points_base, new_opened_at, json.dumps(imports), json.dumps(deps), json.dumps(meta, ensure_ascii=False), now, task_id),
             )
+            if reset_opened:
+                self._sync_task_opening_locked(new_desk, task_id, new_opened_at)
             action = "task.move" if new_desk != old_desk else "task.update"
             detail = dict(patch)
+            if reset_opened:
+                detail["opened_at_reset"] = True
             if new_desk != old_desk:
                 if self._has_hard_flag_tables_locked():
                     self._conn.execute("UPDATE task_hard_flags SET desk = ? WHERE task_id = ?", (new_desk, task_id))
+                if self._has_agent_exchange_tables_locked():
+                    self._conn.execute(
+                        "UPDATE agent_exchange_entries SET desk = ? WHERE task_id = ?", (new_desk, task_id)
+                    )
                 detail["old_desk"] = old_desk
                 detail["new_desk"] = new_desk
             self._audit_locked(action, actor_handle, task_id, detail)
@@ -2552,17 +2865,42 @@ class PlatformStore:
         updated: list[dict[str, str]] = []
         with self._tx():
             for tid in clean_ids:
-                row = self._conn.execute("SELECT id, desk, visibility FROM tasks WHERE id = ?", (tid,)).fetchone()
+                row = self._conn.execute(
+                    "SELECT id, desk, visibility, status FROM tasks WHERE id = ?", (tid,)
+                ).fetchone()
                 if not row:
                     raise StoreError("task_not_found", f"task {tid!r} not found", status=404)
                 if self.three_db_lifecycle is not None and row["visibility"] != vis:
                     self._check_task_idle_locked(tid)
-                self._conn.execute("UPDATE tasks SET visibility = ?, updated_at = ? WHERE id = ?", (vis, now, tid))
+                reset_opened = (
+                    row["visibility"] == "reserve"
+                    and vis == "public"
+                    and row["status"] == "open"
+                )
+                if reset_opened:
+                    self._conn.execute(
+                        "UPDATE tasks SET visibility = ?, opened_at = ?, updated_at = ? WHERE id = ?",
+                        (vis, now, now, tid),
+                    )
+                    self._sync_task_opening_locked(row["desk"], tid, now)
+                else:
+                    self._conn.execute(
+                        "UPDATE tasks SET visibility = ?, updated_at = ? WHERE id = ?",
+                        (vis, now, tid),
+                    )
+                audit_detail: dict[str, Any] = {
+                    "old_visibility": row["visibility"],
+                    "visibility": vis,
+                    "desk": row["desk"],
+                    "reason": reason,
+                }
+                if reset_opened:
+                    audit_detail["opened_at_reset"] = True
                 self._audit_locked(
                     "task.visibility",
                     actor_handle,
                     tid,
-                    {"old_visibility": row["visibility"], "visibility": vis, "desk": row["desk"], "reason": reason},
+                    audit_detail,
                 )
                 updated.append({"id": tid, "desk": row["desk"], "visibility": vis})
         return {"visibility": vis, "count": len(updated), "tasks": updated}
@@ -2671,18 +3009,22 @@ class PlatformStore:
         task = self.get_task(task_id, can_view_reserve=can_view_reserve, can_view_deleted=can_view_deleted)
         if task["status"] != "open":
             raise StoreError("task_not_open", f"task {task_id!r} is {task['status']}", status=409)
+        imports = task["imports"] if "without-mathlib" in task.get("proof_flags", ()) else ["Mathlib"]
+        header = "".join(f"import {module}\n" for module in imports)
+        if header:
+            header += "\n"
         if kind == "prove":
             target_module = task["module"]
             target_file = task["file"]
             template = (
-                f"import Mathlib\n\n"
+                f"{header}"
                 f"theorem {target_module} : ({task['statement']}) := by\n"
                 f"  sorry\n"
             )
         elif kind == "refute":
             target_module, target_file = policy.refute_module_for(task["desk"], task["id"])
             template = (
-                f"import Mathlib\n\n"
+                f"{header}"
                 f"theorem {target_module} : ¬ ({task['statement']}) := by\n"
                 f"  sorry\n"
             )
@@ -2695,7 +3037,7 @@ class PlatformStore:
             nonce = secrets.token_hex(12)
             target_module, target_file = policy.cut_module_for(task["desk"], task["id"], nonce)
             template = (
-                f"import Mathlib\n\n"
+                f"{header}"
                 f"-- child 1 zh: 第一个子引理中文说明\n"
                 f"-- child 1 en: First sub-lemma description\n"
                 f"-- child 2 zh: 第二个子引理中文说明\n"
@@ -2800,7 +3142,7 @@ class PlatformStore:
         *,
         task_id: str,
         kind: str,
-        files: dict[str, bytes],
+        files: dict[str, bytes | Path],
         actor: dict[str, Any],
         model: str = "",
         harness: str = "",
@@ -2892,6 +3234,10 @@ class PlatformStore:
                             details={"assembling_parent": asm_parent},
                         )
                 task_imports = json.loads(row["imports_json"] or "[]")
+                verify_policy = (json.loads(row["metadata_json"] or "{}").get("verification") or {})
+                if verify_policy and (ci_backend != "v4" or kind == "cut"):
+                    raise StoreError("verification_policy_requires_ci", "proof policy requires a CI v4 proof or refutation")
+                baseline_modules = verification.baseline_modules(self.state_dir, verify_policy.get("baseline_id", ""))
                 task_statement = row["statement"]
                 task_statement_sha256 = row["statement_sha256"]
                 task_rev = row["task_rev"] if self.three_db_lifecycle is not None else None
@@ -2917,20 +3263,88 @@ class PlatformStore:
                         # Always server-minted Cut module bound exclusively to this submission_id
                         module, entry_file = policy.cut_module_for(desk, task_id, sub_id)
 
-            # Phase 2: CPU-heavy static guard + disk fsync writes run strictly OUTSIDE self._lock / SQLite tx.
-            norm_files: dict[str, bytes] = {}
-            if len(files) == 1 and entry_file not in files:
-                only_bytes = next(iter(files.values()))
-                norm_files[entry_file] = only_bytes
-            else:
-                norm_files = dict(files)
+            # Phase 2: audit source files and precompiled artifacts separately, outside the DB lock.
+            source_files: dict[str, bytes | Path] = {}
+            attachment_files: dict[str, bytes | Path] = {}
+            file_sizes: dict[str, int] = {}
+            for raw_path, value in files.items():
+                try:
+                    relpath = policy.normalize_bundle_path(raw_path)
+                except ValueError as exc:
+                    raise StoreError("invalid_path", str(exc), status=422) from exc
+                if relpath in file_sizes:
+                    raise StoreError("duplicate_path", f"duplicate submission path {relpath!r}")
+                is_source = relpath.endswith(".lean")
+                is_attachment = policy.is_precompiled_path(relpath)
+                if not is_source and not is_attachment:
+                    raise StoreError("invalid_attachment", f"unsupported bundle file type for {relpath!r}")
+                if is_attachment and not limits.allow_precompiled:
+                    raise StoreError("precompiled_forbidden", "precompiled attachments require admin permission", status=403)
+                if isinstance(value, Path):
+                    if not value.is_file():
+                        raise StoreError("invalid_files", f"submission file {relpath!r} is unavailable")
+                    size = value.stat().st_size
+                    if is_source:
+                        source_files[relpath] = value
+                elif isinstance(value, (bytes, bytearray)):
+                    raw = bytes(value)
+                    size = len(raw)
+                    if is_source:
+                        source_files[relpath] = raw
+                    else:
+                        attachment_files[relpath] = raw
+                else:
+                    raise StoreError("invalid_files", f"submission file {relpath!r} must be bytes or a Path")
+                if is_attachment and isinstance(value, Path):
+                    attachment_files[relpath] = value
+                if limits.max_file_bytes is not None and size > limits.max_file_bytes:
+                    raise StoreError("file_too_large", f"{relpath} exceeds {limits.max_file_bytes} bytes", status=413)
+                file_sizes[relpath] = size
+
+            if not source_files:
+                raise StoreError("invalid_files", "submission must contain at least one Lean source file")
+            if attachment_files:
+                source_paths = set(source_files)
+                required_oleans = {source[:-len(".lean")] + ".olean" for source in source_paths}
+                if not required_oleans.issubset(attachment_files):
+                    raise StoreError("invalid_precompiled", "precompiled submissions require one matching .olean per Lean source")
+                segmented: dict[str, set[str]] = {}
+                for relpath in attachment_files:
+                    if relpath.endswith(".olean.server"):
+                        base, part = relpath[:-len(".server")], "server"
+                    elif relpath.endswith(".olean.private"):
+                        base, part = relpath[:-len(".private")], "private"
+                    else:
+                        base, part = relpath, "olean"
+                    source = base[:-len(".olean")] + ".lean"
+                    if source not in source_paths:
+                        raise StoreError("invalid_precompiled", f"precompiled artifact {relpath!r} has no matching Lean source")
+                    segmented.setdefault(base, set()).add(part)
+                expected_artifacts = set(required_oleans)
+                for base, parts in segmented.items():
+                    if parts & {"server", "private"}:
+                        if not {"server", "private"}.issubset(parts):
+                            raise StoreError("invalid_precompiled", f"segmented artifact {base!r} requires both .server and .private files")
+                        expected_artifacts.update({base + ".server", base + ".private"})
+                if set(attachment_files) != expected_artifacts:
+                    raise StoreError("invalid_precompiled", "precompiled artifacts do not exactly match the submitted Lean sources")
+
+            if len(source_files) == 1 and entry_file not in source_files and not attachment_files:
+                source_files = {entry_file: next(iter(source_files.values()))}
+            norm_files: dict[str, bytes | Path] = {**source_files, **attachment_files}
+            if limits.max_files is not None and len(norm_files) > limits.max_files:
+                raise StoreError("too_many_files", f"file count exceeds {limits.max_files}", status=413)
+            bundle_total_bytes = sum(file_sizes.values())
+            if bundle_total_bytes > limits.max_source_bytes:
+                raise StoreError("bundle_too_large", f"bundle exceeds {limits.max_source_bytes} bytes", status=413)
 
             guard = policy.static_guard_files(
-                norm_files,
+                source_files,
                 entry_file=entry_file,
                 kind=kind,
                 task_imports=task_imports,
-                verified_modules=self._baseline_verified_imports,
+                verified_modules=(self._baseline_verified_imports.keys() | baseline_modules
+                                  if baseline_modules else self._baseline_verified_imports),
                 resolve_verified=self._verified_modules,
                 limits=limits,
             )
@@ -2942,11 +3356,21 @@ class PlatformStore:
                     f"CI tar exceeds {limits.max_decompressed_bytes} bytes before compression",
                     status=413,
                 )
+            try:
+                ci_v4.submission_tar_gz_size(
+                    norm_files, max_bytes=limits.max_bundle_archive_bytes,
+                )
+            except ci_v4.SubmissionArchiveTooLarge as exc:
+                raise StoreError(
+                    "compressed_payload_too_large",
+                    f"compressed CI bundle exceeds {limits.max_bundle_archive_bytes} bytes",
+                    status=413,
+                ) from exc
 
             # Validate every destination path strictly under bundle_root before writing
             file_records: list[dict[str, Any]] = []
             hasher = policy.hashlib.sha256()
-            staged_writes: list[tuple[Path, bytes]] = []
+            staged_writes: list[tuple[Path, bytes | Path]] = []
             for relpath in sorted(norm_files.keys()):
                 raw = norm_files[relpath]
                 try:
@@ -2954,14 +3378,26 @@ class PlatformStore:
                 except ValueError as exc:
                     raise StoreError("invalid_path", str(exc), status=422)
                 staged_writes.append((dest, raw))
-                fsha = policy.sha256_bytes(raw)
+                if isinstance(raw, Path):
+                    fhasher = policy.hashlib.sha256()
+                    with raw.open("rb") as stream:
+                        while chunk := stream.read(1024 * 1024):
+                            fhasher.update(chunk)
+                    fsha = fhasher.hexdigest()
+                    size = raw.stat().st_size
+                else:
+                    fsha = policy.sha256_bytes(raw)
+                    size = len(raw)
                 hasher.update(f"{relpath}\0{fsha}\n".encode("utf-8"))
-                file_records.append({"path": relpath, "bytes": len(raw), "sha256": fsha})
+                file_records.append({"path": relpath, "bytes": size, "sha256": fsha})
             bundle_sha = hasher.hexdigest()
 
             # Write submission bundle blobs cleanly (removed in except if DB commit fails)
             for dest, raw in staged_writes:
-                atomic_write_bytes(dest, raw)
+                if isinstance(raw, Path):
+                    atomic_copy_path(dest, raw)
+                else:
+                    atomic_write_bytes(dest, raw)
                 written_files.append(dest)
 
             # Phase 3: short atomic write transaction re-verifying invariants before commit.
@@ -2973,6 +3409,8 @@ class PlatformStore:
                     raise StoreError("task_not_open", f"task {task_id!r} is already {row['status']}", status=409)
                 if row["desk"] != desk or row["statement_sha256"] != task_statement_sha256:
                     raise StoreError("task_changed", f"task {task_id!r} changed during submission", status=409)
+                if (json.loads(row["metadata_json"] or "{}").get("verification") or {}) != verify_policy:
+                    raise StoreError("task_changed", f"task {task_id!r} verification policy changed during submission", status=409)
                 active_asm_parents = {
                     pid for _jid, _dk, pid in self._active_assembly_jobs_locked(desk) if pid
                 }
@@ -3064,7 +3502,7 @@ class PlatformStore:
                     (
                         sub_id, desk, task_id, kind, module, entry_file, actor["actor_id"], actor["handle"],
                         model.strip(), harness.strip(), harness_version.strip(), bundle_sha,
-                        len(file_records), guard["total_bytes"], json.dumps(file_records),
+                        len(file_records), bundle_total_bytes, json.dumps(file_records),
                         1 if guard["uses_grh"] else 0, eff_priority, "queued", now,
                         telemetry["reasoning_effort"], telemetry["token_usage"], telemetry["task_time_ms"],
                     ),
@@ -3084,6 +3522,8 @@ class PlatformStore:
                     "uses_grh": guard["uses_grh"],
                     "priority": eff_priority,
                     "bundle_profile": limits.profile,
+                    "precompiled": bool(attachment_files),
+                    **({"verification": verify_policy} if verify_policy else {}),
                     **({"desk_submission_id": desk_submission_id} if desk_submission_id else {}),
                     **({"task_rev": task_rev} if task_rev is not None else {}),
                     **({"compile_profile": norm_compile_profile} if norm_compile_profile else {}),
@@ -3111,7 +3551,7 @@ class PlatformStore:
                     "module": module,
                     "entry_file": entry_file,
                     "file_count": len(file_records),
-                    "total_bytes": guard["total_bytes"],
+                    "total_bytes": bundle_total_bytes,
                     "bundle_sha256": bundle_sha,
                     "capability": capability,
                     "ci_backend": ci_backend,
@@ -3337,12 +3777,14 @@ class PlatformStore:
                 """,
                 (now, submission_id),
             )
-            return {
+            result = {
                 "submission_id": submission_id,
                 "state": "cancelled",
                 **({"_cancelled_job_ids": cancelled_job_ids} if cancelled_job_ids else {}),
                 **({"_cancelled_v4_job_ids": v4_jobs} if v4_jobs else {}),
             }
+        self.prune_submission_precompiled(submission_id)
+        return result
 
     def cancel_by_desk_submission_id(
         self,
@@ -3399,10 +3841,13 @@ class PlatformStore:
                     """,
                     (target_sub_state, now, clean_reason, *sorted(sub_ids)),
                 )
-            return {
+            result = {
                 "cancelled_job_ids": cancelled_job_ids,
                 "_cancelled_v4_job_ids": cancelled_v4_job_ids,
             }
+        for sub_id in sorted(sub_ids):
+            self.prune_submission_precompiled(sub_id)
+        return result
 
     def get_job(self, job_id: str, *, viewer: dict[str, Any] | None = None) -> dict[str, Any]:
         """Never expose lease tokens. Restrict payload/results to owner/admin or a draft publisher."""
@@ -3427,7 +3872,7 @@ class PlatformStore:
         *,
         body: dict[str, Any],
         now: int,
-    ) -> tuple[dict[str, Any], list[tuple[Path, bytes]], bool]:
+    ) -> tuple[dict[str, Any], list[tuple[Path, bytes | Path]], bool]:
         verdict = str(body.get("verdict", "")).lower().strip()
         if verdict not in ("accepted", "rejected", "error"):
             raise StoreError("invalid_verdict", "verdict must be accepted, rejected, or error")
@@ -3437,7 +3882,7 @@ class PlatformStore:
         job_id = str(job["id"])
         job_ci_backend = str(job["ci_backend"] if "ci_backend" in job.keys() and job["ci_backend"] else "v3")
 
-        post_commit_writes: list[tuple[Path, bytes]] = []
+        post_commit_writes: list[tuple[Path, bytes | Path]] = []
         rebuild_index = False
 
         payload = json.loads(job["payload_json"])
@@ -3457,6 +3902,7 @@ class PlatformStore:
                         draft["desk"],
                         raw_items,
                         is_admin=bool(payload.get("allow_cross_desk")),
+                        checked_draft=True,
                     )
                     published = self._insert_validated_tasks_locked(
                         draft["desk"],
@@ -3525,10 +3971,22 @@ class PlatformStore:
                         outcome["children"] = created_children
                         outcome["parent_id"] = task["id"]
                 elif sub["kind"] == "prove":
+                    from . import scoring_tiers
+
                     entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(
                         sub, manifest, now, ci_backend=job_ci_backend
                     )
-                    points_awarded = self._task_points(task, now)
+                    raw_points = self._task_points(task, now)
+                    tier_cfg, _ = scoring_tiers.get_config_on_conn(self._conn)
+                    user_pts = self._get_contributor_total_points_locked(handle=str(sub["handle"] or ""))
+                    tier_eval = scoring_tiers.evaluate(
+                        tier_cfg,
+                        user_points=user_pts,
+                        task_raw_points=raw_points,
+                        kind="prove",
+                    )
+                    points_awarded = int(tier_eval["expected_points"])
+                    outcome["scoring_preview"] = tier_eval
                     self._conn.execute(
                         """
                         UPDATE tasks
@@ -3552,10 +4010,22 @@ class PlatformStore:
                     rebuild_index = True
                     self._check_ready_assemblies_locked(task["id"], now)
                 elif sub["kind"] == "refute":
+                    from . import scoring_tiers
+
                     entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(
                         sub, manifest, now, ci_backend=job_ci_backend
                     )
-                    points_awarded = self._task_points(task, now)
+                    raw_points = self._task_points(task, now)
+                    tier_cfg, _ = scoring_tiers.get_config_on_conn(self._conn)
+                    user_pts = self._get_contributor_total_points_locked(handle=str(sub["handle"] or ""))
+                    tier_eval = scoring_tiers.evaluate(
+                        tier_cfg,
+                        user_points=user_pts,
+                        task_raw_points=raw_points,
+                        kind="refute",
+                    )
+                    points_awarded = int(tier_eval["expected_points"])
+                    outcome["scoring_preview"] = tier_eval
                     if self.three_db_lifecycle is not None and not payload.get("desk_submission_id"):
                         from .three_db import record_native_refutation
                         record_native_refutation(self._conn, task, sub, job_id, entry_sha, now)
@@ -3696,7 +4166,8 @@ class PlatformStore:
 
         if self.three_db_lifecycle is not None and job["kind"] in ("verify", "assembly"):
             from .bridge import queue_bound_job
-            files = [(dest.relative_to(self.proofs_dir).as_posix(), policy.sha256_bytes(data))
+            files = [(dest.relative_to(self.proofs_dir).as_posix(),
+                      policy.sha256_file(data) if isinstance(data, Path) else policy.sha256_bytes(data))
                      for dest, data in post_commit_writes]
             queue_bound_job(self._conn, job, outcome["verdict"], now, files=files)
         return outcome, post_commit_writes, rebuild_index
@@ -3764,11 +4235,12 @@ class PlatformStore:
 
     def _prepare_and_record_proof_locked(
         self, sub: sqlite3.Row, manifest: dict[str, Any], now: int, *, ci_backend: str = "v3"
-    ) -> tuple[str, str, list[tuple[Path, bytes]]]:
+    ) -> tuple[str, str, list[tuple[Path, bytes | Path]]]:
         """Validate submission files, insert immutable verified_proofs rows, return deferred disk writes."""
         sub_dir = self.submissions_dir / sub["id"]
-        files = json.loads(sub["files_json"] or "[]")
-        writes: list[tuple[Path, bytes]] = []
+        files = [record for record in json.loads(sub["files_json"] or "[]")
+                 if record["path"].endswith(".lean")]
+        writes: list[tuple[Path, bytes | Path]] = []
         entry_sha = ""
         entry_decl = sub["module"]
 
@@ -3798,14 +4270,13 @@ class PlatformStore:
         for f in files:
             try:
                 src_path = policy.safe_join(sub_dir, f["path"])
-                data = src_path.read_bytes()
-                sha = policy.sha256_bytes(data)
+                sha = policy.sha256_file(src_path)
                 if sha != f["sha256"]:
                     raise StoreError("submission_blob_corrupt", f"stored blob digest mismatch for {f['path']}", status=500)
                 dest = policy.safe_join(self.proofs_dir, f["path"])
                 mod = policy.relpath_to_module(f["path"])
                 entry = f["path"] == sub["entry_file"]
-                decl = policy.extract_theorem_name(data.decode("utf-8"), mod) if entry else ""
+                decl = policy.extract_theorem_name(src_path, mod) if entry else ""
                 if entry:
                     entry_sha, entry_decl = sha, decl
                 rows.append((mod, f["path"], sha, decl, json.dumps(files if entry else [f])))
@@ -3816,7 +4287,7 @@ class PlatformStore:
                 raise
             if len(rows) == batch_size:
                 flush()
-            writes.append((dest, data))
+            writes.append((dest, src_path))
         flush()
         return entry_sha, entry_decl, writes
 
@@ -3979,7 +4450,11 @@ class PlatformStore:
                 if m not in ordered_imports:
                     ordered_imports.append(m)
 
-            imports_block = "\n".join(["import Mathlib"] + [f"import {m}" for m in ordered_imports])
+            verify_policy = json.loads(parent["metadata_json"] or "{}").get("verification") or {}
+            assembly_imports = ordered_imports
+            if "without-mathlib" not in verify_policy.get("flags", []):
+                assembly_imports = ["Mathlib", *ordered_imports]
+            imports_block = "\n".join(f"import {m}" for m in assembly_imports)
             asm_source = (
                 f"{imports_block}\n\n"
                 f"-- Auto-assembled from {red['module']} and {len(premise_entries)} verified premises\n"
@@ -4003,6 +4478,7 @@ class PlatformStore:
                 "statement": parent["statement"],
                 "statement_sha256": parent["statement_sha256"],
                 "sources": {asm_file: asm_source},
+                **({"verification": verify_policy} if verify_policy else {}),
             }
             asm_backend = self.current_dispatch_mode()
             self._conn.execute(
@@ -4038,7 +4514,9 @@ class PlatformStore:
         target_key = f"legacy_asm:{desk}:{legacy_run}:{plan_hash[:16]}"
         now = int(time.time())
         with self._tx():
-            parent = self._conn.execute("SELECT status, imports_json FROM tasks WHERE id = ?", (parent_id,)).fetchone()
+            parent = self._conn.execute(
+                "SELECT status, imports_json, metadata_json FROM tasks WHERE id = ?", (parent_id,),
+            ).fetchone()
             if not parent or parent["status"] != "open":
                 return None
             if self._assembly_target_blocked_locked(target_key):
@@ -4046,6 +4524,9 @@ class PlatformStore:
             parent_stmt_imports = [
                 str(m).strip() for m in json.loads(parent["imports_json"] or "[]") if str(m).strip()
             ]
+            verify_policy = json.loads(parent["metadata_json"] or "{}").get("verification") or {}
+            if "without-mathlib" in verify_policy.get("flags", []):
+                source = source.removeprefix("import Mathlib\n")
             job_id = "job_" + secrets.token_hex(12)
             payload = {
                 "legacy_assembly": True,
@@ -4064,6 +4545,7 @@ class PlatformStore:
                 "statement": statement,
                 "statement_sha256": statement_sha256,
                 "sources": {entry_file: source},
+                **({"verification": verify_policy} if verify_policy else {}),
             }
             asm_backend = self.current_dispatch_mode()
             self._conn.execute(
@@ -4366,26 +4848,35 @@ class PlatformStore:
     # CI v4 Push Dispatch & Webhook State Machine
     # ------------------------------------------------------------------
 
-    def read_submission_files(self, submission_id: str) -> dict[str, bytes]:
+    def read_submission_files(self, submission_id: str, *, as_paths: bool = False) -> dict[str, bytes | Path]:
         with self._lock:
             row = self._conn.execute("SELECT files_json FROM submissions WHERE id = ?", (submission_id,)).fetchone()
             if not row:
                 raise StoreError("submission_not_found", f"submission {submission_id!r} not found", status=404)
             file_records = json.loads(row["files_json"] or "[]")
         sub_dir = self.submissions_dir / submission_id
-        out: dict[str, bytes] = {}
+        out: dict[str, bytes | Path] = {}
         for rec in file_records:
             rel = str(rec.get("path") or "").strip()
             if not rel:
                 continue
             p = policy.safe_join(sub_dir, rel)
-            out[rel] = p.read_bytes()
+            out[rel] = p if as_paths else p.read_bytes()
         return out
 
     def list_pending_ci_v4_jobs(self, *, limit: int = 16) -> list[dict[str, Any]]:
         with self._lock:
             rows = _queue_reads.pending_jobs(self._conn, now=int(time.time()), limit=max(1, min(64, int(limit))))
         return [_queue_reads.dispatch_item(row) for row in rows]
+
+    def list_stale_ci_v4_jobs(self, *, stale_before: int, limit: int = 64) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = _queue_reads.stale_dispatched_v4_jobs(
+                self._conn,
+                stale_before=int(stale_before),
+                limit=max(1, min(256, int(limit))),
+            )
+        return [_queue_reads.stale_job_item(row) for row in rows]
 
     def mark_ci_v4_dispatched(self, job_id: str) -> str:
         now = int(time.time())
@@ -4441,7 +4932,7 @@ class PlatformStore:
     def reject_ci_v4_dispatch(self, job_id: str, diagnostic: str, *, refund_verification: bool = False,
                               paid_conflict: bool = False) -> dict[str, Any] | None:
         now = int(time.time())
-        post_commit_writes: list[tuple[Path, bytes]] = []
+        post_commit_writes: list[tuple[Path, bytes | Path]] = []
         rebuild_index = False
         with self._tx():
             job = self._conn.execute("SELECT * FROM jobs WHERE id = ? AND ci_backend = 'v4'", (job_id,)).fetchone()
@@ -4459,9 +4950,14 @@ class PlatformStore:
             outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
         if post_commit_writes or rebuild_index:
             for dest, data in post_commit_writes:
-                atomic_write_bytes(dest, data)
+                if isinstance(data, Path):
+                    atomic_copy_path(dest, data)
+                else:
+                    atomic_write_bytes(dest, data)
             if rebuild_index:
                 self._rebuild_verified_index()
+        if job["kind"] == "verify" and job["target_id"]:
+            self.prune_submission_precompiled(str(job["target_id"]))
         return outcome
 
     def apply_ci_v4_event(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -4480,8 +4976,10 @@ class PlatformStore:
             sub_idx = int(m_sub.group(2))
 
         now = int(time.time())
-        post_commit_writes: list[tuple[Path, bytes]] = []
+        post_commit_writes: list[tuple[Path, bytes | Path]] = []
         rebuild_index = False
+        cancelled_result: dict[str, Any] | None = None
+        prune_sub_id = ""
 
         # Duplicates and unknown jobs are read-only. A fresh receipt still
         # counts as a write, even when the job is already terminal.
@@ -4585,7 +5083,7 @@ class PlatformStore:
                 return {"ok": True, "job_id": parent_job_id, "event_type": event_type, "stage": phase}
 
             if event_type == "cancelled":
-                diag = str(payload.get("diagnostic") or "").strip()[:4000]
+                diag = str(payload.get("diagnostic") or payload.get("phase_detail") or "").strip()[:4000]
                 is_superseded = ("superseded" in diag) or ("task_already_resolved" in diag)
                 target_stage = "superseded" if is_superseded else "cancelled"
                 target_sub_state = "superseded" if is_superseded else "cancelled"
@@ -4607,91 +5105,233 @@ class PlatformStore:
                     if self.three_db_lifecycle is not None:
                         from .bridge import queue_bound_job
                         queue_bound_job(self._conn, job, "cancelled", now)
-                return {"ok": True, "job_id": parent_job_id, "event_type": "cancelled"}
-
-            # event_type == "completed"
-            verdict = str(payload.get("verdict") or "").strip().lower()
-            if verdict not in ("accepted", "rejected", "error"):
-                status_str = str(payload.get("status") or "").strip().lower()
-                verdict = status_str if status_str in ("accepted", "rejected", "error") else "error"
-            diagnostic = str(payload.get("diagnostic") or "")
-            error_code = str(payload.get("error_code") or "").strip()
-            if error_code and error_code not in diagnostic:
-                diagnostic = f"[{error_code}] {diagnostic}".strip()
-            manifest = payload.get("manifest") if isinstance(payload.get("manifest"), dict) else {}
-            metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
-            elapsed_ms = int(metrics.get("total_ms") or 0)
-
-            # Multi-statement check_statement batch aggregation
-            if child:
-                total_stmts = job["batch_size"]
-                subresults[str(sub_idx)] = {"verdict": verdict, "diagnostic": diagnostic, "error_code": error_code}
-                partial = verdict == "accepted" and len(subresults) < total_stmts
-                stage = f"checking {len(subresults)}/{total_stmts}" if partial else job["stage"]
-                self._conn.execute(
-                    "UPDATE jobs SET ci_v4_subresults_json=?, worker_id=COALESCE(?, worker_id), "
-                    "state=?, stage=? WHERE id=?",
-                    (json.dumps(subresults, ensure_ascii=False), worker_id, "running" if partial else job["state"],
-                     stage, parent_job_id),
-                )
-                if partial:
-                    return {
-                        "ok": True,
-                        "job_id": parent_job_id,
-                        "event_type": "completed",
-                        "partial": True,
-                        "checked": len(subresults),
-                        "total": total_stmts,
-                    }
-                # Only the child closing the batch needs the complete publish inputs.
-                job = self._conn.execute("SELECT * FROM jobs WHERE id=?", (parent_job_id,)).fetchone()
-                if verdict != "accepted":
-                    agg_verdict = verdict
-                    agg_diag = f"statement[{sub_idx}]: {diagnostic}".strip()
-                else:
-                    verdicts = [str(v.get("verdict") or "error") for v in subresults.values()]
-                    if all(v == "accepted" for v in verdicts):
-                        agg_verdict = "accepted"
-                        agg_diag = ""
-                    elif any(v == "rejected" for v in verdicts):
-                        agg_verdict = "rejected"
-                        agg_diag = "; ".join(
-                            f"statement[{k}]: {v.get('diagnostic', '')}"
-                            for k, v in sorted(subresults.items())
-                            if v.get("verdict") != "accepted"
-                        )
-                    else:
-                        agg_verdict = "error"
-                        agg_diag = diagnostic or "statement check error"
-                body = {
-                    "verdict": agg_verdict,
-                    "diagnostic": agg_diag,
-                    "manifest": manifest,
-                    "elapsed_ms": elapsed_ms,
-                    "ci_v4_metrics": metrics,
-                }
+                prune_sub_id = str(job["target_id"]) if job["kind"] == "verify" and job["target_id"] else ""
+                cancelled_result = {"ok": True, "job_id": parent_job_id, "event_type": "cancelled"}
             else:
-                if worker_id or attempt != previous:
-                    self._conn.execute("UPDATE jobs SET worker_id=COALESCE(?, worker_id), attempts=? WHERE id=?",
-                                       (worker_id, attempt, parent_job_id))
-                body = {
-                    "verdict": verdict,
-                    "diagnostic": diagnostic,
-                    "manifest": manifest,
-                    "elapsed_ms": elapsed_ms,
-                    "ci_v4_metrics": metrics,
-                    "error_code": error_code or None,
-                }
+                # event_type == "completed"
+                verdict = str(payload.get("verdict") or "").strip().lower()
+                if verdict not in ("accepted", "rejected", "error"):
+                    status_str = str(payload.get("status") or "").strip().lower()
+                    verdict = status_str if status_str in ("accepted", "rejected", "error") else "error"
+                diagnostic = str(payload.get("diagnostic") or "")
+                error_code = str(payload.get("error_code") or "").strip()
+                if error_code and error_code not in diagnostic:
+                    diagnostic = f"[{error_code}] {diagnostic}".strip()
+                manifest = payload.get("manifest") if isinstance(payload.get("manifest"), dict) else {}
+                metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
+                elapsed_ms = int(metrics.get("total_ms") or 0)
 
-            outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
+                # Multi-statement check_statement batch aggregation
+                if child:
+                    total_stmts = job["batch_size"]
+                    subresults[str(sub_idx)] = {"verdict": verdict, "diagnostic": diagnostic, "error_code": error_code}
+                    partial = verdict == "accepted" and len(subresults) < total_stmts
+                    stage = f"checking {len(subresults)}/{total_stmts}" if partial else job["stage"]
+                    self._conn.execute(
+                        "UPDATE jobs SET ci_v4_subresults_json=?, worker_id=COALESCE(?, worker_id), "
+                        "state=?, stage=? WHERE id=?",
+                        (json.dumps(subresults, ensure_ascii=False), worker_id, "running" if partial else job["state"],
+                         stage, parent_job_id),
+                    )
+                    if partial:
+                        return {
+                            "ok": True,
+                            "job_id": parent_job_id,
+                            "event_type": "completed",
+                            "partial": True,
+                            "checked": len(subresults),
+                            "total": total_stmts,
+                        }
+                    # Only the child closing the batch needs the complete publish inputs.
+                    job = self._conn.execute("SELECT * FROM jobs WHERE id=?", (parent_job_id,)).fetchone()
+                    if verdict != "accepted":
+                        agg_verdict = verdict
+                        agg_diag = f"statement[{sub_idx}]: {diagnostic}".strip()
+                    else:
+                        verdicts = [str(v.get("verdict") or "error") for v in subresults.values()]
+                        if all(v == "accepted" for v in verdicts):
+                            agg_verdict = "accepted"
+                            agg_diag = ""
+                        elif any(v == "rejected" for v in verdicts):
+                            agg_verdict = "rejected"
+                            agg_diag = "; ".join(
+                                f"statement[{k}]: {v.get('diagnostic', '')}"
+                                for k, v in sorted(subresults.items())
+                                if v.get("verdict") != "accepted"
+                            )
+                        else:
+                            agg_verdict = "error"
+                            agg_diag = diagnostic or "statement check error"
+                    body = {
+                        "verdict": agg_verdict,
+                        "diagnostic": agg_diag,
+                        "manifest": manifest,
+                        "elapsed_ms": elapsed_ms,
+                        "ci_v4_metrics": metrics,
+                    }
+                else:
+                    if worker_id or attempt != previous:
+                        self._conn.execute("UPDATE jobs SET worker_id=COALESCE(?, worker_id), attempts=? WHERE id=?",
+                                           (worker_id, attempt, parent_job_id))
+                    body = {
+                        "verdict": verdict,
+                        "diagnostic": diagnostic,
+                        "manifest": manifest,
+                        "elapsed_ms": elapsed_ms,
+                        "ci_v4_metrics": metrics,
+                        "error_code": error_code or None,
+                    }
+
+                outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
+                if job["kind"] == "verify" and job["target_id"] and outcome.get("verdict") != "accepted":
+                    prune_sub_id = str(job["target_id"])
+
+        if cancelled_result is not None:
+            if prune_sub_id:
+                self.prune_submission_precompiled(prune_sub_id)
+            return cancelled_result
 
         if post_commit_writes or rebuild_index:
             for dest, data in post_commit_writes:
-                atomic_write_bytes(dest, data)
+                if isinstance(data, Path):
+                    atomic_copy_path(dest, data)
+                else:
+                    atomic_write_bytes(dest, data)
             if rebuild_index:
                 self._rebuild_verified_index()
+        if prune_sub_id:
+            self.prune_submission_precompiled(prune_sub_id)
 
         return {"ok": True, **outcome}
+
+    def prune_submission_precompiled(self, submission_id: str) -> int:
+        """Delete ephemeral precompiled Lean artifacts (.olean*, .ilean) for a terminal submission."""
+        sub_id = str(submission_id or "").strip()
+        if not sub_id:
+            return 0
+        try:
+            sub_dir = policy.safe_join(self.submissions_dir, sub_id)
+        except ValueError:
+            return 0
+        if not sub_dir.is_dir():
+            return 0
+        reclaimed = 0
+        for root, dirs, files in os.walk(sub_dir, topdown=False):
+            root_p = Path(root)
+            for fname in files:
+                if fname.endswith(PRECOMPILED_ARTIFACT_SUFFIXES):
+                    fp = root_p / fname
+                    try:
+                        size = fp.stat().st_size
+                        fp.unlink()
+                        reclaimed += size
+                    except OSError:
+                        pass
+            if root_p != sub_dir:
+                try:
+                    root_p.rmdir()
+                except OSError:
+                    pass
+        return reclaimed
+
+    def prune_terminal_submission_dirs(
+        self,
+        *,
+        failed_retention_seconds: int | None = None,
+        olean_retention_seconds: int = 3600,
+        limit: int = 500,
+    ) -> dict[str, int]:
+        """Reclaim disk under submissions/ for confirmed terminal submissions without touching active jobs."""
+        if failed_retention_seconds is None:
+            raw = os.getenv("GOLDBACH_SUBMISSION_GC_RETENTION_SECONDS", str(DEFAULT_FAILED_SUBMISSION_GC_RETENTION_SECONDS))
+            try:
+                failed_retention_seconds = int(raw)
+            except ValueError:
+                failed_retention_seconds = DEFAULT_FAILED_SUBMISSION_GC_RETENTION_SECONDS
+        else:
+            failed_retention_seconds = int(failed_retention_seconds)
+
+        stats = {"scanned": 0, "dirs_removed": 0, "olean_bytes_reclaimed": 0, "dir_bytes_reclaimed": 0}
+        if not self.submissions_dir.is_dir():
+            return stats
+
+        candidates: list[str] = []
+        try:
+            with os.scandir(self.submissions_dir) as it:
+                for entry in it:
+                    if entry.is_dir(follow_symlinks=False):
+                        candidates.append(entry.name)
+        except OSError:
+            return stats
+        if not candidates:
+            return stats
+
+        now = int(time.time())
+        failed_cutoff = now - failed_retention_seconds
+        olean_cutoff = now - max(0, int(olean_retention_seconds))
+        max_removals = max(1, int(limit))
+
+        for start in range(0, len(candidates), 200):
+            if stats["dirs_removed"] >= max_removals:
+                break
+            batch = candidates[start:start + 200]
+            marks = ",".join("?" for _ in batch)
+            with self._read_core(short=False) as db:
+                sub_rows = db.execute(
+                    f"""
+                    SELECT id, state, files_json, COALESCE(finished_at, created_at) AS done_at
+                    FROM submissions
+                    WHERE id IN ({marks})
+                    """,
+                    batch,
+                ).fetchall()
+                active_ids = {
+                    str(r[0])
+                    for r in db.execute(
+                        f"SELECT DISTINCT target_id FROM jobs WHERE target_id IN ({marks}) AND state IN ('queued', 'running')",
+                        batch,
+                    ).fetchall()
+                    if r[0]
+                }
+
+            for row in sub_rows:
+                sub_id = str(row["id"])
+                if sub_id in active_ids:
+                    continue
+                stats["scanned"] += 1
+                state = str(row["state"] or "")
+                done_at = int(row["done_at"] or 0)
+                if state in TERMINAL_FAILED_SUBMISSION_STATES:
+                    if failed_retention_seconds >= 0 and done_at <= failed_cutoff:
+                        try:
+                            sub_dir = policy.safe_join(self.submissions_dir, sub_id)
+                        except ValueError:
+                            continue
+                        if sub_dir.is_dir():
+                            dir_bytes = 0
+                            for rpath, _, fnames in os.walk(sub_dir):
+                                for fn in fnames:
+                                    try:
+                                        dir_bytes += (Path(rpath) / fn).stat().st_size
+                                    except OSError:
+                                        pass
+                            try:
+                                shutil.rmtree(sub_dir)
+                                stats["dirs_removed"] += 1
+                                stats["dir_bytes_reclaimed"] += dir_bytes
+                            except OSError:
+                                pass
+                        if stats["dirs_removed"] >= max_removals:
+                            break
+                    elif done_at <= olean_cutoff:
+                        files_raw = str(row["files_json"] or "")
+                        if ".olean" in files_raw or ".ilean" in files_raw:
+                            stats["olean_bytes_reclaimed"] += self.prune_submission_precompiled(sub_id)
+                elif state == "accepted" and done_at <= olean_cutoff:
+                    files_raw = str(row["files_json"] or "")
+                    if ".olean" in files_raw or ".ilean" in files_raw:
+                        stats["olean_bytes_reclaimed"] += self.prune_submission_precompiled(sub_id)
+        return stats
 
     def archived_proof_desks(self, modules: list[str]) -> set[str]:
         """Resolve entry and helper ownership from persisted proofs, never webhook desk hints."""
@@ -4816,6 +5456,54 @@ class PlatformStore:
                     (lim,),
                 ).fetchall()
             return [dict(r) for r in rows]
+
+    def _cp_contributor_points_on_conn(self, db: Any, handle: str) -> int:
+        norm = str(handle or "").strip().lower()
+        if not norm:
+            return 0
+        row = db.execute(
+            """
+            SELECT COALESCE(SUM(points_awarded), 0) AS pts
+            FROM submissions
+            WHERE state = 'accepted' AND lower(handle) = ?
+            """,
+            (norm,),
+        ).fetchone()
+        pts = int(row["pts"] or 0) if row else 0
+        if _conn_has_hard_flag_tables(db):
+            hf_row = db.execute(
+                """
+                SELECT COALESCE(SUM(points_awarded), 0) AS pts
+                FROM task_hard_flags
+                WHERE status = 'approved' AND points_awarded > 0 AND lower(flagger_handle) = ?
+                """,
+                (norm,),
+            ).fetchone()
+            pts += int(hf_row["pts"] or 0) if hf_row else 0
+        return max(0, pts)
+
+    def _get_contributor_total_points_locked(self, *, handle: str = "", github_uid: int | None = None) -> int:
+        cp_pts = self._cp_contributor_points_on_conn(self._conn, handle)
+        desk_pts = 0
+        if self.contributor_points_fn is not None:
+            try:
+                desk_pts = max(0, int(self.contributor_points_fn(handle, github_uid) or 0))
+            except Exception:
+                LOG.warning("contributor_points_fn failed inside _get_contributor_total_points_locked", exc_info=True)
+                desk_pts = 0
+        return max(cp_pts, desk_pts)
+
+    def get_contributor_total_points(self, *, handle: str = "", github_uid: int | None = None) -> int:
+        with self._read_core(short=True) as db:
+            cp_pts = self._cp_contributor_points_on_conn(db, handle)
+        desk_pts = 0
+        if self.contributor_points_fn is not None:
+            try:
+                desk_pts = max(0, int(self.contributor_points_fn(handle, github_uid) or 0))
+            except Exception:
+                LOG.warning("contributor_points_fn failed inside get_contributor_total_points", exc_info=True)
+                desk_pts = 0
+        return max(cp_pts, desk_pts)
 
     # ------------------------------------------------------------------
     # Ultra-Hard Problem Flags & Review Workflow
@@ -5812,3 +6500,59 @@ class PlatformStore:
             variant,
         )
         return self._copy_overview(result)
+
+    # ------------------------------------------------------------------
+    # Task ratings (5-star + optional private 100-char feedback)
+    # ------------------------------------------------------------------
+
+    def task_rating_summaries_for_desk(self, desk: str) -> dict[str, dict[str, Any]]:
+        from . import task_ratings
+        return task_ratings.summaries_for_desk(self, desk)
+
+    def task_rating_summaries_for_tasks(self, task_ids: list[str] | set[str]) -> dict[str, dict[str, Any]]:
+        from . import task_ratings
+        return task_ratings.summaries_for_tasks(self, task_ids)
+
+    def get_task_rating_label_settings(self, *, include_admin_meta: bool = True) -> dict[str, Any]:
+        from . import task_ratings
+        return task_ratings.get_label_settings(self, include_admin_meta=include_admin_meta)
+
+    def save_task_rating_label_settings(
+        self,
+        *,
+        payload: dict[str, Any],
+        actor_handle: str,
+        note: Any = "",
+    ) -> dict[str, Any]:
+        from . import task_ratings
+        return task_ratings.save_label_settings(
+            self, payload=payload, actor_handle=actor_handle, note=note
+        )
+
+    def upsert_task_rating(self, **kwargs: Any) -> dict[str, Any]:
+        from . import task_ratings
+        return task_ratings.upsert_rating(self, **kwargs)
+
+    def get_task_rating_detail(self, **kwargs: Any) -> dict[str, Any]:
+        from . import task_ratings
+        return task_ratings.get_task_rating_detail(self, **kwargs)
+
+    def list_task_rating_board(self, **kwargs: Any) -> dict[str, Any]:
+        from . import task_ratings
+        return task_ratings.list_rating_board(self, **kwargs)
+
+    def list_admin_task_ratings(self, **kwargs: Any) -> dict[str, Any]:
+        from . import task_ratings
+        return task_ratings.list_admin_ratings(self, **kwargs)
+
+    def delete_admin_task_rating(
+        self,
+        *,
+        rating_id: str,
+        actor_handle: str,
+        reason: Any = "",
+    ) -> dict[str, Any]:
+        from . import task_ratings
+        return task_ratings.delete_admin_rating(
+            self, rating_id=rating_id, actor_handle=actor_handle, reason=reason
+        )

@@ -263,3 +263,153 @@ class RecoveryTests(release.ApprovalFixture):
         self.assertTrue((legacy / 'state/hilbert.sqlite3').is_file())
         recovery.revert(self.control, self.env)
         self.assertEqual(before, self.active()[0])
+
+    def test_revert_postgres_batches_swaps_authority_and_handles_failures(self):
+        self.command('open', *self.options)
+        self.command('hold')
+        prev_root, prev_doc = self.active()
+        prev_schema = 'core_' + '1' * 32
+        cur_schema = 'core_' + '2' * 32
+
+        # Simulate a held PostgreSQL batch followed by a second held PostgreSQL candidate batch.
+        def bind_pg_receipt(root, doc, schema_name, gen):
+            ws_path = root / 'work/workspace.json'
+            ws = json.loads(ws_path.read_bytes())
+            ws['postgres_schema'] = schema_name
+            ws_path.write_text(json.dumps(ws, ensure_ascii=False, sort_keys=True) + '\n')
+            doc['hashes']['work/workspace.json'] = writer.digest(ws_path)
+            doc['held_hashes']['postgres'] = f'{schema_name}:{gen}'
+            writer.atomic_json(root / 'approval.json', doc)
+
+        with writer.offline_update(self.control, self.env) as cur_root:
+            pass
+        _, cur_doc = self.active()
+
+        # Case 1: PG -> PG revert swaps authority atomically BEFORE validate_writer/preflight.
+        authority = {prev_schema: [False, 10], cur_schema: [True, 20]}
+        events = []
+
+        def fake_generation(core_path):
+            ws = json.loads((core_path.parent / 'workspace.json').read_bytes())
+            sc = ws['postgres_schema']
+            return f'{sc}:{authority[sc][1]}'
+
+        def fake_swap(env, *, disable=None, enable=None):
+            events.append(('swap', env, disable, enable))
+            if disable is not None:
+                sc, gen = disable
+                if not authority[sc][0] or authority[sc][1] != gen:
+                    raise ValueError('Current PostgreSQL core changed')
+                authority[sc][0] = False
+            if enable is not None:
+                sc, gen = enable
+                if authority[sc][0] or authority[sc][1] != gen:
+                    raise ValueError('Previous PostgreSQL core changed')
+                authority[sc][0] = True
+
+        def fake_validate(state, doc):
+            old_root, identity = writer.verify_binding_files(state, doc)
+            ws = json.loads((old_root / 'work/workspace.json').read_bytes())
+            sc = ws.get('postgres_schema')
+            if sc is not None and not authority[sc][0]:
+                raise ValueError('PostgreSQL core writer has been retired')
+            events.append(('validate', sc))
+            return old_root, identity
+
+        bind_pg_receipt(prev_root, prev_doc, prev_schema, 10)
+        bind_pg_receipt(cur_root, cur_doc, cur_schema, 20)
+        writer.atomic_json(cur_root / 'previous.json', prev_doc)
+        writer.atomic_json(self.binding, cur_doc)
+
+        with patch('ops.postgres_core.workspace.generation', fake_generation), \
+                patch.object(recovery.pg_core, 'swap_writable', fake_swap), \
+                patch.object(recovery.pg_core.core_postgres, 'close_pools') as close_pools, \
+                patch.object(writer, 'validate_writer', fake_validate), \
+                patch.object(recovery, 'preflight') as preflight_mock:
+            # Failure during preflight must roll back core_authority and keep current binding.
+            preflight_mock.side_effect = RuntimeError('boom')
+            with self.assertRaisesRegex(RuntimeError, 'boom'):
+                recovery.revert(self.control, self.env)
+            self.assertEqual(authority, {prev_schema: [False, 10], cur_schema: [True, 20]})
+            self.assertEqual(self.active()[0], cur_root)
+
+            # A PG write (generation bump after approval) must be rejected before touching authority.
+            events.clear()
+            authority[cur_schema][1] = 21
+            cur_doc_written = dict(cur_doc, held_hashes=dict(cur_doc['held_hashes'], postgres=f'{cur_schema}:21'))
+            writer.atomic_json(self.binding, cur_doc_written)
+            with self.assertRaisesRegex(ValueError, '写入'):
+                recovery.revert(self.control, self.env)
+            self.assertEqual(events, [('validate', cur_schema)])
+
+            # Restore sealed generation and run clean PG -> PG revert.
+            events.clear()
+            authority[cur_schema][1] = 20
+            writer.atomic_json(self.binding, cur_doc)
+            preflight_mock.side_effect = None
+            res = recovery.revert(self.control, self.env)
+            self.assertEqual(res, {'reverted_to': prev_doc['batch'], 'enabled': False})
+            self.assertEqual(self.active()[0], prev_root)
+            self.assertEqual(authority, {prev_schema: [True, 10], cur_schema: [False, 20]})
+            self.assertEqual(
+                events,
+                [
+                    ('validate', cur_schema),
+                    ('swap', self.env, (cur_schema, 20), (prev_schema, 10)),
+                    ('validate', prev_schema),
+                ],
+            )
+            self.assertGreaterEqual(close_pools.call_count, 1)
+
+            # Case 2: Reverting from a PG candidate back to a SQLite previous batch disables current PG schema.
+            events.clear()
+            authority[cur_schema] = [True, 30]
+            ws_prev = prev_root / 'work/workspace.json'
+            ws_doc = json.loads(ws_prev.read_bytes())
+            ws_doc.pop('postgres_schema', None)
+            ws_prev.write_text(json.dumps(ws_doc, ensure_ascii=False, sort_keys=True) + '\n')
+            prev_sqlite = dict(prev_doc, hashes=dict(prev_doc['hashes']), held_hashes=dict(prev_doc['held_hashes']))
+            prev_sqlite['hashes']['work/workspace.json'] = writer.digest(ws_prev)
+            prev_sqlite['held_hashes'].pop('postgres', None)
+            cur_doc2 = dict(cur_doc, held_hashes=dict(cur_doc['held_hashes'], postgres=f'{cur_schema}:30'))
+            writer.atomic_json(prev_root / 'approval.json', prev_sqlite)
+            writer.atomic_json(cur_root / 'previous.json', prev_sqlite)
+            writer.atomic_json(cur_root / 'approval.json', cur_doc2)
+            writer.atomic_json(self.binding, cur_doc2)
+            res2 = recovery.revert(self.control, self.env)
+            self.assertEqual(res2['reverted_to'], prev_sqlite['batch'])
+            self.assertEqual(
+                events,
+                [
+                    ('validate', cur_schema),
+                    ('swap', self.env, (cur_schema, 30), None),
+                    ('validate', None),
+                ],
+            )
+            self.assertFalse(authority[cur_schema][0])
+
+            # Case 3: Reverting from a SQLite candidate back to a PG previous batch re-enables previous PG schema.
+            events.clear()
+            authority[prev_schema] = [False, 10]
+            bind_pg_receipt(prev_root, prev_doc, prev_schema, 10)
+            ws_cur = cur_root / 'work/workspace.json'
+            ws_cur_doc = json.loads(ws_cur.read_bytes())
+            ws_cur_doc.pop('postgres_schema', None)
+            ws_cur.write_text(json.dumps(ws_cur_doc, ensure_ascii=False, sort_keys=True) + '\n')
+            cur_sqlite = dict(cur_doc, hashes=dict(cur_doc['hashes']), held_hashes=dict(cur_doc['held_hashes']))
+            cur_sqlite['hashes']['work/workspace.json'] = writer.digest(ws_cur)
+            cur_sqlite['held_hashes'].pop('postgres', None)
+            writer.atomic_json(cur_root / 'previous.json', prev_doc)
+            writer.atomic_json(cur_root / 'approval.json', cur_sqlite)
+            writer.atomic_json(self.binding, cur_sqlite)
+            res3 = recovery.revert(self.control, self.env)
+            self.assertEqual(res3['reverted_to'], prev_doc['batch'])
+            self.assertEqual(
+                events,
+                [
+                    ('validate', None),
+                    ('swap', self.env, None, (prev_schema, 10)),
+                    ('validate', prev_schema),
+                ],
+            )
+            self.assertTrue(authority[prev_schema][0])

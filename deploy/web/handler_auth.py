@@ -78,7 +78,7 @@ class AuthAndSponsorMixin:
             if size > sponsors.LIMIT:
                 self.discard_upload(size)
                 return self.oauth_response(path, sponsors.upload_error(lang, kind=kind))
-            if self.headers.get("Origin") != sponsors.ORIGIN:
+            if not sponsors.same_origin_request(self.headers, sponsors.ORIGIN):
                 self.discard_upload(size)
                 return notice(403, "请从本站设置页重新提交。", "Resubmit from the site settings page.")
             if not app.ZHIHU.can_upload_sponsor(self.headers):
@@ -137,7 +137,8 @@ class AuthAndSponsorMixin:
         self.send_header(
             "Content-Security-Policy",
             f"default-src 'none'; img-src {image_sources}; style-src 'self' 'unsafe-inline'; script-src 'self'; "
-            "connect-src 'self'; form-action 'self' https://openapi.zhihu.com https://www.zhihu.com; "
+            "connect-src 'self'; form-action 'self' https://openapi.zhihu.com http://openapi.zhihu.com "
+            "https://www.zhihu.com https://*.zhihu.com; "
             "frame-ancestors 'none'; base-uri 'none'",
         )
         self.send_header("X-Content-Type-Options", "nosniff")

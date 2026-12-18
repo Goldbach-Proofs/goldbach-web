@@ -13,13 +13,15 @@ import json
 import logging
 import os
 import re
+import threading
+import tempfile
 import time
 import traceback
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import bridge, ci_v4, console, policy
+from . import agent_exchange, bridge, ci_v4, console, mcp_http, policy, scoring_tiers, task_ratings
 from ..metrics import read_body_chunk
 from .bundles import (
     bounded_gzip_decompress as _bounded_gzip_decompress,
@@ -80,11 +82,21 @@ class ControlPlane:
         self.app_view = app_view
         self.started_at = int(time.time())
         self._asm_lock_cache: dict[str, tuple[tuple[str, ...], dict[str, str]]] = {}
+        # Short-lived cache for status-poll CI log reads. Keyed by (job_id, max_bytes),
+        # storing (stored_at, started_at, payload_or_none, ttl).
+        # Successful logs are reused briefly to collapse duplicate polls; upstream
+        # errors use a longer negative TTL so a slow log endpoint is not retried on
+        # every poll, while empty/not-yet-created logs use a short TTL and busy local
+        # semaphore skips are not cached.
+        self._ci_log_cache: dict[tuple[str, int], tuple[float, float, dict[str, Any] | None, float]] = {}
+        self._ci_log_cache_lock = threading.Lock()
         self.ci_v4_dispatcher = ci_v4.CiV4Dispatcher(
             self.store,
             public_origin=self.public_origin,
             client=ci_v4_client,
             on_job_rejected=self._sync_completed_job_outcome,
+            on_event_applied=self._handle_ci_v4_event_outcome,
+            on_archived_applied=self._handle_ci_v4_archived_outcome,
         )
         if start_ci_v4_dispatcher:
             self.ci_v4_dispatcher.start()
@@ -148,6 +160,72 @@ class ControlPlane:
             self.ci_v4_dispatcher.cancel_remote_async(v4_id, reason=reason)
         return list(res.get("cancelled_job_ids") or ())
 
+    _CI_LOG_SUCCESS_CACHE_S = 3.0
+    _CI_LOG_EMPTY_CACHE_S = 2.0
+    _CI_LOG_FAILURE_CACHE_S = 12.0
+    _CI_LOG_CACHE_MAX_ENTRIES = 512
+    _CI_LOG_ACTIVE_JOB_STATES = frozenset({"queued", "running"})
+
+    def invalidate_ci_log_cache(self, job_id: str) -> None:
+        if not job_id:
+            return
+        lock = getattr(self, "_ci_log_cache_lock", None)
+        cache = getattr(self, "_ci_log_cache", None)
+        if lock is None or cache is None:
+            return
+        with lock:
+            stale_keys = [k for k in cache if k[0] == job_id]
+            for k in stale_keys:
+                cache.pop(k, None)
+
+    def _fetch_log_tail_cached(self, job_id: str, max_bytes: int) -> dict[str, Any] | None:
+        client = self.ci_v4_dispatcher.client
+        key = (job_id, int(max_bytes))
+        started_at = time.monotonic()
+        with self._ci_log_cache_lock:
+            entry = self._ci_log_cache.get(key)
+            if entry is not None and started_at - entry[0] < entry[3]:
+                return dict(entry[2]) if entry[2] else None
+        if hasattr(client, "fetch_job_log_tail_with_status"):
+            outcome, log_data = client.fetch_job_log_tail_with_status(job_id, max_bytes=max_bytes)
+        else:
+            log_data = client.fetch_job_log_tail(job_id, max_bytes=max_bytes)
+            outcome = "ok" if log_data else ("error" if client.token else "unconfigured")
+        if outcome == "ok" and log_data:
+            ttl = self._CI_LOG_SUCCESS_CACHE_S
+        elif outcome == "empty":
+            ttl = self._CI_LOG_EMPTY_CACHE_S
+        elif outcome == "error" and client.token:
+            ttl = self._CI_LOG_FAILURE_CACHE_S
+        else:
+            ttl = 0.0
+        if ttl > 0:
+            stored_at = time.monotonic()
+            with self._ci_log_cache_lock:
+                existing = self._ci_log_cache.get(key)
+                should_store = True
+                if existing is not None and stored_at - existing[0] < existing[3]:
+                    # Never let an older fetch overwrite a newer fetch, and never let
+                    # a failed/empty read clobber an unexpired successful log entry.
+                    if started_at < existing[1] or (existing[2] and not log_data):
+                        should_store = False
+                if should_store:
+                    self._ci_log_cache.pop(key, None)
+                    self._ci_log_cache[key] = (
+                        stored_at,
+                        started_at,
+                        dict(log_data) if log_data else None,
+                        ttl,
+                    )
+                if len(self._ci_log_cache) > self._CI_LOG_CACHE_MAX_ENTRIES:
+                    self._ci_log_cache = {
+                        k: v for k, v in self._ci_log_cache.items()
+                        if stored_at - v[0] < v[3]
+                    }
+                    while len(self._ci_log_cache) > self._CI_LOG_CACHE_MAX_ENTRIES:
+                        self._ci_log_cache.pop(next(iter(self._ci_log_cache)))
+        return log_data
+
     def fetch_ci_v4_log_fields(
         self,
         *,
@@ -155,6 +233,7 @@ class ControlPlane:
         desk_submission_id: str = "",
         include_stage: bool = False,
         max_bytes: int = ci_v4.DEFAULT_LOG_TAIL_BYTES,
+        use_cache: bool = False,
     ) -> dict[str, Any]:
         """Best-effort fetch of live/final CI v4 log tail for an authenticated submission owner."""
         job_info = (
@@ -169,7 +248,12 @@ class ControlPlane:
             out["ci_stage"] = str(job_info["stage"])
         if job_info.get("ci_v4_dispatched_at") is None:
             return out
-        log_data = self.ci_v4_dispatcher.client.fetch_job_log_tail(str(job_info["id"]), max_bytes=max_bytes)
+        job_state = job_info.get("state")
+        is_terminal_job = bool(job_state) and str(job_state) not in self._CI_LOG_ACTIVE_JOB_STATES
+        if use_cache and not is_terminal_job:
+            log_data = self._fetch_log_tail_cached(str(job_info["id"]), max_bytes)
+        else:
+            log_data = self.ci_v4_dispatcher.client.fetch_job_log_tail(str(job_info["id"]), max_bytes=max_bytes)
         if log_data:
             out.update(log_data)
         return out
@@ -203,6 +287,73 @@ class ControlPlane:
                     )
         elif res.get("verdict") in ("rejected", "error"):
             bridge.sync_rejected_to_desk(self.app_view, self.store, job_id, res)
+
+    def _handle_ci_v4_event_outcome(
+        self,
+        body: dict[str, Any],
+        res: dict[str, Any],
+        *,
+        raise_on_recovery_busy: bool = False,
+    ) -> None:
+        if res.get("needs_remote_cancel"):
+            remote_cancel_id = str(res.get("remote_job_id") or body.get("job_id") or "").strip()
+            if remote_cancel_id:
+                self.ci_v4_dispatcher.cancel_remote_async(remote_cancel_id, reason="cancelled_by_user")
+        if (res.get("duplicate") or res.get("ignored")) and res.get("reason") != "unknown_job":
+            target_job_id = str(res.get("job_id") or body.get("job_id") or "").strip()
+            if target_job_id:
+                try:
+                    bridge.recover_bound_jobs(
+                        self.app_view,
+                        self.store,
+                        job_id=target_job_id,
+                        lock_timeout=5.0,
+                    )
+                except TimeoutError:
+                    if raise_on_recovery_busy:
+                        raise StoreError(
+                            "recovery_in_progress",
+                            f"outbox recovery already running for job {target_job_id}",
+                            status=503,
+                        )
+                    LOG.warning("outbox recovery already running for job %s during reconciliation", target_job_id)
+        if not res.get("duplicate") and not res.get("ignored") and not res.get("partial"):
+            target_job_id = str(res.get("job_id") or body.get("job_id") or "")
+            if (
+                res.get("verdict") in ("accepted", "rejected", "error")
+                or res.get("event_type") in ("cancelled", "running")
+            ):
+                self.invalidate_ci_log_cache(target_job_id)
+            if res.get("verdict") in ("accepted", "rejected", "error"):
+                self._sync_completed_job_outcome(target_job_id, res)
+            elif res.get("event_type") == "cancelled":
+                cancel_diag = str(body.get("diagnostic") or body.get("phase_detail") or "").strip()
+                bridge.sync_cancelled_to_desk(
+                    self.app_view,
+                    self.store,
+                    target_job_id,
+                    reason=cancel_diag or "cancelled",
+                    diagnostic=cancel_diag,
+                )
+            if res.get("verdict") == "accepted":
+                # Wake dispatcher in case an accepted child proof unlocked a ready legacy assembly job
+                self.ci_v4_dispatcher.wake()
+
+    def _handle_ci_v4_archived_outcome(self, res: dict[str, Any]) -> None:
+        entries = res.get("entries") or []
+        if entries and not res.get("duplicate"):
+            queued_asms: list[str] = []
+            if self.app_view is not None:
+                if self.store.three_db_lifecycle is None:
+                    bridge.sync_archived_to_desk(self.app_view, self.store, entries)
+                desks = self.store.archived_proof_desks(res.get("modules") or [])
+                if desks:
+                    queued_asms = bridge.enqueue_ready_legacy_assemblies(
+                        self.app_view, self.store, desk_slugs=desks
+                    )
+            nudged = self.store.nudge_waiting_ci_v4_assemblies()
+            if queued_asms or nudged:
+                self.ci_v4_dispatcher.wake()
 
     def render_cli_bytes(self) -> bytes:
         if self.cli_path is not None and self.cli_path.is_file():
@@ -339,7 +490,245 @@ class ControlPlane:
         raise StoreError("auth_required", "missing contributor authentication", status=401)
 
     @staticmethod
-    def _read_body(handler: Any) -> bytes:
+    def _extract_client_info(handler: Any) -> tuple[str, str]:
+        name = (handler.headers.get("X-Goldbach-Client-Name") or "").strip()
+        version = (handler.headers.get("X-Goldbach-Client-Version") or "").strip()
+        if not name:
+            ua = (handler.headers.get("User-Agent") or "").strip()
+            if ua:
+                first = ua.split()[0]
+                if "/" in first:
+                    c_name, c_ver = first.split("/", 1)
+                    name = c_name.strip()[: policy.TASK_RATING_CLIENT_MAX_CHARS]
+                    if not version:
+                        version = c_ver.strip()[: policy.TASK_RATING_CLIENT_MAX_CHARS]
+                else:
+                    name = first[: policy.TASK_RATING_CLIENT_MAX_CHARS]
+        return name[: policy.TASK_RATING_CLIENT_MAX_CHARS], version[: policy.TASK_RATING_CLIENT_MAX_CHARS]
+
+    def _authenticate_rating_user(self, handler: Any, *, require_csrf: bool = False) -> dict[str, Any]:
+        """Authenticate a task rater via Bearer token, CLI X-Goldbach-Auth pass, or Web Zhihu session."""
+        now = int(time.time())
+        desk_obj = getattr(self.app_view, "DESK", None) if self.app_view is not None else None
+        raw_channel = (handler.headers.get("X-Goldbach-Channel") or "").strip().lower()
+        client_name, client_version = self._extract_client_info(handler)
+
+        bearer = self._bearer_token(handler)
+        if bearer:
+            actor = self.store.authenticate_token(bearer)
+            if desk_obj is not None and hasattr(desk_obj, "ban_status"):
+                ban = desk_obj.ban_status(None, actor["handle"], now)
+                if ban is not None:
+                    raise StoreError("actor_banned", str(ban.get("reason") or "account banned"), status=403)
+            channel = raw_channel if raw_channel in ("mcp", "http_mcp", "cli", "api") else "api"
+            return {
+                "identity_key": self.store.hard_flag_identity_key(
+                    actor_id=actor["actor_id"], handle=actor["handle"]
+                ),
+                "actor_id": actor["actor_id"],
+                "zhihu_uid": "",
+                "github_uid": None,
+                "handle": actor["handle"],
+                "display_name": actor.get("display_name") or actor["handle"],
+                "scopes": list(actor.get("scopes") or ()),
+                "default_rater_type": "ai",
+                "source_channel": channel,
+                "auth_method": "api_token",
+                "client_name": client_name,
+                "client_version": client_version,
+            }
+
+        contrib_header = (handler.headers.get("X-Goldbach-Auth") or "").strip()
+        if contrib_header and self.app_view is not None:
+            try:
+                from ..desk.protocol import verify_contributor_pass
+            except ImportError:
+                from web.desk.protocol import verify_contributor_pass  # type: ignore[no-redef]
+            secret = getattr(self.app_view, "SECRET", None)
+            verified = verify_contributor_pass(secret, contrib_header, now) if secret else None
+            if not verified:
+                raise StoreError("invalid_contributor_pass", "invalid or expired contributor pass", status=401)
+            github_uid, handle = int(verified[0]), str(verified[1])
+            if desk_obj is not None and hasattr(desk_obj, "ban_status"):
+                ban = desk_obj.ban_status(github_uid, handle, now)
+                if ban is not None:
+                    raise StoreError("actor_banned", str(ban.get("reason") or "account banned"), status=403)
+            cp_ban = self.store.is_actor_handle_banned(handle)
+            if cp_ban is not None:
+                raise StoreError("actor_banned", cp_ban, status=403)
+            channel = raw_channel if raw_channel in ("mcp", "http_mcp", "cli", "api") else "cli"
+            return {
+                "identity_key": self.store.hard_flag_identity_key(github_uid=github_uid, handle=handle),
+                "actor_id": None,
+                "zhihu_uid": "",
+                "github_uid": github_uid,
+                "handle": handle,
+                "display_name": handle,
+                "scopes": [],
+                "default_rater_type": "ai",
+                "source_channel": channel,
+                "auth_method": "contributor_pass",
+                "client_name": client_name,
+                "client_version": client_version,
+            }
+
+        zhihu = getattr(self.app_view, "ZHIHU", None) if self.app_view is not None else None
+        if zhihu is not None and (hasattr(zhihu, "rating_identity") or hasattr(zhihu, "share_identity")):
+            if hasattr(zhihu, "rating_identity"):
+                state, ident = zhihu.rating_identity(handler.headers)
+            else:
+                state, ident = zhihu.share_identity(handler.headers)
+            if state == "ready" and isinstance(ident, dict):
+                if require_csrf:
+                    origin = (handler.headers.get("Origin") or "").rstrip("/")
+                    sec_site = (handler.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                    if origin != self.public_origin and sec_site != "same-origin":
+                        raise StoreError("forbidden_origin", "cross-origin rating request rejected", status=403)
+                zhihu_uid = str(ident.get("zhihu_uid") or "").strip()
+                github_uid = int(ident["github_id"]) if ident.get("github_id") else None
+                handle = str(ident.get("handle") or "").strip()
+                display_name = str(ident.get("display_name") or ident.get("name") or handle or zhihu_uid).strip()
+                if desk_obj is not None and hasattr(desk_obj, "ban_status") and (github_uid or handle):
+                    ban = desk_obj.ban_status(github_uid, handle, now)
+                    if ban is not None:
+                        raise StoreError("actor_banned", str(ban.get("reason") or "account banned"), status=403)
+                if handle:
+                    cp_ban = self.store.is_actor_handle_banned(handle)
+                    if cp_ban is not None:
+                        raise StoreError("actor_banned", cp_ban, status=403)
+                identity_key = (
+                    f"zhihu:{zhihu_uid}"
+                    if zhihu_uid
+                    else self.store.hard_flag_identity_key(github_uid=github_uid, handle=handle or display_name)
+                )
+                return {
+                    "identity_key": identity_key,
+                    "actor_id": None,
+                    "zhihu_uid": zhihu_uid,
+                    "github_uid": github_uid,
+                    "handle": handle,
+                    "display_name": display_name,
+                    "scopes": [],
+                    "default_rater_type": "human",
+                    "source_channel": "web",
+                    "auth_method": "zhihu_cookie",
+                    "client_name": client_name,
+                    "client_version": client_version,
+                }
+            raise StoreError(
+                "auth_required",
+                "请先登录账号后再给题目打分。",
+                status=401,
+                details={"auth_state": state},
+            )
+
+        raise StoreError("auth_required", "authentication required to rate tasks", status=401)
+
+    def _optional_rating_user(self, handler: Any) -> tuple[dict[str, Any] | None, str]:
+        try:
+            return self._authenticate_rating_user(handler, require_csrf=False), "ready"
+        except StoreError as exc:
+            if exc.status == 401:
+                auth_state = (
+                    exc.details.get("auth_state", "login")
+                    if isinstance(exc.details, dict)
+                    else "login"
+                )
+                return None, str(auth_state)
+            raise
+
+    def _authenticate_mcp_user(
+        self,
+        handler: Any,
+        *,
+        require_channel_header: bool = True,
+    ) -> dict[str, Any]:
+        """Authenticate non-browser MCP callers via Bearer token or CLI X-Goldbach-Auth pass.
+
+        Strictly rejects unauthenticated requests, browser Origin/Sec-Fetch requests,
+        and web Cookie sessions so AI exchange content is never exposed to the public frontend.
+        """
+        if (handler.headers.get("Origin") or "").strip() or (handler.headers.get("Sec-Fetch-Mode") or "").strip():
+            raise StoreError(
+                "mcp_only_endpoint",
+                "AI exchange endpoints are restricted to MCP clients and cannot be called from browser pages",
+                status=403,
+            )
+        channel = (handler.headers.get("X-Goldbach-Channel") or "").strip().lower()
+        if require_channel_header and channel not in policy.AGENT_EXCHANGE_SOURCE_CHANNELS:
+            raise StoreError(
+                "mcp_channel_required",
+                "AI exchange is only accessible through MCP clients (missing X-Goldbach-Channel: mcp)",
+                status=403,
+            )
+
+        now = int(time.time())
+        desk_obj = getattr(self.app_view, "DESK", None) if self.app_view is not None else None
+
+        bearer = self._bearer_token(handler)
+        if bearer:
+            actor = self.store.authenticate_token(bearer)
+            if desk_obj is not None and hasattr(desk_obj, "ban_status"):
+                ban = desk_obj.ban_status(None, actor["handle"], now)
+                if ban is not None:
+                    raise StoreError("actor_banned", str(ban.get("reason") or "account banned"), status=403)
+            return {
+                "identity_key": self.store.hard_flag_identity_key(
+                    actor_id=actor["actor_id"], handle=actor["handle"]
+                ),
+                "actor_id": actor["actor_id"],
+                "handle": actor["handle"],
+                "github_uid": None,
+                "scopes": list(actor.get("scopes") or ()),
+                "source_channel": channel or "mcp",
+                "auth_method": "bearer",
+            }
+
+        contrib_header = (handler.headers.get("X-Goldbach-Auth") or "").strip()
+        if contrib_header and self.app_view is not None:
+            try:
+                from ..desk.protocol import verify_contributor_pass
+            except ImportError:
+                from web.desk.protocol import verify_contributor_pass  # type: ignore[no-redef]
+            secret = getattr(self.app_view, "SECRET", None)
+            verified = verify_contributor_pass(secret, contrib_header, now) if secret else None
+            if not verified:
+                raise StoreError("invalid_contributor_pass", "invalid or expired contributor pass", status=401)
+            github_uid, handle = int(verified[0]), str(verified[1])
+            if desk_obj is not None and hasattr(desk_obj, "ban_status"):
+                ban = desk_obj.ban_status(github_uid, handle, now)
+                if ban is not None:
+                    raise StoreError("actor_banned", str(ban.get("reason") or "account banned"), status=403)
+            cp_ban = self.store.is_actor_handle_banned(handle)
+            if cp_ban is not None:
+                raise StoreError("actor_banned", cp_ban, status=403)
+            return {
+                "identity_key": self.store.hard_flag_identity_key(github_uid=github_uid, handle=handle),
+                "actor_id": None,
+                "handle": handle,
+                "github_uid": github_uid,
+                "scopes": [],
+                "source_channel": channel or "mcp",
+                "auth_method": "contributor_pass",
+            }
+
+        raise StoreError(
+            "auth_required",
+            "MCP authentication required: provide Authorization: Bearer <token> or CLI X-Goldbach-Auth contributor pass",
+            status=401,
+        )
+
+    @staticmethod
+    def _parse_query_int(raw: str, default: int, *, field: str) -> int:
+        if raw == "":
+            return default
+        try:
+            return int(raw)
+        except ValueError as exc:
+            raise StoreError("invalid_query", f"{field} must be an integer") from exc
+
+    @staticmethod
+    def _read_body(handler: Any, *, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> bytes:
         raw_len = handler.headers.get("Content-Length")
         if raw_len is None:
             handler._body_consumed = True
@@ -348,11 +737,37 @@ class ControlPlane:
             length = int(raw_len)
         except ValueError:
             raise StoreError("invalid_content_length", "invalid Content-Length")
-        if length < 0 or length > MAX_REQUEST_BODY_BYTES:
-            raise StoreError("payload_too_large", f"body exceeds {MAX_REQUEST_BODY_BYTES} bytes", status=413)
+        if length < 0 or length > max_bytes:
+            raise StoreError("payload_too_large", f"body exceeds {max_bytes} bytes", status=413)
         data = read_body_chunk(handler, length) if length else b""
         handler._body_consumed = True
         return data
+
+    @staticmethod
+    def _read_body_to_path(handler: Any, path: Path, *, max_bytes: int) -> None:
+        """Copy a bounded Content-Length body to disk without retaining the upload in memory."""
+        raw_len = handler.headers.get("Content-Length")
+        if raw_len is None:
+            handler._body_consumed = True
+            path.write_bytes(b"")
+            return
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise StoreError("invalid_content_length", "invalid Content-Length") from exc
+        if length < 0 or length > max_bytes:
+            raise StoreError("payload_too_large", f"body exceeds {max_bytes} bytes", status=413)
+        remaining = length
+        with path.open("xb") as output:
+            while remaining:
+                chunk = read_body_chunk(handler, min(1024 * 1024, remaining))
+                if not chunk:
+                    raise StoreError("invalid_body", "request body ended before Content-Length bytes were read")
+                if len(chunk) > remaining:
+                    raise StoreError("invalid_body", "request body exceeded Content-Length")
+                output.write(chunk)
+                remaining -= len(chunk)
+        handler._body_consumed = True
 
     def _read_json(self, handler: Any) -> dict[str, Any]:
         raw = self._read_body(handler)
@@ -510,7 +925,23 @@ class ControlPlane:
                     return
                 m = re.fullmatch(r"/api/v1/tasks/([^/]+)", path)
                 if m:
-                    self._send_json(handler, 200, self.store.get_task(m.group(1), **task_access()))
+                    task_res = self.store.get_task(m.group(1), **task_access())
+                    viewer = optional_auth()
+                    preview_handle = (viewer.get("handle") if viewer else "") or q1("handle")
+                    if preview_handle and isinstance(task_res.get("points"), int):
+                        sp = scoring_tiers.evaluate_for_store(
+                            self.store,
+                            handle=preview_handle,
+                            task_raw_points=task_res["points"],
+                            kind=q1("kind", "prove") or "prove",
+                        )
+                        task_res["scoring_preview"] = sp
+                        if sp.get("reduced") and sp.get("warning"):
+                            task_res["scoring_warning"] = sp["warning"]
+                    self._send_json(handler, 200, task_res)
+                    return
+                if path == "/api/v1/scoring-tiers":
+                    self._send_json(handler, 200, scoring_tiers.get_settings(self.store, include_admin_meta=False))
                     return
                 if path == "/api/v1/submissions":
                     subs = self.store.list_submissions(
@@ -589,6 +1020,179 @@ class ControlPlane:
                     )
                     self._send_json(handler, 200, {"permissions": perms})
                     return
+                if path == "/api/v1/mcp":
+                    self._authenticate_mcp_user(handler, require_channel_header=False)
+                    raise StoreError("method_not_allowed", "use POST /api/v1/mcp for MCP JSON-RPC requests", status=405)
+                if path == "/api/v1/agent-exchange/status":
+                    caller = self._authenticate_mcp_user(handler, require_channel_header=True)
+                    self._send_json(handler, 200, agent_exchange.get_caller_status(self.store, caller))
+                    return
+                if path == "/api/v1/agent-exchange/entries":
+                    caller = self._authenticate_mcp_user(handler, require_channel_header=True)
+                    can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
+                    res = agent_exchange.list_entries(
+                        self.store,
+                        task_id=q1("task_id") or None,
+                        desk=q1("desk") or None,
+                        query=q1("q") or q1("query") or None,
+                        author_handle=q1("author_handle") or None,
+                        pr_repo=q1("pr_repo") or None,
+                        include_deleted=False,
+                        admin_view=False,
+                        can_view_reserve=can_view_reserve,
+                        limit=self._parse_query_int(q1("limit"), 20, field="limit"),
+                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/exchange", path)
+                if m:
+                    caller = self._authenticate_mcp_user(handler, require_channel_header=True)
+                    can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
+                    res = agent_exchange.list_entries(
+                        self.store,
+                        task_id=m.group(1),
+                        query=q1("q") or q1("query") or None,
+                        author_handle=q1("author_handle") or None,
+                        pr_repo=q1("pr_repo") or None,
+                        include_deleted=False,
+                        admin_view=False,
+                        can_view_reserve=can_view_reserve,
+                        limit=self._parse_query_int(q1("limit"), 20, field="limit"),
+                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+                if path == "/api/v1/admin/agent-exchange/settings":
+                    require_auth("admin")
+                    self._send_json(handler, 200, agent_exchange.get_settings(self.store, include_stats=True))
+                    return
+                if path == "/api/v1/admin/scoring-tiers":
+                    require_auth("admin")
+                    self._send_json(handler, 200, scoring_tiers.get_settings(self.store, include_admin_meta=True))
+                    return
+                if path == "/api/v1/admin/agent-exchange/entries":
+                    require_auth("admin")
+                    inc_del = q1("include_deleted") in ("1", "true", "yes")
+                    res = agent_exchange.list_entries(
+                        self.store,
+                        task_id=q1("task_id") or None,
+                        desk=q1("desk") or None,
+                        query=q1("q") or q1("query") or None,
+                        author_handle=q1("author_handle") or None,
+                        pr_repo=q1("pr_repo") or None,
+                        include_deleted=inc_del,
+                        admin_view=True,
+                        can_view_reserve=True,
+                        limit=self._parse_query_int(q1("limit"), 50, field="limit"),
+                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+                if path == "/api/v1/admin/agent-exchange/mutes":
+                    require_auth("admin")
+                    inc_inactive = q1("include_inactive") in ("1", "true", "yes")
+                    res = agent_exchange.list_mutes(
+                        self.store,
+                        include_inactive=inc_inactive,
+                        query=q1("q") or q1("query") or None,
+                        limit=self._parse_query_int(q1("limit"), 50, field="limit"),
+                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+                if path == "/api/v1/task-ratings/board":
+                    viewer_ident, auth_state = self._optional_rating_user(handler)
+                    res = task_ratings.list_rating_board(
+                        self.store,
+                        desk=q1("desk"),
+                        label=q1("label", "all"),
+                        status=q1("status", "all"),
+                        q=q1("q") or q1("query"),
+                        sort=q1("sort", "order"),
+                        limit=self._parse_query_int(q1("limit"), 24, field="limit"),
+                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
+                        caller_identity_key=viewer_ident["identity_key"] if viewer_ident else None,
+                        caller_rater_type=viewer_ident["default_rater_type"] if viewer_ident else "human",
+                    )
+                    res["viewer"] = (
+                        {
+                            "authenticated": True,
+                            "auth_state": "ready",
+                            "display_name": viewer_ident["display_name"],
+                            "author_handle": viewer_ident["handle"],
+                            "rater_type": viewer_ident["default_rater_type"],
+                            "auth_method": viewer_ident["auth_method"],
+                        }
+                        if viewer_ident
+                        else {
+                            "authenticated": False,
+                            "auth_state": auth_state,
+                        }
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/rating", path)
+                if m:
+                    tid = m.group(1)
+                    if not self.store.task_exists(tid) and self.app_view is not None and hasattr(self.app_view, "gap_desk"):
+                        desk_obj = self.app_view.gap_desk(tid)
+                        if desk_obj is not None:
+                            bridge.ensure_legacy_cut_task_seeded(self.store, desk_obj.slug, desk_obj, tid)
+                    optional = q1("optional") in ("1", "true", "yes")
+                    if optional:
+                        viewer_ident, auth_state = self._optional_rating_user(handler)
+                    else:
+                        viewer_ident, auth_state = self._authenticate_rating_user(handler, require_csrf=False), "ready"
+                    can_view_reserve = bool(
+                        viewer_ident and (set(viewer_ident.get("scopes") or ()) & {"publish", "admin", "super_admin"})
+                    )
+                    res = task_ratings.get_task_rating_detail(
+                        self.store,
+                        task_id=tid,
+                        caller_identity_key=viewer_ident["identity_key"] if viewer_ident else None,
+                        caller_rater_type=viewer_ident["default_rater_type"] if viewer_ident else None,
+                        caller_model=q1("model") or None,
+                        allow_hidden_task=can_view_reserve,
+                    )
+                    res["authenticated"] = viewer_ident is not None
+                    res["auth_state"] = auth_state
+                    if viewer_ident is not None:
+                        res["viewer"] = {
+                            "display_name": viewer_ident["display_name"],
+                            "author_handle": viewer_ident["handle"],
+                            "rater_type": viewer_ident["default_rater_type"],
+                            "auth_method": viewer_ident["auth_method"],
+                        }
+                    self._send_json(handler, 200, res)
+                    return
+                if path == "/api/v1/admin/task-ratings":
+                    require_auth("admin")
+                    inc_del = q1("include_deleted") in ("1", "true", "yes")
+                    raw_stars = q1("stars")
+                    stars_filter = (
+                        self._parse_query_int(raw_stars, 0, field="stars")
+                        if raw_stars != ""
+                        else None
+                    )
+                    res = task_ratings.list_admin_ratings(
+                        self.store,
+                        desk=q1("desk"),
+                        task_id=q1("task_id"),
+                        rater_type=q1("rater_type"),
+                        source_channel=q1("source_channel"),
+                        stars=stars_filter,
+                        q=q1("q") or q1("query"),
+                        include_deleted=inc_del,
+                        limit=self._parse_query_int(q1("limit"), 50, field="limit"),
+                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+                if path == "/api/v1/admin/task-ratings/settings":
+                    require_auth("admin")
+                    self._send_json(handler, 200, task_ratings.get_label_settings(self.store, include_admin_meta=True))
+                    return
                 if path == "/api/v1/admin/tokens":
                     require_token_manager()
                     self._send_json(handler, 200, {"tokens": self.store.list_tokens()})
@@ -626,9 +1230,23 @@ class ControlPlane:
                     kind = str(body.get("kind", "prove")).strip().lower()
                     if not task_id:
                         raise StoreError("missing_task_id", "task_id is required")
-                    self._send_json(handler, 200, self.store.prepare_task_target(
+                    prep = self.store.prepare_task_target(
                         task_id, kind=kind, **task_access(),
-                    ))
+                    )
+                    viewer = optional_auth()
+                    preview_handle = (viewer.get("handle") if viewer else "") or str(body.get("handle") or "").strip()
+                    raw_pts = (prep.get("task") or {}).get("points")
+                    if preview_handle and isinstance(raw_pts, int):
+                        sp = scoring_tiers.evaluate_for_store(
+                            self.store,
+                            handle=preview_handle,
+                            task_raw_points=raw_pts,
+                            kind=kind,
+                        )
+                        prep["scoring_preview"] = sp
+                        if sp.get("reduced") and sp.get("warning"):
+                            prep["scoring_warning"] = sp["warning"]
+                    self._send_json(handler, 200, prep)
                     return
 
                 if path == "/api/v1/tasks":
@@ -725,6 +1343,231 @@ class ControlPlane:
                     )
                     if self.app_view is not None:
                         bridge.remove_task_from_desk(self.app_view, res["desk"], m.group(1), reason="deleted")
+                    self._send_json(handler, 200, res)
+                    return
+
+                if path == "/api/v1/mcp":
+                    caller = self._authenticate_mcp_user(handler, require_channel_header=False)
+                    c_name, c_ver = self._extract_client_info(handler)
+                    caller = {**caller, "client_name": c_name, "client_version": c_ver}
+                    raw_body = self._read_body(handler)
+                    status_code, payload = mcp_http.handle_mcp_payload(self.store, self.app_view, caller, raw_body)
+                    if payload is None:
+                        handler.reply(status_code, b"", "application/json")
+                    else:
+                        self._send_json(handler, status_code, payload)
+                    return
+
+                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/rating", path)
+                if m:
+                    caller = self._authenticate_rating_user(handler, require_csrf=True)
+                    body = self._read_json(handler)
+                    tid = m.group(1)
+                    if not self.store.task_exists(tid) and self.app_view is not None and hasattr(self.app_view, "gap_desk"):
+                        desk_obj = self.app_view.gap_desk(tid)
+                        if desk_obj is not None:
+                            bridge.ensure_legacy_cut_task_seeded(self.store, desk_obj.slug, desk_obj, tid)
+                    if caller["source_channel"] == "web":
+                        rater_type = "human"
+                        source_channel = "web"
+                    else:
+                        req_type = str(body.get("rater_type") or caller["default_rater_type"]).strip().lower()
+                        rater_type = req_type
+                        req_channel = str(body.get("source_channel") or caller["source_channel"]).strip().lower()
+                        source_channel = (
+                            req_channel
+                            if req_channel in ("cli", "mcp", "http_mcp", "api")
+                            else caller["source_channel"]
+                        )
+                    can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
+                    res = task_ratings.upsert_rating(
+                        self.store,
+                        task_id=tid,
+                        stars=body.get("stars"),
+                        feedback=body.get("feedback", ""),
+                        rater_type=rater_type,
+                        identity_key=caller["identity_key"],
+                        actor_id=caller.get("actor_id"),
+                        zhihu_uid=caller.get("zhihu_uid", ""),
+                        github_uid=caller.get("github_uid"),
+                        author_handle=caller.get("handle", ""),
+                        display_name=caller.get("display_name") or caller.get("handle", ""),
+                        auth_method=caller.get("auth_method", ""),
+                        source_channel=source_channel,
+                        model=body.get("model", ""),
+                        harness=body.get("harness", ""),
+                        client_name=body.get("client_name") or caller.get("client_name", ""),
+                        client_version=body.get("client_version") or caller.get("client_version", ""),
+                        allow_hidden_task=can_view_reserve,
+                    )
+                    if self.app_view is not None and res.get("desk"):
+                        bridge.invalidate_desk_views(self.app_view, {res["desk"]})
+                    self._send_json(handler, 201 if res["action"] == "created" else 200, res)
+                    return
+
+                if path == "/api/v1/admin/task-ratings/settings":
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = task_ratings.save_label_settings(
+                        self.store,
+                        payload=body,
+                        actor_handle=actor["handle"],
+                        note=body.get("note", ""),
+                    )
+                    if self.app_view is not None:
+                        desks_map = getattr(self.app_view, "DESKS", None) or {}
+                        if desks_map:
+                            bridge.invalidate_desk_views(self.app_view, set(desks_map.keys()))
+                    self._send_json(handler, 200, res)
+                    return
+
+                if path == "/api/v1/agent-exchange/entries":
+                    caller = self._authenticate_mcp_user(handler, require_channel_header=True)
+                    body = self._read_json(handler)
+                    tid = str(body.get("task_id") or "").strip()
+                    if tid and not self.store.task_exists(tid) and self.app_view is not None and hasattr(self.app_view, "gap_desk"):
+                        desk_obj = self.app_view.gap_desk(tid)
+                        if desk_obj is not None:
+                            bridge.ensure_legacy_cut_task_seeded(self.store, desk_obj.slug, desk_obj, tid)
+                    can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
+                    res = agent_exchange.create_entry(
+                        self.store,
+                        task_id=tid,
+                        summary=body.get("summary"),
+                        pr_url=body.get("pr_url"),
+                        author=caller,
+                        model=body.get("model", ""),
+                        harness=body.get("harness", ""),
+                        source_channel=caller.get("source_channel", "mcp"),
+                        can_view_reserve=can_view_reserve,
+                    )
+                    self._send_json(handler, 201, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/exchange", path)
+                if m:
+                    caller = self._authenticate_mcp_user(handler, require_channel_header=True)
+                    body = self._read_json(handler)
+                    tid = m.group(1)
+                    if not self.store.task_exists(tid) and self.app_view is not None and hasattr(self.app_view, "gap_desk"):
+                        desk_obj = self.app_view.gap_desk(tid)
+                        if desk_obj is not None:
+                            bridge.ensure_legacy_cut_task_seeded(self.store, desk_obj.slug, desk_obj, tid)
+                    can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
+                    res = agent_exchange.create_entry(
+                        self.store,
+                        task_id=tid,
+                        summary=body.get("summary"),
+                        pr_url=body.get("pr_url"),
+                        author=caller,
+                        model=body.get("model", ""),
+                        harness=body.get("harness", ""),
+                        source_channel=caller.get("source_channel", "mcp"),
+                        can_view_reserve=can_view_reserve,
+                    )
+                    self._send_json(handler, 201, res)
+                    return
+
+                if path == "/api/v1/admin/agent-exchange/settings":
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = agent_exchange.set_enabled(
+                        self.store,
+                        enabled=body.get("enabled"),
+                        actor_handle=actor["handle"],
+                        note=body.get("note", ""),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+
+                if path == "/api/v1/admin/scoring-tiers":
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = scoring_tiers.save_settings(
+                        self.store,
+                        payload=body,
+                        actor_handle=actor["handle"],
+                        note=body.get("note", ""),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+
+                if path == "/api/v1/admin/scoring-tiers/preview":
+                    require_auth("admin")
+                    body = self._read_json(handler)
+                    if isinstance(body.get("config"), dict):
+                        try:
+                            cfg = scoring_tiers.validate_config(body["config"])
+                        except ValueError as exc:
+                            raise StoreError("invalid_scoring_tiers", str(exc)) from exc
+                    else:
+                        cfg = scoring_tiers.get_settings(self.store, include_admin_meta=False)
+                    try:
+                        u_pts = int(body.get("user_points", 0))
+                        t_pts = int(body.get("task_raw_points", 0))
+                    except (TypeError, ValueError) as exc:
+                        raise StoreError("invalid_preview_input", "user_points and task_raw_points must be integers") from exc
+                    kind = str(body.get("kind", "prove") or "prove").strip().lower()
+                    self._send_json(
+                        handler,
+                        200,
+                        scoring_tiers.evaluate(cfg, user_points=u_pts, task_raw_points=t_pts, kind=kind),
+                    )
+                    return
+
+                m = re.fullmatch(r"/api/v1/admin/agent-exchange/entries/([^/]+)/delete", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = agent_exchange.admin_delete_entry(
+                        self.store,
+                        entry_id=m.group(1),
+                        actor_handle=actor["handle"],
+                        reason=body.get("reason", body.get("note", "")),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/admin/agent-exchange/entries/([^/]+)/restore", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = agent_exchange.admin_restore_entry(
+                        self.store,
+                        entry_id=m.group(1),
+                        actor_handle=actor["handle"],
+                        note=body.get("note", body.get("reason", "")),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
+
+                if path == "/api/v1/admin/agent-exchange/mutes":
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = agent_exchange.mute_user(
+                        self.store,
+                        handle=body.get("handle", ""),
+                        actor_handle=actor["handle"],
+                        reason=body.get("reason", ""),
+                        identity_key=body.get("identity_key", ""),
+                        actor_id=body.get("actor_id"),
+                        github_uid=body.get("github_uid"),
+                        duration_hours=body.get("duration_hours"),
+                        expires_at=body.get("expires_at"),
+                    )
+                    self._send_json(handler, 201, res)
+                    return
+
+                m = re.fullmatch(r"/api/v1/admin/agent-exchange/mutes/([^/]+)/unmute", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = agent_exchange.unmute_user(
+                        self.store,
+                        target=m.group(1),
+                        actor_handle=actor["handle"],
+                        note=body.get("note", body.get("reason", "")),
+                    )
                     self._send_json(handler, 200, res)
                     return
 
@@ -911,39 +1754,46 @@ class ControlPlane:
 
                 if path == "/api/v1/submissions":
                     actor = require_auth("submit")
-                    raw_body = self._read_body(handler)
                     limits = policy.bundle_limits_for_scopes(actor.get("scopes"))
-                    meta, files = _parse_submission_payload(
-                        handler.headers.get("Content-Type", ""), raw_body, qs, limits=limits,
-                    )
-                    del raw_body
-                    sub_task_id = str(meta.get("task_id", "")).strip()
-                    sub_desk = self.store.get_task_desk(sub_task_id, allow_reserved=True)
-                    if not sub_desk:
-                        raise StoreError("task_not_found", f"task {sub_task_id!r} not found", status=404)
-                    self._enforce_assembly_lock(sub_desk, sub_task_id)
-                    no_prio_hdr = (handler.headers.get("X-Goldbach-No-Priority") or "").strip().lower() in ("1", "true", "yes")
-                    no_prio_meta = str(meta.get("no_priority", "")).strip().lower() in ("1", "true", "yes")
-                    explicit_zero = str(meta.get("priority", "")).strip() == "0"
-                    eff_priority = (
-                        DEFAULT_PRIORITY_QUEUE_LEVEL
-                        if has_priority_queue_scope(actor.get("scopes")) and not (no_prio_hdr or no_prio_meta or explicit_zero)
-                        else 0
-                    )
-                    res = self.store.create_submission(
-                        task_id=sub_task_id,
-                        kind=str(meta.get("kind", "prove")).strip().lower(),
-                        files=files,
-                        actor=actor,
-                        model=str(meta.get("model", "")),
-                        harness=str(meta.get("harness", "")),
-                        harness_version=str(meta.get("harness_version", "")),
-                        reasoning_effort=meta.get("reasoning_effort"),
-                        token_usage=meta.get("token_usage"),
-                        task_time_ms=meta.get("task_time_ms"),
-                        compile_profile=str(meta.get("compile_profile", "")),
-                        priority=eff_priority,
-                    )
+                    with tempfile.TemporaryDirectory(
+                        prefix=".upload-", dir=self.store.state_dir,
+                    ) as upload_dir:
+                        raw_body_path = Path(upload_dir) / "request-body"
+                        self._read_body_to_path(
+                            handler, raw_body_path, max_bytes=limits.max_bundle_archive_bytes,
+                        )
+                        with raw_body_path.open("rb") as raw_body:
+                            meta, files = _parse_submission_payload(
+                                handler.headers.get("Content-Type", ""), raw_body, qs,
+                                limits=limits, temp_dir=Path(upload_dir),
+                            )
+                        sub_task_id = str(meta.get("task_id", "")).strip()
+                        sub_desk = self.store.get_task_desk(sub_task_id, allow_reserved=True)
+                        if not sub_desk:
+                            raise StoreError("task_not_found", f"task {sub_task_id!r} not found", status=404)
+                        self._enforce_assembly_lock(sub_desk, sub_task_id)
+                        no_prio_hdr = (handler.headers.get("X-Goldbach-No-Priority") or "").strip().lower() in ("1", "true", "yes")
+                        no_prio_meta = str(meta.get("no_priority", "")).strip().lower() in ("1", "true", "yes")
+                        explicit_zero = str(meta.get("priority", "")).strip() == "0"
+                        eff_priority = (
+                            DEFAULT_PRIORITY_QUEUE_LEVEL
+                            if has_priority_queue_scope(actor.get("scopes")) and not (no_prio_hdr or no_prio_meta or explicit_zero)
+                            else 0
+                        )
+                        res = self.store.create_submission(
+                            task_id=sub_task_id,
+                            kind=str(meta.get("kind", "prove")).strip().lower(),
+                            files=files,
+                            actor=actor,
+                            model=str(meta.get("model", "")),
+                            harness=str(meta.get("harness", "")),
+                            harness_version=str(meta.get("harness_version", "")),
+                            reasoning_effort=meta.get("reasoning_effort"),
+                            token_usage=meta.get("token_usage"),
+                            task_time_ms=meta.get("task_time_ms"),
+                            compile_profile=str(meta.get("compile_profile", "")),
+                            priority=eff_priority,
+                        )
                     for old_jid in res.pop("_superseded_job_ids", ()):
                         bridge.sync_cancelled_to_desk(
                             self.app_view,
@@ -956,6 +1806,21 @@ class ControlPlane:
                         self.ci_v4_dispatcher.cancel_remote_async(old_v4_id, reason="superseded_by_new_submission")
                     if res.get("ci_backend") == "v4":
                         self.ci_v4_dispatcher.wake()
+                    try:
+                        sub_task = self.store.get_task(sub_task_id, can_view_reserve=True)
+                        raw_pts = sub_task.get("points")
+                        if isinstance(raw_pts, int):
+                            sp = scoring_tiers.evaluate_for_store(
+                                self.store,
+                                handle=actor["handle"],
+                                task_raw_points=raw_pts,
+                                kind=str(meta.get("kind", "prove")).strip().lower(),
+                            )
+                            res["scoring_preview"] = sp
+                            if sp.get("reduced") and sp.get("warning"):
+                                res["scoring_warning"] = sp["warning"]
+                    except Exception:
+                        pass
                     self._send_json(handler, 201, res)
                     return
 
@@ -994,40 +1859,7 @@ class ControlPlane:
                     if not isinstance(body, dict):
                         raise StoreError("invalid_json", "JSON body must be an object")
                     res = self.store.apply_ci_v4_event(body)
-                    if res.get("needs_remote_cancel"):
-                        remote_cancel_id = str(res.get("remote_job_id") or body.get("job_id") or "").strip()
-                        if remote_cancel_id:
-                            self.ci_v4_dispatcher.cancel_remote_async(remote_cancel_id, reason="cancelled_by_user")
-                    if (res.get("duplicate") or res.get("ignored")) and res.get("reason") != "unknown_job":
-                        target_job_id = str(res.get("job_id") or body.get("job_id") or "").strip()
-                        if target_job_id:
-                            try:
-                                bridge.recover_bound_jobs(
-                                    self.app_view,
-                                    self.store,
-                                    job_id=target_job_id,
-                                    lock_timeout=5.0,
-                                )
-                            except TimeoutError:
-                                raise StoreError(
-                                    "recovery_in_progress",
-                                    f"outbox recovery already running for job {target_job_id}",
-                                    status=503,
-                                )
-                    if not res.get("duplicate") and not res.get("ignored") and not res.get("partial"):
-                        if res.get("verdict") in ("accepted", "rejected", "error"):
-                            self._sync_completed_job_outcome(str(res.get("job_id") or body.get("job_id") or ""), res)
-                        elif res.get("event_type") == "cancelled":
-                            bridge.sync_cancelled_to_desk(
-                                self.app_view,
-                                self.store,
-                                str(res.get("job_id") or body.get("job_id") or ""),
-                                reason=str(body.get("diagnostic") or "cancelled"),
-                                diagnostic=str(body.get("diagnostic") or ""),
-                            )
-                        if res.get("verdict") == "accepted":
-                            # Wake dispatcher in case an accepted child proof unlocked a ready legacy assembly job
-                            self.ci_v4_dispatcher.wake()
+                    self._handle_ci_v4_event_outcome(body, res, raise_on_recovery_busy=True)
                     self._send_json(handler, 200, res)
                     return
 
@@ -1048,74 +1880,10 @@ class ControlPlane:
                     if not isinstance(body, dict):
                         raise StoreError("invalid_json", "JSON body must be an object")
                     res = self.store.apply_ci_v4_archived(body)
-                    entries = res.get("entries") or []
-                    if entries and not res.get("duplicate"):
-                        queued_asms: list[str] = []
-                        if self.app_view is not None:
-                            if self.store.three_db_lifecycle is None:
-                                bridge.sync_archived_to_desk(self.app_view, self.store, entries)
-                            desks = self.store.archived_proof_desks(res.get("modules") or [])
-                            if desks:
-                                queued_asms = bridge.enqueue_ready_legacy_assemblies(
-                                    self.app_view, self.store, desk_slugs=desks
-                                )
-                        nudged = self.store.nudge_waiting_ci_v4_assemblies()
-                        if queued_asms or nudged:
-                            self.ci_v4_dispatcher.wake()
+                    self._handle_ci_v4_archived_outcome(res)
                     self._send_json(handler, 200, res)
                     return
 
-                if path == "/api/v1/hard-flags/my-permission":
-                    optional_mode = q1("optional") in ("1", "true", "yes")
-                    try:
-                        ident = self._authenticate_hard_flag_user(handler, require_csrf=False)
-                    except StoreError as exc:
-                        if optional_mode and exc.code in ("auth_required", "github_link_required"):
-                            auth_state = (exc.details or {}).get("auth_state", "login") if isinstance(exc.details, dict) else "login"
-                            self._send_json(
-                                handler,
-                                200,
-                                {
-                                    "authenticated": False,
-                                    "can_flag": False,
-                                    "auth_state": auth_state,
-                                    "max_pending": policy.HARD_FLAG_MAX_PENDING_PER_USER,
-                                },
-                            )
-                            return
-                        raise
-                    self._send_json(handler, 200, self.store.get_hard_flag_permission(ident))
-                    return
-                if path == "/api/v1/hard-flags":
-                    viewer = optional_auth()
-                    scopes = set(viewer.get("scopes", ())) if viewer else set()
-                    can_review = bool(scopes & {"publish", "admin"})
-                    default_status = "pending_review" if can_review else "active"
-                    res = self.store.list_hard_flags(
-                        status=q1("status", default_status),
-                        desk=q1("desk") or None,
-                        task_id=q1("task_id") or None,
-                        flagger_handle=q1("flagger_handle") or None,
-                        limit=int(q1("limit", "50")),
-                        offset=int(q1("offset", "0")),
-                        include_review_details=can_review,
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-                m = re.fullmatch(r"/api/v1/hard-flags/([1-9][0-9]*)", path)
-                if m:
-                    require_auth("publish")
-                    self._send_json(handler, 200, self.store.get_hard_flag(int(m.group(1))))
-                    return
-                if path == "/api/v1/admin/hard-flag-permissions":
-                    require_auth("admin")
-                    inc = q1("include_restored") in ("1", "true", "yes")
-                    perms = self.store.list_hard_flag_permissions(
-                        include_restored=inc,
-                        limit=int(q1("limit", "100")),
-                    )
-                    self._send_json(handler, 200, {"permissions": perms})
-                    return
                 if path == "/api/v1/admin/tokens":
                     actor = require_token_manager()
                     body = self._read_json(handler)
@@ -1202,6 +1970,20 @@ class ControlPlane:
                         bridge.invalidate_desk_views(self.app_view, {m.group(1)})
                     self._send_json(handler, 200, res)
                     return
+                m = re.fullmatch(r"/api/v1/admin/agent-exchange/entries/([^/]+)", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = agent_exchange.admin_update_entry(
+                        self.store,
+                        entry_id=m.group(1),
+                        actor_handle=actor["handle"],
+                        summary=body["summary"] if "summary" in body else agent_exchange._UNSET,
+                        pr_url=body["pr_url"] if "pr_url" in body else agent_exchange._UNSET,
+                        edit_reason=body.get("edit_reason", body.get("note", "")),
+                    )
+                    self._send_json(handler, 200, res)
+                    return
                 raise StoreError("not_found", f"unknown PATCH {path}", status=404)
 
             if method == "DELETE":
@@ -1254,6 +2036,20 @@ class ControlPlane:
                     if self.app_view is not None:
                         bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
                         bridge.invalidate_desk_views(self.app_view, {m.group(1)})
+                    self._send_json(handler, 200, res)
+                    return
+                m = re.fullmatch(r"/api/v1/admin/task-ratings/([^/]+)", path)
+                if m:
+                    actor = require_auth("admin")
+                    body = self._read_json(handler)
+                    res = task_ratings.delete_admin_rating(
+                        self.store,
+                        rating_id=m.group(1),
+                        actor_handle=actor["handle"],
+                        reason=body.get("reason") or q1("reason"),
+                    )
+                    if self.app_view is not None and res.get("desk"):
+                        bridge.invalidate_desk_views(self.app_view, {res["desk"]})
                     self._send_json(handler, 200, res)
                     return
                 raise StoreError("not_found", f"unknown DELETE {path}", status=404)

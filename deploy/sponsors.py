@@ -37,6 +37,30 @@ _site = split_origin(ORIGIN)
 CANONICAL_HOSTS = {_site.netloc.lower()}
 if _site.port is None:
     CANONICAL_HOSTS.add(_site.hostname.lower()+(":443" if _site.scheme=="https" else ":80"))
+
+
+def same_origin_request(headers, expected_origin=ORIGIN):
+    """Verify same-origin POSTs, with safe fallback for mobile browsers omitting Origin."""
+    expected = expected_origin.rstrip("/")
+    origin = (headers.get("Origin") or "").strip()
+    if origin and origin.lower() != "null":
+        return origin.rstrip("/") == expected
+    sec_site = (headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sec_site:
+        return sec_site == "same-origin"
+    referer = (headers.get("Referer") or "").strip()
+    if not referer:
+        return False
+    try:
+        ref = split_origin(referer)
+        exp = split_origin(expected)
+    except ValueError:
+        return False
+    return (
+        bool(ref.scheme and ref.netloc)
+        and ref.scheme.lower() == exp.scheme.lower()
+        and ref.netloc.lower() == exp.netloc.lower()
+    )
 FILE_LIMIT = 4 * 1024 * 1024
 LIMIT = FILE_LIMIT + 16 * 1024
 # Participating and sponsoring organizations share one desk, one review queue and one logo pipeline;
@@ -257,43 +281,55 @@ def render_public_logo(raw, *, webp=False, hd=False):
     return result
 
 
-INITIATOR_URL = "https://www.zhihu.com/people/cg-22-2"
-INITIATOR_AVATAR_FALLBACK = "https://avatars.githubusercontent.com/u/103875245?v=4&s=64"
+TEAM_URL = "https://github.com/OurGoldbachProofs"
+# Single-line pixel lettering from goldbach-icon.svg, shared by hero and footer.
+TEAM_WORDMARK = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 107 13" width="214" height="26" role="img" aria-label="OurGoldbachProofs">
+  <title>OurGoldbachProofs</title>
+  <rect width="107" height="13" rx="3" fill="#0b3431"/>
+  <rect x=".45" y=".45" width="106.1" height="12.1" rx="2.6" fill="none" stroke="#dbb669" stroke-width=".45"/>
+  <path fill="#fff2d6" d="M5 3h3v1h-3zM5 9h3v1h-3zM4 4h2v5h-2zM7 4h2v5h-2zM10 5h2v4h-2zM13 5h2v4h-2zM11 9h4v1h-4zM16 5h2v1h-2zM16 7h2v3h-2zM19 5h1v1h-1zM16 6h3v1h-3z"/>
+  <path fill="#ffcf75" d="M23 3h4v1h-4zM23 9h4v1h-4zM22 4h2v5h-2zM25 6h2v1h-2zM26 7h1v2h-1zM29 5h3v1h-3zM29 9h3v1h-3zM28 6h2v3h-2zM31 6h2v3h-2zM34 3h2v6h-2zM35 9h2v1h-2zM41 3h2v2h-2zM41 6h2v3h-2zM39 5h4v1h-4zM39 9h4v1h-4zM38 6h2v3h-2zM44 3h2v2h-2zM44 6h2v3h-2zM44 5h4v1h-4zM44 9h4v1h-4zM47 6h2v3h-2zM51 5h3v1h-3zM53 6h2v1h-2zM53 8h2v1h-2zM51 7h4v1h-4zM51 9h4v1h-4zM50 8h2v1h-2zM57 5h4v1h-4zM57 9h4v1h-4zM56 6h2v3h-2zM62 3h2v2h-2zM62 6h2v4h-2zM62 5h4v1h-4zM65 6h2v4h-2z"/>
+  <path fill="#fff2d6" d="M69 3h4v1h-4zM69 6h4v1h-4zM69 4h2v2h-2zM69 7h2v3h-2zM72 4h2v2h-2zM75 5h2v1h-2zM75 7h2v3h-2zM78 5h1v1h-1zM75 6h3v1h-3zM81 5h3v1h-3zM81 9h3v1h-3zM80 6h2v3h-2zM83 6h2v3h-2zM87 5h3v1h-3zM87 9h3v1h-3zM86 6h2v3h-2zM89 6h2v3h-2zM94 3h3v1h-3zM93 4h2v1h-2zM93 6h2v4h-2zM92 5h4v1h-4zM99 5h4v1h-4zM98 6h2v1h-2zM99 7h3v1h-3zM101 8h2v1h-2zM98 9h4v1h-4z"/>
+</svg>"""
 ZHIHU_SCIENCE_URL = "https://www.zhihu.com/org/zhi-hu-ke-xue"
 AI_WORKS_URL = "https://www.zhihu.com/project/detail/210995"
 ZHIHU_DISCUSS_URL = "https://www.zhihu.com/question/2108591052059665116"
 
 
-def coinitiator_lockup(path, lang, prefix, *, placement="hero_colophon"):
-    zh = lang == "zh"
-    logo_path = None
-    co_url = ZHIHU_SCIENCE_URL
-    avatar_url = INITIATOR_AVATAR_FALLBACK
+def public_credits(path, prefix):
     if path:
         try:
-            with closing(connect_service(path)) as db:
-                row = db.execute(
-                    f"SELECT id, revision, website, owner, {logo_publication.published_column()} FROM sponsor_logos "
-                    f"WHERE state='approved' AND participant_duplicate=0 AND name='知乎科学' "
-                    f"ORDER BY {DISPLAY_ORDER} LIMIT 1"
-                ).fetchone()
-                if row:
-                    ident, revision, website, owner, published = row
-                    logo_path = logo_publication.display_url(ident, revision, prefix, published, owner)
-                    if website:
-                        co_url = website
-                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='links'").fetchone():
-                    linked = db.execute(
-                        "SELECT avatar_url FROM links WHERE (profile_url=? OR lower(handle)='cgandgameenginelearner') "
-                        "AND avatar_url != '' LIMIT 1",
-                        (INITIATOR_URL,),
-                    ).fetchone()
-                    if linked and linked[0]:
-                        avatar_url = linked[0]
+            with closing(connect_service(path, pooled_read=True)) as db:
+                return _credits(db, prefix)
         except sqlite3.Error:
             pass
+    return _credits(None, prefix)
+
+
+def _credits(db, prefix):
+    logo_path = None
+    co_url = ZHIHU_SCIENCE_URL
+    if db is not None:
+        row = db.execute(
+            f"SELECT id, revision, website, owner, {logo_publication.published_column()} FROM sponsor_logos "
+            f"WHERE state='approved' AND participant_duplicate=0 AND name='知乎科学' "
+            f"ORDER BY {DISPLAY_ORDER} LIMIT 1"
+        ).fetchone()
+        if row:
+            ident, revision, website, owner, published = row
+            logo_path = logo_publication.display_url(ident, revision, prefix, published, owner)
+            if website:
+                co_url = website
+    return {"avatar_url": "", "profile_url": TEAM_URL,
+            "organization_url": co_url, "logo_url": logo_path, "project_url": AI_WORKS_URL}
+
+
+def coinitiator_lockup(path, lang, prefix, *, placement="hero_colophon"):
+    zh = lang == "zh"
+    credits = public_credits(path, prefix)
+    logo_path, co_url = credits["logo_url"], credits["organization_url"]
     co_name = "知乎科学" if zh else "Zhihu Science"
-    initiator_role = "发起人" if zh else "Initiator"
+    initiator_role = "发起团队:" if zh else "Founding team:"
     co_role = "联合发起：" if zh else "Co-initiator:"
     co_content = (
         f'<img class="coinitiator-logo" src="{logo_path}" alt="{co_name}" loading="eager">'
@@ -302,9 +338,8 @@ def coinitiator_lockup(path, lang, prefix, *, placement="hero_colophon"):
     return (
         f'<div class="colophon-credits">'
         f'<span class="colophon-party"><span class="colophon-role">{initiator_role}</span>'
-        f'<a class="colophon-person" href="{INITIATOR_URL}" target="_blank" rel="noopener" data-partner-id="zhihu" data-placement-id="{placement}" data-destination-id="initiator">'
-        f'<span class="author-avatar" aria-hidden="true">L<img src="{escape(avatar_url)}" alt="" loading="eager" referrerpolicy="no-referrer"></span>'
-        f'<strong>@lifesize</strong></a></span>'
+        f'<a class="colophon-person" href="{TEAM_URL}" target="_blank" rel="noopener">'
+        f'{TEAM_WORDMARK}</a></span>'
         f'<span class="colophon-sep" aria-hidden="true"></span>'
         f'<span class="colophon-party colophon-party-co"><span class="colophon-role">{co_role}</span>'
         f'<a class="colophon-org" href="{escape(co_url)}" target="_blank" rel="noopener ugc nofollow" data-partner-id="zhihu" data-placement-id="{placement}" data-destination-id="science">'
@@ -341,19 +376,55 @@ def footer_credit(path, lang, prefix):
     return f'<div class="footer-credit-line">{coinitiator_lockup(path, lang, prefix, placement="footer_colophon")}</div>'
 
 
-def wall(path, lang, prefix):
-    with closing(connect_service(path)) as db:
-        rows = db.execute(f"SELECT id,name,website,kind,revision,owner,{logo_publication.published_column()} FROM sponsor_logos "
+def public_logos(path, prefix):
+    with closing(connect_service(path, pooled_read=True)) as db:
+        return _logos(db, prefix)
+
+
+def _logos(db, prefix):
+    rows = db.execute(f"SELECT id,name,website,kind,revision,owner,{logo_publication.published_column()} FROM sponsor_logos "
                           f"WHERE state='approved' AND participant_duplicate=0 ORDER BY {DISPLAY_ORDER}").fetchall()
+    return [
+        {"id": ident, "name": name, "website": website, "kind": kind or "participant",
+         "logo_url": logo_publication.display_url(ident, revision, prefix, published, owner)}
+        for ident, name, website, kind, revision, owner, published in rows
+        if (kind or "participant") in KINDS
+    ]
+
+
+# Keep a single public snapshot per running site. Never cache account data,
+# translated labels, domain-specific filing information or expiring invitations.
+_ASSETS_LOCK = Lock()
+_ASSETS_TTL = 5.0
+
+
+def site_assets(site):
+    with _ASSETS_LOCK:
+        cached = getattr(site, "_sponsor_assets", None)
+        if cached and cached[0] == site.db and time.monotonic() < cached[1]:
+            return cached[2]
+        with closing(connect_service(site.db, pooled_read=True)) as db:
+            assets = _logos(db, "/"), _credits(db, "/")
+        site._sponsor_assets = (site.db, time.monotonic() + _ASSETS_TTL, assets)
+        return assets
+
+
+def invalidate_site_assets(site):
+    with _ASSETS_LOCK:
+        site._sponsor_assets = None
+
+
+def wall(path, lang, prefix):
+    rows = public_logos(path, prefix)
     zh = lang == "zh"
     sections = []
     for kind, meta in KINDS.items():
         cards = []
-        for ident, name, website, row_kind, revision, owner, published in rows:
-            if (row_kind or "participant") != kind:
+        for row in rows:
+            if row["kind"] != kind:
                 continue
+            ident, name, website, src = row["id"], row["name"], row["website"], row["logo_url"]
             alt = escape(name) if website else ""
-            src = logo_publication.display_url(ident, revision, prefix, published, owner)
             image = (f'<img loading="lazy" decoding="async" '
                      f'src="{src}" alt="{alt}">')
             if website:
@@ -507,14 +578,19 @@ def handle(method, path, params, headers, db, row, lang, redirect):
     csrf = f'<input type="hidden" name="csrf" value="{row["csrf"]}">'
     if not uid:
         if method == "GET" and path == DESK:
-            dest = "home" if params.get("entry")=="home" else KINDS[entry]["step"]
-            return settings_page(200, lang, title, f'<section class="card signin"><p>{tr("使用知乎账号投稿或登录审核。","Sign in with Zhihu to submit or review logos.")}</p>'
+            home_entry = params.get("entry") == "home"
+            dest = "home" if home_entry else KINDS[entry]["step"]
+            heading = tr("知乎登录", "Zhihu sign in") if home_entry else title
+            intro = (tr("使用知乎账号登录主站，用于题目评分、提交单位 Logo 或绑定贡献榜署名。",
+                        "Sign in with your Zhihu account to rate tasks, submit logos, or link leaderboard attribution.")
+                     if home_entry else tr("使用知乎账号投稿或登录审核。", "Sign in with Zhihu to submit or review logos."))
+            return settings_page(200, lang, heading, f'<section class="card signin"><p>{intro}</p>'
                         f'<form action="/auth/zhihu/start" method="post">{csrf}<input type="hidden" name="next" value="{dest}">'
                         f'<button class="primary">{tr("使用知乎登录","Sign in with Zhihu")}</button></form></section>')
         return msg(403, tr("请先登录知乎。","Please sign in with Zhihu."))
     admin = db.execute("SELECT 1 FROM site_admins WHERE subject=?", (uid,)).fetchone()
     if method == "POST":
-        if headers.get("Origin") != ORIGIN or not hmac.compare_digest(str(params.get("csrf","")).encode(),row["csrf"].encode()):
+        if not same_origin_request(headers, ORIGIN) or not hmac.compare_digest(str(params.get("csrf","")).encode(),row["csrf"].encode()):
             return msg(403, tr("请刷新后重试。","Refresh and try again."))
         if path == DESK+"/logout":
             db.execute("DELETE FROM sessions WHERE sid=?", (row["sid"],))

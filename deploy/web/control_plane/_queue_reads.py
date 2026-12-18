@@ -242,3 +242,53 @@ def dispatch_item(row) -> dict[str, Any]:
         "harness_version": row["sub_harness_version"] or "",
         "draft_modules": draft_modules,
     }
+
+
+def stale_dispatched_v4_jobs(db, *, stale_before: int, limit: int):
+    """Select active CI v4 jobs dispatched at or before `stale_before` using idx_jobs_backend."""
+    return db.execute(
+        """
+        SELECT id, kind, desk, target_id, state, stage, created_at, started_at,
+               ci_v4_dispatched_at, ci_v4_subresults_json,
+               CASE WHEN kind = 'check_statement' THEN payload_json ELSE NULL END AS payload_json
+        FROM jobs
+        WHERE ci_backend = 'v4'
+          AND state IN ('queued', 'running')
+          AND ci_v4_dispatched_at IS NOT NULL
+          AND ci_v4_dispatched_at <= ?
+        ORDER BY created_at ASC
+        LIMIT ?
+        """,
+        (stale_before, limit),
+    ).fetchall()
+
+
+def stale_job_item(row) -> dict[str, Any]:
+    try:
+        subresults = json.loads(row["ci_v4_subresults_json"] or "{}")
+    except ValueError:
+        subresults = {}
+    if not isinstance(subresults, dict):
+        subresults = {}
+    statement_count = 0
+    if row["kind"] == "check_statement":
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+            stmts = payload.get("statements") if isinstance(payload, dict) else None
+            if isinstance(stmts, list):
+                statement_count = len(stmts)
+        except ValueError:
+            statement_count = 0
+    return {
+        "id": str(row["id"]),
+        "kind": str(row["kind"]),
+        "desk": str(row["desk"]),
+        "target_id": str(row["target_id"] or ""),
+        "state": str(row["state"]),
+        "stage": str(row["stage"] or ""),
+        "created_at": int(row["created_at"]),
+        "started_at": int(row["started_at"]) if row["started_at"] is not None else None,
+        "ci_v4_dispatched_at": int(row["ci_v4_dispatched_at"]),
+        "subresults": subresults,
+        "statement_count": statement_count,
+    }

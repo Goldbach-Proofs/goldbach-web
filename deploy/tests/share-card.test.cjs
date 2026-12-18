@@ -51,6 +51,9 @@ function makeCanvas() {
     setTransform() {},
     fillRect() {},
     beginPath() {},
+    lineTo() {}, ellipse() {}, quadraticCurveTo() {},
+    createLinearGradient() { return {addColorStop() {}}; },
+    createRadialGradient() { return {addColorStop() {}}; },
     roundRect() {},
     moveTo() {},
     arcTo() {},
@@ -88,103 +91,43 @@ function makeCanvas() {
 
 function basePayload(stats) {
   return {
-    brand: { title: 'Goldbach Proof', subtitle: 'Research Desk', mark: 'p + q ?' },
-    kicker: 'Goldbach · 1+1',
-    headline: [' is proving Goldbach'],
-    profile: { name: 'Alice', label: 'Zhihu · Alice', handle: 'alice', initial: 'A', avatar_url: null, github_id: null },
-    stats,
-    lemmas: [],
-    achievements_title: 'Achievements',
-    achievements_tag: 'Lean 4',
-    achievements: [],
-    invite: null,
-    sites: [],
-    footer: 'footer',
-    generated_text: 'Generated 2026-12-09',
+    lang: 'zh', generated_at: 1797254400, desk_count: 2,
+    profile: { name: 'Alice', handle: 'alice', initial: 'A' },
+    stats, lemmas: [], achievements: [], sites: [],
+    overview: { desks: 22, published: 12000, accepted: 9000 },
+    invite: { url: 'https://www.goldbach.tech/join-zh.txt' },
   };
 }
 
-// Stat value baseline: cardY = 470, top = cardY + 44 = 514, baseline = top + 34 * 0.86 = 543.24.
-const STAT_BASELINE = 470 + 44 + 34 * 0.86;
-const CELL_RIGHT = 1080 - 48 - 24;
-const CELL_W = 168;
-const CELL_MAX = CELL_W - 36;
-
-function statDrawsInCell(draws, cellCount, index) {
-  const left = CELL_RIGHT - CELL_W * (cellCount - index);
-  const startX = left + 20;
-  return draws.filter(d => Math.abs(d.y - STAT_BASELINE) < 1e-6 && d.x >= startX - 0.1 && d.x < left + CELL_W);
-}
-
-test('share-card stat shrinks affixes and fits multi-digit Chinese rank and lemmas on one baseline', async () => {
-  const ShareCard = loadShareCard();
-  const canvas = makeCanvas();
-  await ShareCard.render(canvas, basePayload([
-    { label: '累计榜名次', accent: true, value: '第 12345 名' },
-    { label: '贡献积分', value: '+1,234,567' },
-    { label: '通过引理', value: '1234 条' },
-  ]), { allowRemoteAvatar: false });
-
-  const rank = statDrawsInCell(canvas.draws, 3, 0);
-  assert.deepEqual(rank.map(d => d.text), ['第', '12345', '名']);
-  assert.ok(rank[0].size < rank[1].size && rank[2].size === rank[0].size);
-  assert.match(rank[0].font, /sans-serif/);
-  assert.match(rank[1].font, /serif/);
-  assert.ok(rank[2].x + rank[2].width - rank[0].x <= CELL_MAX + 0.1);
-
-  const pts = statDrawsInCell(canvas.draws, 3, 1);
-  assert.deepEqual(pts.map(d => d.text), ['+1,234,567']);
-  assert.ok(!pts[0].text.includes('…'));
-  assert.ok(pts[0].width <= CELL_MAX + 0.1);
-
-  const lemmas = statDrawsInCell(canvas.draws, 3, 2);
-  assert.deepEqual(lemmas.map(d => d.text), ['1234', '条']);
-  assert.ok(lemmas[1].size < lemmas[0].size);
-  assert.ok(lemmas[1].x + lemmas[1].width - lemmas[0].x <= CELL_MAX + 0.1);
+test('global stats fit their cells, including long ranks, negative points and unranked users', async () => {
+  for (const rank of ['12345', '尚未上榜', 'Unranked']) {
+    const canvas = makeCanvas();
+    const stats = [rank, '-1,234,567', '12,345'].map(value => ({label: 'stat', value}));
+    await loadShareCard().render(canvas, basePayload(stats), { allowRemoteAvatar: false });
+    stats.forEach(({value}, i) => {
+      const draw = canvas.draws.find(d => d.text === value);
+      assert.equal(draw.x, 170 + 280 * i);
+      assert.ok(draw.width <= (i ? 248 : 152));
+    });
+  }
 });
 
-test('share-card stat handles negative points, punctuation-only strings, and English unranked cleanly', async () => {
-  const ShareCard = loadShareCard();
+test('proofs and both progress articles expand the image without overflowing', async () => {
+  const card = loadShareCard();
   const canvas = makeCanvas();
-  await ShareCard.render(canvas, basePayload([
-    { label: 'All-time rank', accent: true, value: 'Not ranked yet' },
-    { label: 'Points', value: '-1,234' },
-    { label: 'Note', value: 'N/A.' },
-  ]), { allowRemoteAvatar: false });
-
-  const unranked = statDrawsInCell(canvas.draws, 3, 0);
-  assert.deepEqual(unranked.map(d => d.text), ['Not ranked yet']);
-  assert.ok(unranked[0].width <= CELL_MAX + 0.1);
-
-  const neg = statDrawsInCell(canvas.draws, 3, 1);
-  assert.deepEqual(neg.map(d => d.text), ['-1,234']);
-  assert.match(neg[0].font, /serif/);
-  assert.ok(neg[0].width <= CELL_MAX + 0.1);
-
-  const note = statDrawsInCell(canvas.draws, 3, 2);
-  assert.deepEqual(note.map(d => d.text), ['N/A.']);
-  assert.match(note[0].font, /serif/);
-});
-
-test('share-card stat fits Chinese unranked and truncates extreme overflow within the cell', async () => {
-  const ShareCard = loadShareCard();
-  const canvas = makeCanvas();
-  await ShareCard.render(canvas, basePayload([
-    { label: '累计榜名次', accent: true, value: '尚未上榜' },
-    { label: 'All-time rank', value: '#1234' },
-    { label: 'Overflow', value: 'Supercalifragilisticexpialidocious' },
-  ]), { allowRemoteAvatar: false });
-
-  const zhUnranked = statDrawsInCell(canvas.draws, 3, 0);
-  assert.deepEqual(zhUnranked.map(d => d.text), ['尚未上榜']);
-  assert.ok(zhUnranked[0].width <= CELL_MAX + 0.1);
-
-  const enRank = statDrawsInCell(canvas.draws, 3, 1);
-  assert.deepEqual(enRank.map(d => d.text), ['#1234']);
-  assert.ok(enRank[0].width <= CELL_MAX + 0.1);
-
-  const overflow = statDrawsInCell(canvas.draws, 3, 2);
-  assert.equal(overflow.length, 1);
-  assert.ok(overflow[0].text.endsWith('…'));
-  assert.ok(overflow[0].width <= CELL_MAX + 0.1);
+  const data = basePayload([]);
+  await card.render(canvas, data);
+  const h = canvas.height;
+  data.lemmas = [{desk: '孪生素数', brief: 'Lemma'.repeat(90), points: 13}];
+  data.achievements = ['2026-12-14', '2026-12-08'].map(date =>
+    ({date, title: 'T'.repeat(80), detail: '新进展'.repeat(40)}));
+  await card.render(canvas, data);
+  assert.ok(canvas.height > h + 500);
+  for (const value of ['孪生素数', '+13', '12.14', '12.08', '12,000', '9,000', '到百万人一起做数学']) {
+    assert.ok(canvas.draws.some(d => d.text === value), value);
+  }
+  for (const d of canvas.draws) {
+    assert.ok(d.y < canvas.height / 2);
+    if (d.text === 'T') assert.ok(d.x + d.width <= 846);
+  }
 });

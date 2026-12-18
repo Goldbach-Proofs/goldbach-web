@@ -124,32 +124,78 @@ class ScoringMixin:
             """, (self.slug, github_uid, now)).fetchone()
         return earned + heartbeat
 
-    def site_wallet_earnings(self, core, github_uid, now):
-        # Rank each desk's acceptances independently, including anonymous first
-        # solvers, before filtering the credits to the authenticated GitHub UID.
-        rows = core.execute(f"""
+    def _site_credits(self, core, now, github_uid=None):
+        # Rank before filtering so anonymous first solvers still count.
+        uid = "= ?" if github_uid is not None else "> 0"
+        params = (now, github_uid) if github_uid is not None else (now,)
+        return core.execute(f"""
             {self.qualified_acceptances_cte(sitewide=True)}
-            SELECT points, 1 FROM qualified WHERE actor_pos = 1 AND github_uid = ?
+            SELECT github_uid, handle, finished_at, points, 1, 1, 0
+            FROM qualified WHERE actor_pos = 1 AND github_uid {uid}
             UNION ALL
-            SELECT numerator, denominator FROM main.posted_reward_shares
-            WHERE github_uid = ? AND credited_at <= ?
+            SELECT github_uid, handle, credited_at, numerator, denominator, 1, 0
+            FROM main.posted_reward_shares WHERE credited_at <= ? AND github_uid {uid}
             UNION ALL
-            SELECT {reductions.CREDIT_POINTS}, 1
+            SELECT l.github_uid, l.handle, l.finished_at, {reductions.CREDIT_POINTS}, 1, 0, 1
             FROM main.desk_reductions AS r
             JOIN main.goldbach_leases AS l ON l.desk = r.desk AND l.run_id = r.run
             WHERE l.kind = 'cut' AND l.verdict = 'ACCEPTED' AND r.reason IS NULL
               AND EXISTS (SELECT 1 FROM main.cut_premises AS p WHERE p.desk = r.desk AND p.run = r.run)
-              AND l.github_uid = ? AND l.finished_at <= ?
+              AND l.finished_at <= ? AND l.github_uid {uid}
             UNION ALL
-            SELECT points, 1 FROM main.point_adjustments WHERE github_uid = ? AND effective_at <= ?
-        """, (now, github_uid, github_uid, now, github_uid, now, github_uid, now))
-        earned = sum(Fraction(points, denominator) for points, denominator in rows)
+            SELECT github_uid, handle, effective_at, points, 1, 0, 0
+            FROM main.point_adjustments WHERE effective_at <= ? AND github_uid {uid}
+        """, params * 4)
+
+    def site_wallet_earnings(self, core, github_uid, now):
+        rows = self._site_credits(core, now, github_uid)
+        earned = sum(Fraction(points, denominator) for _, _, _, points, denominator, _, _ in rows)
         with self.three_db_lifecycle.activity_reader() as db:
             heartbeat, = db.execute("""
                 SELECT COALESCE(SUM(points), 0) FROM display_heartbeat_credits
                 WHERE github_uid = ? AND credited_at <= ?
             """, (github_uid, now)).fetchone()
         return earned + heartbeat
+
+    def site_rankings(self, now):
+        from .wallet import raw_core
+
+        boards = {"all_time": {}, "hour": {}}
+        names = {}
+
+        def add(uid, handle, at, points, accepted=0, cuts=0, heartbeat=0):
+            names[uid] = max(names.get(uid, (at, handle)), (at, handle))
+            for mode, board in boards.items():
+                if mode == "hour" and at < now - 3600:
+                    continue
+                row = board.setdefault(uid, dict(points=0, accepted=0, cuts=0,
+                                                 heartbeat_points=0, latest_accepted_at=at))
+                row["points"] += points
+                row["accepted"] += accepted
+                row["cuts"] += cuts
+                row["heartbeat_points"] += heartbeat
+                row["latest_accepted_at"] = max(at, row["latest_accepted_at"])
+
+        with self.transaction() as conn:
+            for uid, handle, at, num, den, proofs, cuts in self._site_credits(raw_core(conn), now):
+                add(uid, handle, at, Fraction(num, den), proofs, cuts)
+        with self.three_db_lifecycle.activity_reader() as db:
+            for uid, handle, at, points in db.execute("""
+                SELECT github_uid, handle, MAX(credited_at), SUM(points)
+                FROM display_heartbeat_credits WHERE credited_at <= ? AND github_uid > 0
+                GROUP BY github_uid, handle, CASE WHEN credited_at >= ? THEN 1 ELSE 0 END
+            """, (now, now - 3600)):
+                add(uid, handle, at, points, heartbeat=points)
+
+        result = {}
+        for mode, board in boards.items():
+            rows = [dict(row, handle=names[uid][1]) for uid, row in board.items()
+                    if row["points"] > 0 or row["accepted"] or row["cuts"]]
+            rows.sort(key=lambda r: (-r["points"], -r["accepted"], -r["latest_accepted_at"], r["handle"]))
+            for row in rows:
+                row["points"] = float(row["points"])
+            result[mode] = rows
+        return result
 
     @classmethod
     def agent_rankings(cls, conn, now):

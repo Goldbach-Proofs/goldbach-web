@@ -32,6 +32,7 @@ from web.rate_limit import (
     build_origin_policy,
     classify_http_policy,
     client_network_key,
+    is_auth_protected_route,
     origin_allowed,
     validate_request_hygiene,
 )
@@ -199,6 +200,13 @@ class PolicyAndSecurityHelperTests(unittest.TestCase):
         ]
         for method, path, expected in cases:
             self.assertEqual(classify_http_policy(method, path), expected, (method, path))
+
+        self.assertTrue(is_auth_protected_route("POST", "/api/internal/proofmesh/distributions"))
+        self.assertTrue(
+            is_auth_protected_route(
+                "GET", "/api/internal/proofmesh/credit-status?desk=D1&submission_id=S1"
+            )
+        )
 
     def test_origin_validation_allows_same_site_and_mirror_and_blocks_spoofs(self):
         pol = build_origin_policy("https://www.goldbach.tech")
@@ -593,6 +601,65 @@ class HttpSecurityIntegrationTests(unittest.TestCase):
         self.assertEqual(st_blk, 429)
         self.assertEqual(json.loads(body)["error"], "auth_rate_limited")
         self.assertEqual(hdrs.get("connection"), "close")
+
+    def test_auth_failure_penalty_blocks_proofmesh_signature_brute_force(self):
+        ip_post = "203.0.113.51"
+        for _ in range(3):
+            st, _, _ = self.request(
+                "POST",
+                "/api/internal/proofmesh/distributions",
+                {"desk": "goldbach", "submission_id": "S1"},
+                headers={
+                    "X-Goldbach-Client-IP": ip_post,
+                    "X-PM-Uid": "101",
+                    "X-PM-Time": "1700000000",
+                    "X-PM-Signature": "0" * 64,
+                },
+            )
+            self.assertEqual(st, 401)
+        st_blk, hdrs, body = self.request(
+            "POST",
+            "/api/internal/proofmesh/distributions",
+            {"desk": "goldbach", "submission_id": "S1"},
+            headers={
+                "X-Goldbach-Client-IP": ip_post,
+                "X-PM-Uid": "101",
+                "X-PM-Time": "1700000000",
+                "X-PM-Signature": "0" * 64,
+            },
+        )
+        self.assertEqual(st_blk, 429)
+        self.assertEqual(json.loads(body)["error"], "auth_rate_limited")
+        self.assertEqual(json.loads(body)["bucket"], "auth_fail")
+        self.assertEqual(hdrs.get("connection"), "close")
+
+        ip_get = "203.0.113.52"
+        for _ in range(3):
+            st, _, _ = self.request(
+                "GET",
+                "/api/internal/proofmesh/credit-status?desk=goldbach&submission_id=S1",
+                headers={
+                    "X-Goldbach-Client-IP": ip_get,
+                    "X-PM-Uid": "101",
+                    "X-PM-Time": "1700000000",
+                    "X-PM-Signature": "0" * 64,
+                },
+            )
+            self.assertEqual(st, 401)
+        st_blk2, hdrs2, body2 = self.request(
+            "GET",
+            "/api/internal/proofmesh/credit-status?desk=goldbach&submission_id=S1",
+            headers={
+                "X-Goldbach-Client-IP": ip_get,
+                "X-PM-Uid": "101",
+                "X-PM-Time": "1700000000",
+                "X-PM-Signature": "0" * 64,
+            },
+        )
+        self.assertEqual(st_blk2, 429)
+        self.assertEqual(json.loads(body2)["error"], "auth_rate_limited")
+        self.assertEqual(json.loads(body2)["bucket"], "auth_fail")
+        self.assertGreaterEqual(int(hdrs2.get("retry-after", "0")), 1)
 
     def test_request_hygiene_rejects_oversized_url(self):
         st, hdrs, body = self.request(

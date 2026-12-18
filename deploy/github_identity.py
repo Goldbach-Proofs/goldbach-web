@@ -7,8 +7,10 @@ import re
 import secrets
 import sqlite3
 if __package__:
+    from .web import http_pool
     from .web.three_db_guard import connect_service
 else:
+    from web import http_pool
     from web.three_db_guard import connect_service
 import time
 import urllib.error
@@ -100,7 +102,8 @@ def github_json(url, *, form=None, token=None, attempts=3, timeout=10):
     for attempt in range(attempts):
         request = urllib.request.Request(url, data=data, headers=headers)
         try:
-            with urllib.request.build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
+            opener = urllib.request.build_opener(_NoRedirect(), http_pool.PooledHTTPSHandler())
+            with opener.open(request, timeout=timeout) as response:
                 raw = response.read(MAX_BYTES + 1)
             result = json.loads(raw) if len(raw) <= MAX_BYTES else None
             if isinstance(result, dict):
@@ -108,6 +111,10 @@ def github_json(url, *, form=None, token=None, attempts=3, timeout=10):
             logging.warning("GitHub %s returned unexpected JSON payload (attempt %d/%d)", endpoint, attempt + 1, attempts)
             break
         except urllib.error.HTTPError as exc:
+            try:
+                exc.close()
+            except Exception:
+                pass
             logging.warning("GitHub %s returned HTTP %s (attempt %d/%d)", endpoint, exc.code, attempt + 1, attempts)
             if exc.code not in _RETRYABLE_GITHUB_STATUSES or attempt + 1 >= attempts:
                 break

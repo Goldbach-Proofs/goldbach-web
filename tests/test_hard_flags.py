@@ -473,6 +473,29 @@ class HardFlagCoreTests(unittest.TestCase):
             legacy_ns = SimpleNamespace(_conn=legacy, _lock=nullcontext())
             self.assertEqual(PlatformStore.rankings(legacy_ns, limit=200), [])
 
+    def test_post_rejected_on_read_only_hard_flag_routes(self):
+        st, created = self._call(
+            "POST",
+            "/api/v1/tasks/L-goldbach-hard-case-1/hard-flag",
+            {"reason_short": "依赖未证猜想前置", "model": "gpt-5"},
+            token=self.alice_tok,
+        )
+        self.assertEqual(st, 201)
+        fid = created["flag_id"]
+
+        for path, tok in (
+            ("/api/v1/hard-flags", self.pub_tok),
+            ("/api/v1/hard-flags/my-permission", self.alice_tok),
+            (f"/api/v1/hard-flags/{fid}", self.pub_tok),
+            ("/api/v1/admin/hard-flag-permissions", self.admin_tok),
+        ):
+            with self.subTest(path=path):
+                get_st, _ = self._call("GET", path, token=tok)
+                self.assertEqual(get_st, 200)
+                post_st, post_data = self._call("POST", path, {"unexpected": True}, token=tok)
+                self.assertEqual(post_st, 404)
+                self.assertEqual(post_data["error"], "not_found")
+
 
 class HardFlagThreeDbFullSceneTests(unittest.TestCase):
     def _build_three_db_fixture(self, parent: Path) -> tuple[Path, Path, str]:

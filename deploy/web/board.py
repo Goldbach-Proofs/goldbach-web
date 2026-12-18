@@ -43,17 +43,17 @@ TASK_DETAIL_FIELDS = (
     "depends_on", "unproved_deps", "readiness", "blocking_count", "reduction_progress",
     "static_reductions", "cut_imports", "cuts", "cut_origin",
     "takes_cuts", "cut_reason", "claims_closed_reason", "depth", "reductions_live", "refutation", "assembly",
-    "hard_flag",
+    "hard_flag", "rating_summary",
 )
 BOARD_TASK_FIELDS = (
     "plain_statement", "route_id", "route_parent", "track", "program", "role", "depends_on",
     "parallel", "challenge_only", "answer_review", "reward_pool", "claims_closed_reason",
-    "hard_flag",
+    "hard_flag", "rating_summary",
 )
 AVAILABLE_TASK_FIELDS = (
     "id", "answer_review", "plain_statement", "track", "role",
     "challenge_only", "takes_cuts", "cut_reason", "brief",
-    "depends_on", "unproved_deps", "reduction_progress", "hard_flag",
+    "depends_on", "unproved_deps", "reduction_progress", "hard_flag", "rating_summary",
 )
 
 
@@ -646,12 +646,18 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
         if hasattr(desk, "prefetch_external_state"):
             options["external_state"] = desk.prefetch_external_state()
         hard_flags = {}
+        rating_summaries = {}
         cp = getattr(app, "CONTROL_PLANE", None)
         if cp is not None and hasattr(cp.store, "active_hard_flags_for_desk"):
             try:
                 hard_flags = cp.store.active_hard_flags_for_desk(desk.slug)
             except Exception:
                 hard_flags = {}
+        if cp is not None and hasattr(cp.store, "task_rating_summaries_for_desk"):
+            try:
+                rating_summaries = cp.store.task_rating_summaries_for_desk(desk.slug)
+            except Exception:
+                rating_summaries = {}
         merged = getattr(desk, "three_db_lifecycle", None) is not None
         reader = desk.transaction() if merged else closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True))
         with reader as conn:
@@ -792,13 +798,16 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                     "resolved": key in resolved,
                     "route_id": app.TASK_ROUTE.get(gap.get("route_parent", key), "unclassified"),
                     "hard_flag": hf,
+                    "rating_summary": rating_summaries.get(key),
                 })
-    accepted = sum(gap["proved"] for gap in gaps)
     desk_status = desk.public_status()
     if hidden:
         private_ids = frozenset(hidden)
+        if board and desk is app.DESK:
+            gaps = _public_board_rows(gaps, private_ids)
         desk_status["activities"] = [row for row in desk_status["activities"] if row.get("lemma_id") not in private_ids]
         desk_status["assignments"] = {k: v for k, v in desk_status["assignments"].items() if k not in private_ids}
+    accepted = sum(gap["proved"] for gap in gaps)
     rankings = desk_status["rankings"]
     agent_rankings = desk_status["agent_rankings"]
     _store_rankings_snapshot(cache, desk, (rankings, agent_rankings), start_gen)
@@ -858,6 +867,22 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
             "attempts": attempts,
         },
     }
+
+
+def _public_board_rows(gaps, hidden):
+    """Keep hidden IDs out of the public index and its edges, including cross-desk references."""
+    visible = []
+    for gap in gaps:
+        if gap["id"] in hidden:
+            continue
+        if gap.get("route_parent") in hidden:
+            gap = gap.copy()
+            del gap["route_parent"]
+        parents = gap.get("depends_on") or ()
+        if any(p in hidden for p in parents):
+            gap = dict(gap, depends_on=[p for p in parents if p not in hidden])
+        visible.append(gap)
+    return visible
 
 
 def task_index(gap, *, delta):
@@ -1479,7 +1504,7 @@ def _overview_counts(primary_desk, desk, data):
     return routes, programs, panels, available, deadlines
 
 
-def board_overview(primary_desk, desk, data, lang=None, known_tracks=None, *, cache=None):
+def board_overview(primary_desk, desk, data, lang=None, known_tracks=None, *, cache=None, atlas=None):
     meta = _matching_meta(cache, desk, data)
     key = ("overview", desk is primary_desk)
     routes, programs, panels, available, deadlines = _snapshot_view(
@@ -1496,6 +1521,11 @@ def board_overview(primary_desk, desk, data, lang=None, known_tracks=None, *, ca
         "panel_counts": {k: counts.copy() for k, counts in panels.items()},
         "available": available,
     }
+    if atlas is not None and desk is primary_desk:
+        receipt = atlas.descriptor(desk, data)
+        if receipt is not None:
+            name, descriptor = receipt
+            overview[name] = descriptor
     if lang:
         overview["desk"].pop("leaderboard", None)
         tracks_token = data.get("tracks_revision") or data.get("catalogue_revision")
@@ -1531,7 +1561,7 @@ def _catalogue_manifest(desk, data):
     return manifest, token, indexes
 
 
-def catalogue_status(desk, data, query, *, cache=None):
+def catalogue_status(desk, data, query, *, cache=None, for_json=False):
     progress = {
         "catalogue_revision": data["catalogue_revision"],
         "desk": {"assignments": data["desk"]["assignments"]},
@@ -1550,9 +1580,12 @@ def catalogue_status(desk, data, query, *, cache=None):
         return progress
     # Index positions are valid only for this exact ordered manifest, including generated cuts.
     progress["manifest_sha256"] = token
-    progress.update({field: positions.copy() for field, positions in indexes.items()})
+    # The HTTP serializer only reads these rows. Keep independent, mutable lists
+    # for callers that work with the Python payload directly.
+    for field, positions in indexes.items():
+        progress[field] = positions if for_json else positions.copy()
     if query.get("known_manifest") != token:
-        progress["manifest"] = [list(row) for row in manifest]
+        progress["manifest"] = manifest if for_json else [list(row) for row in manifest]
     return progress
 
 

@@ -154,6 +154,9 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             ("goldbach-grh-circle-toolkit", "https://github.com/goldbach-proofs-resources/goldbach-grh-circle-toolkit"),
             ("goldbach-review-bots", "https://github.com/goldbach-proofs-resources/goldbach-review-bots"),
             ("goldbach-desk-index", "https://github.com/goldbach-proofs-resources/goldbach-desk-index"),
+            ("goldbach-swarm-kit", "https://github.com/top-ace/goldbach-swarm-kit"),
+            ("goldbach-tech-community-analytics", "https://github.com/goldbach-proofs-resources/goldbach-tech-community-analytics"),
+            ("Relic · Goldbach Campaign", "https://github.com/Hongyi-Du/Relic-Plugins/tree/main/plugins/relic/templates/goldbach-campaign"),
         )
         # The mirror proxy strips /goldbach/ before dispatching to the runtime.
         for host in ("www.goldbach.tech", "www.movan.tech"):
@@ -181,6 +184,18 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
                     self.assertIn("3 + 97 = 100", html)
                     self.assertIn('name="viewport"', html)
                     self.assertIn('lang="en"' if lang == "en" else 'lang="zh', html)
+                    daily_heading = "社区每日观察" if lang == "zh" else "Daily community digest"
+                    self.assertIn(f'<h2 id="showcase-daily-title">{daily_heading}</h2>', html)
+                    self.assertIn('class="showcase-daily"', html)
+                    self.assertIn('.showcase-daily {', html)
+                    self.assertIn(
+                        'href="https://goldbach-proofs-resources.github.io/goldbach-tech-community-analytics/latest.html" rel="noreferrer"',
+                        html,
+                    )
+                    self.assertIn(
+                        'href="https://goldbach-proofs-resources.github.io/goldbach-tech-community-analytics/" rel="noreferrer"',
+                        html,
+                    )
 
     def test_01_original_frontend_and_legacy_routes_preserved(self) -> None:
         # Homepage MUST serve the original rich Goldbach frontend (not a stub dashboard)
@@ -507,6 +522,10 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         self.assertEqual(store.get_verified_imports_bytes(), imports)
 
     def test_07_legacy_goldbach_cli_submits_dynamic_task_via_desk_upload(self) -> None:
+        ControlPlaneIntegrationTests._verify_dynamic_task_through_legacy_cli(self)
+
+    def _verify_dynamic_task_through_legacy_cli(self, tid='L-goldbach-red-b-rough-three-damping',
+                                                stmt='∀ n : Nat, n = n', lease_token='t' * 43):
         import struct
         import time
         from web.desk.protocol import contributor_pass
@@ -516,8 +535,6 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         worker_tok = cp.store.issue_token("ci-worker-dyn", ["worker"], label="test-dyn-worker")
 
         # 1) Publish a dynamic task (not in local Git research/gaps.json!)
-        tid = "L-goldbach-red-b-rough-three-damping"
-        stmt = "∀ n : Nat, n = n"
         st, _, raw = self._req(
             "POST",
             "/api/v1/tasks",
@@ -554,7 +571,6 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         proof_src = f"theorem {gap['module']} : ({stmt}) := fun _ => rfl\n"
         proof_bytes = proof_src.encode("utf-8")
         source_sha = hashlib.sha256(proof_bytes).hexdigest()
-        lease_token = "t" * 43
         auth_pass = contributor_pass(self.rt.current_app.SECRET, 12345, "matthew-test", int(time.time()) + 3600)
 
         agent = {"model": "gpt-5", "harness": "codex", "harness_version": "1.0",

@@ -31,8 +31,10 @@ from threading import Thread
 from urllib.request import Request, urlopen
 
 if __package__:
+    from .web import supporter_index
     from .web.three_db_guard import connect_service
 else:
+    from web import supporter_index
     from web.three_db_guard import connect_service
 
 # The board ships its own stylesheet inline: site.css is pinned by the CDN publication receipt
@@ -318,6 +320,8 @@ def store_orders(db, items, *, source, confirmed, now=None):
                    WHERE out_trade_no=? AND (confirmed=0 OR total_cents!=? OR status!=? OR remark!=?)""",
                 (*row[:8], order["out_trade_no"], order["total_cents"], order["status"], order["remark"]),
             ).rowcount
+    if confirmed and (inserted or updated):
+        set_sync(db, "supporters_revision", os.urandom(16).hex())
     return inserted, updated
 
 
@@ -340,6 +344,8 @@ def store_sponsors(db, items):
              _stamp(item.get("first_pay_time") or item.get("create_time")), _stamp(item.get("last_pay_time"))),
         )
         written += 1
+    if written:
+        set_sync(db, "supporters_revision", os.urandom(16).hex())
     return written
 
 
@@ -519,41 +525,53 @@ def _directives(remark):
     return "匿名" in text, hidden, message
 
 
-def _amount(cents_value, shown, T):
-    if shown:
-        return f'<div class="amount"><strong>¥{_yuan(cents_value)}</strong></div>'
-    return f'<div class="amount hidden"><strong>{T["hidden_amount"]}</strong></div>'
-
-
 def _entry(row, T, *, with_date):
+    """Apply display directives before either HTML or JSON serialization."""
     anonymous, hidden, message = _directives(row["remark"])
-    name = T["anon"] if anonymous or not row["name"] else row["name"]
-    initial = T["anon_initial"] if anonymous or not row["name"] else name[:1].upper()
-    who = f'<strong>{escape(name)}</strong>'
-    if message:
-        who += f'<span class="msg">{escape(message)}</span>'
-    stamp = _clock(row["created_at"], "%m-%d %H:%M" if with_date else "%H:%M")
-    return (f'<li class="entry"><time>{stamp}</time>'
-            f'<span class="avatar{" anon" if anonymous or not row["name"] else ""}" aria-hidden="true">{escape(initial)}</span>'
-            f'<div class="who">{who}</div>{_amount(row["total_cents"], not hidden, T)}</li>')
+    anonymous = anonymous or not row["name"]
+    name = T["anon"] if anonymous else row["name"]
+    return {
+        "name": name, "anonymous": anonymous,
+        "initial": T["anon_initial"] if anonymous else name[:1].upper(),
+        "message": message, "amount": None if hidden else "¥" + _yuan(row["total_cents"]),
+        "time": _clock(row["created_at"], "%m-%d %H:%M" if with_date else "%H:%M"),
+    }
 
 
 def _supporter(row, T):
     name = row["name"] or T["unknown_name"]
-    sub = T["supporter_sub"].format(n=row["payments"], last=_clock(row["last_at"], "%m-%d"))
-    return (f'<li class="entry no-time" data-name="{escape(name.lower())}">'
-            f'<span class="avatar" aria-hidden="true">{escape(name[:1].upper())}</span>'
-            f'<div class="who"><strong>{escape(name)}</strong><span class="sub">{escape(sub)}</span></div>'
-            f'{_amount(row["cents"], not row["hide_amount"], T)}</li>')
+    return {
+        "name": name, "initial": name[:1].upper(), "anonymous": False,
+        "subtitle": T["supporter_sub"].format(n=row["payments"], last=_clock(row["last_at"], "%m-%d")),
+        "amount": None if row["hide_amount"] else "¥" + _yuan(row["cents"]),
+    }
 
 
 def _anon_group(count, T):
-    label = T["anon_group"]
-    sub = T["anon_group_sub"].format(n=count)
-    return (f'<li class="entry no-time" data-name="{escape(label.lower())}" data-anon="1">'
-            f'<span class="avatar anon" aria-hidden="true">{T["anon_initial"]}</span>'
-            f'<div class="who"><strong>{escape(label)}</strong><span class="sub">{escape(sub)}</span></div>'
-            f'{_amount(0, False, T)}</li>')
+    return {"name": T["anon_group"], "initial": T["anon_initial"], "anonymous": True,
+            "subtitle": T["anon_group_sub"].format(n=count), "amount": None}
+
+
+def _entry_html(item, T):
+    attrs = 'class="entry"'
+    stamp = ""
+    if "time" in item:
+        stamp = f'<time>{item["time"]}</time>'
+    else:
+        attrs = f'class="entry no-time" data-name="{escape(item["name"].lower())}"'
+        if item["anonymous"]:
+            attrs += ' data-anon="1"'
+    who = f'<strong>{escape(item["name"])}</strong>'
+    if item.get("message"):
+        who += f'<span class="msg">{escape(item["message"])}</span>'
+    if item.get("subtitle"):
+        who += f'<span class="sub">{escape(item["subtitle"])}</span>'
+    hidden = item["amount"] is None
+    amount = T["hidden_amount"] if hidden else item["amount"]
+    return (f'<li {attrs}>{stamp}'
+            f'<span class="avatar{" anon" if item["anonymous"] else ""}" aria-hidden="true">{escape(item["initial"])}</span>'
+            f'<div class="who">{who}</div>'
+            f'<div class="amount{" hidden" if hidden else ""}"><strong>{amount}</strong></div></li>')
 
 
 def _empty_state(title, text, T):
@@ -589,65 +607,64 @@ def _supporters(db):
     return [row for row in rows if not row["anonymous"]], [row for row in rows if row["anonymous"]]
 
 
-def _panel(db, T, tab, page, query, now, size):
-    """One page of one tab: row markup plus the labels the browser needs to keep paging."""
+def _panel(db, T, tab, page, query, now, size, *, path, structured=False):
+    """Keep the existing HTML contract and offer the same public rows as data."""
     today = datetime.fromtimestamp(now, CN_TZ)
     start_today = int(today.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
     start_month = int(today.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
-    data = {"tab": tab, "page": page, "pages": 1, "total": 0, "html": "", "empty": True,
+    data = {"tab": tab, "page": page, "pages": 1, "total": 0, "empty": True,
             "count_label": "", "more_label": "", "empty_title": "", "empty_text": ""}
     if tab == "all":
-        named, anonymous = _supporters(db)
-        if query:
-            needle = query.casefold()
-            named = [row for row in named if needle in (row["name"] or "").casefold()]
-            anonymous = []
-        rows = [_supporter(row, T) for row in named]
-        if anonymous:
-            rows.append(_anon_group(len(anonymous), T))
-        total = len(rows)
-        pages = max(1, -(-total // size))
-        page = min(page, pages)
-        count = len(named) + len(anonymous)
+        rows, named, anonymous, page, pages = supporter_index.page(db, path, _supporters, query, page, size)
+        total = named + int(bool(anonymous))
+        count = named + anonymous
+        items = [_supporter(row, T) for row in rows]
+        if anonymous and page == pages:
+            items.append(_anon_group(anonymous, T))
         data.update({
             "pages": pages, "total": total, "empty": total == 0,
-            "html": "".join(rows[(page - 1) * size: page * size]),
             "count_label": (T["found"] if query else T["total_count"]).format(n=count),
             "empty_title": T["no_result_title"].format(q=query) if query else T["all_empty"][0],
             "empty_text": T["no_result_text"] if query else T["all_empty"][1],
         })
     else:
         since = start_today if tab == "today" else start_month
-        count, _cents = _orders_total(db, since)
+        count = db.execute("SELECT COUNT(*) FROM afdian_orders "
+                           "WHERE confirmed=1 AND status=2 AND created_at>=?", (since,)).fetchone()[0]
         pages = max(1, -(-count // size))
         page = min(page, pages)
         rows = _orders_page(db, since, page, size)
+        items = [_entry(row, T, with_date=(tab == "month")) for row in rows]
         empty = T["empty_today"] if tab == "today" else T["empty_month"]
         data.update({
             "pages": pages, "total": count, "empty": count == 0,
-            "html": "".join(_entry(row, T, with_date=(tab == "month")) for row in rows),
             "count_label": T["payments_count"].format(n=count),
             "empty_title": empty[0], "empty_text": empty[1],
         })
+    if structured:
+        data["items"] = items
+    else:
+        data["html"] = "".join(_entry_html(item, T) for item in items)
     data["page"] = page
     if data["pages"] > page:
         data["more_label"] = T["load_more"].format(n=data["total"] - page * size)
     return data
 
 
-def panel(path, lang, tab="today", page=1, query="", *, now=None, size=PAGE_SIZE):
+def panel(path, lang, tab="today", page=1, query="", *, now=None, size=PAGE_SIZE, structured=False):
     """Render one page of one tab for the browser's incremental requests."""
     if not enabled():
-        return {"tab": tab, "page": 1, "pages": 1, "total": 0, "html": "", "empty": True,
-                "count_label": "", "more_label": "", "empty_title": "", "empty_text": ""}
+        return {"tab": tab, "page": 1, "pages": 1, "total": 0, "empty": True,
+                "count_label": "", "more_label": "", "empty_title": "", "empty_text": "",
+                **({"items": []} if structured else {"html": ""})}
     T = TEXT["zh" if lang == "zh" else "en"]
     now = int(time.time()) if now is None else int(now)
     page = max(1, int(page))
     size = max(1, min(int(size), 50))
     query = (query or "").strip()[:40]
-    with closing(connect_service(path, timeout=30)) as db:
+    with closing(connect_service(path, timeout=30, pooled_read=True)) as db:
         db.row_factory = sqlite3.Row
-        return _panel(db, T, tab, page, query, now, size)
+        return _panel(db, T, tab, page, query, now, size, path=path, structured=structured)
 
 
 def _panel_html(data, T, *, tab, search=""):
@@ -688,10 +705,10 @@ def board(path, lang, *, now=None, size=PAGE_SIZE, prefix=""):
     search = (f'<div class="donations-search"><input type="search" id="donations-q" '
               f'placeholder="{escape(T["search_placeholder"])}" aria-label="{escape(T["search_label"])}" '
               f'autocomplete="off" maxlength="40"></div>')
-    with closing(connect_service(path, timeout=30)) as db:
+    with closing(connect_service(path, timeout=30, pooled_read=True)) as db:
         db.row_factory = sqlite3.Row
         panels = "".join(
-            _panel_html(_panel(db, T, tab, 1, "", now, size), T, tab=tab, search=search if tab == "all" else "")
+            _panel_html(_panel(db, T, tab, 1, "", now, size, path=path), T, tab=tab, search=search if tab == "all" else "")
             for tab in ("today", "month", "all"))
     tabs = "".join(
         f'<button type="button" data-donations-tab="{key}" aria-pressed="{"true" if key == "today" else "false"}">'

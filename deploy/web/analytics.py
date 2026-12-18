@@ -25,6 +25,8 @@ CLICK_DIMENSIONS = {
     ('zhihu', 'story_discussion', 'q2111218798225253899'),
     ('zhihu', 'story_discussion', 'q2113745664840679634'),
     ('zhihu', 'news_dialog', 'q2113745664840679634'),
+    ('zhihu', 'news_dialog', 'p2115910517739082842'),
+    ('zhihu', 'story_discussion', 'p2115910517739082842'),
     ('zhihu', 'hero_origin', 'ai_works'),
     ('zhihu', 'hero_colophon', 'initiator'),
     ('zhihu', 'hero_colophon', 'science'),
@@ -39,7 +41,7 @@ CLICK_DIMENSIONS = {
 }
 COPY_DIMENSIONS = ('goldbach', 'copy', 'clipboard')
 CLIENT_FIELDS = {'client_event_id', 'event_type', 'partner_id', 'placement_id', 'destination_id'}
-ZHIHU_CONTENT = {'2108591052059665116', '2111218798225253899', '2113745664840679634'}
+ZHIHU_CONTENT = {'2108591052059665116', '2111218798225253899', '2113745664840679634', '2115910517739082842'}
 LANDINGS = {'/': 'home', '/community/': 'community', '/problems/': 'problems',
             '/versions': 'versions', '/research-changes': 'research_changes',
             f'/problems/{TWIN_PRIMES_SLUG}/': 'problem'}

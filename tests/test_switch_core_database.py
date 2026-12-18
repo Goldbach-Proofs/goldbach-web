@@ -8,6 +8,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+import uuid
 
 from deploy.web import core_postgres
 from ops import switch_core_database as switch
@@ -107,6 +108,98 @@ class OperatorConnectionTests(unittest.TestCase):
             self.owner.write_text(make_conninfo(dsn, dbname="template1" if database != "template1" else "postgres"))
             with self.assertRaisesRegex(ValueError, "databases differ"), workspace.operator_connections("staging"):
                 self.fail("accepted two different databases")
+
+    def test_swap_writable_rejects_same_schema_and_checks_rowcount(self):
+        schema_a = "core_" + "a" * 32
+        schema_b = "core_" + "b" * 32
+        with self.assertRaisesRegex(ValueError, "same PostgreSQL core schema"):
+            workspace.swap_writable("staging", disable=(schema_a, 1), enable=(schema_a, 1))
+
+        executed = []
+
+        class FakeResult:
+            def __init__(self, rowcount):
+                self.rowcount = rowcount
+
+        class FakePG:
+            def __init__(self, rowcounts):
+                self._rowcounts = list(rowcounts)
+                self.in_tx = 0
+
+            @contextmanager
+            def transaction(self):
+                self.in_tx += 1
+                try:
+                    yield
+                finally:
+                    self.in_tx -= 1
+
+            def execute(self, sql, params):
+                executed.append((self.in_tx, sql, params))
+                return FakeResult(self._rowcounts.pop(0))
+
+        @contextmanager
+        def fake_ops(_env):
+            yield None, fake_pg
+
+        fake_pg = FakePG([1, 1])
+        with patch.object(workspace, "operator_connections", fake_ops):
+            workspace.swap_writable("staging", disable=(schema_a, 7), enable=(schema_b, 3))
+        self.assertEqual(len(executed), 2)
+        self.assertTrue(all(in_tx == 1 for in_tx, _, _ in executed))
+        self.assertIn(f'"{schema_a}".core_authority SET writable=false', executed[0][1])
+        self.assertEqual(executed[0][2], (7,))
+        self.assertIn(f'"{schema_b}".core_authority SET writable=true', executed[1][1])
+        self.assertEqual(executed[1][2], (3,))
+
+        fake_pg = FakePG([1, 0])
+        with patch.object(workspace, "operator_connections", fake_ops):
+            with self.assertRaisesRegex(ValueError, "Previous PostgreSQL core"):
+                workspace.swap_writable("staging", disable=(schema_a, 7), enable=(schema_b, 3))
+
+    @unittest.skipUnless(os.environ.get("GOLDBACH_TEST_POSTGRES"), "requires disposable PostgreSQL")
+    def test_swap_writable_postgres_atomic_and_rollback(self):
+        import psycopg
+
+        dsn = os.environ["GOLDBACH_TEST_POSTGRES"]
+        self.web.write_text(dsn)
+        self.owner.write_text(dsn)
+        schema_a = "core_" + uuid.uuid4().hex
+        schema_b = "core_" + uuid.uuid4().hex
+        pg = psycopg.connect(dsn, autocommit=True)
+        self.addCleanup(pg.close)
+        for name in (schema_a, schema_b):
+            self.addCleanup(pg.execute, f"DROP SCHEMA IF EXISTS {pg_schema.ident(name)} CASCADE")
+            pg.execute(f"CREATE SCHEMA {pg_schema.ident(name)}")
+            pg.execute(
+                f"CREATE TABLE {pg_schema.ident(name)}.core_authority ("
+                "singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton), "
+                "writable boolean NOT NULL, "
+                "generation bigint NOT NULL)"
+            )
+        pg.execute(f"INSERT INTO {pg_schema.ident(schema_a)}.core_authority VALUES (true, true, 7)")
+        pg.execute(f"INSERT INTO {pg_schema.ident(schema_b)}.core_authority VALUES (true, false, 3)")
+
+        def state_of(name):
+            return pg.execute(
+                f"SELECT writable, generation FROM {pg_schema.ident(name)}.core_authority WHERE singleton"
+            ).fetchone()
+
+        with patch.dict(os.environ, WEB_ENV="staging"):
+            workspace.swap_writable("staging", disable=(schema_a, 7), enable=(schema_b, 3))
+            self.assertEqual(state_of(schema_a), (False, 7))
+            self.assertEqual(state_of(schema_b), (True, 3))
+
+            # If the second schema check fails, the first schema update must roll back atomically.
+            with self.assertRaisesRegex(ValueError, "Previous PostgreSQL core"):
+                workspace.swap_writable("staging", disable=(schema_b, 3), enable=(schema_a, 999))
+            self.assertEqual(state_of(schema_b), (True, 3))
+            self.assertEqual(state_of(schema_a), (False, 7))
+
+            workspace.swap_writable("staging", disable=(schema_b, 3))
+            self.assertEqual(state_of(schema_b), (False, 3))
+            workspace.swap_writable("staging", enable=(schema_a, 7))
+            self.assertEqual(state_of(schema_a), (True, 7))
 
 
 class ProductionCoreCompatibilityTests(unittest.TestCase):

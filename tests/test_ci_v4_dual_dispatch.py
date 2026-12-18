@@ -32,6 +32,8 @@ class _FakeCiV4Client(ci_v4.CiV4Client):
         self.submitted: list[tuple[dict, bytes | None]] = []
         self.cancelled: list[tuple[str, str]] = []
         self.job_logs: dict[str, bytes] = {}
+        self.remote_jobs: dict[str, dict | Exception] = {}
+        self.queried_jobs: list[str] = []
         self.log_error: Exception | None = None
         self.next_error: Exception | None = None
 
@@ -46,6 +48,15 @@ class _FakeCiV4Client(ci_v4.CiV4Client):
     def cancel_job(self, job_id: str, reason: str = "cancelled"):
         self.cancelled.append((job_id, reason))
         return 200, {"job_id": job_id, "cancelled": True}
+
+    def get_job(self, job_id: str, *, timeout_s: float = 10.0):
+        self.queried_jobs.append(job_id)
+        entry = self.remote_jobs.get(job_id)
+        if entry is None:
+            raise ci_v4.CiV4HttpError(404, {"detail": {"code": "job_not_found", "message": f"unknown job {job_id}"}})
+        if isinstance(entry, Exception):
+            raise entry
+        return 200, dict(entry)
 
     def get_job_log(
         self,
@@ -238,7 +249,7 @@ class TestCiV4DualDispatch(unittest.TestCase):
 
         for scopes, profile in (
             (["submit"], "standard"),
-            (["submit", "publish"], "extended"),
+            (["submit", "publish"], "publish"),
             (["submit", "priority_queue"], "extended"),
             (["admin"], "admin"),
             (["super_admin"], "admin"),
@@ -248,11 +259,28 @@ class TestCiV4DualDispatch(unittest.TestCase):
                 auth = {"Authorization": f"Bearer {token}"}
                 policy_request = _FakeHandler("GET", "/api/v1/policy", headers=auth)
                 self.cp.handle_request(policy_request, "GET")
-                self.assertEqual(policy_request.json()["bundle_profile"], profile)
-                self.assertEqual(
-                    policy_request.json()["max_bundle_decompressed_bytes"],
-                    policy.MAX_DECOMPRESSED_BYTES if profile == "standard" else policy.EXTENDED_DECOMPRESSED_BYTES,
+                policy_document = policy_request.json()
+                self.assertEqual(policy_document["bundle_profile"], profile)
+                archive_limit = (
+                    policy.MAX_BUNDLE_ARCHIVE_BYTES
+                    if profile in ("publish", "admin")
+                    else policy.DEFAULT_MAX_BUNDLE_ARCHIVE_BYTES
                 )
+                self.assertEqual(policy_document["max_bundle_archive_bytes"], archive_limit)
+                self.assertEqual(policy_document["allow_precompiled"], profile == "admin")
+                self.assertEqual(
+                    policy_document["max_bundle_decompressed_bytes"],
+                    policy.MAX_DECOMPRESSED_BYTES if profile == "standard" else (
+                        policy.EXTENDED_DECOMPRESSED_BYTES if profile == "extended" else policy.LARGE_BUNDLE_BYTES
+                    ),
+                )
+                oversized = _FakeHandler(
+                    "POST",
+                    f"/api/v1/submissions?task_id={task_id}",
+                    headers={**auth, "Content-Length": str(archive_limit + 1)},
+                )
+                self.cp.handle_request(oversized, "POST")
+                self.assertEqual(oversized.status, 413, oversized.json())
                 for content_type, body in bodies:
                     request = _FakeHandler(
                         "POST",
@@ -440,6 +468,55 @@ class TestCiV4DualDispatch(unittest.TestCase):
                     actor=self.alice,
                 )
             self.assertEqual(cm_imp.exception.code, "static_guard_failed")
+
+    def test_task_freezes_desk_baseline_and_proof_flags(self) -> None:
+        term_module = "YesMetaZFC.Tactic.ObtainDep"
+        tactic_module = "YesMetaZFC.Tactic.Balance"
+        manifest = json.dumps({"modules": {term_module: {}, tactic_module: {}}}).encode()
+        identity = hashlib.sha256(manifest).hexdigest()
+        index_path = self.state_dir / "verification-baselines" / f"{identity}.json"
+        index_path.parent.mkdir()
+        index_path.write_bytes(manifest)
+        settings = {"flags": ["without-mathlib"], "baseline_id": identity}
+        settings_path = self.state_dir / "verification-desks.json"
+        settings_path.write_text(json.dumps({"goldbach": settings}))
+        task_id = "L-goldbach-baseline"
+        body = "(pack⟨0, 1⟩ : Nat × Nat).1 = 0 ∧ True"
+        task = {
+            "id": task_id,
+            "statement": body,
+            "imports": [term_module],
+            "plain_statement": {"zh": "DSL 题面", "en": "DSL statement"},
+            "proof_flags": ["without-choice"],
+        }
+        frozen = {"flags": ["without-choice", "without-mathlib"], "baseline_id": identity}
+
+        res = self.store.create_tasks(desk="goldbach", items=[task], actor=self.alice)
+        self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 1)
+        self.assertEqual(self.fake_client.submitted[-1][0]["verification"], frozen)
+        out = self._post_v4_webhook("/api/v1/ci-v4/events", {
+            "event_id": "verified-dsl-statement",
+            "event_type": "completed",
+            "job_id": f"{res['job_id']}__s0",
+            "verdict": "accepted",
+        })
+        self.assertEqual(out.json()["verdict"], "accepted")
+        settings_path.unlink()
+        prepare = self.store.prepare_task_target(task_id)
+        self.assertEqual(prepare["task"]["proof_flags"], frozen["flags"])
+        self.assertEqual(prepare["task"]["baseline_id"], identity)
+        self.assertTrue(prepare["template"].startswith(f"import {term_module}\n\n"))
+        proof = (
+            f"import {term_module}\nimport {tactic_module}\n"
+            f"theorem {prepare['target_module']} : {body} := by\n"
+            "  balance [And.intro, rfl, True.intro]\n"
+        )
+        self.store.create_submission(
+            task_id=task_id, kind="prove", actor=self.alice,
+            files={prepare["target_file"]: proof.encode()},
+        )
+        self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 1)
+        self.assertEqual(self.fake_client.submitted[-1][0]["verification"], frozen)
 
     def test_v4_multi_statement_check_and_permanent_422_rejection(self) -> None:
         with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
@@ -1739,6 +1816,420 @@ class TestCiV4DualDispatch(unittest.TestCase):
             while not self.fake_client.cancelled and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertEqual(self.fake_client.cancelled, [(job_id, "cancelled_by_user")])
+
+    def test_admin_cancel_webhook_propagates_diagnostic_and_phase_detail_fallback(self) -> None:
+        with patch.dict(os.environ, {"GOLDBACH_CI_BACKEND": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
+            sub_res = self.store.create_submission(
+                task_id="L-goldbach-dual-a",
+                kind="prove",
+                files={"lean/Conjectures/Goldbach/DualA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := rfl\n"},
+                actor=self.alice,
+            )
+            sub_id = sub_res["submission_id"]
+            job_id = sub_res["job_id"]
+            self.cp.ci_v4_dispatcher.dispatch_pending_once()
+
+            guidance = "管理员取消：未优化超大证明，请改用 decide +kernel 并压缩依赖深度后重试。"
+            h = self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {
+                    "event_id": "evt-admin-cancel-guidance-1",
+                    "event_type": "cancelled",
+                    "job_id": job_id,
+                    "phase": "cancelled",
+                    "phase_detail": guidance,
+                    "diagnostic": guidance,
+                },
+            )
+            self.assertEqual(h.status, 200, h.resp_body)
+            sub = self.store.get_submission(sub_id, viewer=self.alice)
+            self.assertEqual(sub["state"], "cancelled")
+            self.assertEqual(sub["diagnostic"], guidance)
+
+            # Fallback when only phase_detail is populated
+            sub_res2 = self.store.create_submission(
+                task_id="L-goldbach-dual-a",
+                kind="prove",
+                files={"lean/Conjectures/Goldbach/DualA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.DualA : 1 + 1 = 2 := by decide\n"},
+                actor=self.alice,
+            )
+            sub_id2 = sub_res2["submission_id"]
+            job_id2 = sub_res2["job_id"]
+            self.cp.ci_v4_dispatcher.dispatch_pending_once()
+
+            fallback_msg = "cancelled by admin: phase_detail fallback"
+            h2 = self._post_v4_webhook(
+                "/api/v1/ci-v4/events",
+                {
+                    "event_id": "evt-admin-cancel-guidance-2",
+                    "event_type": "cancelled",
+                    "job_id": job_id2,
+                    "phase": "cancelled",
+                    "phase_detail": fallback_msg,
+                    "diagnostic": "",
+                },
+            )
+            self.assertEqual(h2.status, 200, h2.resp_body)
+            sub2 = self.store.get_submission(sub_id2, viewer=self.alice)
+            self.assertEqual(sub2["state"], "cancelled")
+            self.assertEqual(sub2["diagnostic"], fallback_msg)
+
+
+class TestCiV4StaleJobReconciler(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self._tmp.name) / "state"
+        self.token = "test-ci-v4-reconcile-token-123456"
+        self.store = PlatformStore(self.state_dir, baseline_verified_imports={"Conjectures.Goldbach.InMain": "a" * 64})
+        self.fake_client = _FakeCiV4Client(token=self.token)
+        self.cp = ControlPlane(
+            self.store,
+            public_origin="https://staging.goldbach.tech",
+            ci_v4_client=self.fake_client,
+            start_ci_v4_dispatcher=False,
+        )
+        self.admin_tok = self.store.issue_token(
+            handle="admin", scopes=["admin", "publish", "submit", "worker"], issued_by="bootstrap"
+        )
+        self.alice_tok = self.store.issue_token(handle="alice", scopes=["submit", "publish"], issued_by="admin")
+        self.admin = self.store.authenticate_token(self.admin_tok["token"])
+        self.alice = self.store.authenticate_token(self.alice_tok["token"])
+        self.store.create_tasks(
+            desk="goldbach",
+            items=[
+                {
+                    "id": "L-goldbach-rec-a",
+                    "module": "Conjectures.Goldbach.RecA",
+                    "statement": "1 + 1 = 2",
+                    "plain_statement": {"zh": "A", "en": "A"},
+                },
+                {
+                    "id": "L-goldbach-rec-b",
+                    "module": "Conjectures.Goldbach.RecB",
+                    "statement": "2 + 2 = 4",
+                    "plain_statement": {"zh": "B", "en": "B"},
+                },
+            ],
+            actor=self.admin,
+            skip_lean_check=True,
+        )
+
+    def tearDown(self) -> None:
+        self.cp.close()
+        self._tmp.cleanup()
+
+    def _age_dispatched(self, job_id: str, age_seconds: int) -> None:
+        ts = int(time.time()) - age_seconds
+        with self.store._tx():
+            self.store._conn.execute(
+                "UPDATE jobs SET created_at = ?, ci_v4_dispatched_at = ? WHERE id = ?",
+                (ts, ts, job_id),
+            )
+
+    def test_get_job_client_request_shape(self) -> None:
+        client = ci_v4.CiV4Client(base_url="https://ci.example/", token="secret-tok")
+        with patch.object(client, "_open", return_value=(200, {"job_id": "job_1", "status": "accepted"})) as opened:
+            status, doc = client.get_job("job_1__s0")
+            self.assertEqual(status, 200)
+            self.assertEqual(doc["status"], "accepted")
+            req = opened.call_args.args[0]
+            self.assertEqual(req.get_method(), "GET")
+            self.assertEqual(req.full_url, "https://ci.example/ci/v4/jobs/job_1__s0")
+            self.assertEqual(req.get_header("Authorization"), "Bearer secret-tok")
+
+    def test_reconcile_skips_fresh_jobs_and_converges_stale_accepted_with_archive(self) -> None:
+        sub_res = self.store.create_submission(
+            task_id="L-goldbach-rec-a",
+            kind="prove",
+            files={"lean/Conjectures/Goldbach/RecA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.RecA : 1 + 1 = 2 := rfl\n"},
+            actor=self.alice,
+        )
+        job_id = sub_res["job_id"]
+        sub_id = sub_res["submission_id"]
+        self.cp.ci_v4_dispatcher.dispatch_pending_once()
+
+        # Fresh job (< 30 min) must not be polled.
+        stats_fresh = self.cp.ci_v4_dispatcher.reconcile_stale_once(stale_after_s=1800)
+        self.assertEqual(stats_fresh["checked"], 0)
+        self.assertEqual(self.fake_client.queried_jobs, [])
+
+        # Age beyond 30 min; CI Master already accepted and archived the proof.
+        self._age_dispatched(job_id, 2400)
+        commit_sha = "b" * 40
+        self.fake_client.remote_jobs[job_id] = {
+            "job_id": job_id,
+            "module": "Conjectures.Goldbach.RecA",
+            "status": "accepted",
+            "verdict": "accepted",
+            "worker_id": "grh-6",
+            "attempt": 1,
+            "finished_at": "2026-12-14T12:00:00Z",
+            "diagnostic": "",
+            "manifest": {"module": "Conjectures.Goldbach.RecA", "axioms": []},
+            "metrics": {"total_ms": 4321},
+            "archive_status": "archived",
+            "archive_commit_sha": commit_sha,
+            "archive_pr_url": "https://github.com/org/repo/pull/42",
+        }
+        stats = self.cp.ci_v4_dispatcher.reconcile_stale_once(stale_after_s=1800)
+        self.assertEqual(stats["checked"], 1)
+        self.assertEqual(stats["reconciled"], 1)
+        self.assertEqual(stats["archived"], 1)
+
+        task = self.store.get_task("L-goldbach-rec-a")
+        self.assertEqual(task["status"], "proved")
+        sub = self.store.get_submission(sub_id, viewer=self.alice)
+        self.assertEqual(sub["state"], "accepted")
+        with self.store._lock:
+            vp = self.store._conn.execute(
+                "SELECT archived_commit_sha, archived_pr_url FROM verified_proofs WHERE module = ?",
+                ("Conjectures.Goldbach.RecA",),
+            ).fetchone()
+        self.assertIsNotNone(vp)
+        self.assertEqual(vp["archived_commit_sha"], commit_sha)
+        self.assertEqual(vp["archived_pr_url"], "https://github.com/org/repo/pull/42")
+
+        # Repeat pass must be a clean no-op.
+        self.fake_client.queried_jobs.clear()
+        stats2 = self.cp.ci_v4_dispatcher.reconcile_stale_once(stale_after_s=1800)
+        self.assertEqual(stats2["checked"], 0)
+        self.assertEqual(self.fake_client.queried_jobs, [])
+
+    def test_reconcile_rejected_and_cancelled_jobs(self) -> None:
+        sub1 = self.store.create_submission(
+            task_id="L-goldbach-rec-a",
+            kind="prove",
+            files={"lean/Conjectures/Goldbach/RecA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.RecA : 1 + 1 = 2 := by decide\n"},
+            actor=self.alice,
+        )
+        sub2 = self.store.create_submission(
+            task_id="L-goldbach-rec-b",
+            kind="prove",
+            files={"lean/Conjectures/Goldbach/RecB.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.RecB : 2 + 2 = 4 := rfl\n"},
+            actor=self.alice,
+        )
+        self.cp.ci_v4_dispatcher.dispatch_pending_once()
+        self._age_dispatched(sub1["job_id"], 3000)
+        self._age_dispatched(sub2["job_id"], 2900)
+
+        self.fake_client.remote_jobs[sub1["job_id"]] = {
+            "job_id": sub1["job_id"],
+            "status": "rejected",
+            "verdict": "rejected",
+            "error_code": "compile_error",
+            "diagnostic": "unsolved goals",
+            "worker_id": "grh-2",
+            "attempt": 1,
+            "finished_at": "2026-12-14T12:05:00Z",
+        }
+        self.fake_client.remote_jobs[sub2["job_id"]] = {
+            "job_id": sub2["job_id"],
+            "status": "cancelled",
+            "phase_detail": "cancelled by operator",
+            "attempt": 1,
+            "finished_at": "2026-12-14T12:06:00Z",
+        }
+
+        stats = self.cp.ci_v4_dispatcher.reconcile_stale_once(stale_after_s=1800)
+        self.assertEqual(stats["reconciled"], 2)
+        s1 = self.store.get_submission(sub1["submission_id"], viewer=self.alice)
+        self.assertEqual(s1["state"], "rejected")
+        self.assertIn("[compile_error]", s1["diagnostic"])
+        self.assertIn("unsolved goals", s1["diagnostic"])
+        s2 = self.store.get_submission(sub2["submission_id"], viewer=self.alice)
+        self.assertEqual(s2["state"], "cancelled")
+        self.assertEqual(s2["diagnostic"], "cancelled by operator")
+
+    def test_reconcile_multi_statement_check_statement_publishes_only_missing_children(self) -> None:
+        pub = self.store.create_tasks(
+            desk="goldbach",
+            items=[
+                {
+                    "id": "L-goldbach-rec-cs-1",
+                    "module": "Conjectures.Goldbach.RecCs1",
+                    "statement": "3 + 3 = 6",
+                    "plain_statement": {"zh": "CS1", "en": "CS1"},
+                },
+                {
+                    "id": "L-goldbach-rec-cs-2",
+                    "module": "Conjectures.Goldbach.RecCs2",
+                    "statement": "4 + 4 = 8",
+                    "plain_statement": {"zh": "CS2", "en": "CS2"},
+                },
+            ],
+            actor=self.alice,
+            skip_lean_check=False,
+        )
+        job_id = pub["job_id"]
+        self.cp.ci_v4_dispatcher.dispatch_pending_once()
+        # Simulate child 0 already reported via normal webhook; child 1 webhook dropped.
+        self.store.apply_ci_v4_event({
+            "event_id": "evt-cs-child-0",
+            "event_type": "completed",
+            "job_id": f"{job_id}__s0",
+            "verdict": "accepted",
+            "status": "accepted",
+            "worker_id": "stmt-1",
+        })
+        self._age_dispatched(job_id, 2400)
+        self.fake_client.remote_jobs[f"{job_id}__s1"] = {
+            "job_id": f"{job_id}__s1",
+            "status": "accepted",
+            "verdict": "accepted",
+            "worker_id": "stmt-1",
+            "attempt": 1,
+            "finished_at": "2026-12-14T12:10:00Z",
+        }
+
+        stats = self.cp.ci_v4_dispatcher.reconcile_stale_once(stale_after_s=1800)
+        self.assertEqual(self.fake_client.queried_jobs, [f"{job_id}__s1"])
+        self.assertEqual(stats["reconciled"], 1)
+        self.assertTrue(self.store.task_exists("L-goldbach-rec-cs-1"))
+        self.assertTrue(self.store.task_exists("L-goldbach-rec-cs-2"))
+        job = self.store.get_job(job_id, viewer=self.admin)
+        self.assertEqual(job["state"], "completed")
+        self.assertEqual(job["stage"], "accepted")
+
+    def test_reconcile_active_job_uses_cooldown_and_syncs_running_phase(self) -> None:
+        sub1 = self.store.create_submission(
+            task_id="L-goldbach-rec-a",
+            kind="prove",
+            files={"lean/Conjectures/Goldbach/RecA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.RecA : 1 + 1 = 2 := rfl\n"},
+            actor=self.alice,
+        )
+        sub2 = self.store.create_submission(
+            task_id="L-goldbach-rec-b",
+            kind="prove",
+            files={"lean/Conjectures/Goldbach/RecB.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.RecB : 2 + 2 = 4 := rfl\n"},
+            actor=self.alice,
+        )
+        self.cp.ci_v4_dispatcher.dispatch_pending_once()
+        self._age_dispatched(sub1["job_id"], 3600)
+        self._age_dispatched(sub2["job_id"], 3000)
+
+        self.fake_client.remote_jobs[sub1["job_id"]] = {
+            "job_id": sub1["job_id"],
+            "status": "running",
+            "phase": "compiling",
+            "worker_id": "grh-1",
+            "attempt": 1,
+        }
+        self.fake_client.remote_jobs[sub2["job_id"]] = {
+            "job_id": sub2["job_id"],
+            "status": "rejected",
+            "verdict": "rejected",
+            "diagnostic": "type mismatch",
+            "attempt": 1,
+            "finished_at": "2026-12-14T12:12:00Z",
+        }
+
+        # With limit=1, pass 1 checks sub1 (still running -> progress synced + cooldown set).
+        stats1 = self.cp.ci_v4_dispatcher.reconcile_stale_once(limit=1, stale_after_s=1800)
+        self.assertEqual(stats1["still_active"], 1)
+        self.assertEqual(stats1["progressed"], 1)
+        j1 = self.store.get_job(sub1["job_id"], viewer=self.admin)
+        self.assertEqual(j1["state"], "running")
+        self.assertEqual(j1["stage"], "compiling")
+
+        # Pass 2 skips sub1 on cooldown and converges sub2 without starvation!
+        self.fake_client.queried_jobs.clear()
+        stats2 = self.cp.ci_v4_dispatcher.reconcile_stale_once(limit=1, stale_after_s=1800)
+        self.assertEqual(self.fake_client.queried_jobs, [sub2["job_id"]])
+        self.assertEqual(stats2["reconciled"], 1)
+        self.assertEqual(self.store.get_submission(sub2["submission_id"], viewer=self.alice)["state"], "rejected")
+
+    def test_reconcile_404_missing_job_waits_for_threshold_and_transient_error_is_safe(self) -> None:
+        sub1 = self.store.create_submission(
+            task_id="L-goldbach-rec-a",
+            kind="prove",
+            files={"lean/Conjectures/Goldbach/RecA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.RecA : 1 + 1 = 2 := rfl\n"},
+            actor=self.alice,
+        )
+        sub2 = self.store.create_submission(
+            task_id="L-goldbach-rec-b",
+            kind="prove",
+            files={"lean/Conjectures/Goldbach/RecB.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.RecB : 2 + 2 = 4 := rfl\n"},
+            actor=self.alice,
+        )
+        self.cp.ci_v4_dispatcher.dispatch_pending_once()
+        # sub1: 404 on remote, aged 40 min (< 7200s missing threshold) -> should NOT fail yet.
+        self._age_dispatched(sub1["job_id"], 2400)
+        # sub2: transient 503 error (newer than sub1 so pass 1 visits both sub1 then sub2) -> should NOT fail.
+        self._age_dispatched(sub2["job_id"], 2100)
+        self.fake_client.remote_jobs[sub2["job_id"]] = ci_v4.CiV4HttpError(503, {"error": "unavailable"})
+
+        stats1 = self.cp.ci_v4_dispatcher.reconcile_stale_once(
+            stale_after_s=1800, missing_after_s=7200, respect_cooldown=False
+        )
+        self.assertEqual(stats1["missing"], 0)
+        self.assertEqual(stats1["errors"], 1)
+        self.assertEqual(self.store.get_job(sub1["job_id"], viewer=self.admin)["state"], "queued")
+        self.assertEqual(self.store.get_job(sub2["job_id"], viewer=self.admin)["state"], "queued")
+
+        # Now age sub1 past missing_after_s (7200s) -> closes cleanly as error/ci_job_not_found.
+        self._age_dispatched(sub1["job_id"], 7500)
+        stats2 = self.cp.ci_v4_dispatcher.reconcile_stale_once(
+            stale_after_s=1800, missing_after_s=7200, respect_cooldown=False
+        )
+        self.assertEqual(stats2["missing"], 1)
+        self.assertEqual(stats2["reconciled"], 1)
+        j1 = self.store.get_job(sub1["job_id"], viewer=self.admin)
+        self.assertEqual(j1["state"], "failed")
+        self.assertEqual(j1["stage"], "error")
+        self.assertIn("ci_job_not_found", j1["result"]["diagnostic"])
+        # sub2 still untouched after transient 503.
+        self.assertEqual(self.store.get_job(sub2["job_id"], viewer=self.admin)["state"], "queued")
+
+    def test_reconcile_superseded_accepted_does_not_overwrite_canonical_proof(self) -> None:
+        bob_tok = self.store.issue_token(handle="bob", scopes=["submit"], issued_by="admin")
+        bob = self.store.authenticate_token(bob_tok["token"])
+
+        sub_alice = self.store.create_submission(
+            task_id="L-goldbach-rec-a",
+            kind="prove",
+            files={"lean/Conjectures/Goldbach/RecA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.RecA : 1 + 1 = 2 := rfl\n"},
+            actor=self.alice,
+        )
+        sub_bob = self.store.create_submission(
+            task_id="L-goldbach-rec-a",
+            kind="prove",
+            files={"lean/Conjectures/Goldbach/RecA.lean": b"import Mathlib\ntheorem Conjectures.Goldbach.RecA : 1 + 1 = 2 := by decide\n"},
+            actor=bob,
+        )
+        self.cp.ci_v4_dispatcher.dispatch_pending_once()
+
+        # Alice wins normally via webhook first.
+        self.store.apply_ci_v4_event({
+            "event_id": "evt-alice-wins",
+            "event_type": "completed",
+            "job_id": sub_alice["job_id"],
+            "verdict": "accepted",
+            "status": "accepted",
+            "worker_id": "grh-1",
+            "attempt": 1,
+        })
+        self.assertEqual(self.store.get_task("L-goldbach-rec-a")["canonical_submission_id"], sub_alice["submission_id"])
+
+        # Bob's webhook dropped; reconciler sees accepted + archive_status=conflict.
+        self._age_dispatched(sub_bob["job_id"], 2400)
+        self.fake_client.remote_jobs[sub_bob["job_id"]] = {
+            "job_id": sub_bob["job_id"],
+            "module": "Conjectures.Goldbach.RecA",
+            "status": "accepted",
+            "verdict": "accepted",
+            "worker_id": "grh-2",
+            "attempt": 1,
+            "finished_at": "2026-12-14T12:15:00Z",
+            "archive_status": "conflict",
+        }
+        stats = self.cp.ci_v4_dispatcher.reconcile_stale_once(stale_after_s=1800)
+        self.assertEqual(stats["reconciled"], 1)
+        self.assertEqual(stats["archived"], 0)
+        # Canonical proof stays Alice; Bob is cleanly closed as superseded.
+        self.assertEqual(self.store.get_task("L-goldbach-rec-a")["canonical_submission_id"], sub_alice["submission_id"])
+        self.assertEqual(self.store.get_submission(sub_bob["submission_id"], viewer=bob)["state"], "superseded")
+        self.assertEqual(self.store.get_job(sub_bob["job_id"], viewer=self.admin)["state"], "completed")
+        self.assertEqual(self.store.get_job(sub_bob["job_id"], viewer=self.admin)["stage"], "superseded")
 
 
 if __name__ == "__main__":

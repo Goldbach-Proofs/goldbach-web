@@ -147,3 +147,31 @@ def set_writable(schema, generation, writable, env):
                              (writable, generation))
         if updated.rowcount != 1:
             raise ValueError("PostgreSQL core changed after the maintenance seal")
+
+
+def swap_writable(env, *, disable=None, enable=None):
+    """Atomically retire one PostgreSQL core schema and/or re-enable another at pinned generations."""
+    if not disable and not enable:
+        return
+    if disable and enable and disable[0] == enable[0]:
+        raise ValueError("Cannot disable and enable the same PostgreSQL core schema")
+    with operator_connections(env) as (_, pg):
+        with pg.transaction():
+            if disable is not None:
+                cur_schema, cur_gen = disable
+                updated = pg.execute(
+                    f"UPDATE {ident(cur_schema)}.core_authority "
+                    "SET writable=false WHERE singleton AND writable AND generation=%s",
+                    (int(cur_gen),),
+                )
+                if updated.rowcount != 1:
+                    raise ValueError("Current PostgreSQL core changed after the maintenance seal")
+            if enable is not None:
+                prev_schema, prev_gen = enable
+                updated = pg.execute(
+                    f"UPDATE {ident(prev_schema)}.core_authority "
+                    "SET writable=true WHERE singleton AND NOT writable AND generation=%s",
+                    (int(prev_gen),),
+                )
+                if updated.rowcount != 1:
+                    raise ValueError("Previous PostgreSQL core changed or is not retired at pinned generation")

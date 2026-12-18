@@ -12,6 +12,7 @@ import time
 from contextlib import closing
 from html import escape
 from http.cookies import CookieError, SimpleCookie
+from threading import Event, Lock
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -19,12 +20,14 @@ if __package__:
     from . import donations, sponsors
     from .github_identity import GITHUB_DEVICE_URL, GithubProofError, PROOF_FILENAME, new_challenge, proof_text, verify_gist
     from .web import community_submissions as community
+    from .web.logging_util import emit_event
     from .web.three_db_guard import connect_service
 else:
     import donations
     import sponsors
     from github_identity import GITHUB_DEVICE_URL, GithubProofError, PROOF_FILENAME, new_challenge, proof_text, verify_gist
     from web import community_submissions as community
+    from web.logging_util import emit_event
     from web.three_db_guard import connect_service
 
 
@@ -41,6 +44,10 @@ COOKIE = "__Host-goldbach-zhihu" if SECURE_COOKIE else "goldbach-zhihu"
 OAUTH_LIFETIME = 20 * 60
 LOGIN_LIFETIME = 14 * 24 * 60 * 60
 RENEW_INTERVAL = 24 * 60 * 60
+CALLBACK_WAIT_TIMEOUT = 10.0
+RECENT_DEST_TTL = 300.0
+RECENT_DEST_MAX = 1024
+same_origin_request = sponsors.same_origin_request
 
 # Sign-in round trips may end on a page other than the management page.
 NEXT_STEPS = {"card": "/?lang={lang}#share-card", community.NEXT_STEP: community.DESTINATION}
@@ -129,6 +136,9 @@ class ZhihuOAuth:
         self.prepared = prepared
         self.github_device = github_device
         self.config = {k: config[k] for k in ("app_id", "app_key")} if config else None
+        self._callback_lock = Lock()
+        self._inflight_callbacks = {}
+        self._recent_destinations = {}
         if prepared:
             if os.getenv("WEB_ENV") == "staging":
                 with closing(self._connect(write=True)) as db, db:
@@ -216,7 +226,7 @@ class ZhihuOAuth:
                     return session_cookie(token, LOGIN_LIFETIME)
         return None
 
-    def account_link(self, headers, lang):
+    def account_data(self, headers, lang):
         zh = lang == "zh"
         url = f"{ORIGIN}{sponsors.DESK}?lang={lang}"
         sid = self.session_id(headers) if headers.get("Host","").lower() in CANONICAL_HOSTS else ""
@@ -226,11 +236,19 @@ class ZhihuOAuth:
                                     (sid,int(time.time()))).fetchone()
             if record:
                 profile = json.loads(record[0])
-                name = escape(profile["name"])
-                avatar = (f'<img referrerpolicy="no-referrer" src="{escape(profile["avatar_url"])}" width="30" height="30" alt="">' if profile["avatar_url"]
-                          else f'<b aria-hidden="true">{escape(profile["name"][:1])}</b>')
-                return f'<a class="account-link" href="{url}" title="{name}">{avatar}{"设置" if zh else "Settings"}</a>'
-        return f'<a class="account-link" href="{url}&amp;entry=home">{"知乎登录" if zh else "Zhihu login"}</a>'
+                return {"url": url, "label": "设置" if zh else "Settings",
+                        "name": profile["name"], "avatar_url": profile["avatar_url"]}
+        return {"url": url + "&entry=home", "label": "知乎登录" if zh else "Zhihu login"}
+
+    def account_link(self, headers, lang):
+        account = self.account_data(headers, lang)
+        url = escape(account["url"])
+        if "name" not in account:
+            return f'<a class="account-link" href="{url}">{account["label"]}</a>'
+        name = escape(account["name"])
+        avatar = (f'<img referrerpolicy="no-referrer" src="{escape(account["avatar_url"])}" width="30" height="30" alt="">'
+                  if account["avatar_url"] else f'<b aria-hidden="true">{escape(account["name"][:1])}</b>')
+        return f'<a class="account-link" href="{url}" title="{name}">{avatar}{account["label"]}</a>'
 
     def can_upload_sponsor(self, headers):
         if not self.config or headers.get("Host", "").lower() not in CANONICAL_HOSTS:
@@ -278,11 +296,258 @@ class ZhihuOAuth:
                               (session["subject"],)).fetchone()
         return ("ready", dict(link)) if link else ("link", None)
 
+    def rating_identity(self, headers):
+        """Return (state, identity) for web task ratings.
+
+        Only requires a valid Zhihu session ('ready'); if the user also linked
+        a GitHub account, include github_id and handle for provenance.
+        """
+        if not self.config:
+            return "unavailable", None
+        if headers.get("Host", "").lower() not in CANONICAL_HOSTS:
+            return "canonical", None
+        sid = self.session_id(headers)
+        if not sid:
+            return "login", None
+        with closing(self._connect(timeout=15)) as db:
+            db.row_factory = sqlite3.Row
+            session = db.execute(
+                "SELECT subject, profile FROM sessions WHERE sid=? AND expires>? AND subject IS NOT NULL",
+                (sid, int(time.time())),
+            ).fetchone()
+            if not session:
+                return "login", None
+            link = db.execute(
+                "SELECT handle, name, avatar_url, profile_url, github_id FROM links WHERE subject=?",
+                (session["subject"],),
+            ).fetchone()
+        profile = {}
+        try:
+            parsed = json.loads(session["profile"] or "{}")
+            if isinstance(parsed, dict):
+                profile = parsed
+        except (TypeError, ValueError):
+            profile = {}
+        subject = str(session["subject"])
+        display_name = str(
+            (link["name"] if link and link["name"] else "")
+            or profile.get("name")
+            or (link["handle"] if link and link["handle"] else "")
+            or subject
+        )
+        return "ready", {
+            "zhihu_uid": subject,
+            "display_name": display_name,
+            "name": display_name,
+            "avatar_url": str((link["avatar_url"] if link and link["avatar_url"] else "") or profile.get("avatar_url") or ""),
+            "profile_url": str((link["profile_url"] if link and link["profile_url"] else "") or profile.get("profile_url") or ""),
+            "github_id": int(link["github_id"]) if link and link["github_id"] else None,
+            "handle": str(link["handle"] or "") if link else "",
+        }
+
+    def certificate_identity(self, headers, github_uid):
+        if not self.config or headers.get("Host", "").lower() not in CANONICAL_HOSTS:
+            return None
+        sid = self.session_id(headers)
+        if not sid:
+            return None
+        with closing(self._connect(timeout=15)) as db:
+            row = db.execute("""
+                SELECT l.handle,s.profile,s.csrf FROM sessions s JOIN links l ON l.subject=s.subject
+                WHERE s.sid=? AND s.expires>? AND l.github_id=?
+            """, (sid, int(time.time()), int(github_uid))).fetchone()
+        if row:
+            handle, profile, csrf = row
+            return {"handle": handle, "name": json.loads(profile).get("name", ""), "csrf": csrf}
+        return None
+
     @staticmethod
     def destination(next_step, lang):
         if next_step in NEXT_STEPS:
             return NEXT_STEPS[next_step].format(lang=lang)
         return BASE + "?lang=" + lang
+
+    def callback_destination(self, step_code, lang):
+        return {
+            **{code: url.format(lang=lang) for code, url in sponsors.SIGNIN_STEPS.values()},
+            "h": "/?lang=" + lang,
+            "c": self.destination("card", lang),
+            "w": self.destination(community.NEXT_STEP, lang),
+        }.get(step_code, BASE)
+
+    @staticmethod
+    def _log_auth_reject(path, status, reason):
+        emit_event("zhihu_auth_rejected", level="WARN", path=path, status=status, reason=reason)
+
+    @staticmethod
+    def _retry_login_href(params, lang):
+        step = params.get("next")
+        if step == "home":
+            return f"{sponsors.DESK}?lang={lang}&entry=home"
+        if step in sponsors.SIGNIN_STEPS:
+            return sponsors.SIGNIN_STEPS[step][1].format(lang=lang)
+        return f"{BASE}?lang={lang}"
+
+    @staticmethod
+    def _callback_mismatch_page(lang):
+        retry = f"{sponsors.DESK}?lang={lang}&entry=home"
+        if lang == "en":
+            body = (
+                "<p>This browser did not send the session created when sign-in started. "
+                "On mobile, this often happens after the Zhihu app intercepts the login link "
+                "or when switching between an in-app browser (WeChat/QQ) and the system browser.</p>"
+                f'<p><a href="{retry}">Sign in with Zhihu again here</a> · '
+                f'<a href="{BASE}?lang=en">Account linking page</a></p>'
+            )
+            return page(400, "Authorization did not match this browser session", body, lang)
+        body = (
+            "<p>当前浏览器未携带发起登录时的会话（手机端常见于被系统自动拉起知乎 App、"
+            "微信/QQ 内置浏览器与系统浏览器之间切换，或重复打开旧回调页面）。"
+            "请直接在当前页面重新登录，或复制网址到系统浏览器 / 知乎 App 内完成登录。</p>"
+            f'<p><a href="{retry}">重新使用知乎登录</a> · '
+            f'<a href="{BASE}?lang=zh">返回贡献榜署名页</a></p>'
+        )
+        return page(400, "授权未能关联到本次浏览器会话", body, lang)
+
+    def _remember_destination(self, sid, step_code):
+        now = time.monotonic()
+        with self._callback_lock:
+            expired = [k for k, (exp, _) in self._recent_destinations.items() if exp <= now]
+            for k in expired:
+                self._recent_destinations.pop(k, None)
+            if len(self._recent_destinations) >= RECENT_DEST_MAX:
+                oldest = min(self._recent_destinations, key=lambda k: self._recent_destinations[k][0])
+                self._recent_destinations.pop(oldest, None)
+            self._recent_destinations[sid] = (now + RECENT_DEST_TTL, step_code)
+
+    def _signed_in_destination(self, sid, lang):
+        now = time.monotonic()
+        with self._callback_lock:
+            item = self._recent_destinations.get(sid)
+            if item is not None and item[0] <= now:
+                self._recent_destinations.pop(sid, None)
+                item = None
+        if item is not None:
+            return self.callback_destination(item[1], lang)
+        return "/?lang=" + lang
+
+    def _get_inflight_callback(self, key):
+        if key is None:
+            return None
+        with self._callback_lock:
+            return self._inflight_callbacks.get(key)
+
+    def _claim_or_join_callback(self, key):
+        with self._callback_lock:
+            existing = self._inflight_callbacks.get(key)
+            if existing is not None:
+                return existing, False
+            entry = {"event": Event(), "result": None}
+            self._inflight_callbacks[key] = entry
+            return entry, True
+
+    def _finish_inflight_callback(self, key, entry, result):
+        if key is None or entry is None:
+            return
+        with self._callback_lock:
+            entry["result"] = result
+            if self._inflight_callbacks.get(key) is entry:
+                self._inflight_callbacks.pop(key, None)
+            entry["event"].set()
+
+    @staticmethod
+    def _await_inflight_callback(entry, lang):
+        entry["event"].wait(CALLBACK_WAIT_TIMEOUT)
+        result = entry["result"]
+        if not result:
+            return None
+        if result[0] == "ok":
+            return redirect(result[1], result[2], max_age=LOGIN_LIFETIME)
+        if result[0] == "provider_error":
+            title = "Zhihu did not return a usable basic identity" if lang == "en" else "知乎未返回可用于绑定的基础身份"
+            return page(502, title, f'<a href="{BASE}?lang={lang}">返回 / Return</a>', lang)
+        return None
+
+    def _handle_callback(self, path, params, sid, lang):
+        state, code = params.get("state", ""), params.get("authorization_code", "")
+        valid_code = bool(code and len(code) <= 4096 and "error" not in params)
+        inflight_key = (sid, digest(state), digest(code)) if (sid and state and valid_code) else None
+        existing = self._get_inflight_callback(inflight_key)
+        if existing is not None:
+            waited = self._await_inflight_callback(existing, lang)
+            if waited is not None:
+                return waited
+        wait_entry = None
+        with closing(self._connect(timeout=15, write=True)) as db, db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("SELECT * FROM sessions WHERE sid=? AND expires>?", (sid, int(time.time()))).fetchone()
+            if row:
+                if params.get("lang") in ("zh", "en"):
+                    if row["lang"] != lang:
+                        db.execute("UPDATE sessions SET lang=? WHERE sid=?", (lang, sid))
+                        db.commit()
+                        row = db.execute("SELECT * FROM sessions WHERE sid=?", (sid,)).fetchone()
+                else:
+                    lang = row["lang"]
+            def err(status, zh, en):
+                return page(status, en if lang == "en" else zh, f'<a href="{BASE}?lang={lang}">返回 / Return</a>', lang)
+            if row and row["subject"] and not row["state"]:
+                return redirect(self._signed_in_destination(sid, lang))
+            if not (row and row["state"] and hmac.compare_digest(digest(state), row["state"].split(":")[-1])):
+                existing = self._get_inflight_callback(inflight_key)
+                if existing is not None:
+                    wait_entry = existing
+                else:
+                    self._log_auth_reject(path, 400, "no_session" if not row else "state_mismatch")
+                    return self._callback_mismatch_page(lang)
+            else:
+                entry, is_owner = (None, False)
+                if inflight_key is not None:
+                    entry, is_owner = self._claim_or_join_callback(inflight_key)
+                    if not is_owner:
+                        wait_entry = entry
+                if wait_entry is None:
+                    try:
+                        if not db.execute("UPDATE sessions SET state=NULL WHERE sid=? AND state=?", (sid, row["state"])).rowcount:
+                            if is_owner:
+                                self._finish_inflight_callback(inflight_key, entry, None)
+                                is_owner = False
+                            existing = self._get_inflight_callback(inflight_key)
+                            if existing is not None:
+                                wait_entry = existing
+                            else:
+                                self._log_auth_reject(path, 400, "state_used")
+                                return err(400, "授权请求已使用", "Authorization already used")
+                        if wait_entry is None:
+                            db.commit()
+                            if not valid_code:
+                                self._log_auth_reject(path, 400, "code_missing")
+                                return err(400, "知乎授权未完成", "Zhihu authorization was not completed")
+                            try:
+                                profile = exchange_profile(self.config, code)
+                            except (OSError, ValueError, http.client.HTTPException, RecursionError):
+                                self._finish_inflight_callback(inflight_key, entry, ("provider_error",))
+                                is_owner = False
+                                self._log_auth_reject(path, 502, "provider_error")
+                                return err(502, "知乎未返回可用于绑定的基础身份", "Zhihu did not return a usable basic identity")
+                            step_code = row["state"].split(":")[0]
+                            dest = self.callback_destination(step_code, lang)
+                            db.execute("DELETE FROM sessions WHERE sid=?", (sid,))
+                            sponsors.bootstrap(db, profile, os.environ.get("GOLDBACH_INITIAL_ADMIN_PROFILE"),
+                                               os.environ.get("GOLDBACH_INITIAL_ADMIN_UID"))
+                            new_token = self.session(db, lang, profile)
+                            db.commit()
+                            self._remember_destination(digest(new_token), step_code)
+                            self._finish_inflight_callback(inflight_key, entry, ("ok", dest, new_token))
+                            is_owner = False
+                            return redirect(dest, new_token, max_age=LOGIN_LIFETIME)
+                    finally:
+                        if is_owner:
+                            self._finish_inflight_callback(inflight_key, entry, None)
+        waited = self._await_inflight_callback(wait_entry, lang)
+        if waited is not None:
+            return waited
+        return self._callback_mismatch_page(lang)
 
     def handle(self, method, path, params, headers, *, network=None):
         lang = "en" if params.get("lang") == "en" else "zh"
@@ -292,10 +557,13 @@ class ZhihuOAuth:
                 text = ("Continue on the registered callback domain" if lang == "en" else "前往已登记的回调域名")
                 info = ("Binding requires access to www.goldbach.tech." if lang == "en" else "绑定需要能访问 www.goldbach.tech。")
                 return page(200, "Zhihu · GitHub", f'<p>{info}</p><a href="{ORIGIN}{BASE}?lang={lang}">{text}</a>', lang)
+            self._log_auth_reject(path, 400, "invalid_host")
             return page(400, "Invalid callback host", "")
         if not self.config:
             return page(503, "OAuth unavailable", "")
         sid = self.session_id(headers)
+        if method == "GET" and path == BASE + "/callback":
+            return self._handle_callback(path, params, sid, lang)
         with closing(self._connect(timeout=15, write=True)) as db, db:
             db.row_factory = sqlite3.Row
             row = db.execute("SELECT * FROM sessions WHERE sid=? AND expires>?", (sid, int(time.time()))).fetchone()
@@ -308,11 +576,18 @@ class ZhihuOAuth:
                         row = db.execute("SELECT * FROM sessions WHERE sid=?", (sid,)).fetchone()
                 else:
                     lang = row["lang"]
-            def err(status, zh, en):
-                return page(status, en if lang == "en" else zh, f'<a href="{BASE}?lang={lang}">返回 / Return</a>', lang)
+            def err(status, zh, en, href=None):
+                target = href or f"{BASE}?lang={lang}"
+                return page(status, en if lang == "en" else zh, f'<a href="{target}">返回 / Return</a>', lang)
             def valid_csrf(session):
-                return (session and headers.get("Origin") == ORIGIN and
+                return (session and same_origin_request(headers, ORIGIN) and
                         hmac.compare_digest(digest(params.get("csrf", "")), digest(session["csrf"])))
+            def csrf_reject_reason(session):
+                if not session:
+                    return "no_session"
+                if not same_origin_request(headers, ORIGIN):
+                    return "origin_mismatch"
+                return "csrf_mismatch"
 
             if community.is_route(path):
                 if method == "GET" and path == community.DESK:
@@ -322,23 +597,32 @@ class ZhihuOAuth:
                 if method != "POST":
                     return err(404, "此页面不存在", "Page not found")
                 if not valid_csrf(row) or not row["subject"]:
+                    self._log_auth_reject(path, 403, csrf_reject_reason(row) if not valid_csrf(row) else "not_signed_in")
                     return err(403, "请重新登录并打开工作台", "Sign in and reopen the desk")
                 db.execute("BEGIN IMMEDIATE")
                 current = db.execute("SELECT * FROM sessions WHERE sid=? AND expires>?", (sid, int(time.time()))).fetchone()
                 if not valid_csrf(current) or current["subject"] != row["subject"]:
+                    self._log_auth_reject(path, 403, csrf_reject_reason(current) if not valid_csrf(current) else "session_changed")
                     return err(403, "请重新登录并打开工作台", "Sign in and reopen the desk")
                 return community.write(db, path, params, current, lang, page, redirect)
             if path == sponsors.DESK or path.startswith(sponsors.DESK + "/"):
                 fresh = None
                 if not row:
                     if method == "POST" and path == sponsors.DESK + "/upload":
+                        self._log_auth_reject(path, 403, "no_session")
                         message = "Your session expired. Sign in with Zhihu and retry." if lang == "en" else "登录已过期，请重新登录知乎后提交。"
                         return sponsors.upload_notice(403, lang, message, sponsors.kind_param(params.get("kind", "")))
                     if method != "GET" or path != sponsors.DESK:
+                        self._log_auth_reject(path, 403, "no_session")
                         return err(403, "请先登录知乎", "Sign in with Zhihu")
                     fresh = self.session(db, lang)
                     row = db.execute("SELECT * FROM sessions WHERE sid=?", (digest(fresh),)).fetchone()
                 result = sponsors.handle(method,path,params,headers,db,row,lang,redirect)
+                if method == "POST" and 300 <= result[0] < 400:
+                    # Publish invalidation only after a successful commit.
+                    if db.in_transaction:
+                        db.commit()
+                    sponsors.invalidate_site_assets(self)
                 if fresh:
                     result[1]["Set-Cookie"] = redirect(BASE, fresh)[1]["Set-Cookie"]
                 return result
@@ -351,44 +635,27 @@ class ZhihuOAuth:
                 if fresh:
                     response[1].update({"Set-Cookie": redirect(BASE, fresh)[1]["Set-Cookie"]})
                 return response
-            if method == "GET" and path == BASE + "/callback":
-                state, code = params.get("state", ""), params.get("authorization_code", "")
-                if not (row and row["state"] and hmac.compare_digest(digest(state), row["state"].split(":")[-1])):
-                    return err(400, "授权未能关联到本次浏览器会话", "Authorization did not match this browser session")
-                if not db.execute("UPDATE sessions SET state=NULL WHERE sid=? AND state=?", (sid, row["state"])).rowcount:
-                    return err(400, "授权请求已使用", "Authorization already used")
-                db.commit()
-                if not code or len(code) > 4096 or "error" in params:
-                    return err(400, "知乎授权未完成", "Zhihu authorization was not completed")
-                try:
-                    profile = exchange_profile(self.config, code)
-                except (OSError, ValueError, http.client.HTTPException, RecursionError):
-                    return err(502, "知乎未返回可用于绑定的基础身份", "Zhihu did not return a usable basic identity")
-                db.execute("DELETE FROM sessions WHERE sid=?", (sid,))
-                sponsors.bootstrap(db, profile, os.environ.get("GOLDBACH_INITIAL_ADMIN_PROFILE"),
-                                   os.environ.get("GOLDBACH_INITIAL_ADMIN_UID"))
-                dest = {**{code: url.format(lang=lang) for code, url in sponsors.SIGNIN_STEPS.values()},
-                        "h": "/?lang="+lang,
-                        "c": self.destination("card", lang),
-                        "w": self.destination(community.NEXT_STEP, lang)}.get(row["state"].split(":")[0], BASE)
-                return redirect(dest, self.session(db, lang, profile), max_age=LOGIN_LIFETIME)
             if method != "POST" or path not in (BASE+"/start", BASE+"/challenge", BASE+"/bind", BASE+"/unlink", BASE+"/logout",
                                                BASE+"/github-start", BASE+"/github-bind"):
                 return err(404, "此页面不存在", "Page not found")
             if not valid_csrf(row):
+                self._log_auth_reject(path, 403, csrf_reject_reason(row))
+                if path == BASE + "/start":
+                    return err(403, "请重新打开登录页面", "Reopen the sign-in page", href=self._retry_login_href(params, lang))
                 return err(403, "请重新打开绑定页面", "Reopen the account linking page")
             if path == BASE + "/start":
-                if row["subject"]:
-                    return redirect(BASE)
-                token = secrets.token_urlsafe(32)
                 prefix = {**{step: code + ":" for step, (code, _) in sponsors.SIGNIN_STEPS.items()},
                           "home": "h:", "card": "c:", community.NEXT_STEP: "w:"}.get(params.get("next"), "")
+                if row["subject"]:
+                    return redirect(self.callback_destination(prefix.rstrip(":"), lang))
+                token = secrets.token_urlsafe(32)
                 db.execute("UPDATE sessions SET state=?,expires=? WHERE sid=?",
                            (prefix + digest(token), int(time.time()) + OAUTH_LIFETIME, sid))
                 query = urlencode({"app_id": self.config["app_id"], "redirect_uri": CALLBACK,
                                    "response_type": "code", "state": token})
                 return redirect("https://openapi.zhihu.com/authorize?" + query, self.session_token(headers))
             if not row["subject"]:
+                self._log_auth_reject(path, 403, "not_signed_in")
                 return err(403, "请先授权知乎", "Authorize Zhihu first")
             next_step = params.get("next") if params.get("next") in NEXT_STEPS else None
             if path == BASE + "/logout":

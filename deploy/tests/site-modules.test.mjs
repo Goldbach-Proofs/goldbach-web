@@ -13,10 +13,16 @@ import {
   tokenizeBareMath, tokenizeLatex, tokenizeTextWithMath, tokenizeWholeFormula, unicodeMathToLatex,
 } from '../src/js/latex.mjs';
 import { ensureBrandSprite, isProofMeshContributor, seedRankingFeeds } from '../src/js/rankings.mjs';
-import { activityTotalPages } from '../src/js/records.mjs';
+import { activityTotalPages, proofCertificateHref } from '../src/js/records.mjs';
+
+test('certificate links are confined to the current desk and eligible records', () => {
+  const run = {run_id: 123, run_attempt: 2, certificate: true};
+  assert.equal(proofCertificateHref(run), 'certificate?run=123&attempt=2&lang=en');
+  assert.equal(proofCertificateHref({...run, certificate: false}), null);
+});
 import { createResearchMap } from '../src/js/research-map.mjs';
 import { appState, dom } from '../src/js/state.mjs';
-import { assigned, canClaim, canHardFlag, gapStatus, hardFlagSummary, programOf, rememberTasks } from '../src/js/tasks.mjs';
+import { assigned, canClaim, canHardFlag, challengeOnlySummary, gapStatus, hardFlagSummary, programOf, rememberTasks } from '../src/js/tasks.mjs';
 
 function analyticsHarness(t) {
   const listeners = new Map();
@@ -194,6 +200,12 @@ test('tasks state transitions and eligibility rules operate cleanly on appState'
   assert.equal(approvedHf.pending, false);
   assert.equal(approvedHf.pendingBadge, '');
   assert.equal(approvedHf.metaText, 'Parity barrier · @bob · human');
+
+  assert.equal(challengeOnlySummary({ challenge_only: false }), null);
+  assert.equal(challengeOnlySummary({ challenge_only: true, claims_closed: true }), null);
+  const ch = challengeOnlySummary({ challenge_only: true, claims_closed: false });
+  assert.equal(ch.badge, 'Challenge');
+  assert.match(ch.title, /claim explicitly by ID/);
 });
 
 test('ProofMesh attribution matches the account or bound profile, not display names', () => {

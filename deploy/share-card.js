@@ -9,16 +9,8 @@
   const script = document.currentScript;
   const siteScript = script?.dataset?.siteScript || script?.src;
   const BASE = siteScript ? new URL('.', new URL(siteScript, document.baseURI)).href : '';
-  const W = 1080, BASE_H = 1440, SCALE = 2, M = 48;
-
-  // deploy/site.css :root
-  const C = {
-    paper: '#f6f4ed', sheet: '#fffdf8', ink: '#17231e', body: '#424943', muted: '#58625a',
-    line: '#dad9cc', blue: '#204136', green: '#2e614d', greenPale: '#e8f1ea',
-    desk: '#14241e', deskBorder: '#40524a', gold: '#e3c580', deskText: '#f8f4e7', deskMuted: '#a9b6ae',
-    chipBg: '#f1ead7', chipText: '#685529', chipBorder: '#dcd0ac', goldRing: '#d2ab64',
-    rankGold: '#c9a24a', rankGoldText: '#8a6a1f',
-  };
+  const W = 900, SCALE = 2;
+  const C = {blue: '#204136', gold: '#e3c580', goldRing: '#e9ca87'};
   const SERIF = '"Iowan Old Style","Palatino Linotype","Book Antiqua",Georgia,"Noto Serif CJK SC","Songti SC",SimSun,serif';
   const SANS = 'system-ui,-apple-system,"Segoe UI","Noto Sans CJK SC","Microsoft YaHei",sans-serif';
   const MONO = '"SFMono-Regular",Consolas,"Liberation Mono",monospace';
@@ -65,33 +57,6 @@
     return cut + '…';
   }
 
-  /* A stat value such as "第 123 名": the number keeps the large serif size and the words around it
-     are set smaller, then everything shrinks until it fits the cell. */
-  function stat(ctx, value, x, top, max, color) {
-    const parts = String(value).match(/^(\D*?)\s*([+\-#]?\d[\d,.]*)\s*(\D*)$/);
-    const pre = parts ? parts[1] : '', num = parts ? parts[2] : String(value), post = parts ? parts[3] : '';
-    let size = 34, small = 0, gap = 0, total = 0;
-    for (size of [34, 31, 28, 25, 22, 19, 17]) {
-      small = parts ? Math.round(size * 0.6) : size;
-      gap = Math.round(size * 0.12);
-      total = width(ctx, num, font(size, SERIF, 700))
-        + (pre ? width(ctx, pre, font(small, SANS, 700)) + gap : 0)
-        + (post ? width(ctx, post, font(small, SANS, 700)) + gap : 0);
-      if (total <= max) break;
-    }
-    if (total > max) {
-      text(ctx, fit(ctx, String(value), font(size, SERIF, 700), max), x, top + (34 - size) * 0.86, font(size, SERIF, 700), color);
-      return;
-    }
-    const big = font(size, SERIF, 700), affix = font(small, SANS, 700);
-    // Every part sits on the baseline the 34px value would have.
-    const bigTop = top + (34 - size) * 0.86, smallTop = top + (34 - small) * 0.86;
-    let cursor = x;
-    if (pre) cursor += text(ctx, pre, cursor, smallTop, affix, color) + gap;
-    cursor += text(ctx, num, cursor, bigTop, big, color);
-    if (post) text(ctx, post, cursor + gap, smallTop, affix, color);
-  }
-
   /* Split runs into breakable tokens: Latin words stay together, CJK breaks per character. */
   function tokens(runs) {
     const out = [];
@@ -115,7 +80,8 @@
     let used = 0;
     const nextLine = () => { lines.push([]); used = 0; return lines[lines.length - 1]; };
     for (const group of groups) {
-      const items = tokens(group);
+      const items = tokens(group).flatMap(t => width(ctx, t.text, t.font) <= max ? [t] :
+        Array.from(t.text, text => ({...t, text})));
       let groupWidth = 0;
       for (const item of items) groupWidth += width(ctx, item.text, item.font);
       if (line.length && used + groupWidth > max) line = nextLine();
@@ -167,7 +133,7 @@
     const left = Math.round(cx - side / 2);
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(left, top, side, side);
-    ctx.fillStyle = '#000000';
+    ctx.fillStyle = '#0b3431';
     for (let row = 0; row < size; row += 1) {
       for (let column = 0; column < size; column += 1) {
         const index = row * size + column;
@@ -202,18 +168,128 @@
     ctx.stroke();
   }
 
-  async function render(canvas, data, options) {
-    const opts = options || {};
-    const lemmas = Array.isArray(data.lemmas) ? data.lemmas : [];
-    const lemmaBlock = lemmas.length ? 44 + lemmas.length * 74 + 16 : 0;
-    const H = BASE_H + lemmaBlock;
+  // Wireframe surface in the header. All coordinates are in export pixels.
+  function sky(ctx) {
+    const {sin, cos, exp, PI} = Math;
+    const gradient = (g, colors) => {
+      colors.forEach((color, i) => g.addColorStop(i / (colors.length - 1), color));
+      return g;
+    };
+    const glow = (x, y, r, ...colors) => {
+      ctx.fillStyle = gradient(ctx.createRadialGradient(x, y, 0, x, y, r), colors);
+      ctx.fillRect(x - r, y - r, 2 * r, 2 * r);
+    };
+    ctx.save();
+    roundRect(ctx, 0, 0, W, 425, 0);
+    ctx.clip();
+    ctx.fillStyle = '#0b3431';
+    ctx.fillRect(0, 0, W, 425);
+    glow(680, 260, 480, '#256d59', '#0b3431');
+    ctx.strokeStyle = '#e6d19755';
+    ctx.lineWidth = 1;
+    for (const r of [86, 138, 145, 211]) {
+      ctx.beginPath();
+      ctx.arc(709, 184, r, 0, 2 * PI);
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.ellipse(709, 184, 269, 74, -0.49, 0, 2 * PI);
+    for (let i = 0; i < 120; i++) {
+      const a = i * PI / 60, r = i % 5 ? 146 : 142;
+      ctx.moveTo(709 + r * cos(a), 184 + r * sin(a));
+      ctx.lineTo(709 + 151 * cos(a), 184 + 151 * sin(a));
+    }
+    ctx.stroke();
+    glow(709, 184, 137, '#ffd796a0', '#f7bd6025', '#e9aa5200');
+    const star = (x, y, r) => {
+      ctx.fillStyle = '#ffedb5';
+      ctx.beginPath();
+      ctx.moveTo(x, y - r);
+      for (const [dx, dy] of [[.74, 0], [0, 1], [-.74, 0], [0, -1]]) {
+        ctx.quadraticCurveTo(x, y, x + dx * r, y + dy * r);
+      }
+      ctx.fill();
+    };
+    for (let i = 1; i < 200; i++) {
+      const x = 440 + (i * i * 71 % 461), y = i * 127 % 389;
+      if (i % 29) {
+        ctx.fillStyle = '#fff6c692';
+        ctx.fillRect(x, y, 1.5, 1.5);
+      } else star(x, y, 8);
+    }
+    const hill = t => exp(-t * t);
+    function point(u, v) {
+      return [u + v * (35 * sin(u / 93 + 1) + 14) + v * v * 20,
+        343 - 142 * hill((u - 709 - 58 * v) / 86) * (1 - .64 * v)
+        - 66 * hill((u - 527 + 86 * v) / 63) - 70 * hill((u - 935 + 100 * v) / 80)
+        + 17 * sin(u / 55 + 2 * v) + 111 * v + 12 * sin(u / 41 - 5 * v) * v];
+    }
+    const mesh = gradient(ctx.createLinearGradient(0, 190, 0, 450),
+      ['#fff2b1', '#edbd62', '#7ec8a0', '#2f9685']);
+    for (let i = 0; i <= 50; i++) {
+      ctx.globalAlpha = .9 - .73 * i / 50;
+      ctx.strokeStyle = i ? mesh : '#ffe19b';
+      ctx.lineWidth = i ? 1 : 2.1;
+      ctx.beginPath();
+      for (let u = 360; u < 1000; u += 4) ctx.lineTo(...point(u, i / 50));
+      ctx.stroke();
+    }
+    ctx.globalAlpha = .5;
+    for (let u = 360; u < 1000; u += 10) {
+      ctx.beginPath();
+      for (let i = 0; i <= 45; i++) ctx.lineTo(...point(u, i / 45));
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    for (const u of [528, 632, 708, 816, 879]) {
+      const [x, y] = point(u, 0);
+      glow(x, y, 28, '#ffd796cf', '#e9aa5200');
+      star(x, y, u === 708 ? 23 : 6);
+    }
+    ctx.fillStyle = gradient(ctx.createLinearGradient(425, 0, 585, 0), ['#0b3431', '#0b343100']);
+    ctx.fillRect(0, 0, 585, 425);
+    ctx.restore();
+  }
+
+  function laurels(ctx) {
+    ctx.fillStyle = '#f9cf79';
+    for (const side of [-1, 1]) {
+      for (let i = 0; i < 6; i++) {
+        const x = 170 + side * (94 - i * i * .89), y = 467 + i * 10;
+        for (const lean of [-.5, .55]) {
+          ctx.beginPath();
+          ctx.ellipse(x + side * lean * 6, y, 2.1, 6.7, side * (lean + i * .13), 0, 2 * Math.PI);
+          ctx.fill();
+        }
+      }
+    }
+  }
+
+  async function render(canvas, data, options = {}) {
+    const opts = options;
     const ctx = canvas.getContext('2d');
+    const zh = data.lang === 'zh';
+    const tr = (cn, en) => zh ? cn : en;
+    const sans = (size, weight) => font(size, SANS, weight);
+    const serif = size => font(size, SERIF, 700);
+    const ink = '#092f30', gold = '#ffdf93', amber = '#a66618', cream = '#fff9e9';
+    const news = data.achievements.map(item => {
+      const lines = (value, size, weight, color) => wrap(ctx,
+        [[{text: value, size, font: sans(size, weight), color}]], 648);
+      return {date: item.date.slice(5).replace('-', '.'), title: lines(item.title, 24, 700, ink),
+        detail: lines(item.detail, 21, 400, '#415555')};
+    });
+    const lemmas = data.lemmas;
+    const newsY = 638 + (lemmas.length ? 92 + lemmas.length * 63 : 0);
+    const overviewY = newsY + 62 + news.reduce((sum, item) =>
+      sum + item.title.length * 35 + item.detail.length * 34 + 35, 0);
+    const footerY = overviewY + 105;
+    const H = footerY + 238;
     canvas.width = W * SCALE;
     canvas.height = H * SCALE;
     ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
-    ctx.fillStyle = C.paper;
+    ctx.fillStyle = '#fbf9f2';
     ctx.fillRect(0, 0, W, H);
-
     const logo = opts.logoImage || (opts.logoUrl ? await loadImage(opts.logoUrl) : null);
     // The avatar is loaded in the browser with CORS so the exported PNG stays readable.
     // Zhihu first, then the GitHub avatar of the linked account, then the name initial.
@@ -230,138 +306,111 @@
       }
     }
 
-    // header -----------------------------------------------------------------
-    if (logo) ctx.drawImage(logo, M, 36, 108, 108);
-    const headX = M + (logo ? 128 : 0);
-    text(ctx, data.brand.title, headX, 48, font(38, SERIF, 700), C.ink);
-    text(ctx, data.brand.subtitle, headX, 102, font(21, SANS), C.muted);
-    const chipFont = font(26, SERIF, 700, 'italic');
-    const chipW = width(ctx, data.brand.mark, chipFont) + 44;
-    panel(ctx, W - M - chipW, 64, chipW, 48, C.chipBg, C.chipBorder, 8);
-    text(ctx, data.brand.mark, W - M - chipW / 2, 74, chipFont, C.chipText, 'center');
-    ctx.fillStyle = C.line;
-    ctx.fillRect(M, 168, W - 2 * M, 1);
+    sky(ctx);
+    avatar(ctx, logo, 'G', 88, 72, 32);
+    text(ctx, 'OurGoldbachProofs', 136, 41, serif(31), cream);
+    text(ctx, tr('数学猜想协作平台', 'Open Conjecture Platform'), 136, 82, sans(18), '#bddcd1');
+    panel(ctx, 690, 52, 154, 40, '#103e37', '#988954', 22);
+    const date = new Date(data.generated_at * 1000 + 8 * 3600000).toISOString().slice(0, 10);
+    text(ctx, date.replaceAll('-', '.'), 767, 61, font(21, MONO, 700), cream, 'center');
+    text(ctx, tr('我的全站战绩', 'My global record'), 54, 145, serif(zh ? 66 : 49), '#ffedba');
+    avatar(ctx, photo, data.profile.initial, 99, 295, 43);
+    const label = (value, x, y, f, color, max, align) =>
+      text(ctx, fit(ctx, value, f, max), x, y, f, color, align);
+    label(data.profile.name, 160, 258, sans(36, 700), cream, 342);
+    label('@' + data.profile.handle, 160, 306, sans(22), '#bddcd1', 320);
+    const n = data.desk_count;
+    const start = tr('我和 Agent 在 ', 'My agent and I joined ');
+    let x = 54 + text(ctx, start, 54, 364, sans(24), cream);
+    x += text(ctx, String(n), x, 361, serif(28), gold);
+    text(ctx, tr(' 个研究台并肩解题', n === 1 ? ' desk' : ' desks'), x, 364, sans(24), cream);
 
-    // headline ---------------------------------------------------------------
-    ctx.fillStyle = C.rankGold;
-    ctx.fillRect(M, 206, 56, 3);
-    text(ctx, data.kicker, M + 72, 190, font(22, SANS, 700), C.rankGoldText);
-    const titleMax = W - 2 * M;
-    const phrases = Array.isArray(data.headline) ? data.headline : [data.headline];
-    let titleLines = null, titleSize = 58;
-    for (const size of [58, 54, 50, 46, 42]) {
-      const name = {text: data.profile.name, color: C.blue, font: font(size, SERIF, 700), size};
-      const groups = [[name]].concat(phrases.map(phrase => [
-        {text: phrase, color: C.ink, font: font(size, SERIF, 700), size},
-      ]));
-      titleLines = wrap(ctx, groups, titleMax);
-      titleSize = size;
-      if (titleLines.length <= 3) break;
-    }
-    drawLines(ctx, titleLines, M, 228, Math.round(titleSize * 1.28));
-
-    // identity and personal stats --------------------------------------------
-    const cardY = 470, cardH = 104;
-    panel(ctx, M, cardY, W - 2 * M, cardH, C.sheet, C.line);
-    avatar(ctx, photo, data.profile.initial, M + 64, cardY + cardH / 2, 36);
-    const identityX = M + 118;
-    text(ctx, fit(ctx, data.profile.label, font(28, SANS, 700), 330), identityX, cardY + 18, font(28, SANS, 700), C.ink);
-    text(ctx, fit(ctx, 'GitHub · @' + data.profile.handle, font(21, SANS), 330), identityX, cardY + 58, font(21, SANS), C.muted);
-    const cells = data.stats;
-    const cellW = 168, cellRight = W - M - 24;
-    cells.forEach((cell, index) => {
-      const left = cellRight - cellW * (cells.length - index);
-      if (index) { ctx.fillStyle = C.line; ctx.fillRect(left, cardY + 20, 1, cardH - 40); }
-      text(ctx, cell.label, left + 20, cardY + 16, font(19, SANS), C.muted);
-      stat(ctx, cell.value, left + 20, cardY + 44, cellW - 36, cell.accent ? C.blue : C.ink);
+    ctx.fillStyle = '#082f2c';
+    ctx.fillRect(0, 425, W, 170);
+    ctx.fillStyle = '#b48b43';
+    ctx.fillRect(0, 591, W, 4);
+    laurels(ctx);
+    ctx.fillStyle = '#315346';
+    for (const x of [310, 590]) ctx.fillRect(x, 452, 1, 108);
+    data.stats.forEach(({label: title, value}, i) => {
+      const center = 170 + 280 * i, max = i ? 248 : 152;
+      let size = 60;
+      while (size > 18 && width(ctx, value, serif(size)) > max) size -= 2;
+      label(value, center, 459 + (60 - size) * .86, serif(size), i ? cream : gold, max, 'center');
+      text(ctx, title, center, 532, sans(23), '#bddcd1', 'center');
     });
 
-    // recently proved lemmas --------------------------------------------------
-    if (lemmas.length) {
-      let ly = 600;
-      text(ctx, data.lemmas_title, M, ly, font(30, SERIF, 700), C.ink);
-      text(ctx, data.lemmas_total, W - M, ly + 4, font(22, SANS), C.muted, 'right');
-      ly += 44;
-      for (const lemma of lemmas) {
-        panel(ctx, M, ly, W - 2 * M, 64, C.sheet, C.line);
-        roundRect(ctx, M, ly + 8, 4, 48, 2);
-        ctx.fillStyle = C.green;
-        ctx.fill();
-        text(ctx, lemma.id, M + 22, ly + 9, font(19, MONO), C.blue);
-        text(ctx, fit(ctx, lemma.brief || lemma.id, font(21, SANS), W - 2 * M - 22 - 150), M + 22, ly + 35,
-          font(21, SANS), C.ink);
-        const date = new Date(lemma.finished_at * 1000).toLocaleDateString(data.locale || 'zh-CN');
-        text(ctx, date, W - M - 22, ly + 10, font(18, SANS), C.muted, 'right');
-        const unitW = text(ctx, data.points_unit || '', W - M - 22, ly + 40, font(18, SANS), C.muted, 'right');
-        text(ctx, '+' + lemma.points, W - M - 22 - unitW - 6, ly + 30, font(26, SERIF, 700), C.ink, 'right');
-        ly += 74;
+    function heading(value, y, book) {
+      ctx.strokeStyle = amber;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      if (book) {
+        for (const sign of [-1, 1]) {
+          ctx.moveTo(71, y + 6);
+          ctx.quadraticCurveTo(71 + sign * 7, y + 2, 71 + sign * 14, y + 4);
+          ctx.lineTo(71 + sign * 14, y + 25);
+          ctx.quadraticCurveTo(71 + sign * 7, y + 23, 71, y + 27);
+          ctx.lineTo(71, y + 6);
+        }
+      } else {
+        for (const [x, dy] of [[71,1],[82,5],[81,19],[71,29],[61,19],[60,5],[71,1]]) ctx.lineTo(x, y + dy);
+        ctx.moveTo(65, y + 13);
+        ctx.lineTo(70, y + 18);
+        ctx.lineTo(78, y + 9);
       }
+      ctx.stroke();
+      text(ctx, value, 101, y, sans(30, 700), ink);
     }
-
-    // achievements -----------------------------------------------------------
-    let y = 600 + lemmaBlock;
-    const tagFont = font(20, SANS, 700);
-    const tagW = data.achievements_tag ? width(ctx, data.achievements_tag, tagFont) + 28 : 0;
-    // The heading shrinks to keep the tag on the same line; the tag drops only if the title still cannot fit.
-    let headingSize = 30;
-    for (const size of [30, 27, 24]) {
-      headingSize = size;
-      if (width(ctx, data.achievements_title, font(size, SERIF, 700)) + (tagW ? tagW + 24 : 0) <= W - 2 * M) break;
+    if (lemmas.length) {
+      heading(tr('我的近期证明', 'My recent proofs'), 638);
+      text(ctx, tr('获得积分', 'Points'), 846, 642, sans(19), '#506564', 'right');
+      lemmas.forEach((item, i) => {
+        const y = 703 + i * 63;
+        panel(ctx, 54, y, 150, 38, '#e2eee6', null, 6);
+        label(item.desk, 129, y + 8, sans(18), ink, 142, 'center');
+        label(item.brief || item.id, 222, y + 5, sans(23), ink, 496);
+        label((item.points > 0 ? '+' : '') + item.points, 846, y + 4, serif(25), '#007368', 121, 'right');
+        ctx.fillStyle = '#deded2';
+        ctx.fillRect(54, y + 50, 792, 1);
+      });
     }
-    text(ctx, data.achievements_title, M, y + (30 - headingSize), font(headingSize, SERIF, 700), C.ink);
-    if (tagW && width(ctx, data.achievements_title, font(headingSize, SERIF, 700)) + tagW + 24 <= W - 2 * M) {
-      panel(ctx, W - M - tagW, y + 2, tagW, 34, C.greenPale, null, 6);
-      text(ctx, data.achievements_tag, W - M - tagW / 2, y + 8, tagFont, C.green, 'center');
-    }
-    y += 44;
-    for (const item of data.achievements) {
-      panel(ctx, M, y, W - 2 * M, 96, C.sheet, C.line);
-      panel(ctx, M + 16, y + 14, 68, 68, C.desk, C.deskBorder, 10);
-      text(ctx, item.badge, M + 50, y + 31, font(28, SERIF, 700), C.gold, 'center');
-      const statusFont = font(20, SANS, 700);
-      const statusW = width(ctx, item.status, statusFont) + 28;
-      panel(ctx, W - M - 18 - statusW, y + 16, statusW, 32, C.greenPale, null, 6);
-      text(ctx, item.status, W - M - 18 - statusW / 2, y + 21, statusFont, C.green, 'center');
-      const copyX = M + 16 + 68 + 22;
-      const copyMax = W - M - 18 - statusW - 22 - copyX;
-      text(ctx, fit(ctx, item.title, font(28, SANS, 700), copyMax), copyX, y + 14, font(28, SANS, 700), C.ink);
-      text(ctx, fit(ctx, item.detail, font(21, SANS), W - M - 18 - copyX), copyX, y + 54, font(21, SANS), C.muted);
-      y += 108;
-    }
-
-    // invite: hand the image to an agent -------------------------------------
-    if (data.invite) {
-      const inviteY = 900 + lemmaBlock, inviteH = 100;
-      panel(ctx, M, inviteY, W - 2 * M, inviteH, C.desk, C.deskBorder);
-      text(ctx, fit(ctx, data.invite.text, font(27, SANS, 700), W - 2 * M - 56), M + 28, inviteY + 18,
-        font(27, SANS, 700), C.deskText);
-      const labelW = text(ctx, data.invite.label, M + 28, inviteY + 60, font(20, SANS), C.deskMuted);
-      text(ctx, fit(ctx, data.invite.url, font(26, MONO, 700), W - 2 * M - 56 - labelW - 14), M + 28 + labelW + 14,
-        inviteY + 57, font(26, MONO, 700), C.gold);
-    }
-
-    // sites and QR codes -----------------------------------------------------
-    const panelH = 368, panelY = H - 56 - panelH, half = (W - 2 * M) / 2;
-    panel(ctx, M, panelY, W - 2 * M, panelH, C.sheet, C.line);
-    ctx.fillStyle = C.line;
-    ctx.fillRect(M + half, panelY + 24, 1, panelH - 48);
-    data.sites.forEach((site, index) => {
-      const cx = M + half * index + half / 2;
-      const nameFont = font(25, SANS, 700), tagFont = font(20, SANS);
-      const tag = ' · ' + site.tag;
-      const startX = cx - (width(ctx, site.name, nameFont) + width(ctx, tag, tagFont)) / 2;
-      text(ctx, site.name, startX, panelY + 18, nameFont, C.ink);
-      text(ctx, tag, startX + width(ctx, site.name, nameFont), panelY + 21, tagFont, C.muted);
-      drawQr(ctx, site.matrix, site.size, cx, panelY + 62, 250);
-      text(ctx, site.host, cx, panelY + 324, font(22, MONO), C.blue, 'center');
+    heading(tr('社区近期进展', 'Community highlights'), newsY, true);
+    let y = newsY + 62;
+    news.forEach((item, i) => {
+      const h = item.title.length * 35 + item.detail.length * 34 + 35;
+      if (i + 1 < news.length) {
+        ctx.fillStyle = '#dfca9c';
+        ctx.fillRect(146, y + 22, 1, h - 18);
+      }
+      text(ctx, item.date, 54, y, serif(23), amber);
+      text(ctx, '◆', 140, y + 5, sans(14), '#bf903f');
+      drawLines(ctx, item.title, 170, y, 35);
+      drawLines(ctx, item.detail, 170, y + 6 + item.title.length * 35, 34);
+      y += h;
     });
-
-    // footer -----------------------------------------------------------------
-    text(ctx, data.footer, M, H - 42, font(20, SANS), C.muted);
-    text(ctx, data.generated_text, W - M, H - 42, font(20, SANS), C.muted, 'right');
+    panel(ctx, 54, overviewY, 792, 72, '#f0ecde', null, 10);
+    text(ctx, tr('全站概况', 'Platform'), 78, overviewY + 25, sans(20, 700), amber);
+    const {desks, published, accepted} = data.overview;
+    [desks, published, accepted].forEach((value, i) => {
+      const suffix = tr([' 个研究台', ' 项任务', ' 项已通过'], [' desks', ' tasks', ' passed'])[i];
+      const end = [362, 589, 823][i];
+      const w = text(ctx, suffix, end, overviewY + 26, sans(19), ink, 'right');
+      label(value.toLocaleString('en-US'), end - w - 2, overviewY + 21, serif(24), ink, 122, 'right');
+    });
+    ctx.fillStyle = '#0b3431';
+    ctx.fillRect(0, footerY, W, 238);
+    text(ctx, tr('从为百万人的数学，', 'From math for millions'), 54, footerY + 38, serif(34), cream);
+    text(ctx, tr('到百万人一起做数学', 'to math by millions'), 54, footerY + 88, serif(38), gold);
+    text(ctx, data.invite.url.replace('https://www.', ''), 54, footerY + 171, font(21, MONO, 700), cream);
+    data.sites.forEach((site, i) => {
+      const cx = 590 + 182 * i;
+      panel(ctx, cx - 74, footerY + 30, 148, 148, '#fff', null, 6);
+      const side = (site.size + 8) * Math.floor(148 / (site.size + 8));
+      drawQr(ctx, site.matrix, site.size, cx, footerY + 104 - Math.floor(side / 2), side);
+      text(ctx, site.tag, cx, footerY + 187, sans(19), cream, 'center');
+    });
   }
 
-  /* Downscale the supersampled canvas to the PNG that gets copied or downloaded. */
   function toBlob(canvas) {
     return new Promise((resolve, reject) => {
       const out = document.createElement('canvas');
@@ -475,9 +524,8 @@
       showGate(payload && payload.state, payload || {});
       return;
     }
-    const date = new Date(payload.generated_at * 1000).toLocaleDateString(payload.locale || (lang === 'zh' ? 'zh-CN' : 'en-GB'));
     const canvas = document.createElement('canvas');
-    const card = Object.assign({}, payload, {generated_text: payload.generated_label + ' ' + date});
+    const card = payload;
     let image;
     try {
       const originIcon = BASE + 'goldbach-icon.svg';

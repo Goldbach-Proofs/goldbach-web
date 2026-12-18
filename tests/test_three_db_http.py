@@ -7,7 +7,10 @@ import json
 import os
 import sqlite3
 import threading
+from urllib.parse import urlencode
 from unittest.mock import patch
+from io import BytesIO
+from zipfile import ZipFile
 
 from ops.prepare_sqlite_3db import prepare
 from ops.sqlite_3db import files
@@ -22,6 +25,7 @@ else:
 
 class ThreeDatabaseHTTPFixture(SnapshotFixture):
     _req = control.ControlPlaneIntegrationTests._req
+    expected_state_databases = set()
 
     def problem_fixture(self):
         return {}
@@ -99,15 +103,16 @@ class ThreeDatabaseHTTPFixture(SnapshotFixture):
     def tearDown(self):
         self.assertEqual(self.before, self.snapshot())
         self.assertEqual(files.digest(self.graph), files.digest(self.work / "fact-graph.sqlite"))
-        self.assertEqual(list(self.state_dir.rglob("*.sqlite3")), [])
+        self.assertEqual({path.name for path in self.state_dir.rglob("*.sqlite3")}, self.expected_state_databases)
         self.assertEqual((self.state_dir / "ip-count.key").read_bytes(), b"k" * 32)
         for filename in ("goldbach.sqlite3", "activity.sqlite3"):
             with self.connection(filename) as db:
                 self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
                 self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
-    def connection(self, filename):
-        return closing(sqlite3.connect((self.work / filename).as_uri() + "?mode=ro", uri=True))
+    def connection(self, filename, *, write=False):
+        mode = 'rw' if write else 'ro'
+        return closing(sqlite3.connect((self.work / filename).as_uri() + f"?mode={mode}", uri=True))
 
 
 class ThreeDatabaseHTTPTests(ThreeDatabaseHTTPFixture):
@@ -142,6 +147,144 @@ class ThreeDatabaseHTTPTests(ThreeDatabaseHTTPFixture):
             self.assertEqual(db.execute("SELECT desk,verdict,published_sha FROM goldbach_leases").fetchall(),
                              [("goldbach", "ACCEPTED", "b" * 40)])
 
+    def test_certificate_eligibility_for_bound_native_proof(self):
+        self.test_dynamic_desk_upload_and_signed_completion()
+        desk = self.rt.current_app.DESKS["goldbach"]
+        with desk.transaction() as conn:
+            run, attempt = conn.execute("SELECT run_id, attempt FROM verdicts").fetchone()
+            record = desk.certificate_record(conn, run, attempt)
+            self.assertEqual(record["github_uid"], 12345)
+            self.assertEqual(record["handle"], "matthew-test")
+            self.assertEqual(record["gap"]["id"], record["task_id"])
+            self.assertEqual(record["run"], run)
+            self.assertEqual(record["attempt"], attempt)
+            self.assertTrue(record["evidence_url"].endswith("/commit/" + "b" * 40))
+            self.assertIsNone(desk.certificate_record(conn, run, attempt + 1))
+
+        for query in ("", "?view=summary"):
+            with self.subTest(query=query):
+                status, _, raw = self._req("GET", "/api/records" + query)
+                self.assertEqual(status, 200)
+                result, = json.loads(raw)["results"]
+                self.assertIs(result["certificate"], True)
+                self.assertNotIn("github_uid", result)
+
+        from web.certificate import ORIGIN
+
+        path = f"/certificate?run={run}&attempt={attempt}&lang=en"
+        status, headers, body = self._req("GET", path)
+        self.assertEqual(status, 503, body)
+        self.assertIn(b"not configured", body)
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
+
+        from types import SimpleNamespace
+        draft = dict(statement_zh="命题摘要", value_zh="研究价值",
+                     statement_en="Verified statement", value_en="Research significance")
+        queue = SimpleNamespace(lookup=lambda key: ("ready", draft))
+        jobs = patch.dict(self.rt.current_app._APP._ns, CERTIFICATE_JOBS=queue)
+        jobs.start()
+        self.addCleanup(jobs.stop)
+        status, headers, body = self._req("GET", path)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
+        self.assertIn(b"matthew-test", body)
+        self.assertIn(f"GB-{run}-{attempt}".encode(), body)
+        self.assertIn(b"&amp;download=pdf", body)
+        from web import certificate
+
+        # The dedicated renderer test checks the real PDF. Here inspect the exact HTML
+        # that crosses the renderer boundary, including the chosen private signature.
+        def pdf_payload(html):
+            return b"%PDF-TEST\n" + html
+
+        renderer = patch.object(certificate, "render_certificate_pdf", side_effect=pdf_payload)
+        renderer.start()
+        self.addCleanup(renderer.stop)
+        status, headers, body = self._req("GET", path + "&download=pdf")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(headers["Content-Type"], "application/pdf")
+        self.assertEqual(headers["Content-Disposition"], f'attachment; filename="GB-{run}-{attempt}.pdf"')
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
+        self.assertTrue(body.startswith(b"%PDF-"))
+        status, headers, body = self._req("GET", path + "&download=1")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(headers["Content-Disposition"], f'attachment; filename="GB-{run}-{attempt}.zip"')
+        self.assertEqual(headers["Content-Type"], "application/zip")
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
+        with ZipFile(BytesIO(body)) as archive:
+            page = archive.read(f"GB-{run}-{attempt}.html")
+            pdf = archive.read(f"GB-{run}-{attempt}.pdf")
+        self.assertIn(f'href="GB-{run}-{attempt}.pdf" download'.encode(), page)
+        self.assertTrue(pdf.startswith(b"%PDF-"))
+        self.assertIn(b"matthew-test", page)
+        self.assertNotIn(b"<form", page)
+
+        oauth = self.rt.current_app.ZHIHU
+        def identity(headers, uid):
+            if headers.get("Cookie") == "test_owner=1" and uid == 12345:
+                return {"handle": "matthew-test", "name": "Unselected nickname", "csrf": "owner-token"}
+            return None
+
+        form = {"csrf": "owner-token", "signature": "real", "real_name": "Example Author", "action": "pdf"}
+        req_headers = {"Origin": ORIGIN, "Content-Type": "application/x-www-form-urlencoded", "Cookie": "test_owner=1"}
+        with patch.object(oauth, "certificate_identity", side_effect=identity):
+            for overrides, fields in (({"Cookie": ""}, {}), ({"Origin": "https://example.org"}, {}),
+                                      ({}, {"csrf": "wrong-token"})):
+                with self.subTest(overrides=overrides, fields=fields):
+                    status, headers, body = self._req("POST", path, headers={**req_headers, **overrides},
+                                                      body=urlencode({**form, **fields}).encode())
+                    self.assertEqual(status, 403, body)
+                    self.assertIn("no-store", headers["Cache-Control"].split(", "))
+            for action in ("preview", "pdf", "download"):
+                with self.subTest(action=action):
+                    status, headers, body = self._req("POST", path, headers=req_headers,
+                                                      body=urlencode({**form, "action": action}).encode())
+                    self.assertEqual(status, 200, body)
+                    self.assertEqual(headers["Cache-Control"], "private, no-store")
+                    self.assertEqual("Content-Disposition" in headers, action != "preview")
+                    if action == "pdf":
+                        self.assertEqual(headers["Content-Type"], "application/pdf")
+                        self.assertEqual(headers["Content-Disposition"], f'attachment; filename="GB-{run}-{attempt}.pdf"')
+                        self.assertTrue(body.startswith(b"%PDF-"))
+                    elif action == "download":
+                        self.assertEqual(headers["Content-Type"], "application/zip")
+                        with ZipFile(BytesIO(body)) as archive:
+                            self.assertIn(b"Example Author", archive.read(f"GB-{run}-{attempt}.pdf"))
+                            body = archive.read(f"GB-{run}-{attempt}.html")
+                    if action != "preview":
+                        self.assertNotIn(b"<form", body)
+                        self.assertNotIn(b"owner-token", body)
+                        self.assertNotIn(b"Unselected nickname", body)
+                    self.assertIn(b"Example Author", body)
+
+        for query, expected in ((f"run={run}&attempt={attempt + 1}", 404),
+                                (f"run={run}&run={run}&attempt={attempt}", 400)):
+            status, headers, _ = self._req("GET", "/certificate?" + query)
+            self.assertEqual(status, expected)
+            self.assertEqual(headers["Cache-Control"], "private, no-store")
+
+        with desk.transaction() as conn:
+            original, = conn.execute("SELECT body FROM verdicts WHERE run_id=? AND attempt=?", (run, attempt)).fetchone()
+        for patch_fields in ({"manifest": None}, {"kind": "refute"}, {"head_sha": "f" * 40}):
+            with self.subTest(verdict_fields=patch_fields):
+                with desk.transaction(write=True) as conn:
+                    conn.execute("UPDATE verdicts SET body=? WHERE run_id=? AND attempt=?",
+                                 (json.dumps({**json.loads(original), **patch_fields}).encode(), run, attempt))
+                with desk.transaction() as conn:
+                    self.assertIsNone(desk.certificate_record(conn, run, attempt))
+                status, _, raw = self._req("GET", "/api/records?view=summary")
+                self.assertEqual(status, 200)
+                self.assertIs(json.loads(raw)["results"][0]["certificate"], False)
+        with desk.transaction(write=True) as conn:
+            conn.execute("UPDATE verdicts SET body=? WHERE run_id=? AND attempt=?", (original, run, attempt))
+        with self.connection("goldbach.sqlite3", write=True) as db, db:
+            db.execute("UPDATE tasks SET visibility='reserve' WHERE id=?", (record["task_id"],))
+        with desk.transaction() as conn:
+            self.assertIsNone(desk.certificate_record(conn, run, attempt))
+        status, headers, _ = self._req("GET", f"/certificate?run={run}&attempt={attempt}")
+        self.assertEqual(status, 404)
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
+
     def test_signed_rejection_preserves_history(self):
         control.ControlPlaneIntegrationTests.test_v3_rejected_verdict_and_16digit_run_id_surface_in_records(self)
         self.replay_events()
@@ -162,6 +305,177 @@ class ThreeDatabaseHTTPTests(ThreeDatabaseHTTPFixture):
             self.assertEqual(db.execute("SELECT count(*) FROM task_display_leases").fetchone(), (0,))
             fences = db.execute("SELECT desk,gap,task_rev,status FROM task_fences ORDER BY gap").fetchall()
             self.assertEqual(fences, expected)
+
+
+class CertificateWorkerHTTPTests(ThreeDatabaseHTTPFixture):
+    expected_state_databases = {"certificate-copy.sqlite3"}
+    draft = dict(statement_zh="专属命题摘要", value_zh="专属研究价值",
+                 statement_en="Specific verified result", value_en="Specific research value")
+
+    second_draft = dict(statement_zh='整数自反性摘要', value_zh='整数题研究价值',
+                        statement_en='Integer reflexivity', value_en='Value for the integer task')
+
+    def configure_core(self, creds):
+        from web import certificate_copy
+
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.calls = []
+
+        def generate(statement, context):
+            self.calls.append((statement, context))
+            self.started.set()
+            if not self.release.wait(10):
+                raise TimeoutError
+            return self.draft if statement == '∀ n : Nat, n = n' else self.second_draft
+
+        os.environ["MINIMAX_MPLAN_API_KEY"] = "test-only"
+        provider = patch.object(certificate_copy, "generate_copy", side_effect=generate)
+        provider.start()
+        self.addCleanup(provider.stop)
+
+    def test_certificate_rejects_a_statement_other_than_the_verified_one(self):
+        self.addCleanup(self.release.set)
+        control.ControlPlaneIntegrationTests.test_07_legacy_goldbach_cli_submits_dynamic_task_via_desk_upload(self)
+        app = self.rt.current_app
+        desk = app.DESKS['goldbach']
+        with desk.transaction() as conn:
+            run, attempt = conn.execute('SELECT run_id, attempt FROM verdicts').fetchone()
+            record = desk.certificate_record(conn, run, attempt)
+        key = record['copy_key']
+        gap = record['gap']
+        for change in ({'statement': 'theorem different_theorem : False := by'},
+                       {'module': 'Conjectures.Goldbach.DifferentModule'}):
+            with self.subTest(change=change), patch.dict(gap, change):
+                self.assertIsNone(app.resolve_certificate_copy(key))
+                self.assertEqual(self._req('GET', f'/certificate?run={run}&attempt={attempt}')[0], 404)
+        self.assertEqual(app.resolve_certificate_copy(key)[0], gap['statement'])
+
+    def test_worker_rechecks_current_public_eligibility(self):
+        self.addCleanup(self.release.set)
+        control.ControlPlaneIntegrationTests.test_07_legacy_goldbach_cli_submits_dynamic_task_via_desk_upload(self)
+        app = self.rt.current_app
+        desk = app.DESKS['goldbach']
+        with desk.transaction() as conn:
+            run, attempt = conn.execute('SELECT run_id, attempt FROM verdicts').fetchone()
+            record = desk.certificate_record(conn, run, attempt)
+        key = record['copy_key']
+        self.assertEqual(app.resolve_certificate_copy(key)[0], record['gap']['statement'])
+        with self.connection('goldbach.sqlite3', write=True) as db, db:
+            db.execute("UPDATE tasks SET visibility='reserve' WHERE id=?", (record['task_id'],))
+        self.assertIsNone(app.resolve_certificate_copy(key))
+        self.assertEqual(self._req('GET', f'/certificate?run={run}&attempt={attempt}')[0], 404)
+
+    def test_two_verified_tasks_automatically_get_only_their_own_copy(self):
+        from time import monotonic, sleep
+
+        self.release.set()
+        submit = control.ControlPlaneIntegrationTests._verify_dynamic_task_through_legacy_cli
+        submit(self)
+        submit(self, 'L-goldbach-certificate-integer-example', '∀ n : Int, n = n', 'u' * 43)
+        app = self.rt.current_app
+        desk = app.DESKS['goldbach']
+        with desk.transaction() as conn:
+            records = [desk.certificate_record(conn, run, attempt)
+                       for run, attempt in conn.execute('SELECT run_id, attempt FROM verdicts')]
+        self.assertEqual(len(records), 2)
+        expected = {'∀ n : Nat, n = n': self.draft, '∀ n : Int, n = n': self.second_draft}
+        deadline = monotonic() + 40
+        while any(app.CERTIFICATE_JOBS.lookup(record['copy_key'])[0] != 'ready' for record in records):
+            self.assertLess(monotonic(), deadline, 'Both verified proofs must be discovered without a download')
+            sleep(0.05)
+        self.assertCountEqual([statement for statement, _ in self.calls], expected.keys())
+        for record in records:
+            statement = record['gap']['statement']
+            status, _, body = self._req('GET', f"/certificate?run={record['run']}&attempt={record['attempt']}")
+            self.assertEqual(status, 200, body)
+            self.assertIn(record['task_id'].encode(), body)
+            for other_statement, draft in expected.items():
+                for text in draft.values():
+                    self.assertEqual(text.encode() in body, statement == other_statement, text)
+
+    def test_discovery_error_does_not_block_other_desks_or_existing_jobs(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        app = self.rt.current_app
+        app.stop_background_threads()
+        self.assertFalse(app._APP._ns['_CERTIFICATE_THREAD'].is_alive())
+        failed_desk, healthy_desk = object(), object()
+        stop = threading.Event()
+        discover = Mock(side_effect=[sqlite3.OperationalError('test discovery failure'), None])
+        consume = Mock(side_effect=lambda **kwargs: stop.set() or True)
+        with patch.dict(app._APP._ns, DESKS={'failed': failed_desk, 'healthy': healthy_desk},
+                        discover_certificate_jobs=discover, CERTIFICATE_JOBS=SimpleNamespace(run_once=consume),
+                        _PRESENCE_STOP=stop), patch.object(stop, 'wait', side_effect=stop.set):
+            app._run_certificate_jobs()
+        self.assertEqual([call.args for call in discover.call_args_list],
+                         [(failed_desk, (0, 0)), (healthy_desk, (0, 0))])
+        consume.assert_called_once()
+
+    def test_updated_public_context_does_not_serve_the_previous_copy(self):
+        from time import monotonic, sleep
+
+        self.release.set()
+        control.ControlPlaneIntegrationTests._verify_dynamic_task_through_legacy_cli(self)
+        app = self.rt.current_app
+        desk = app.DESKS['goldbach']
+        with desk.transaction() as conn:
+            run, attempt = conn.execute('SELECT run_id, attempt FROM verdicts').fetchone()
+            record = desk.certificate_record(conn, run, attempt)
+        old_key = record['copy_key']
+        deadline = monotonic() + 40
+        while app.CERTIFICATE_JOBS.lookup(old_key)[0] != 'ready':
+            self.assertLess(monotonic(), deadline, 'The original draft did not become ready')
+            sleep(0.05)
+        path = f'/certificate?run={run}&attempt={attempt}'
+        with patch.dict(record['gap'], {'context_en': 'Corrected public research context'}):
+            self.assertIsNone(app.resolve_certificate_copy(old_key))
+            self.assertEqual(self._req('GET', path)[0], 202)
+            with desk.transaction() as conn:
+                updated = desk.certificate_record(conn, run, attempt)
+            self.assertNotEqual(updated['copy_key'], old_key)
+            deadline = monotonic() + 40
+            while app.CERTIFICATE_JOBS.lookup(updated['copy_key'])[0] != 'ready':
+                self.assertLess(monotonic(), deadline, 'The corrected context was not picked up automatically')
+                sleep(0.05)
+            self.assertIn('Corrected public research context', self.calls[-1][1])
+            self.assertEqual(self._req('GET', path)[0], 200)
+
+    def test_certificate_copy_is_generated_without_a_download(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from time import monotonic, sleep
+
+        self.addCleanup(self.release.set)
+        control.ControlPlaneIntegrationTests.test_07_legacy_goldbach_cli_submits_dynamic_task_via_desk_upload(self)
+        self.assertTrue(self.started.wait(40), "The runtime worker did not discover the verified proof")
+        app = self.rt.current_app
+        desk = app.DESKS["goldbach"]
+        with desk.transaction() as conn:
+            run, attempt = conn.execute("SELECT run_id, attempt FROM verdicts").fetchone()
+            record = desk.certificate_record(conn, run, attempt)
+        path = f"/certificate?run={run}&attempt={attempt}&lang=en&download=1"
+        status, _, body = self._req("GET", path)
+        self.assertEqual(status, 202, body)
+        self.release.set()
+
+        deadline = monotonic() + 5
+        while app.CERTIFICATE_JOBS.lookup(record["copy_key"])[0] == "running" and monotonic() < deadline:
+            sleep(0.05)
+        from web import certificate
+
+        with patch.object(certificate, "render_certificate_pdf", return_value=b"%PDF-TEST"), \
+                ThreadPoolExecutor(max_workers=4) as pool:
+            responses = list(pool.map(lambda _: self._req("GET", path), range(8)))
+        for status, _, body in responses:
+            self.assertEqual(status, 200, body)
+            with ZipFile(BytesIO(body)) as archive:
+                page = archive.read(f"GB-{run}-{attempt}.html")
+            for text in self.draft.values():
+                self.assertIn(text.encode(), page)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0], record["gap"]["statement"])
+        self.assertNotIn("matthew-test", repr(self.calls))
 
 
 class DeskVisibilityTests(ThreeDatabaseHTTPFixture):
@@ -255,6 +569,11 @@ class DeskVisibilityTests(ThreeDatabaseHTTPFixture):
         self.check_public(False)
         self.call("/api/v1/desks/erdos", method="PATCH", scope="admin", visibility="public")
         self.check_public(True)
+        with self.connection("goldbach.sqlite3") as db:
+            promoted_rows = db.execute("SELECT gap,opened_at FROM goldbach_task_openings WHERE desk='erdos'").fetchall()
+        self.assertEqual(len(promoted_rows), 1)
+        self.assertEqual(promoted_rows[0][0], self.tid)
+        self.assertGreater(promoted_rows[0][1], 1)
         self.call("/api/v1/desks/erdos", method="DELETE", scope="admin", hard=True)
         self.check_public(False)
         self.call("/api/v1/prepare", 404, method="POST", scope="publish", task_id=self.tid)
@@ -264,7 +583,7 @@ class DeskVisibilityTests(ThreeDatabaseHTTPFixture):
         self.check_public(True)
         with self.connection("goldbach.sqlite3") as db:
             self.assertEqual(db.execute("SELECT gap,opened_at FROM goldbach_task_openings WHERE desk='erdos'").fetchall(),
-                             [(self.tid, 1)])
+                             promoted_rows)
             self.assertEqual(db.execute("SELECT id,origin FROM tasks WHERE desk='erdos'").fetchall(), [(self.tid, "seed")])
 
     def test_models_and_rankings_revalidate_encoded_bytes_and_hidden_desks(self):

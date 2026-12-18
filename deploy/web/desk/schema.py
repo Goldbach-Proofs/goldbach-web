@@ -160,7 +160,7 @@ def init_moderation_db(moderation_db):
                     kind TEXT NOT NULL,
                     github_uid INTEGER,
                     handle TEXT NOT NULL,
-                    run_id INTEGER,
+                    run_id BIGINT,
                     gap TEXT,
                     head TEXT,
                     detail TEXT NOT NULL DEFAULT ''
@@ -194,7 +194,7 @@ def init_desk_db(desk, openings):
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS goldbach_check_failures (
-                run_id INTEGER PRIMARY KEY, at INTEGER NOT NULL, gap TEXT NOT NULL,
+                run_id BIGINT PRIMARY KEY, at INTEGER NOT NULL, gap TEXT NOT NULL,
                 handle TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS goldbach_leases (
@@ -307,7 +307,7 @@ def init_desk_db(desk, openings):
         if "superseded_by" not in columns:
             conn.execute("ALTER TABLE goldbach_leases ADD COLUMN superseded_by TEXT")
         if "superseded_run_id" not in columns:
-            conn.execute("ALTER TABLE goldbach_leases ADD COLUMN superseded_run_id INTEGER")
+            conn.execute("ALTER TABLE goldbach_leases ADD COLUMN superseded_run_id BIGINT")
         _has_open_idx = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='index' AND name='goldbach_leases_gap_open'"
         ).fetchone()
@@ -383,7 +383,7 @@ def init_desk_db(desk, openings):
             points INTEGER NOT NULL,
             reason TEXT NOT NULL,
             gap TEXT,
-            run_id INTEGER UNIQUE,
+            run_id BIGINT UNIQUE,
             effective_at INTEGER NOT NULL,
             created_at INTEGER NOT NULL
         )""")

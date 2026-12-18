@@ -44,7 +44,10 @@ if __package__:
     from .web import (
         core_postgres as _core_postgres,
         analytics as _analytics,
+        atlas_cdn as _atlas_cdn,
         board as _board,
+        certificate_copy as _certificate_copy,
+        certificate_jobs as _certificate_jobs,
         community as _community,
         control_plane as _control_plane,
         dep_overlay as _dep_overlay,
@@ -72,7 +75,10 @@ else:
     from web import (
         core_postgres as _core_postgres,
         analytics as _analytics,
+        atlas_cdn as _atlas_cdn,
         board as _board,
+        certificate_copy as _certificate_copy,
+        certificate_jobs as _certificate_jobs,
         community as _community,
         control_plane as _control_plane,
         dep_overlay as _dep_overlay,
@@ -112,7 +118,6 @@ WECHAT_GROUP_URL = _community.WECHAT_GROUP_URL
 qr_asset = _community.qr_asset
 theme_toggle_button = _community.theme_toggle_button
 RANKINGS_PAGE_SIZE = _share.RANKINGS_PAGE_SIZE
-SHARE_COPY = _share.SHARE_COPY
 SHARE_SITES = _share.SHARE_SITES
 share_recent_lemmas = _share.share_recent_lemmas
 share_site = _share.share_site
@@ -271,7 +276,7 @@ def refresh_presence_counts():
 
 
 _PRESENCE_THREAD = Thread(target=refresh_presence_counts, name="presence-counts", daemon=True)
-_LOGO_THREAD = _DONATIONS_THREAD = None
+_LOGO_THREAD = _DONATIONS_THREAD = _ATLAS_PUBLISHER = None
 ANALYTICS = globals().get('SHARED_ANALYTICS')
 if ANALYTICS is None:
     _ANALYTICS_DSN = os.getenv('GOLDBACH_ANALYTICS_DSN')
@@ -280,17 +285,87 @@ if ANALYTICS is None:
         _analytics.ActiveSocket(*_ANALYTICS_ROUTE) if _ANALYTICS_DSN and _ANALYTICS_ROUTE else None))
 
 
+CERTIFICATE_JOBS = (_certificate_jobs.CertificateJobs(STATE_ROOT / 'certificate-copy.sqlite3',
+                                                     _certificate_copy.generate_copy)
+                    if os.getenv('MINIMAX_MPLAN_API_KEY', '').strip() else None)
+_CERTIFICATE_THREAD = None
+
+
+def discover_certificate_jobs(desk, cursor):
+    candidates = []
+    with desk.transaction() as conn:
+        if not hasattr(conn, 'certificate_task') and not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='verdicts'"
+        ).fetchone():
+            return None
+        rows = conn.execute('''
+            SELECT run_id, attempt FROM verdicts WHERE (run_id, attempt) > (?, ?)
+            ORDER BY run_id, attempt LIMIT 64
+        ''', cursor).fetchall()
+        for run, attempt in rows:
+            record = desk.certificate_record(conn, run, attempt)
+            if record is not None:
+                candidates.append(record)
+    for record in candidates:
+        if _PRESENCE_STOP.is_set():
+            break
+        CERTIFICATE_JOBS.enqueue(record['copy_key'])
+    return tuple(rows[-1]) if len(rows) == 64 else None
+
+
+def resolve_certificate_copy(copy_key):
+    slug, run, attempt, _ = copy_key.split(':', 3)
+    desk = DESKS.get(slug)
+    if desk is None:
+        return None
+    with desk.transaction() as conn:
+        record = desk.certificate_record(conn, int(run), int(attempt))
+    if record is None or record['copy_key'] != copy_key:
+        return None
+    return record['copy_input']
+
+
+def _run_certificate_jobs():
+    scans = {}
+    while not _PRESENCE_STOP.is_set():
+        try:
+            desks = DESKS
+            scans = {slug: scans.get(slug, ((0, 0), 0)) for slug in desks}
+            for slug, desk in desks.items():
+                cursor, next_scan = scans[slug]
+                if time.monotonic() < next_scan:
+                    continue
+                try:
+                    following = discover_certificate_jobs(desk, cursor)
+                except (sqlite3.Error, ValueError):
+                    _logging_util.emit_event('certificate_discovery_error', level='ERROR', desk=slug)
+                    scans[slug] = (cursor, time.monotonic() + 30)
+                else:
+                    scans[slug] = (following, 0) if following is not None else ((0, 0), time.monotonic() + 30)
+            if CERTIFICATE_JOBS.run_once(resolve=resolve_certificate_copy, stop=_PRESENCE_STOP):
+                continue
+        except (sqlite3.Error, ValueError):
+            _logging_util.emit_event('certificate_worker_error', level='ERROR')
+        _PRESENCE_STOP.wait(2)
+
+
 def start_background_threads():
-    global _LOGO_THREAD, _DONATIONS_THREAD
+    global _LOGO_THREAD, _DONATIONS_THREAD, _ATLAS_PUBLISHER, _CERTIFICATE_THREAD
+    if CERTIFICATE_JOBS is not None:
+        _CERTIFICATE_THREAD = Thread(target=_run_certificate_jobs, name='certificate-copy', daemon=True)
+        _CERTIFICATE_THREAD.start()
     _PRESENCE_THREAD.start()
     _LOGO_THREAD = sponsors.logo_publication.start(ZHIHU.db, sponsors.render_public_logo, _PRESENCE_STOP)
     _DONATIONS_THREAD = donations.start(ZHIHU.db, _PRESENCE_STOP)
+    _ATLAS_PUBLISHER = _atlas_cdn.start(_APP, _PRESENCE_STOP)
     if not globals().get('SHARED_ANALYTICS'):
         ANALYTICS.start()
 
 
 def stop_background_threads(timeout=2.0, *, close_analytics=True):
     _PRESENCE_STOP.set()
+    if _ATLAS_PUBLISHER is not None:
+        _ATLAS_PUBLISHER.thread.join(timeout=2.0 if timeout is None else timeout)
     if close_analytics:
         ANALYTICS.close(timeout)
     if _LOGO_THREAD is not None:
@@ -299,6 +374,9 @@ def stop_background_threads(timeout=2.0, *, close_analytics=True):
         _DONATIONS_THREAD.join(timeout=timeout)
     if _PRESENCE_THREAD.is_alive():
         _PRESENCE_THREAD.join(timeout=timeout)
+    if _CERTIFICATE_THREAD is not None:
+        # Like Atlas, certificate discovery is read-only and must not hold up writer handover.
+        _CERTIFICATE_THREAD.join(timeout=2.0 if timeout is None else timeout)
     try:
         CONTROL_PLANE.close()
     except Exception:
@@ -332,9 +410,12 @@ def _publish_desks(desks, problems, routes):
     # Swap collections, so requests already iterating the previous view can finish.
     # A fresh cache also drops cross-desk graph edges, rankings and cached claims.
     cache = _board.BoardCache()
+    tier_eval = getattr(CONTROL_PLANE.store, "desk_scoring_tier_evaluator", None)
     for slug, desk in desks.items():
         _board.bind_dependencies(cache, desks, desk)
         desk.external_pending_fn = lambda s=slug: CONTROL_PLANE.store.pending_v3_only_counts(s)
+        if tier_eval is not None:
+            desk.scoring_tier_evaluator = tier_eval
     globals().update(
         DESKS=desks, PROBLEMS=problems, TASK_ROUTE=routes,
         GAP_DESKS={gid: slug for slug, desk in desks.items() for gid in desk.gaps},
@@ -510,7 +591,14 @@ CONTROL_PLANE.store.stage_desk_visibility = _stage_desk_visibility
 attach_zhihu_profiles = lambda rows: _share.attach_zhihu_profiles(ZHIHU, rows)
 rankings_snapshot = lambda desk: _share.rankings_snapshot(BOARD_CACHE, desk)
 rankings_page = lambda desk, mode, offset, limit: _share.rankings_page(BOARD_CACHE, ZHIHU, desk, mode, offset, limit)
-share_card_payload = lambda desk, identity, lang: _share.share_card_payload(BOARD_CACHE, desk, identity, lang)
+def share_card_payload(desk, identity, lang):
+    hidden = _pages.hidden_desks(_APP)
+    profiles = {"goldbach": _pages.GOLDBACH_PROFILE, **PROBLEMS}
+    public = [(item, profiles[slug]["title"][lang]) for slug, item in DESKS.items()
+              if slug in profiles and slug not in hidden]
+    return _share.share_card_payload(BOARD_CACHE, public, board_snapshot, identity, lang)
+
+
 research_status = lambda desk=DESK, *, compact=False, board=False, index=False: _board.research_status(
     _APP, desk, compact=compact, board=board, index=index
 )
@@ -525,9 +613,11 @@ available_tasks_cached = lambda desk, limit, offset=0, **kw: _board.available_ta
 task_detail_cached = lambda desk, gap_id: _board.task_detail_cached(_APP, desk, gap_id)
 map_route = lambda desk, gap: _board.map_route(DESK, desk, gap)
 board_overview = lambda desk, data, lang=None, known_tracks=None: _board.board_overview(
-    DESK, desk, data, lang=lang, known_tracks=known_tracks, cache=BOARD_CACHE
+    DESK, desk, data, lang=lang, known_tracks=known_tracks, cache=BOARD_CACHE, atlas=_ATLAS_PUBLISHER
 )
-catalogue_status = lambda desk, data, query: _board.catalogue_status(desk, data, query, cache=BOARD_CACHE)
+catalogue_status = lambda desk, data, query: _board.catalogue_status(
+    desk, data, query, cache=BOARD_CACHE, for_json=True
+)
 board_task = lambda desk, data, gap, counts=None: _board.board_task(DESK, desk, data, gap, counts)
 task_page = lambda desk, data, query: _board.task_page(DESK, desk, data, query, cache=BOARD_CACHE)
 desk_routes = lambda slug, lang: _board.desk_routes(
@@ -664,7 +754,7 @@ class Handler(
         ).encode("utf-8")
         return self.reply(429, payload, retry_after=decision.retry_after, rate_limit=decision)
 
-    def reply(self, status, body, content_type="application/json", language=None, encoding=None, static=False, cache=None, etag=None, vary=False, retry_after=None, rate_limit=None, close_connection=False):
+    def reply(self, status, body, content_type="application/json", language=None, encoding=None, static=False, cache=None, etag=None, vary=False, retry_after=None, rate_limit=None, close_connection=False, disposition=None):
         if status == 200 and self.command == "GET" and content_type == "text/html":
             try:
                 _storage.record_page_view(PAGE_VIEWS_DB, IP_KEY, self.client_ip())
@@ -699,6 +789,8 @@ class Handler(
         if content_type == "application/json" or content_type.startswith("text/"):
             content_type += "; charset=utf-8"
         self.send_header("Content-Type", content_type)
+        if disposition:
+            self.send_header("Content-Disposition", disposition)
         if isinstance(vary, str):
             self.send_header("Vary", vary)
         elif static or vary:

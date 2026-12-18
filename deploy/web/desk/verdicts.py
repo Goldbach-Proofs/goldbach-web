@@ -662,6 +662,68 @@ class VerdictsMixin:
     def progress(self):
         return self.progress_snapshot()[:3]
 
+    def certificate_record(self, conn, run, attempt):
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='verdicts'").fetchone():
+            return None
+        row = conn.execute("SELECT body FROM verdicts WHERE run_id=? AND attempt=?", (run, attempt)).fetchone()
+        if row is None:
+            return None
+        record = json.loads(row[0])
+        task_id, head, manifest = (record.get(key) for key in ("lemma_id", "head_sha", "manifest"))
+        if (
+            record.get("verdict") != "ACCEPTED" or record.get("kind", "prove") != "prove"
+            or not isinstance(task_id, str) or not isinstance(head, str) or not HEAD.fullmatch(head)
+            or not isinstance(manifest, dict) or not isinstance(manifest.get("rests_on"), list)
+            or not manifest["rests_on"] or not isinstance(manifest.get("defs"), list)
+        ):
+            return None
+        rows = conn.execute("""
+            SELECT github_uid, handle, finished_at, published_sha, pr, statement_sha256, target_module FROM goldbach_leases
+            WHERE run_id=? AND gap=? AND kind='prove' AND verdict='ACCEPTED' AND pr>=0
+              AND (head=? OR published_sha=?) LIMIT 2
+        """, (run, task_id, head, head)).fetchall()
+        if len(rows) != 1:
+            return None
+        uid, handle, finished_at, published_sha, pr, statement_sha256, target_module = rows[0]
+        handle = canonical_handle(handle)
+        if not handle or not positive_id(uid) or not positive_id(finished_at, 253402300799):
+            return None
+        if hasattr(conn, "certificate_task") and not conn.certificate_task(task_id):
+            return None
+        gap = self.gaps.get(task_id)
+        if gap is None:
+            row = conn.execute("SELECT descriptor FROM cut_tasks WHERE id=?", (task_id,)).fetchone()
+            if row is None:
+                return None
+            gap = reductions.cut_descriptor(row[0])
+        statement = gap.get('statement')
+        if (not isinstance(statement, str) or not statement.strip() or reductions.digest(statement) != statement_sha256
+                or not target_module or gap.get('module') != target_module):
+            return None
+        repository = "https://github.com/CGandGameEngineLearner/goldbach-proofs"
+        check_id = record.get("check_id")
+        if isinstance(published_sha, str) and HEAD.fullmatch(published_sha):
+            evidence_url = f"{repository}/commit/{published_sha}"
+        elif positive_id(check_id, (1 << 53) - 1):
+            evidence_url = f"{repository}/runs/{check_id}"
+        elif pr > 0:
+            evidence_url = f"{repository}/commit/{head}"
+        else:
+            prefix = "" if self.slug == "goldbach" else f"/problems/{self.slug}"
+            evidence_url = f"{prefix}/api/record-manifest?run={run}&attempt={attempt}"
+        modules = [item['module'] for item in manifest['rests_on']
+                   if isinstance(item, dict) and isinstance(item.get('module'), str)]
+        public_fields = ('title', 'title_zh', 'title_en', 'plain_statement', 'brief', 'context_zh', 'context_en')
+        public_context = json.dumps({field: gap[field] for field in public_fields if field in gap},
+                                    ensure_ascii=False, sort_keys=True)
+        copy_context = f'Public task context: {public_context}\nVerified module names: {", ".join(modules)}'
+        copy_revision = reductions.digest(json.dumps([task_id, target_module, statement, copy_context],
+                                                     ensure_ascii=False))
+        return dict(handle=handle, github_uid=uid, task_id=task_id, run=run, attempt=attempt,
+                    finished_at=finished_at, gap=gap, evidence_url=evidence_url,
+                    copy_key=f'{self.slug}:{run}:{attempt}:{head}:{copy_revision}',
+                    copy_input=(statement, copy_context))
+
     @staticmethod
     def annotate_verdicts(records, conn):
         """Attach attribution via the authorized run, without changing signed verdict bytes."""

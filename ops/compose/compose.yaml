@@ -13,12 +13,18 @@ services:
     pids_limit: 160
     mem_limit: 768m
     tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=64m"]
+    # Optional staging-only OSS settings, read by Compose on the host.
+    env_file:
+      - path: ${STAGING_ATLAS_OSS_ENV_FILE:-/dev/null}
+        format: raw
     environment:
       WEB_ENV: staging
       GOLDBACH_ANALYTICS_DSN: ${STAGING_ANALYTICS_DSN:-}
       PGPASSFILE: /analytics-credentials/analytics-staging.pgpass
       PGSSLROOTCERT: /analytics-credentials/analytics-staging-ca.pem
       GOLDBACH_IMAGE_CDN: ${GOLDBACH_IMAGE_CDN:-1}
+      GOLDBACH_ATLAS_CDN: ${GOLDBACH_ATLAS_CDN:-0}
+      GOLDBACH_ATLAS_ORIGIN: ${GOLDBACH_ATLAS_ORIGIN:-0}
       GOLDBACH_STATIC_CDN: ${GOLDBACH_STATIC_CDN:-1}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?}
       SITE_SHA: ${SITE_SHA:?}
@@ -26,6 +32,10 @@ services:
       RELEASE_ROOT: /receipt
       STATE_DIRECTORY: /state
       CREDENTIALS_DIRECTORY: /credentials
+      MINIMAX_MPLAN_API_KEY: ${MINIMAX_MPLAN_API_KEY:-}
+      MINIMAX_MPLAN_BASE_URL: ${MINIMAX_MPLAN_BASE_URL:-https://api.minimax.cn/anthropic}
+      MINIMAX_MPLAN_MODEL: ${MINIMAX_MPLAN_MODEL:-MiniMax-M4}
+      MINIMAX_MPLAN_EFFORT: ${MINIMAX_MPLAN_EFFORT:-high}
       PUBLIC_SNAPSHOT_DB: /snapshots/active.sqlite
       GOLDBACH_SHARED_REWARDS: ${GOLDBACH_SHARED_REWARDS:-0}
       GOLDBACH_GITHUB_CLIENT_ID: ${GOLDBACH_GITHUB_CLIENT_ID:-}
@@ -36,6 +46,7 @@ services:
       GOLDBACH_RATE_LIMIT_SCALE: ${GOLDBACH_RATE_LIMIT_SCALE:-1.0}
       GOLDBACH_ALLOWED_ORIGINS: ${GOLDBACH_ALLOWED_ORIGINS:-}
       GOLDBACH_MAX_QUEUED: ${GOLDBACH_MAX_QUEUED:-128}
+      GOLDBACH_SOCKET_MODE: ${GOLDBACH_SOCKET_MODE:-0666}
       GOLDBACH_PG_POOL_SIZE: ${GOLDBACH_PG_POOL_SIZE:-32}
       GOLDBACH_PG_POOL_WAIT: ${GOLDBACH_PG_POOL_WAIT:-3}
       GOLDBACH_PG_POOL_IDLE: ${GOLDBACH_PG_POOL_IDLE:-60}

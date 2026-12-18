@@ -1,12 +1,15 @@
 """GET and HEAD route dispatcher mixin, factored by endpoint group."""
 
 import gzip
+import hashlib
 import json
 import re
 import sqlite3
+import struct
 import time
 import traceback
-from urllib.parse import parse_qs, urlsplit
+from threading import Lock
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 if __package__ and __package__.startswith("deploy."):
     from ..desk import WORKBENCH_WINDOW, model_catalog_payload
@@ -18,8 +21,10 @@ else:
     import sponsors
     from zhihu_oauth import BASE as ZHIHU_PATH
 
-from . import community_showcase, core_postgres, static_release
-from .board import accepts_gzip, desk_has_task, public_verdicts, verdict_summary
+from . import community_showcase, core_postgres, frontend, pages, static_release
+from .three_db_guard import connect_service
+from .board import _matching_meta, accepts_gzip, desk_has_task, public_verdicts, verdict_summary
+from .certificate import serve_certificate
 from .community import QR_CODES, qr_asset
 from .desk.workbench import online_counts
 from .logging_util import emit_event
@@ -28,7 +33,7 @@ from .pages import (
     problem_join_txt,
     research_changes_page,
 )
-from .share import RANKINGS_PAGE_SIZE
+from .share import RANKINGS_PAGE_SIZE, SiteRankings
 
 TASK_SUMMARY_FIELDS = frozenset({
     "id", "track", "role", "challenge_only", "takes_cuts", "cut_reason",
@@ -41,10 +46,50 @@ TASK_CLI_UPGRADE = (
     "for smaller listings. https://github.com/Goldbach-Proofs/goldbach-proofs-cli"
 )
 LEGACY_TASK_PAGE_MAX_BYTES = 256 * 1024
+_FAVICON_CACHE: dict[tuple[str, int], bytes] = {}
+
+
+def _build_png_ico(png_bytes: bytes) -> bytes:
+    """Wrap a PNG image in a standard single-entry ICO container (RFC/Windows Vista+ PNG-in-ICO)."""
+    w = h = 0
+    if len(png_bytes) >= 24 and png_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        pw, ph = struct.unpack(">II", png_bytes[16:24])
+        w = 0 if pw >= 256 else pw
+        h = 0 if ph >= 256 else ph
+    # ICONDIR (6 bytes) + ICONDIRENTRY (16 bytes) + PNG payload
+    header = struct.pack("<HHHBBBBHHII", 0, 1, 1, w, h, 0, 0, 1, 32, len(png_bytes), 22)
+    return header + png_bytes
 
 
 def json_bytes(payload):
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _encoded_board(meta, path, lang, payload, compress):
+    """One encoding per public snapshot and response shape. Never key on caller-supplied hashes."""
+    if path == "/api/overview":
+        shape = (path, lang, "tracks" in payload, compress)
+        # Time-limited claims and the atlas can change without replacing the board.
+        version = (payload["available"], payload.get("atlas"), payload.get("atlas_origin"), payload.get("atlas_delta"))
+        level = 3
+    else:
+        shape = (path, "manifest" in payload, compress)
+        # The live generated flags are checked by catalogue_status before this lookup.
+        version = payload["manifest_sha256"]
+        level = 9
+    slots = meta.setdefault("response_encodings", {})
+    slot = slots.setdefault(shape, {})
+    entry = slot.get("entry")
+    if entry is None or entry[0] != version:
+        with slot.setdefault("lock", Lock()):
+            entry = slot.get("entry")
+            if entry is None or entry[0] != version:
+                body = json_bytes(payload)
+                if compress:
+                    body = gzip.compress(body, compresslevel=level, mtime=0)
+                etag = '"' + hashlib.sha256(body).hexdigest() + '"'
+                entry = slot["entry"] = (version, (body, etag))
+    return entry[1]
 
 
 def disclosure(app, lang, prefix=""):
@@ -107,6 +152,8 @@ def render_homepage(app, slug, lang, headers):
 
 
 class GetRoutesMixin:
+    APP = None
+
     def public_json(self, payload, cache="public, max-age=10", *, catalogue=False, reuse_encoding=False):
         """Serialize once for live traffic, read-only previews and handoff captures."""
         return self.public_json_body(json_bytes(payload), cache=cache,
@@ -163,7 +210,11 @@ class GetRoutesMixin:
             wall_html = sponsors.wall(app.ZHIHU.db, lang, "../")
         except sqlite3.Error:
             wall_html = ""
-        directory = app.directory_page(lang).replace("</main>", "</main>" + wall_html, 1)
+        try:
+            directory = app.directory_page(lang).replace("</main>", "</main>" + wall_html, 1)
+        except sqlite3.Error:
+            # Never return a directory without the visibility filter.
+            return self.reply(503, b"{}", cache="no-store")
         directory = directory.replace("<!-- account -->", app.ZHIHU.account_link(self.headers, lang), 1)
         directory = app.version_assets(directory, "../")
         return self.reply(200, directory.encode(), "text/html", lang)
@@ -311,6 +362,38 @@ class GetRoutesMixin:
             return self.reply(404, b'{"error":"manifest not found"}')
         return self.public_json({"manifest": json.loads(row[0])}, cache="public, max-age=300")
 
+    def _certificate_request(self, desk, slug, url):
+        cache = "private, no-store"
+        try:
+            query = parse_qs(url.query, keep_blank_values=True, max_num_fields=4)
+        except ValueError:
+            return self.reply(400, b'{"error":"invalid certificate query"}', cache=cache)
+        run, attempt = (query.get(key, []) for key in ("run", "attempt"))
+        if (
+            not set(query) <= {"run", "attempt", "lang", "download"}
+            or len(run) != 1 or not re.fullmatch(r"[1-9][0-9]{0,17}", run[0])
+            or len(attempt) != 1 or not re.fullmatch(r"[1-9][0-9]{0,8}", attempt[0])
+            or query.get("lang", ["en"]) not in (["en"], ["zh"])
+            or query.get("download", ["1"]) not in (["1"], ["pdf"])
+        ):
+            return self.reply(400, b'{"error":"invalid certificate query"}', cache=cache)
+        try:
+            with desk.transaction() as conn:
+                record = desk.certificate_record(conn, int(run[0]), int(attempt[0]))
+        except sqlite3.Error:
+            return self.reply(503, b'{"error":"certificate unavailable"}', cache=cache)
+        if record is None:
+            return self.reply(404, b'{"error":"certificate not found"}', cache=cache)
+        jobs = getattr(self.APP, 'CERTIFICATE_JOBS', None)
+        if jobs is None:
+            record['copy_status'] = 'unconfigured'
+        else:
+            try:
+                record['copy_status'], record['draft'] = jobs.lookup(record['copy_key'])
+            except sqlite3.Error:
+                return self.reply(503, b'{"error":"certificate unavailable"}', cache=cache)
+        return serve_certificate(self, desk, slug, url, record)
+
     def _get_api_records(self, desk, url):
         query = parse_qs(url.query, keep_blank_values=True)
         view = query.pop("view", None)
@@ -364,6 +447,12 @@ class GetRoutesMixin:
                         ).fetchall()
                 results = [json.loads(row[2]) for row in rows[:limit]]
                 desk.annotate_verdicts(results, conn)
+                for result, (run, attempt, _) in zip(results, rows):
+                    result["certificate"] = (
+                        result.get("verdict") == "ACCEPTED"
+                        and result.get("kind", "prove") == "prove"
+                        and desk.certificate_record(conn, run, attempt) is not None
+                    )
             following = f"{rows[limit - 1][0]}-{rows[limit - 1][1]}" if len(rows) > limit else None
             payload = {"results": results, "next": following, "total": total}
             if use_page:
@@ -416,7 +505,8 @@ class GetRoutesMixin:
     def _get_api_rankings(self, desk, url):
         app = self.APP
         query = parse_qs(url.query, keep_blank_values=True)
-        if not set(query) <= {"mode", "offset", "limit"}:
+        scope = query.get("scope", ["desk"])
+        if scope not in (["desk"], ["site"]) or not set(query) <= {"mode", "offset", "limit", "scope"}:
             return self.reply(400, b'{"error":"invalid rankings query"}')
         mode_param = query.get("mode", ["all_time"])
         offset_param = query.get("offset", ["0"])
@@ -434,12 +524,21 @@ class GetRoutesMixin:
         if not 1 <= limit <= 50:
             return self.reply(400, b'{"error":"invalid rankings query"}')
         try:
+            if scope == ["site"]:
+                if mode_param[0] not in {"hour", "all_time"}:
+                    return self.reply(400, b'{"error":"invalid rankings query"}')
+                if desk.three_db_lifecycle is None:
+                    return self.reply(503, b'{"error":"site rankings unavailable"}')
+                with app.BOARD_CACHE.refresh_lock:
+                    if not hasattr(app.BOARD_CACHE, "site_rankings"):
+                        app.BOARD_CACHE.site_rankings = SiteRankings(desk)
+                    desk = app.BOARD_CACHE.site_rankings
             payload = app.rankings_page(desk, mode_param[0], int(offset_param[0]), limit)
         except sqlite3.Error:
             return self.reply(503, b'{"error":"rankings unavailable"}')
         return self.public_json(payload, cache="public, max-age=10")
 
-    def _get_api_donations(self, url):
+    def _get_api_donations(self, url, *, structured=False):
         """One page of the donation board, so the home page never ships the full ledger."""
         app = self.APP
         params = parse_qs(url.query, keep_blank_values=True)
@@ -455,7 +554,7 @@ class GetRoutesMixin:
         if not donations.enabled():
             return self.reply(404, b'{"error":"donations disabled"}')
         try:
-            payload = donations.panel(app.ZHIHU.db, lang, tab, int(page), query)
+            payload = donations.panel(app.ZHIHU.db, lang, tab, int(page), query, structured=structured)
         except sqlite3.Error:
             return self.reply(503, b'{"error":"donations unavailable"}')
         return self.public_json(payload, cache="public, max-age=20")
@@ -478,6 +577,20 @@ class GetRoutesMixin:
         except sqlite3.Error:
             return self.reply(503, b'{"error":"share unavailable"}')
         return self.reply(200, json.dumps(payload, ensure_ascii=False).encode())
+
+    def _get_atlas(self, url):
+        match = re.fullmatch(r"sha256=([0-9a-f]{64})", url.query)
+        if not match:
+            return self.reply(400, b'{"error":"invalid atlas query"}', cache="no-store")
+        publisher = getattr(self.APP, "_ATLAS_PUBLISHER", None)
+        digest = match[1]
+        body = publisher.file(digest, delta=url.path == "/api/atlas-delta") if publisher is not None else None
+        if body is None:
+            return self.reply(404, b'{}', cache="no-store")
+        # Validate current visibility even on an ETag hit. The file is gzip data,
+        # not a content-encoded response; the browser checks the compressed bytes.
+        return self.public_conditional(body, "application/octet-stream", etag='"' + digest + '"',
+                                       cache="public, no-cache, no-transform")
 
     def _get_api_board(self, desk, path, url):
         app = self.APP
@@ -530,6 +643,14 @@ class GetRoutesMixin:
             return self.reply(500, b'{"error":"board_internal_error"}')
         # Keep response writes outside the snapshot error handling. A peer
         # disconnect must not trigger a second response or a board alert.
+        if (desk is getattr(app, "DESK", None)
+                and (path == "/api/overview" or path == "/api/catalogue-status" and query.get("view") == "compact")):
+            meta = _matching_meta(getattr(app, "BOARD_CACHE", None), desk, data)
+            if meta:
+                compress = accepts_gzip(self.headers.get("Accept-Encoding", ""))
+                body, etag = _encoded_board(meta, path, query.get("lang"), payload, compress)
+                return self.public_conditional(body, encoding="gzip" if compress else None,
+                                               cache="public, no-cache", etag=etag, vary=True)
         if path == "/api/catalogue-status":
             return self.public_json(payload, catalogue=True)
         return self.public_json(payload)
@@ -571,6 +692,65 @@ class GetRoutesMixin:
         page = render_homepage(self.APP, slug, lang, self.headers)
         self.reply(200, page.encode(), "text/html", lang)
 
+    def proofmesh_credit_status_get(self):
+        """Read-back of posted ProofMesh distribution batches (polling revocation channel)."""
+        from contextlib import closing
+
+        if __package__ and __package__.startswith("deploy."):
+            from .. import proofmesh_receiver as receiver
+        else:
+            import proofmesh_receiver as receiver
+
+        app = self.APP
+        rate_limiter = getattr(app, "RATE_LIMITER", None)
+        if rate_limiter is not None:
+            decision = rate_limiter.check_bucket("proofmesh_internal", self.client_ip())
+            if not decision.allowed:
+                return self.reply_rate_limited(decision)
+
+        query = parse_qs(urlsplit(self.path).query)
+        desk = (query.get("desk") or [""])[0]
+        submission_id = (query.get("submission_id") or [""])[0]
+        if not desk or not submission_id:
+            return self.reply(400, b'{"error":"params incomplete"}')
+        try:
+            signer_uid = int(self.headers.get("X-PM-Uid", ""))
+        except ValueError:
+            return self.reply(401, b'{"error":"bad_signer"}')
+        unix_time = self.headers.get("X-PM-Time", "")
+        signature = self.headers.get("X-PM-Signature", "")
+        db_path = getattr(self.APP, "ADMIN_DB_PATH", None) or getattr(self.APP, "DB", None)
+        if db_path is None:
+            return self.reply(503, b'{"error":"storage_unavailable"}')
+        with closing(connect_service(db_path, timeout=30, read_only=True)) as db:
+            db.row_factory = sqlite3.Row
+            return self._proofmesh_credit_status(db, receiver, desk, submission_id, signer_uid, unix_time, signature)
+
+    def _proofmesh_credit_status(self, db, receiver, desk, submission_id, signer_uid, unix_time, signature):
+        try:
+            secret = receiver.lookup_signing_secret(db, signer_uid)
+            # Bind the requested selectors to the signature: the signed target
+            # includes the canonical query so a signature for one batch cannot
+            # read another (review X5).
+            signed_target = "/api/internal/proofmesh/credit-status?" + urlencode(
+                [("desk", desk), ("submission_id", submission_id)]
+            )
+            if secret is None or not receiver.verify_signature(
+                secret, "GET", signed_target, unix_time, b"", signature
+            ):
+                return self.reply(401, b'{"error":"bad_signature"}')
+            try:
+                status = receiver.credit_status(
+                    db,
+                    {"desk": desk, "submission_id": submission_id},
+                    signer_uid=signer_uid,
+                )
+            except receiver.BatchForbidden:
+                return self.reply(403, b'{"error":"forbidden"}')
+            return self.reply(200, json.dumps(status).encode("utf-8"))
+        finally:
+            pass
+
     def do_GET(self):
         app = self.APP
         url = urlsplit(self.path)
@@ -582,8 +762,14 @@ class GetRoutesMixin:
             return self.reply(404, b"{}")
         if url.path.startswith("/api/v1/") or url.path in ("/downloads/gb.py", "/downloads/goldbach-cli/gb.py"):
             return app.CONTROL_PLANE.handle_request(self, "GET")
+        if url.path.startswith("/api/frontend/"):
+            return frontend.respond(self, url)
+        if url.path in ("/api/atlas", "/api/atlas-delta"):
+            return self._get_atlas(url)
         if url.path == "/internal/workbench/online":
             return self._get_workbench_online()
+        if url.path == "/api/internal/proofmesh/credit-status":
+            return self.proofmesh_credit_status_get()
         if url.path == "/api/metrics":
             snapshot = app.METRICS.snapshot(cache_stats=app.BOARD_CACHE.cache_stats())
             gateway_stats = getattr(getattr(self, "server", None), "gateway_stats", None)
@@ -607,8 +793,8 @@ class GetRoutesMixin:
         if url.path == ZHIHU_PATH or url.path.startswith(ZHIHU_PATH + "/"):
             return self.zhihu_request(url.path, url.query)
         twin_primes_path = f"/problems/{TWIN_PRIMES_SLUG}"
-        demo = not getattr(app, "THREE_DB_DIR", None) and TWIN_PRIMES_SLUG not in app.PROBLEMS
-        if (url.path in {"/community", "/problems"} or (demo and url.path == twin_primes_path)
+        demo = pages.twin_primes_demo(app)
+        if (url.path in {"/community", "/problems", "/ratings"} or (demo and url.path == twin_primes_path)
                 or url.path.removeprefix("/problems/") in app.PROBLEMS):
             self.send_response(308)
             suffix = "?" + url.query if url.query else ""
@@ -619,6 +805,24 @@ class GetRoutesMixin:
         if url.path == "/community/":
             lang = self.language(url)
             page = community_showcase.render(app, lang, self.headers.get("Host", ""))
+            return self.reply(200, page.encode(), "text/html", lang)
+        if url.path == "/ratings/":
+            lang = self.language(url)
+            title = "题目评价看板 · 哥德巴赫研究台" if lang == "zh" else "Task Ratings Board · Goldbach"
+            hint = (
+                "点击下方链接打开独立前端题目评价看板，或直接调用 /api/v1/task-ratings/board。"
+                if lang == "zh"
+                else "Open the Task Ratings Board below or query /api/v1/task-ratings/board."
+            )
+            cta = "打开题目评价看板" if lang == "zh" else "Open Task Ratings Board"
+            page = (
+                f'<!doctype html><html lang="{"zh-CN" if lang == "zh" else "en"}"><head>'
+                f'<meta charset="utf-8"><title>{title}</title></head>'
+                f'<body><main><h1>{title}</h1><p>{hint}</p>'
+                f'<p><a href="/?view=ratings&lang={lang}">{cta}</a> · '
+                f'<a href="/?lang={lang}">{"返回首页" if lang == "zh" else "Home"}</a></p>'
+                f"</main></body></html>"
+            )
             return self.reply(200, page.encode(), "text/html", lang)
         if url.path == "/problems/":
             return self._get_problems_directory(url)
@@ -631,7 +835,7 @@ class GetRoutesMixin:
         if path == "/api/desk/task":
             return self._get_desk_task_module(desk, slug, url)
         if path == "/health":
-            status, frontend = static_release.health(app.SITE_REVISION)
+            status, frontend_health = static_release.health(app.SITE_REVISION)
             cp = getattr(app, "CONTROL_PLANE", None)
             extra_ci = (
                 {
@@ -644,7 +848,7 @@ class GetRoutesMixin:
             return self.reply(
                 status,
                 json.dumps({
-                    **frontend,
+                    **frontend_health,
                     **extra_ci,
                     "catalogue_revision": app.RELEASE_SHA,
                     "site_revision": app.SITE_REVISION,
@@ -658,6 +862,8 @@ class GetRoutesMixin:
             return self._get_api_task(desk, slug, url)
         if path == "/api/task-search":
             return self._get_api_task_search(desk, url)
+        if path == "/certificate":
+            return self._certificate_request(desk, slug, url)
         if path == "/api/record-manifest":
             return self._get_api_record_manifest(desk, url)
         if path == "/api/records":
@@ -678,6 +884,28 @@ class GetRoutesMixin:
             )
         if path in {"/api/overview", "/api/task-page", "/api/catalogue-status"}:
             return self._get_api_board(desk, path, url)
+        if path == "/favicon.ico":
+            ico_path = app.ROOT / "favicon.ico"
+            if ico_path.is_file():
+                key = (str(ico_path), ico_path.stat().st_mtime_ns)
+                ico = _FAVICON_CACHE.get(key)
+                if ico is None:
+                    ico = ico_path.read_bytes()
+                    _FAVICON_CACHE.clear()
+                    _FAVICON_CACHE[key] = ico
+                return self.public_conditional(ico, "image/x-icon", cache="public, max-age=86400")
+            png_path = app.ROOT / "goldbach-icon.png"
+            if png_path.is_file():
+                key = (str(png_path), png_path.stat().st_mtime_ns)
+                ico = _FAVICON_CACHE.get(key)
+                if ico is None:
+                    ico = _build_png_ico(png_path.read_bytes())
+                    _FAVICON_CACHE.clear()
+                    _FAVICON_CACHE[key] = ico
+                return self.public_conditional(ico, "image/x-icon", cache="public, max-age=86400")
+            if "/goldbach-icon.svg" in app.ASSETS:
+                return self._get_asset(slug, "/goldbach-icon.svg", url)
+            return self.reply(204, b"", cache="public, max-age=86400")
         if path == "/platform-logo.svg":
             path = "/goldbach-icon.svg"
         if path in app.ASSETS:
