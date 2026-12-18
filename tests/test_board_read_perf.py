@@ -1,6 +1,7 @@
 """Deterministic work bounds and public contracts for the board read paths."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+import gzip
 import json
 from pathlib import Path
 import sys
@@ -401,6 +402,34 @@ class BoardResponseTests(unittest.TestCase):
             self.assertEqual(warm["manifest_sha256"], query["known_manifest"])
             self.assertNotIn("manifest", warm)
             self.assertEqual({key: warm[key] for key in expected}, expected)
+
+    def test_catalogue_etags_track_refutation_only_changes(self):
+        from web.handler_get import _encoded_board
+
+        desk, cache = self.desk, self.cache
+        row = gap("a", resolved=True, claims_closed=True)
+        desk.gaps["a"] = row
+        query = {"view": "compact"}
+        initial = board.catalogue_status(desk, self.install([row]), query, cache=cache)
+        query["known_manifest"] = initial["manifest_sha256"]
+        initial.pop("manifest")
+
+        def etags(status, refuted):
+            data = self.install([{**row, "refutation": {"status": status}}])
+            payload = board.catalogue_status(desk, data, query, cache=cache, for_json=True)
+            meta = cache.snapshots[desk][2]
+            plain, plain_tag = _encoded_board(meta, "/api/catalogue-status", None, payload, compress=False)
+            zipped, gzip_tag = _encoded_board(meta, "/api/catalogue-status", None, payload, compress=True)
+            self.assertEqual(gzip.decompress(zipped), plain)
+            self.assertNotEqual(plain_tag, gzip_tag)
+            self.assertEqual(json.loads(plain), {**initial, "refuted": refuted})
+            return plain_tag, gzip_tag
+
+        pending = etags("pending", [])
+        verified = etags("verified", [0])
+        self.assertNotEqual(verified[0], pending[0])
+        self.assertNotEqual(verified[1], pending[1])
+        self.assertEqual(etags("pending", []), pending)
 
     def test_slow_manifest_build_cannot_block_or_overwrite_replacement_snapshot(self):
         desk, cache = self.desk, self.cache
