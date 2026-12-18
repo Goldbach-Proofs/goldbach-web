@@ -41,7 +41,7 @@ class LibraryTests(unittest.TestCase):
                 self.assertEqual(before, path.read_bytes())
                 app.start_paper_writer()
                 app.start_paper_writer()
-                self.assertEqual(db.execute("SELECT count(*) FROM site_papers").fetchone(), (12,))
+                self.assertEqual(db.execute("SELECT count(*) FROM site_papers").fetchone(), (24,))
             finally:
                 db.close()
 
@@ -49,9 +49,9 @@ class LibraryTests(unittest.TestCase):
         self.assertTrue(schema.validate_papers(self.db))
         paper_schema.seed(self.db)
         items = library.catalogue(self.db)
-        self.assertEqual(len(items), 12)
+        self.assertEqual(len(items), 24)
         links = [url for p in items for url in [p["url"], *p.get("related", [])]]
-        self.assertEqual(len({paper_sources.identify(u)[:2] for u in links}), 15)
+        self.assertEqual(len({paper_sources.identify(u)[:2] for u in links}), 27)
         self.assertTrue(all(p["authors"] and p["title"] and p["abstract"] for p in items))
         self.assertNotIn("overrides", items[0])
 
@@ -75,12 +75,40 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(self.call("1","revoke",target="2"),200)
         self.assertEqual(self.call("2","invite",target="other"),403)
 
+    def test_admin_grades_order_and_refresh(self):
+        a,b = library.catalogue(self.db, True)[:2]
+        self.assertEqual(a["grade"], "SSR")
+        self.assertEqual(self.call("2", "save", id=a["id"], revision="1", grade="EX"), 403)
+        self.db.execute("INSERT INTO site_admins(subject) VALUES ('2')")
+        move = dict(id=b["id"], target=a["id"], revision="1", target_revision="1")
+        self.assertEqual(self.call("2", "reorder", **move), 200)
+        self.assertEqual(library.catalogue(self.db)[0]["id"], b["id"])
+        self.assertEqual(self.call("2", "reorder", **move), 409)
+        self.assertEqual(self.call("2", "save", id=a["id"], revision="2", grade="bad"), 400)
+        self.assertEqual(self.call("2", "save", id=a["id"], revision="2", grade="EX",grade_reason="private"),200)
+        with patch.object(paper_sources,"parse",return_value=dict(source=a["source"],external_id=a["external_id"],
+                                                                  title="Refreshed",url=a["url"])):
+            self.assertEqual(self.call("2","save",id=a["id"],revision="3",url=a["url"]),200)
+        paper_schema.seed(self.db)
+        public = library.catalogue(self.db)[0]
+        self.assertEqual(public["grade"], "EX")
+        self.assertNotIn("private", json.dumps(public))
+        self.assertEqual(library.catalogue(self.db,True)[0]["grade_reason"],"private")
+
+    def test_upgrade_keeps_hidden_paper_and_editorial_title(self):
+        self.db.execute("DELETE FROM site_admin_logs")
+        self.db.execute("DELETE FROM site_papers WHERE source='github'")
+        self.db.execute("UPDATE site_papers SET overrides_json=?,status='hidden'", (json.dumps({"title":"custom"}),))
+        paper_schema.seed(self.db)
+        self.assertEqual(len(library.catalogue(self.db)), 12)
+        self.assertEqual(library.catalogue(self.db,True)[0]["title"],"custom")
+
     def test_revision(self):
         p = library.catalogue(self.db,True)[0]
         args = dict(id=p["id"], revision="1", status="deleted")
         self.assertEqual(self.call("1","save", **args),200)
         self.assertEqual(self.call("1","save", **args),409)
-        self.assertEqual(len(library.catalogue(self.db)),11)
+        self.assertEqual(len(library.catalogue(self.db)),23)
         self.assertEqual(self.call("1","save",id=p["id"], revision="2", title="Edited",pinned="1"),200)
         self.assertEqual(library.catalogue(self.db)[0]["title"], "Edited")
         with patch.object(paper_sources,"parse",return_value=p):
@@ -111,5 +139,5 @@ class LibraryTests(unittest.TestCase):
             tables = add_papers_tables(db, "papers_test")
             self.assertTrue(pg_has_papers(db,"papers_test",tables))
             paper_schema.seed(db,postgres=True)
-            self.assertEqual(db.execute("SELECT count(*) FROM site_papers").fetchone(),(12,))
+            self.assertEqual(db.execute("SELECT count(*) FROM site_papers").fetchone(),(24,))
             db.rollback()

@@ -12,6 +12,7 @@ from . import paper_sources
 from .three_db_guard import connect_service
 
 PATH = "/auth/zhihu/sponsors/library"
+GRADES = ("", "C", "N", "R", "SR", "SSR", "UR", "EX")
 
 
 def response(code, **data):
@@ -22,13 +23,17 @@ def catalogue(db, admin=False):
     result = []
     query = "SELECT * FROM site_papers" + ("" if admin else " WHERE status='published'")
     for row in db.execute(query):
-        paper = {**json.loads(row["metadata_json"]), **json.loads(row["overrides_json"]),
+        overrides = json.loads(row["overrides_json"])
+        rating = overrides.pop("rating", {})
+        paper = {**json.loads(row["metadata_json"]), **overrides,
+                 "grade": rating.get("grade", ""), "position": rating.get("position", 0),
                  "id": row["id"], "pinned": bool(row["pinned"])}
         if admin:
             paper.update(status=row["status"], revision=row["revision"],
-                         overrides=json.loads(row["overrides_json"]))
+                         overrides=overrides, grade_reason=rating.get("reason", ""))
         result.append(paper)
-    return sorted(result, key=lambda p: (p["pinned"], p.get("published_at") or "", p["id"]), reverse=True)
+    return sorted(result, key=lambda p: (p["pinned"], GRADES.index(p["grade"]),
+                  -(p["position"] or 10**9), p.get("published_at") or "", p["id"]), reverse=True)
 
 
 def public(path):
@@ -113,8 +118,12 @@ def save(db, uid, p, metadata):
                 return response(409, error="duplicate")
         if current:
             previous = json.loads(current["metadata_json"])
-            if key == (current["source"], current["external_id"]) and "related" in previous:
-                metadata["related"] = previous["related"]
+            if key == (current["source"], current["external_id"]):
+                if previous.get("kind") == "research":
+                    metadata = previous
+                for field in ("related", "resources"):
+                    if field in previous:
+                        metadata[field] = previous[field]
     elif current:
         metadata = json.loads(current["metadata_json"])
     else:
@@ -128,6 +137,14 @@ def save(db, uid, p, metadata):
             else:
                 overrides.pop(field, None)
     now = int(time.time())
+    rating = overrides.get("rating", {})
+    grade = p.get("grade", rating.get("grade", ""))
+    reason = p.get("grade_reason", rating.get("reason", "")).strip()
+    if grade not in GRADES or len(reason) > 500:
+        return response(400, error="grade")
+    if (grade, reason) != (rating.get("grade", ""), rating.get("reason", "")):
+        position = rating.get("position", 0) if grade == rating.get("grade") else 0
+        overrides["rating"] = dict(grade=grade, reason=reason, position=position, by=uid, at=now)
     ident = ident or secrets.token_hex(16)
     data = (metadata["source"], metadata["external_id"], json.dumps(metadata), json.dumps(overrides),
             status, int(p.get("pinned") == "1"), uid, now, ident)
@@ -139,6 +156,31 @@ def save(db, uid, p, metadata):
                       updated_by,updated_at,id,created_by,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (*data, uid, now))
     audit(db, uid, "save" if current else "create", ident, old, dict(db.execute(
         "SELECT * FROM site_papers WHERE id=?", (ident,)).fetchone()))
+    return response(200, ok=True)
+
+
+def reorder(db, uid, p):
+    """Move relative to a peer, including peers beyond a filtered page."""
+    items = catalogue(db, True)
+    indexed = {x["id"]: x for x in items}
+    source, target = (indexed.get(p.get(k)) for k in ("id", "target"))
+    if (not source or not target or source == target
+            or str(source["revision"]) != p.get("revision")
+            or str(target["revision"]) != p.get("target_revision")):
+        return response(409, error="stale")
+    group = [x for x in items if (x["grade"], x["pinned"]) == (source["grade"], source["pinned"])]
+    if target not in group:
+        return response(400, error="grade")
+    before = [x["id"] for x in group]
+    group.insert(group.index(target), group.pop(group.index(source)))
+    now = int(time.time())
+    for position, item in enumerate(group, 1):
+        values = json.loads(db.execute("SELECT overrides_json FROM site_papers WHERE id=?",
+                                      (item["id"],)).fetchone()[0])
+        values.setdefault("rating", {})["position"] = position
+        db.execute("""UPDATE site_papers SET overrides_json=?,revision=revision+1,updated_by=?,updated_at=?
+                      WHERE id=?""", (json.dumps(values), uid, now, item["id"]))
+    audit(db, uid, "reorder", source["id"], before, [x["id"] for x in group])
     return response(200, ok=True)
 
 
@@ -175,6 +217,8 @@ def handle(db, row, method, p, valid_csrf):
         return response(403, error="admin")
     if action in ("invite", "revoke", "cancel"):
         return member_action(db, uid, access == "root", action, p)
+    if action == "reorder":
+        return reorder(db, uid, p)
     if action == "save":
         return save(db, uid, p, metadata)
     return response(400, error="action")
