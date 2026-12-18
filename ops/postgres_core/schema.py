@@ -107,6 +107,16 @@ def task_ratings_layout():
     return objects, tables
 
 
+def papers_layout():
+    with closing(sqlite3.connect(':memory:')) as db:
+        sqlite_schema.create_papers(db)
+        objects = {'index': {name: ddl for name, ddl in db.execute(
+            "SELECT name,sql FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL")}}
+        tables = [Table(name, ddl, [r[1] for r in db.execute(f'PRAGMA table_info({ident(name)})')], None, False)
+                  for name, ddl in db.execute("SELECT name,sql FROM sqlite_schema WHERE type='table' ORDER BY name")]
+    return objects, tables
+
+
 def proofmesh_layout():
     with closing(sqlite3.connect(':memory:')) as db:
         sqlite_schema.create_proofmesh(db)
@@ -129,6 +139,7 @@ def read_schema(db):
         sqlite_schema.POINT_OBJECTS
         | sqlite_schema.AGENT_EXCHANGE_OBJECTS
         | sqlite_schema.TASK_RATING_OBJECTS
+        | sqlite_schema.PAPER_OBJECTS
         | sqlite_schema.PROOFMESH_OBJECTS
     )
     historical = {kind: {name: ddl for name, ddl in objects.items()
@@ -138,6 +149,7 @@ def read_schema(db):
         sqlite_schema.validate_points(db)
         sqlite_schema.validate_agent_exchange(db)
         sqlite_schema.validate_task_ratings(db)
+        sqlite_schema.validate_papers(db)
         sqlite_schema.validate_proofmesh(db)
     except ValueError as exc:
         raise ValueError(f"Unsupported Goldbach schema {signature}") from exc
