@@ -67,6 +67,10 @@ class PromptsParityTestCase(unittest.TestCase):
                 self.assertIn("goldbach-grh-circle-toolkit", guide)
                 self.assertIn("Lib.Speed", guide)
                 self.assertIn("-DautoImplicit=false -DrelaxedAutoImplicit=false", guide)
+                self.assertIn("decide +kernel", guide)
+                self.assertIn("interval_cases", guide)
+                self.assertIn("1_000_000_000", guide)
+                self.assertIn("--dry-run", guide)
                 if meta:
                     self.assertIn("https://example.org/paper", guide)
                 for forbidden in (
@@ -92,6 +96,9 @@ class PromptsParityTestCase(unittest.TestCase):
         self.assertIn("+1", site_js)
         self.assertIn("180", site_js)
         self.assertIn("480", site_js)
+        self.assertIn("decide +kernel", site_js)
+        self.assertIn("interval_cases", site_js)
+        self.assertIn("--dry-run", site_js)
         for forbidden in ("www.movan.tech", "13 槽", "13-slot", "审记日志", "40 分钟", "40 min kernel", "KProof", "--no-kproof"):
             self.assertNotIn(forbidden, site_js)
 
