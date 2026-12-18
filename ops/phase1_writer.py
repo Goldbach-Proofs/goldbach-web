@@ -186,7 +186,7 @@ def _validate_postgres_telemetry(pg, schema):
             raise ValueError(f'PostgreSQL {namespace}.{table} requires the submission telemetry migration')
 
 
-def validate_work(state, doc, root):
+def validate_work(state, doc, root, *, asset_cache=None):
     if __package__:
         from deploy.web.desk.three_db_lifecycle import Lifecycle, _connect
         from .phase1_assets import validate_assets
@@ -213,14 +213,14 @@ def validate_work(state, doc, root):
                     or db.execute('PRAGMA foreign_key_check').fetchone() is not None):
                 raise ValueError('Writer database integrity failure')
     with timed('assets'):
-        validate_assets(doc['environment'], state, work, root / 'catalogue')
+        validate_assets(doc['environment'], state, work, root / 'catalogue', asset_cache=asset_cache)
 
 
-def validate_writer(state, doc):
+def validate_writer(state, doc, *, asset_cache=None):
     with timed('binding_files'):
         root, identity = verify_binding_files(state, doc)
     with timed('writer_validation'):
-        validate_work(state, doc, root)
+        validate_work(state, doc, root, asset_cache=asset_cache)
     if file_identity(root, doc) != identity:
         raise ValueError('Working pair replaced during validation')
     return root, identity
@@ -244,7 +244,7 @@ def writer_lock(state, env, *, wait=0):
 class Writer:
     """One process owns the site, including its requests and background jobs."""
 
-    def __init__(self, path, doc, factory, closed, is_active, *, drain_timeout=0):
+    def __init__(self, path, doc, factory, closed, is_active, *, drain_timeout=0, asset_cache=None):
         self.is_active = is_active
         self.path = path
         self.doc = doc
@@ -259,7 +259,7 @@ class Writer:
         try:
             if not self.approved():
                 raise ValueError('Writer approval changed while draining')
-            self.root, self.identity = validate_writer(path.parent, doc)
+            self.root, self.identity = validate_writer(path.parent, doc, asset_cache=asset_cache)
             if not self.valid():
                 raise ValueError('Writer approval revoked')
             with timed('application_start'):

@@ -356,6 +356,7 @@ def _sync_control_plane_reductions(
 
     goldbach_gaps = getattr(app, "GAPS", None)
     problems = getattr(app, "PROBLEMS", None)
+    gap_indexes: dict[int, dict[str, int]] = {}
     touched: set[str] = set()
     for slug, desk_obj in desks.items():
         gaps_map = getattr(desk_obj, "gaps", None) or {}
@@ -375,9 +376,9 @@ def _sync_control_plane_reductions(
                 updated.pop("static_reductions", None)
             desk_obj.gaps[pid] = updated
             if slug == "goldbach":
-                _upsert_gap_list(goldbach_gaps, pid, updated)
+                _upsert_gap_list(goldbach_gaps, pid, updated, indexes=gap_indexes)
             elif isinstance(problems, dict) and slug in problems:
-                _upsert_gap_list(problems[slug].get("gaps"), pid, updated)
+                _upsert_gap_list(problems[slug].get("gaps"), pid, updated, indexes=gap_indexes)
             touched.add(slug)
     return touched
 
@@ -430,6 +431,7 @@ def _apply_control_plane_proof_imports(
         return set()
     goldbach_gaps = getattr(app, "GAPS", None)
     problems = getattr(app, "PROBLEMS", None)
+    gap_indexes: dict[int, dict[str, int]] = {}
     for slug, tids in touched_by_desk.items():
         desk_obj = desks.get(slug)
         if desk_obj is None:
@@ -439,9 +441,9 @@ def _apply_control_plane_proof_imports(
             if gap is None:
                 continue
             if slug == "goldbach":
-                _upsert_gap_list(goldbach_gaps, tid, gap)
+                _upsert_gap_list(goldbach_gaps, tid, gap, indexes=gap_indexes)
             elif isinstance(problems, dict) and slug in problems:
-                _upsert_gap_list(problems[slug].get("gaps"), tid, gap)
+                _upsert_gap_list(problems[slug].get("gaps"), tid, gap, indexes=gap_indexes)
     return set(touched_by_desk.keys())
 
 
@@ -2267,10 +2269,18 @@ def migrate_task_records_between_desks(app: Any, old_slug: str, new_slug: str, t
     return counts
 
 
-def _release_closed_task_leases(desk_obj: Any, tid: str, reason: str) -> None:
+def _release_closed_task_leases(
+    desk_obj: Any,
+    tid: str,
+    reason: str,
+    *,
+    closed_tickets: set[tuple[str, str]] | None = None,
+) -> None:
     """Release unsubmitted active Desk leases and display heartbeats for a closed task."""
     lifecycle = getattr(desk_obj, "three_db_lifecycle", None)
     if lifecycle is not None:
+        if closed_tickets is not None and (desk_obj.slug, tid) in closed_tickets:
+            return
         # Old administrative cleanup has neither the initiating version nor an
         # idempotency key. It must never turn into a new close after a reopen.
         state = lifecycle.ticket(desk_obj.slug, tid)
@@ -2388,6 +2398,22 @@ def sync_dynamic_tasks_to_desks(
 
     # The merged catalogue already contains the dynamic tasks in presentation order.
     gap_indexes = {} if task_ids is None and len(rows) > 1 else None
+    store_lifecycle = getattr(store, "three_db_lifecycle", None)
+    closed_tickets: set[tuple[str, str]] | None = None
+    if (
+        service is not None
+        and task_ids is None
+        and store_lifecycle is not None
+        and hasattr(store_lifecycle, "_db")
+        and any(str(r["status"] or "open") == "closed" for r in rows)
+    ):
+        with store_lifecycle._db(store_lifecycle.core_path) as ldb:
+            closed_tickets = {
+                (r[0], r[1])
+                for r in ldb.execute(
+                    "SELECT desk, id FROM lifecycle_tasks WHERE status = 'closed' AND statement_sha256 <> ''"
+                ).fetchall()
+            }
     projected = None
     restored = set()
     membership_changed = False
@@ -2565,7 +2591,8 @@ def sync_dynamic_tasks_to_desks(
             elif isinstance(problems, dict) and slug in problems:
                 _upsert_gap_list(problems[slug].get("gaps"), tid, gap, indexes=gap_indexes)
             if status == "closed" and closed_reason != "seed_claims_closed":
-                _release_closed_task_leases(desk_obj, tid, closed_reason)
+                tickets = closed_tickets if getattr(desk_obj, "three_db_lifecycle", None) is store_lifecycle else None
+                _release_closed_task_leases(desk_obj, tid, closed_reason, closed_tickets=tickets)
             touched_desks.add(slug)
             synced += 1
             continue
@@ -2643,7 +2670,8 @@ def sync_dynamic_tasks_to_desks(
             if isinstance(openings_cache, dict):
                 openings_cache.pop(tid, None)
         if status == "closed":
-            _release_closed_task_leases(desk_obj, tid, closed_reason)
+            tickets = closed_tickets if getattr(desk_obj, "three_db_lifecycle", None) is store_lifecycle else None
+            _release_closed_task_leases(desk_obj, tid, closed_reason, closed_tickets=tickets)
         touched_desks.add(slug)
         synced += 1
 
