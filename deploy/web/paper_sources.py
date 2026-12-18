@@ -3,7 +3,8 @@ import html
 import json
 import re
 from html.parser import HTMLParser
-from urllib.parse import urlsplit, quote
+from urllib.parse import urlsplit, quote, unquote
+from pathlib import Path
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
 
@@ -38,7 +39,15 @@ def identify(url):
     if host == "github.com":
         m = re.fullmatch(r"/([a-zA-Z0-9-]{1,39}/[a-zA-Z0-9_.-]{1,100})(?:/(?:tree|blob|releases)/.+)?", path)
         if m and m[1].split("/")[1] not in (".", ".."):
-            return "github", m[1].removesuffix(".git").lower(), ""
+            key = m[1].removesuffix(".git").lower()
+            # One repository may publish several independent manuscripts.
+            folder = re.fullmatch(r"/[^/]+/[^/]+/(?:tree|blob)/main/(.+)", path)
+            if folder:
+                name = unquote(folder[1]).removesuffix("/paper.pdf")
+                candidate = key + "/tree/main/" + quote(name).lower()
+                if candidate in reviewed_projects():
+                    key = candidate
+            return "github", key, ""
     raise ValueError("unsupported")
 
 
@@ -58,7 +67,16 @@ def plain(text):
     return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", text)).split())
 
 
+def reviewed_projects():
+    return {item["external_id"]: item for item in
+            json.loads(Path(__file__).with_name("paper_seed.json").read_bytes())
+            if item["source"] == "github"}
+
+
 def github(key, read):
+    # Repository-level metadata cannot identify individual papers in a collection.
+    if "/tree/" in key:
+        return {k: v for k, v in reviewed_projects()[key].items() if not k.startswith("initial_")}
     repo = json.loads(read("https://api.github.com/repos/" + key))
     title, summary = repo["name"], repo.get("description") or ""
     authors, date, version = [], "", ""

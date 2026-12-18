@@ -12,7 +12,9 @@
     "url": "https://zenodo.org/records/25153564",
     "pdf": "https://zenodo.org/records/25153564/files/Uniform_Binary_Elliott.pdf",
     "source": "zenodo",
-    "external_id": "25153564"
+    "external_id": "25153564",
+    "initial_grade": "SSR",
+    "initial_order": 2
   },
   {
     "title": "Counting collisions of n + ω(n)",
@@ -27,7 +29,9 @@
     "url": "https://zenodo.org/records/25153572",
     "pdf": "https://zenodo.org/records/25153572/files/Counting_Collisions_of_n_plus_omega_n.pdf",
     "source": "zenodo",
-    "external_id": "25153572"
+    "external_id": "25153572",
+    "initial_grade": "N",
+    "initial_order": 3
   },
   {
     "title": "An Explicit All-Range Reduction for the Linnik--Goldbach Problem with Eighteen Powers of Two",
@@ -43,7 +47,9 @@
     "url": "https://arxiv.org/abs/2611.38910",
     "pdf": "https://arxiv.org/pdf/2611.38910",
     "source": "arxiv",
-    "external_id": "2611.38910"
+    "external_id": "2611.38910",
+    "initial_grade": "C",
+    "initial_order": 1
   },
   {
     "title": "A formal proof of the Corrádi–Kátai conjecture under the generalized Riemann hypothesis",
@@ -61,7 +67,19 @@
     "source_status": "published",
     "doi": null,
     "source": "hexagon",
-    "external_id": "2612.01196"
+    "external_id": "2612.01196",
+    "resources": [
+      [
+        "Lean",
+        "https://github.com/Goldbach-Proofs/binary-goldbach-chowla"
+      ],
+      [
+        "Reproduction",
+        "https://github.com/Goldbach-Proofs/binary-goldbach-chowla/discussions/3"
+      ]
+    ],
+    "initial_grade": "SR",
+    "initial_order": 4
   },
   {
     "title": "Chowla Correlations of the Möbius and Liouville Functions in F_q[T] over Finite Fields of Characteristic 2",
@@ -78,7 +96,9 @@
     "source_status": "published",
     "doi": null,
     "source": "hexagon",
-    "external_id": "2612.01205"
+    "external_id": "2612.01205",
+    "initial_grade": "R",
+    "initial_order": 3
   },
   {
     "title": "Uniform Exponential Bounds for Chowla Correlations with Varying Shifts over Every Finite Field of Characteristic Two",
@@ -93,7 +113,9 @@
     "source_status": "published",
     "doi": null,
     "source": "hexagon",
-    "external_id": "2612.01386"
+    "external_id": "2612.01386",
+    "initial_grade": "SR",
+    "initial_order": 1
   },
   {
     "title": "Bilinear Sums up to the One-Third Range and Fixed Shifts of Primes in Characteristic Two",
@@ -108,7 +130,9 @@
     "source_status": "published",
     "doi": null,
     "source": "hexagon",
-    "external_id": "2612.01583"
+    "external_id": "2612.01583",
+    "initial_grade": "N",
+    "initial_order": 1
   },
   {
     "title": "Uniform Twin Primes and Goldbach's Conjecture over F_q[T] in Characteristic Two",
@@ -123,7 +147,23 @@
     "source_status": "published",
     "doi": null,
     "source": "hexagon",
-    "external_id": "2612.02006"
+    "external_id": "2612.02006",
+    "resources": [
+      [
+        "Lean",
+        "https://github.com/OurGoldbachProofs/char2-twin-primes-goldbach"
+      ],
+      [
+        "Reproduction",
+        "https://github.com/OurGoldbachProofs/char2-twin-primes-goldbach/discussions/2"
+      ],
+      [
+        "v1.0.0",
+        "https://github.com/429349613/fq-char2-superpoly-chowla/releases/tag/v1.0.0"
+      ]
+    ],
+    "initial_grade": "SSR",
+    "initial_order": 3
   },
   {
     "title": "The global 1+2 Goldbach conjecture",
@@ -140,7 +180,9 @@
     "external_id": "2612.02559",
     "related": [
       "https://zenodo.org/records/24603388"
-    ]
+    ],
+    "initial_grade": "SSR",
+    "initial_order": 1
   },
   {
     "title": "Exact Fon-Der-Flaass Bounds at Every Order: Attainment, Stability, and Extremal Structure",
@@ -159,7 +201,9 @@
     "related": [
       "https://zenodo.org/records/25372749",
       "https://github.com/u5n/fon-der-flaass-conjecture"
-    ]
+    ],
+    "initial_grade": "R",
+    "initial_order": 2
   },
   {
     "title": "An explicit threshold for (1+1.70) in Goldbach's problem and a bound for all even integers",
@@ -176,7 +220,9 @@
     "url": "https://arxiv.org/abs/2612.04463",
     "pdf": "https://arxiv.org/pdf/2612.04463",
     "source": "arxiv",
-    "external_id": "2612.04463"
+    "external_id": "2612.04463",
+    "initial_grade": "R",
+    "initial_order": 1
   },
   {
     "title": "The (1 + 1.745928) Bound in Goldbach's Problem via a Quadratic Refinement of Chen's Weight",
@@ -191,6 +237,232 @@
     "url": "https://arxiv.org/abs/2612.04863",
     "pdf": "https://arxiv.org/pdf/2612.04863",
     "source": "arxiv",
-    "external_id": "2612.04863"
+    "external_id": "2612.04863",
+    "initial_grade": "N",
+    "initial_order": 2
+  },
+  {
+    "title": "The integer Skolem problem and effective zero sets of linear recurrences in Lean 4",
+    "authors": [
+      "OurGoldbachProofs",
+      "@a-cold-bird",
+      "@quietsmile"
+    ],
+    "abstract": "The Lean development covers zero detection and a computable description of all zero indices for integer linear recurrences of arbitrary order. Earlier work also addresses the integer case. The complexity claim in the manuscript is outside this formalization.",
+    "abstract_zh": "对任意阶整数线性递推数列，研究如何判定零项是否存在，并有效描述全部零项的位置。形式化覆盖整数版 Skolem 问题和有效 Skolem–Mahler–Lech 定理。已有更早公开的整数版证明，手稿中的复杂度结论不在此次形式化范围内。",
+    "published_at": "2026-12-14",
+    "url": "https://github.com/OurGoldbachProofs/integer-skolem-lean",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/integer-skolem-lean",
+    "resources": [],
+    "kind": "research",
+    "initial_grade": "SSR",
+    "initial_order": 4
+  },
+  {
+    "title": "Uniform Quantitative Binary Elliott Correlations and Unconditional All-Scales Erdős–Pomerance–Sárközy Asymptotics",
+    "authors": [
+      "Anon."
+    ],
+    "abstract": "The manuscript derives all-scale asymptotic formulas for three adjacent-integer equalities involving the number of prime factors with multiplicity, the number of distinct prime factors and the divisor count. The repository includes the Lean development.",
+    "abstract_zh": "利用定量二元 Elliott 估计，给出相邻整数的素因子总数、不同素因子个数和约数个数分别相等的三项全尺度渐近公式。附 Lean 证明与主定理审计入口。",
+    "published_at": "2026-12-11",
+    "url": "https://github.com/Visio-Vanitas/all-scales-eps-elliott",
+    "source": "github",
+    "external_id": "visio-vanitas/all-scales-eps-elliott",
+    "resources": [
+      [
+        "Discussion",
+        "https://github.com/OurGoldbachProofs/anon-manuscript/discussions/1"
+      ]
+    ],
+    "kind": "research",
+    "pdf": "https://github.com/Visio-Vanitas/all-scales-eps-elliott/blob/HEAD/paper/main.pdf",
+    "initial_grade": "SR",
+    "initial_order": 2
+  },
+  {
+    "title": "Uniform two-point Liouville correlations",
+    "authors": [
+      "@gfhdhytghd",
+      "OurGoldbachProofs"
+    ],
+    "abstract": "The two-point Liouville correlation estimate is uniform for all shifts from 1 through N, including shifts that vary with N. It does not cover arbitrary higher correlations.",
+    "abstract_zh": "二点 Chowla 问题的 Liouville 版本。相关和的消去估计对从 1 到 N 的全部移位一致成立，允许移位随 N 变化。结论限于二点相关。",
+    "published_at": "2026-12-14",
+    "url": "https://github.com/OurGoldbachProofs/liouville-uniform-shifts",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/liouville-uniform-shifts",
+    "resources": [],
+    "kind": "research",
+    "initial_grade": "SR",
+    "initial_order": 3
+  },
+  {
+    "title": "Smooth integers in every interval of square-root length",
+    "authors": [
+      "Xuan Tang",
+      "Hanxiao Zhang"
+    ],
+    "abstract": "For each fixed positive exponent, every sufficiently late interval of square-root length contains an integer whose prime factors are bounded by the corresponding power of the left endpoint. The Lean argument uses a uniform count on shorter intervals and a formalization of Dirichlet GRH.",
+    "abstract_zh": "Granville 问题 4.4。对任意固定的正数 $\\alpha$，当 $x$ 充分大时，每个区间 $(x,x+\\sqrt{x}]$ 都包含素因子不超过 $x^\\alpha$ 的整数。仓库收录手稿、缩窗计数论证和使用 Dirichlet GRH 形式化的 Lean 证明。",
+    "published_at": "2026-12-12",
+    "url": "https://github.com/Goldbach-Proofs/granville-smooth-intervals",
+    "source": "github",
+    "external_id": "goldbach-proofs/granville-smooth-intervals",
+    "resources": [
+      [
+        "Zenodo",
+        "https://zenodo.org/records/25123063"
+      ]
+    ],
+    "kind": "research",
+    "initial_grade": "SR",
+    "initial_order": 5
+  },
+  {
+    "title": "Erdős problem: The order of consecutive prime gaps",
+    "authors": [
+      "Ziyu Neroli"
+    ],
+    "abstract": "All six strict orderings of three consecutive prime gaps occur with positive lower density among primes. In particular, three strictly increasing gaps occur infinitely often.",
+    "abstract_zh": "连续四个素数形成的三个相邻间隔共有六种严格排列次序。论文给出每一种排列出现的正下密度结论，特别地，严格递增的三连间隔出现无穷多次。",
+    "published_at": "2026-12-13",
+    "url": "https://github.com/OurGoldbachProofs/Our-Proof-Nero/tree/main/Erd%C5%91s%20Problem%EF%BC%9A%20The%20order%20of%20consecutive%20prime%20gaps",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/our-proof-nero/tree/main/erd%c5%91s%20problem%ef%bc%9a%20the%20order%20of%20consecutive%20prime%20gaps",
+    "resources": [],
+    "kind": "research",
+    "pdf": "https://raw.githubusercontent.com/OurGoldbachProofs/Our-Proof-Nero/main/Erd%C5%91s%20Problem%EF%BC%9A%20The%20order%20of%20consecutive%20prime%20gaps/paper.pdf",
+    "initial_grade": "SR",
+    "initial_order": 6
+  },
+  {
+    "title": "The Bays conjecture",
+    "authors": [
+      "Ziyu Neroli"
+    ],
+    "abstract": "The paper addresses non-density for the complex multiplicative group in every positive dimension. It uses Baker’s theorem to eliminate periods and a polynomial relation to reduce the number of coordinates.",
+    "abstract_zh": "证明 Bays 猜想中关于复乘法群的非稠密性断言，覆盖任意正维数。证明利用 Baker 定理消去指数映射的周期，再借助多项式关系降低坐标数。",
+    "published_at": "2026-12-14",
+    "url": "https://github.com/OurGoldbachProofs/Our-Proof-Nero/tree/main/The%20Bays%20conjecture",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/our-proof-nero/tree/main/the%20bays%20conjecture",
+    "resources": [],
+    "kind": "research",
+    "pdf": "https://raw.githubusercontent.com/OurGoldbachProofs/Our-Proof-Nero/main/The%20Bays%20conjecture/paper.pdf",
+    "initial_grade": "R",
+    "initial_order": 4
+  },
+  {
+    "title": "The Goel conjecture on orbit intersections",
+    "authors": [
+      "Ziyu Neroli"
+    ],
+    "abstract": "The orbit-intersection part of Goel’s Conjecture 6.3 is addressed for morphisms of abelian varieties over number fields, with independent iteration times. A separate scalar assertion has a counterexample under the conditions in the paper.",
+    "abstract_zh": "给出数域上阿贝尔簇的两条前向轨道是否相交的判定算法，允许两个迭代次数独立变化。工作覆盖 Goel 猜想 6.3 的轨道相交断言，并在文中指定条件下给出附加标量断言的反例。",
+    "published_at": "2026-12-14",
+    "url": "https://github.com/OurGoldbachProofs/Our-Proof-Nero/tree/main/The%20Goel%20conjecture%20on%20orbit%20intersections",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/our-proof-nero/tree/main/the%20goel%20conjecture%20on%20orbit%20intersections",
+    "resources": [],
+    "kind": "research",
+    "pdf": "https://raw.githubusercontent.com/OurGoldbachProofs/Our-Proof-Nero/main/The%20Goel%20conjecture%20on%20orbit%20intersections/paper.pdf",
+    "initial_grade": "R",
+    "initial_order": 5
+  },
+  {
+    "title": "Kellner’s Bernoulli polynomial denominator conjecture (OEIS A195441) in Lean 4",
+    "authors": [
+      "OurGoldbachProofs",
+      "@zhupengshao-star"
+    ],
+    "abstract": "The Lean proof classifies the nine positive integer solutions of the denominator equation in Kellner’s conjecture.",
+    "abstract_zh": "对伯努利多项式分母与根基函数的关系进行 Lean 形式化，确定方程 $D_n=\\operatorname{rad}(n+1)$ 的全部九个正整数解。",
+    "published_at": "2026-12-14",
+    "url": "https://github.com/OurGoldbachProofs/kellner-bernoulli-denominators",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/kellner-bernoulli-denominators",
+    "resources": [
+      [
+        "Zenodo",
+        "https://zenodo.org/records/25181724"
+      ]
+    ],
+    "kind": "research",
+    "initial_grade": "N",
+    "initial_order": 4
+  },
+  {
+    "title": "Permutations with large adjacent differences (OEIS A179967) in Lean 4",
+    "authors": [
+      "OurGoldbachProofs",
+      "@kingsznhone"
+    ],
+    "abstract": "The formalization gives a formula for n greater than five and an ordinary generating function starting at zero for the permutation counts in OEIS A179967.",
+    "abstract_zh": "处理 Manyama 关于 OEIS A179967 的两项排列计数猜想，给出 $n>5$ 时的通项和从 $n=0$ 开始的普通生成函数。",
+    "published_at": "2026-12-14",
+    "url": "https://github.com/OurGoldbachProofs/oeis-a179967",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/oeis-a179967",
+    "resources": [
+      [
+        "Zenodo",
+        "https://zenodo.org/records/25181631"
+      ]
+    ],
+    "kind": "research",
+    "initial_grade": "C",
+    "initial_order": 2
+  },
+  {
+    "title": "Erdős Problem #811: Rainbow six-cycles",
+    "authors": [
+      "@woainiaki13",
+      "OurGoldbachProofs"
+    ],
+    "abstract": "For sufficiently large n, a six-colouring of the complete graph on 6n+1 vertices with n edges of each colour incident to every vertex contains a rainbow six-cycle. This addresses the six-cycle case only.",
+    "abstract_zh": "对充分大的 $n$，若完全图 $K_{6n+1}$ 的每个顶点恰好关联每种颜色的 $n$ 条边，则存在六条边颜色互异的六环。这里只涉及彩虹六环情形，未给出所有图的分类。",
+    "published_at": "2026-12-14",
+    "url": "https://github.com/OurGoldbachProofs/erdos-811-rainbow-cycle",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/erdos-811-rainbow-cycle",
+    "resources": [],
+    "kind": "research",
+    "initial_grade": "N",
+    "initial_order": 5
+  },
+  {
+    "title": "Erdős Problem #953: A square-root area lower bound for planar sets avoiding integer distances",
+    "authors": [
+      "ProofMesh contributors"
+    ],
+    "abstract": "The Lean proof constructs a measurable set in each sufficiently large disk avoiding integer distances, with area at least a constant times the square root of its radius. This matches Chojecki’s independent upper bound up to a constant factor.",
+    "abstract_zh": "对所有充分大的半径 $R$，在开圆盘内构造面积至少为 $c\\sqrt R$ 的可测集，其中任意两点之间的距离都不是正整数。Lean 证明覆盖下界，与 Chojecki 独立给出的上界在常数因子内匹配。",
+    "published_at": "2026-12-12",
+    "url": "https://github.com/OurGoldbachProofs/erdos-p953",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/erdos-p953",
+    "resources": [],
+    "kind": "research",
+    "initial_grade": "R",
+    "initial_order": 7
+  },
+  {
+    "title": "Uniqueness of nonnegative global ground states for the Thomas–Fermi–Choquard model",
+    "authors": [
+      "@zhilizeng6648",
+      "OurGoldbachProofs"
+    ],
+    "abstract": "For the original Thomas–Fermi–Choquard model, any two nonnegative global ground states with the same admissible parameters agree almost everywhere after translation.",
+    "abstract_zh": "原始 Thomas–Fermi–Choquard 模型中，固定任意一组允许参数，两个非负全局基态经平移后几乎处处相等。结论限定于原模型与非负全局基态。",
+    "published_at": "2026-12-13",
+    "url": "https://github.com/OurGoldbachProofs/thomas-fermi-choquard-uniqueness",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/thomas-fermi-choquard-uniqueness",
+    "resources": [],
+    "kind": "research",
+    "initial_grade": "R",
+    "initial_order": 6
   }
 ]

@@ -22,7 +22,8 @@ def install(web, owner):
         generation, = owner.execute("SELECT generation FROM core_authority WHERE singleton AND writable FOR UPDATE").fetchone()
         if owner.execute("SELECT count(*) FROM site_admins WHERE slot='initial'").fetchone() != (1,):
             raise ValueError("Initial site administrator is missing")
-        transfer.migrate_papers(owner, schema, web.info.user, generation=generation)
+        if not transfer.pg_has_papers(owner, schema, transfer.papers_layout()[1]):
+            transfer.migrate_papers(owner, schema, web.info.user, generation=generation)
         paper_schema.seed(owner, postgres=True)
         return owner.execute("SELECT count(*) FROM site_papers").fetchone()[0]
 
