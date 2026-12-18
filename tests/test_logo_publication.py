@@ -181,3 +181,51 @@ class PublicationRecoveryTests(unittest.TestCase):
             with patch.dict(os.environ, WEB_ENV=env):
                 self.assertEqual(self.sync(), 0)
         self.assertEqual(self.cloud.mock_calls, [])
+
+    def test_permission_and_transient_delete_errors_back_off_and_log_sanitized_reason(self):
+        from deploy.web.oss_cdn import CloudOperationError
+
+        self.add(8, 2, "withdrawn")
+        self.cloud.delete_logo.side_effect = CloudOperationError(
+            "OSS delete", "uploads/sponsors/8-1.png", 403, "AccessDenied"
+        )
+        with patch.object(flow.time, "time", return_value=10_000):
+            with self.assertLogs(flow.LOG, level="WARNING") as logs:
+                processed, succeeded = flow._sync_batch(self.path, lambda *a, **k: (b"public", "image/png"))
+            self.assertEqual((processed, succeeded), (1, 0))
+            retry_1 = self.db.execute("SELECT retry_at FROM logo_publications WHERE logo_id=8").fetchone()[0]
+            self.assertEqual(retry_1, 10_000 + flow.PERMISSION_BACKOFF_BASE)
+            self.assertTrue(any("OSS delete: 403 AccessDenied" in msg for msg in logs.output))
+
+            with self.db:
+                self.db.execute("UPDATE logo_publications SET retry_at=0")
+            self.sync()
+            retry_2 = self.db.execute("SELECT retry_at FROM logo_publications WHERE logo_id=8").fetchone()[0]
+            self.assertEqual(retry_2, 10_000 + flow.PERMISSION_BACKOFF_BASE * 2)
+
+            with self.db:
+                self.db.execute("UPDATE logo_publications SET retry_at=0")
+            self.sync()
+            retry_3 = self.db.execute("SELECT retry_at FROM logo_publications WHERE logo_id=8").fetchone()[0]
+            self.assertEqual(retry_3, 10_000 + flow.MAX_RETRY_BACKOFF)
+
+        # Once permissions are fixed, deletion succeeds and clears the failure streak.
+        self.cloud.delete_logo.side_effect = None
+        with self.db:
+            self.db.execute("UPDATE logo_publications SET retry_at=0")
+        processed, succeeded = flow._sync_batch(self.path, lambda *a, **k: (b"public", "image/png"))
+        self.assertEqual((processed, succeeded), (1, 1))
+        self.assertNotIn((str(self.path), 8, 1), flow._FAILURE_STREAKS)
+
+        # Transient failures follow 60s -> 120s exponential backoff.
+        self.add(9, 2, "withdrawn")
+        self.cloud.delete_logo.side_effect = OSError("temporary reset")
+        with patch.object(flow.time, "time", return_value=20_000):
+            self.sync()
+            t1 = self.db.execute("SELECT retry_at FROM logo_publications WHERE logo_id=9").fetchone()[0]
+            self.assertEqual(t1, 20_000 + flow.TRANSIENT_BACKOFF_BASE)
+            with self.db:
+                self.db.execute("UPDATE logo_publications SET retry_at=0")
+            self.sync()
+            t2 = self.db.execute("SELECT retry_at FROM logo_publications WHERE logo_id=9").fetchone()[0]
+            self.assertEqual(t2, 20_000 + flow.TRANSIENT_BACKOFF_BASE * 2)

@@ -717,12 +717,16 @@ class GetRoutesMixin:
             signer_uid = int(self.headers.get("X-PM-Uid", ""))
         except ValueError:
             return self.reply(401, b'{"error":"bad_signer"}')
+        if signer_uid <= 0:
+            return self.reply(401, b'{"error":"bad_signer"}')
         unix_time = self.headers.get("X-PM-Time", "")
         signature = self.headers.get("X-PM-Signature", "")
+        if not receiver.signature_headers_valid(unix_time, signature):
+            return self.reply(401, b'{"error":"bad_signature"}')
         db_path = getattr(self.APP, "ADMIN_DB_PATH", None) or getattr(self.APP, "DB", None)
         if db_path is None:
             return self.reply(503, b'{"error":"storage_unavailable"}')
-        with closing(connect_service(db_path, timeout=30, read_only=True)) as db:
+        with closing(connect_service(db_path, timeout=30, read_only=True, pooled_read=True)) as db:
             db.row_factory = sqlite3.Row
             return self._proofmesh_credit_status(db, receiver, desk, submission_id, signer_uid, unix_time, signature)
 
