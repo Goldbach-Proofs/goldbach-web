@@ -26,6 +26,25 @@ class LibraryTests(unittest.TestCase):
         with self.db:
             return library.handle(self.db, row, "POST", dict(action=action, **kw), lambda _: csrf)[0]
 
+    @patch.dict(os.environ, WEB_ENV="staging")
+    def test_standby_is_read_only_until_writer_start(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from deploy.zhihu_oauth import ZhihuOAuth
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "identity.sqlite3"
+            db = sqlite3.connect(path)
+            try:
+                db.execute("CREATE TABLE mirrored_cdn_logos(logo_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)")
+                before = path.read_bytes()
+                app = ZhihuOAuth(path, None, prepared=True)
+                self.assertEqual(before, path.read_bytes())
+                app.start_paper_writer()
+                app.start_paper_writer()
+                self.assertEqual(db.execute("SELECT count(*) FROM site_papers").fetchone(), (12,))
+            finally:
+                db.close()
+
     def test_seed(self):
         self.assertTrue(schema.validate_papers(self.db))
         paper_schema.seed(self.db)
