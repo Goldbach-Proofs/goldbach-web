@@ -469,6 +469,55 @@ class TestCiV4DualDispatch(unittest.TestCase):
                 )
             self.assertEqual(cm_imp.exception.code, "static_guard_failed")
 
+    def test_task_freezes_desk_baseline_and_proof_flags(self) -> None:
+        term_module = "YesMetaZFC.Tactic.ObtainDep"
+        tactic_module = "YesMetaZFC.Tactic.Balance"
+        manifest = json.dumps({"modules": {term_module: {}, tactic_module: {}}}).encode()
+        identity = hashlib.sha256(manifest).hexdigest()
+        index_path = self.state_dir / "verification-baselines" / f"{identity}.json"
+        index_path.parent.mkdir()
+        index_path.write_bytes(manifest)
+        settings = {"flags": ["without-mathlib"], "baseline_id": identity}
+        settings_path = self.state_dir / "verification-desks.json"
+        settings_path.write_text(json.dumps({"goldbach": settings}))
+        task_id = "L-goldbach-baseline"
+        body = "(pack⟨0, 1⟩ : Nat × Nat).1 = 0 ∧ True"
+        task = {
+            "id": task_id,
+            "statement": body,
+            "imports": [term_module],
+            "plain_statement": {"zh": "DSL 题面", "en": "DSL statement"},
+            "proof_flags": ["without-choice"],
+        }
+        frozen = {"flags": ["without-choice", "without-mathlib"], "baseline_id": identity}
+
+        res = self.store.create_tasks(desk="goldbach", items=[task], actor=self.alice)
+        self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 1)
+        self.assertEqual(self.fake_client.submitted[-1][0]["verification"], frozen)
+        out = self._post_v4_webhook("/api/v1/ci-v4/events", {
+            "event_id": "verified-dsl-statement",
+            "event_type": "completed",
+            "job_id": f"{res['job_id']}__s0",
+            "verdict": "accepted",
+        })
+        self.assertEqual(out.json()["verdict"], "accepted")
+        settings_path.unlink()
+        prepare = self.store.prepare_task_target(task_id)
+        self.assertEqual(prepare["task"]["proof_flags"], frozen["flags"])
+        self.assertEqual(prepare["task"]["baseline_id"], identity)
+        self.assertTrue(prepare["template"].startswith(f"import {term_module}\n\n"))
+        proof = (
+            f"import {term_module}\nimport {tactic_module}\n"
+            f"theorem {prepare['target_module']} : {body} := by\n"
+            "  balance [And.intro, rfl, True.intro]\n"
+        )
+        self.store.create_submission(
+            task_id=task_id, kind="prove", actor=self.alice,
+            files={prepare["target_file"]: proof.encode()},
+        )
+        self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 1)
+        self.assertEqual(self.fake_client.submitted[-1][0]["verification"], frozen)
+
     def test_v4_multi_statement_check_and_permanent_422_rejection(self) -> None:
         with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
             res = self.store.create_tasks(
