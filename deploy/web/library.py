@@ -48,7 +48,7 @@ def audit(db, uid, action, target, before=None, after=None):
 
 
 def activate(db, profile):
-    uid, url = profile["subject"], profile["profile_url"]
+    uid, url = profile["subject"], profile.get("profile_url")
     if not url or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='site_admin_profiles'").fetchone():
         return
     if role(db, uid):
@@ -178,4 +178,3 @@ def handle(db, row, method, p, valid_csrf):
     if action == "save":
         return save(db, uid, p, metadata)
     return response(400, error="action")
-

@@ -123,4 +123,3 @@ def parse(url, read=fetch):
     if not d["title"] or len(json.dumps(d, ensure_ascii=False)) > 60000:
         raise ValueError("invalid metadata")
     return dict(d, source=source, external_id=key)
-

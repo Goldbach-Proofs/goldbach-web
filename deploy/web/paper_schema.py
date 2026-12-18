@@ -48,4 +48,3 @@ def install_sqlite(db):
         with db:
             create(db)
             seed(db)
-

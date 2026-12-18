@@ -36,6 +36,11 @@ class LibraryTests(unittest.TestCase):
         self.assertTrue(all(p["authors"] and p["title"] and p["abstract"] for p in items))
         self.assertNotIn("overrides", items[0])
 
+    def test_missing_profile_cannot_activate(self):
+        self.assertEqual(self.call("1","invite",target="abc"),200)
+        library.activate(self.db, {"subject": "2"})
+        self.assertIsNone(library.role(self.db,"2"))
+
     def test_access(self):
         self.assertEqual(self.call("2","invite",target="unknown"), 403)
         self.assertEqual(self.call("2","save"), 403)
@@ -89,4 +94,3 @@ class LibraryTests(unittest.TestCase):
             paper_schema.seed(db,postgres=True)
             self.assertEqual(db.execute("SELECT count(*) FROM site_papers").fetchone(),(12,))
             db.rollback()
-

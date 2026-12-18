@@ -30,4 +30,3 @@ def install(web, owner):
 if __name__ == "__main__":
     with workspace.operator_connections("production") as connections:
         print("Papers:", install(*connections))
-
