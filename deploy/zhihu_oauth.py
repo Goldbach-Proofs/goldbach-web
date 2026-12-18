@@ -148,7 +148,6 @@ class ZhihuOAuth:
                         db.execute("SELECT logo_id,revision FROM mirrored_cdn_logos LIMIT 0")
                     else:
                         sponsors.logo_publication.setup_mirrored_cdn(db)
-                        paper_schema.install_sqlite(db)
             return
         with closing(self._connect(timeout=30, write=True)) as db:
             db.execute("PRAGMA journal_mode=WAL")
@@ -173,6 +172,14 @@ class ZhihuOAuth:
             donations.setup(db)
             community.setup(db)
             paper_schema.install_sqlite(db)
+
+    def start_paper_writer(self):
+        # Prepared instances also render standby snapshots. Only the promoted
+        # staging writer may install the optional extension on SQLite.
+        if self.prepared and os.getenv("WEB_ENV") == "staging":
+            with closing(self._connect(write=True)) as db:
+                if not hasattr(db, "pg"):
+                    paper_schema.install_sqlite(db)
 
     def public_profiles(self, handles=None):
         if handles is not None and not handles:

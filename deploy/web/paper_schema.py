@@ -46,5 +46,6 @@ def seed(db, *, postgres=False):
 def install_sqlite(db):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='site_papers'").fetchone():
         with db:
+            db.execute("BEGIN IMMEDIATE")
             create(db)
             seed(db)
