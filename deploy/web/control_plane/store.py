@@ -2431,7 +2431,7 @@ class PlatformStore:
                     verify_policy = verification.task_policy(desk_settings, raw.get("proof_flags", []))
                 except ValueError as exc:
                     raise StoreError("invalid_proof_flags", f"{tid}: {exc}") from exc
-            baseline_modules = verification.baseline_modules(self.state_dir, verify_policy.get("baseline_id", ""))
+            baseline_modules = self._verification_baseline_modules(verify_policy.get("baseline_id", ""))
             core_only = "without-mathlib" in verify_policy.get("flags", [])
             for m in imports:
                 if m in unverified and m not in baseline_modules and not (core_only and verification.is_core_import(m)):
@@ -2735,8 +2735,8 @@ class PlatformStore:
                 if meta.get("verification") and new_imports != imports:
                     raise StoreError("immutable_verification_policy", "verification imports are frozen at publication")
                 unverified = self._unverified_task_imports(
-                    set(new_imports) - verification.baseline_modules(
-                        self.state_dir, (meta.get("verification") or {}).get("baseline_id", "")
+                    set(new_imports) - self._verification_baseline_modules(
+                        (meta.get("verification") or {}).get("baseline_id", "")
                     )
                 )
                 for m in new_imports:
@@ -3237,7 +3237,7 @@ class PlatformStore:
                 verify_policy = (json.loads(row["metadata_json"] or "{}").get("verification") or {})
                 if verify_policy and (ci_backend != "v4" or kind == "cut"):
                     raise StoreError("verification_policy_requires_ci", "proof policy requires a CI v4 proof or refutation")
-                baseline_modules = verification.baseline_modules(self.state_dir, verify_policy.get("baseline_id", ""))
+                baseline_modules = self._verification_baseline_modules(verify_policy.get("baseline_id", ""))
                 task_statement = row["statement"]
                 task_statement_sha256 = row["statement_sha256"]
                 task_rev = row["task_rev"] if self.three_db_lifecycle is not None else None
@@ -4723,6 +4723,16 @@ class PlatformStore:
         with self._lock:
             rows = self._conn.execute(f"SELECT module FROM verified_proofs WHERE {predicate}", (values,))
             return {row[0] for row in rows}
+
+    def _verification_baseline_modules(self, baseline_id: str) -> frozenset[str]:
+        try:
+            return verification.baseline_modules(self.state_dir, baseline_id)
+        except (FileNotFoundError, OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            raise StoreError(
+                "verification_baseline_unavailable",
+                "required verification baseline manifest is missing or invalid",
+                status=503,
+            ) from exc
 
     def _unverified_task_imports(self, names: set[str]) -> set[str]:
         # Task authors may reference verified proofs before archival, unlike

@@ -518,6 +518,18 @@ class TestCiV4DualDispatch(unittest.TestCase):
         self.assertEqual(self.cp.ci_v4_dispatcher.dispatch_pending_once(), 1)
         self.assertEqual(self.fake_client.submitted[-1][0]["verification"], frozen)
 
+        # Missing baseline manifest after DR must fail closed with StoreError 503 instead of raw FileNotFoundError.
+        from web.control_plane import verification as _verification
+        index_path.unlink()
+        _verification.baseline_modules.cache_clear()
+        with self.assertRaises(StoreError) as missing_cm:
+            self.store.create_submission(
+                task_id=task_id, kind="prove", actor=self.alice,
+                files={prepare["target_file"]: proof.encode()},
+            )
+        self.assertEqual(missing_cm.exception.code, "verification_baseline_unavailable")
+        self.assertEqual(missing_cm.exception.status, 503)
+
     def test_v4_multi_statement_check_and_permanent_422_rejection(self) -> None:
         with patch.dict(os.environ, {"GOLDBACH_CI_DISPATCH_MODE": "v4", "GOLDBACH_CI_V4_TOKEN": self.token}):
             res = self.store.create_tasks(

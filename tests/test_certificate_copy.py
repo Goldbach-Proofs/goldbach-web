@@ -229,6 +229,41 @@ class CertificateCopyTests(unittest.TestCase):
         self.assert_rejected(self.run_cli())
         self.connection.close.assert_called_once()
 
+    def test_error_metadata_classifies_http_status_retry_after_network_and_draft_without_leaks(self):
+        self.response.status = 429
+        self.response.getheader.return_value = '120'
+        with self.assertRaises(certificate_copy.CertificateCopyError) as caught:
+            certificate_copy.generate_copy(self.task['statement'], self.task['context'])
+        self.assertIsInstance(caught.exception, ValueError)
+        self.assertEqual(caught.exception.reason, 'http_error')
+        self.assertEqual(caught.exception.status_code, 429)
+        self.assertEqual(caught.exception.retry_after, 120)
+        self.response.read.assert_not_called()
+
+        self.response.status = 401
+        self.response.getheader.return_value = 'invalid-header'
+        with self.assertRaises(certificate_copy.CertificateCopyError) as caught:
+            certificate_copy.generate_copy(self.task['statement'], self.task['context'])
+        self.assertEqual((caught.exception.reason, caught.exception.status_code, caught.exception.retry_after),
+                         ('http_error', 401, None))
+
+        self.response.status = 200
+        self.set_completion(json.dumps(dict(self.fields, statement_zh='字' * 81)))
+        with self.assertRaises(certificate_copy.CertificateCopyError) as caught:
+            certificate_copy.generate_copy(self.task['statement'], self.task['context'])
+        self.assertEqual((caught.exception.reason, caught.exception.status_code), ('invalid_draft', None))
+
+        self.set_completion(json.dumps(self.fields), finish_reason='max_tokens')
+        with self.assertRaises(certificate_copy.CertificateCopyError) as caught:
+            certificate_copy.generate_copy(self.task['statement'], self.task['context'])
+        self.assertEqual((caught.exception.reason, caught.exception.status_code), ('invalid_response', None))
+
+        self.connection.request.side_effect = TimeoutError('not-for-output ' + self.api_key)
+        with self.assertRaises(certificate_copy.CertificateCopyError) as caught:
+            certificate_copy.generate_copy(self.task['statement'], self.task['context'])
+        self.assertEqual((caught.exception.reason, caught.exception.status_code), ('network_error', None))
+        self.assertIsNone(caught.exception.__context__)
+
 
 if __name__ == '__main__':
     unittest.main()

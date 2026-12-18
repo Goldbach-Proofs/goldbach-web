@@ -286,7 +286,8 @@ if ANALYTICS is None:
 
 
 CERTIFICATE_JOBS = (_certificate_jobs.CertificateJobs(STATE_ROOT / 'certificate-copy.sqlite3',
-                                                     _certificate_copy.generate_copy)
+                                                     _certificate_copy.generate_copy,
+                                                     on_event=_logging_util.emit_event)
                     if os.getenv('MINIMAX_MPLAN_API_KEY', '').strip() else None)
 _CERTIFICATE_THREAD = None
 
@@ -337,15 +338,26 @@ def _run_certificate_jobs():
                     continue
                 try:
                     following = discover_certificate_jobs(desk, cursor)
-                except (sqlite3.Error, ValueError):
-                    _logging_util.emit_event('certificate_discovery_error', level='ERROR', desk=slug)
+                except Exception as exc:
+                    _logging_util.emit_event(
+                        'certificate_discovery_error',
+                        level='ERROR',
+                        desk=slug,
+                        error_type=type(exc).__name__,
+                    )
                     scans[slug] = (cursor, time.monotonic() + 30)
                 else:
                     scans[slug] = (following, 0) if following is not None else ((0, 0), time.monotonic() + 30)
             if CERTIFICATE_JOBS.run_once(resolve=resolve_certificate_copy, stop=_PRESENCE_STOP):
                 continue
-        except (sqlite3.Error, ValueError):
-            _logging_util.emit_event('certificate_worker_error', level='ERROR')
+        except Exception as exc:
+            _logging_util.emit_event(
+                'certificate_worker_error',
+                level='ERROR',
+                error_type=type(exc).__name__,
+            )
+            _PRESENCE_STOP.wait(5)
+            continue
         _PRESENCE_STOP.wait(2)
 
 

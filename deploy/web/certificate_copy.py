@@ -10,7 +10,31 @@ from urllib.parse import urlsplit
 DEFAULT_BASE_URL = 'https://api.minimax.cn/anthropic'
 DEFAULT_MODEL = 'MiniMax-M4'
 DEFAULT_EFFORT = 'high'
+DEFAULT_ERROR_MESSAGE = 'MiniMax 请求失败或返回了无效的证书文案。'
 MAX_RESPONSE_BYTES = 64 * 1024
+MAX_RETRY_AFTER_SECONDS = 3600
+
+
+class CertificateCopyError(ValueError):
+    """Sanitized provider failure carrying only safe status and retry metadata."""
+
+    def __init__(self, message=DEFAULT_ERROR_MESSAGE, *, reason='provider_error', status_code=None, retry_after=None):
+        super().__init__(message)
+        self.reason = reason
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+def _parse_retry_after(value):
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned.isdigit():
+        return None
+    seconds = int(cleaned)
+    if seconds <= 0:
+        return None
+    return min(MAX_RETRY_AFTER_SECONDS, seconds)
 LIMITS = {
     'statement_zh': (80, None),
     'value_zh': (100, None),
@@ -90,34 +114,46 @@ def _request_draft(statement, context, api_key, endpoint, model, effort):
         })
         response = connection.getresponse()
         if response.status != 200:
-            raise ValueError
+            getheader = getattr(response, 'getheader', None)
+            retry_after = _parse_retry_after(getheader('Retry-After')) if callable(getheader) else None
+            raise CertificateCopyError(
+                reason='http_error',
+                status_code=int(response.status),
+                retry_after=retry_after,
+            )
         raw = response.read(MAX_RESPONSE_BYTES + 1)
         if len(raw) > MAX_RESPONSE_BYTES:
-            raise ValueError
-        return load_json(raw.decode('utf-8'))
+            raise CertificateCopyError(reason='response_too_large')
+        try:
+            return load_json(raw.decode('utf-8'))
+        except (ValueError, UnicodeError, RecursionError):
+            raise CertificateCopyError(reason='invalid_response') from None
     finally:
         connection.close()
 
 
 def _validate_draft(response, api_key):
     if not isinstance(response, dict) or response.get('stop_reason') != 'end_turn':
-        raise ValueError
+        raise CertificateCopyError(reason='invalid_response')
     blocks = response.get('content')
     if not isinstance(blocks, list) or any(not isinstance(block, dict) for block in blocks):
-        raise ValueError
+        raise CertificateCopyError(reason='invalid_response')
     texts = [block.get('text') for block in blocks if block.get('type') == 'text']
     if not texts or any(not isinstance(text, str) for text in texts):
-        raise ValueError
-    draft = load_json(''.join(texts))
+        raise CertificateCopyError(reason='invalid_response')
+    try:
+        draft = load_json(''.join(texts))
+    except (ValueError, RecursionError):
+        raise CertificateCopyError(reason='invalid_draft') from None
     if not isinstance(draft, dict) or draft.keys() != LIMITS.keys():
-        raise ValueError
+        raise CertificateCopyError(reason='invalid_draft')
     for field, (max_chars, max_words) in LIMITS.items():
         text = draft[field]
         if (not isinstance(text, str) or not text.strip() or len(text) > max_chars
                 or (max_words is not None and len(text.split()) > max_words)
                 or any(unicodedata.category(char) in ('Cc', 'Cs', 'Zl', 'Zp') for char in text)
                 or api_key in text):
-            raise ValueError
+            raise CertificateCopyError(reason='invalid_draft')
     return draft
 
 
@@ -131,11 +167,17 @@ def _generate_copy(statement, context, *, task_id=None):
         except UnicodeError:
             raise ValueError('Expected nonempty UTF-8 strings for public input.') from None
     api_key, endpoint, model, effort = _read_config(public_values)
+    failure = None
     try:
         return _validate_draft(_request_draft(statement, context, api_key, endpoint, model, effort), api_key)
-    except (ValueError, OSError, http.client.HTTPException, RecursionError):
-        pass
-    raise ValueError('MiniMax 请求失败或返回了无效的证书文案。')
+    except CertificateCopyError as exc:
+        failure = (exc.reason, exc.status_code, exc.retry_after)
+    except (OSError, http.client.HTTPException):
+        failure = ('network_error', None, None)
+    except (ValueError, RecursionError):
+        failure = ('invalid_draft', None, None)
+    reason, status_code, retry_after = failure
+    raise CertificateCopyError(reason=reason, status_code=status_code, retry_after=retry_after)
 
 
 def generate_copy(statement, context):

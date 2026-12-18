@@ -355,3 +355,131 @@ class CertificateJobsTests(unittest.TestCase):
         recovered = certificate_jobs.CertificateJobs(self.path, lambda s, c: [s, c])
         self.assertTrue(recovered.run_once())
         self.assertEqual(recovered.lookup('task-key'), ('ready', ['Public statement', 'Public context']))
+
+    def test_sqlite_uses_wal_mode(self):
+        certificate_jobs.CertificateJobs(self.path, lambda s, c: [s, c])
+        with closing(sqlite3.connect(self.path)) as db:
+            mode = db.execute('PRAGMA journal_mode').fetchone()[0]
+        self.assertEqual(mode.lower(), 'wal')
+
+    def test_expired_running_lease_is_reclaimed_before_older_pending_jobs(self):
+        claimed = []
+
+        def generate(statement, context):
+            claimed.append(statement)
+            return {'statement_en': statement}
+
+        jobs = certificate_jobs.CertificateJobs(self.path, generate)
+        jobs.enqueue('pending-old', 'Older pending', 'ctx')
+        jobs.enqueue('running-expired', 'Expired running', 'ctx')
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE certificate_jobs SET available_at = 500 WHERE key = 'pending-old'")
+            db.execute(
+                "UPDATE certificate_jobs SET status = 'running', lease_until = 900, claim_token = 'stale' "
+                "WHERE key = 'running-expired'"
+            )
+        self.assertTrue(jobs.run_once())
+        self.assertEqual(claimed, ['Expired running'])
+        self.assertEqual(jobs.lookup('running-expired'), ('ready', {'statement_en': 'Expired running'}))
+        self.assertEqual(jobs.lookup('pending-old'), ('pending', None))
+
+    def test_rate_limit_429_triggers_global_cooldown_and_recovers_on_success(self):
+        from deploy.web.certificate_copy import CertificateCopyError
+
+        events = []
+        calls = []
+        state = {'fail': True}
+
+        def generate(statement, context):
+            calls.append(statement)
+            if state['fail']:
+                raise CertificateCopyError(reason='http_error', status_code=429, retry_after=120)
+            return {'statement_en': statement}
+
+        jobs = certificate_jobs.CertificateJobs(
+            self.path,
+            generate,
+            on_event=lambda name, **fields: events.append((name, fields)),
+        )
+        for i in range(4):
+            jobs.enqueue(f'k{i}', f'stmt-{i}', 'ctx')
+
+        # First call hits 429 -> trips global 120s cooldown; subsequent jobs are NOT hammered.
+        self.assertTrue(jobs.run_once(stop=Event()))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(jobs.cooldown_remaining(), 120)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][0], 'certificate_copy_failed')
+        self.assertEqual(events[0][1]['status_code'], 429)
+        self.assertEqual(events[0][1]['cooldown_seconds'], 120)
+
+        # Even though k1..k3 are pending and ready, global cooldown pauses all provider calls.
+        self.assertFalse(jobs.run_once(stop=Event()))
+        self.now += 119
+        self.assertFalse(jobs.run_once(stop=Event()))
+        self.assertEqual(len(calls), 1)
+
+        # Cooldown expires -> one probe runs and hits 429 again (2nd streak: 120s).
+        self.now += 1
+        self.assertTrue(jobs.run_once(stop=Event()))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(jobs.cooldown_remaining(), 120)
+        self.assertFalse(jobs.run_once(stop=Event()))
+
+        # Once quota recovers, success resets cooldown and remaining jobs run immediately.
+        state['fail'] = False
+        self.now += 120
+        self.assertTrue(jobs.run_once(stop=Event()))
+        self.assertEqual(jobs.cooldown_remaining(), 0)
+        self.assertTrue(jobs.run_once(stop=Event()))
+        self.assertEqual(len(calls), 4)
+
+    def test_auth_401_transient_streak_and_invalid_draft_cooldown_policies(self):
+        from deploy.web.certificate_copy import CertificateCopyError
+
+        # 1. invalid_draft is task-specific and must NOT trip global provider cooldown.
+        draft_calls = []
+
+        def bad_draft(statement, context):
+            draft_calls.append(statement)
+            if statement == 'bad':
+                raise CertificateCopyError(reason='invalid_draft')
+            return {'statement_en': statement}
+
+        jobs = certificate_jobs.CertificateJobs(self.path, bad_draft)
+        jobs.enqueue('a-bad', 'bad', 'ctx')
+        jobs.enqueue('b-good', 'good', 'ctx')
+        self.assertTrue(jobs.run_once())
+        self.assertEqual(jobs.cooldown_remaining(), 0)
+        self.assertTrue(jobs.run_once())
+        self.assertEqual(draft_calls, ['bad', 'good'])
+        self.assertEqual(jobs.lookup('b-good'), ('ready', {'statement_en': 'good'}))
+
+        # 2. HTTP 401 trips 300s -> 600s auth cooldown.
+        jobs_auth = certificate_jobs.CertificateJobs(
+            self.path,
+            lambda s, c: (_ for _ in ()).throw(CertificateCopyError(reason='http_error', status_code=401)),
+        )
+        jobs_auth.enqueue('c-auth-1', 's1', 'ctx')
+        jobs_auth.enqueue('c-auth-2', 's2', 'ctx')
+        self.assertTrue(jobs_auth.run_once())
+        self.assertEqual(jobs_auth.cooldown_remaining(), 300)
+        self.assertFalse(jobs_auth.run_once())
+        self.now += 300
+        self.assertTrue(jobs_auth.run_once())
+        self.assertEqual(jobs_auth.cooldown_remaining(), 600)
+
+        # 3. Consecutive network_error trips cooldown only on the 3rd failure (30s).
+        jobs_net = certificate_jobs.CertificateJobs(
+            self.path,
+            lambda s, c: (_ for _ in ()).throw(CertificateCopyError(reason='network_error')),
+        )
+        for i in range(4):
+            jobs_net.enqueue(f'd-net-{i}', f'n{i}', 'ctx')
+        self.assertTrue(jobs_net.run_once())
+        self.assertEqual(jobs_net.cooldown_remaining(), 0)
+        self.assertTrue(jobs_net.run_once())
+        self.assertEqual(jobs_net.cooldown_remaining(), 0)
+        self.assertTrue(jobs_net.run_once())
+        self.assertEqual(jobs_net.cooldown_remaining(), 30)
+        self.assertFalse(jobs_net.run_once())
