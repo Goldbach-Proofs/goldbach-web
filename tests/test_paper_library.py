@@ -1,0 +1,115 @@
+import json
+import os
+import sqlite3
+import unittest
+from unittest.mock import patch
+from deploy.web import library, paper_sources, paper_schema
+from ops.sqlite_3db import schema
+
+
+class LibraryTests(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            CREATE TABLE site_admins(subject TEXT PRIMARY KEY,slot TEXT UNIQUE);
+            INSERT INTO site_admins VALUES('1','initial');
+            CREATE TABLE sessions(subject TEXT,sid TEXT,expires INTEGER);
+            INSERT INTO sessions VALUES('1','a',5000000000),('2','b',5000000000),('3','c',5000000000);
+        """)
+        paper_schema.install_sqlite(self.db)
+
+    def call(self, uid, action="", csrf=True, **kw):
+        self.db.commit()
+        row = self.db.execute("SELECT * FROM sessions WHERE subject=?", (uid,)).fetchone()
+        with self.db:
+            return library.handle(self.db, row, "POST", dict(action=action, **kw), lambda _: csrf)[0]
+
+    @patch.dict(os.environ, WEB_ENV="staging")
+    def test_standby_is_read_only_until_writer_start(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from deploy.zhihu_oauth import ZhihuOAuth
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "identity.sqlite3"
+            db = sqlite3.connect(path)
+            try:
+                db.execute("CREATE TABLE mirrored_cdn_logos(logo_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)")
+                before = path.read_bytes()
+                app = ZhihuOAuth(path, None, prepared=True)
+                self.assertEqual(before, path.read_bytes())
+                app.start_paper_writer()
+                app.start_paper_writer()
+                self.assertEqual(db.execute("SELECT count(*) FROM site_papers").fetchone(), (12,))
+            finally:
+                db.close()
+
+    def test_seed(self):
+        self.assertTrue(schema.validate_papers(self.db))
+        paper_schema.seed(self.db)
+        items = library.catalogue(self.db)
+        self.assertEqual(len(items), 12)
+        links = [url for p in items for url in [p["url"], *p.get("related", [])]]
+        self.assertEqual(len({paper_sources.identify(u)[:2] for u in links}), 15)
+        self.assertTrue(all(p["authors"] and p["title"] and p["abstract"] for p in items))
+        self.assertNotIn("overrides", items[0])
+
+    def test_missing_profile_cannot_activate(self):
+        self.assertEqual(self.call("1","invite",target="abc"),200)
+        library.activate(self.db, {"subject": "2"})
+        self.assertIsNone(library.role(self.db,"2"))
+
+    def test_access(self):
+        self.assertEqual(self.call("2","invite",target="unknown"), 403)
+        self.assertEqual(self.call("2","save"), 403)
+        self.assertEqual(self.call("1","invite",csrf=False,target="other"), 403)
+        for src, dst in (("1","2"), ("2","3")):
+            url = "https://www.zhihu.com/people/example-" + dst
+            self.assertEqual(self.call(src,"invite",target=url), 200)
+            self.assertIsNone(library.role(self.db,dst))
+            library.activate(self.db, dict(subject=dst, profile_url=url, name="lifesize"))
+            self.assertEqual(library.role(self.db,dst),"admin")
+        self.assertEqual(self.call("2","revoke",target="3"),403)
+        self.assertEqual(self.call("1","revoke",target="1"),403)
+        self.assertEqual(self.call("1","revoke",target="2"),200)
+        self.assertEqual(self.call("2","invite",target="other"),403)
+
+    def test_revision(self):
+        p = library.catalogue(self.db,True)[0]
+        args = dict(id=p["id"], revision="1", status="deleted")
+        self.assertEqual(self.call("1","save", **args),200)
+        self.assertEqual(self.call("1","save", **args),409)
+        self.assertEqual(len(library.catalogue(self.db)),11)
+        self.assertEqual(self.call("1","save",id=p["id"], revision="2", title="Edited",pinned="1"),200)
+        self.assertEqual(library.catalogue(self.db)[0]["title"], "Edited")
+        with patch.object(paper_sources,"parse",return_value=p):
+            self.assertEqual(self.call("1","save",url=p["url"]),409)
+
+    def test_sources(self):
+        for url in ("http://github.com/a/b", "https://github.com.evil/a/b", "https://localhost/", "https://github.com/a/.."):
+            with self.assertRaises(ValueError):
+                paper_sources.identify(url)
+        self.assertEqual(paper_sources.identify("https://arxiv.org/pdf/2612.04863v1.pdf"),("arxiv","2612.04863","v1"))
+        self.assertEqual(paper_sources.identify("https://hexagonmath.org/abs/2612.02006"),("hexagon","2612.02006",""))
+        def read(url):
+            if "zenodo" in url:
+                return json.dumps({"metadata":dict(title="A",creators=[dict(name="B")],publication_date="2026-01-01")})
+            if "api.github" in url:
+                return json.dumps(dict(name="repo",description="test"))
+            return 'title: "Paper"\nauthors:\n  - family-names: "Li"\n    given-names: "A"\n'
+        self.assertEqual(paper_sources.parse("https://zenodo.org/records/123",read)["authors"],["B"])
+        self.assertEqual(paper_sources.parse("https://github.com/test/repo",read)["authors"],["A Li"])
+
+    @unittest.skipUnless(os.getenv("GOLDBACH_TEST_POSTGRES"), "PostgreSQL integration")
+    def test_postgres(self):
+        import psycopg
+        from ops.postgres_core.transfer import add_papers_tables, pg_has_papers
+        with psycopg.connect(os.environ["GOLDBACH_TEST_POSTGRES"]) as db:
+            db.execute("CREATE SCHEMA papers_test")
+            db.execute("SET LOCAL search_path TO papers_test")
+            tables = add_papers_tables(db, "papers_test")
+            self.assertTrue(pg_has_papers(db,"papers_test",tables))
+            paper_schema.seed(db,postgres=True)
+            self.assertEqual(db.execute("SELECT count(*) FROM site_papers").fetchone(),(12,))
+            db.rollback()

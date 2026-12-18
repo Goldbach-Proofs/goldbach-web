@@ -15,7 +15,7 @@ else:
     import donations
     import sponsors
 
-from . import community, community_showcase, community_submissions, image_cdn, pages
+from . import community, community_showcase, community_submissions, image_cdn, library, pages
 from .prompts import render_home_prompt
 
 
@@ -154,6 +154,8 @@ def respond(handler, url):
             payload = desk(app, match[1], lang)
         elif name == "research-changes":
             payload = pages.research_changes(app, end)
+        elif name == "papers":
+            payload = library.public(app.ZHIHU.db)
         elif name == "community":
             payload = showcase(app, lang, int(before) if before else None)
         else:

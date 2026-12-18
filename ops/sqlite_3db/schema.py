@@ -80,6 +80,8 @@ TASK_RATING_OBJECTS = frozenset({
     ("index", "idx_task_ratings_identity"),
     ("index", "idx_task_ratings_rater_channel"),
 })
+PAPER_TABLES = frozenset({"site_papers","site_admin_profiles","site_admin_invites","site_admin_logs"})
+PAPER_OBJECTS = frozenset(("table", name) for name in PAPER_TABLES)
 PROOFMESH_TABLES = frozenset({
     "proofmesh_signing_keys",
     "proofmesh_distribution_batches",
@@ -246,7 +248,7 @@ def _signature(kind, sql):
 
 
 def _catalog(conn, *, points_only=False, agent_exchange_only=False, task_ratings_only=False,
-             proofmesh_only=False):
+             papers_only=False, proofmesh_only=False):
     result = {}
     # Implicit autoindexes (SQL NULL) follow from the checked UNIQUE/PK clauses.
     for kind, name, owner, sql in conn.execute(
@@ -262,6 +264,8 @@ def _catalog(conn, *, points_only=False, agent_exchange_only=False, task_ratings
             continue
         if (task_ratings_only and key not in TASK_RATING_OBJECTS
                 and owner not in TASK_RATING_TABLES and name not in TASK_RATING_TABLES):
+            continue
+        if papers_only and owner not in PAPER_TABLES and name not in PAPER_TABLES:
             continue
         if (proofmesh_only and key not in PROOFMESH_OBJECTS
                 and owner not in PROOFMESH_TABLES and name not in PROOFMESH_TABLES):
@@ -308,6 +312,22 @@ def validate_task_ratings(conn):
         return False
     if actual != _expected(("task-ratings",)):
         raise ValueError("题目评价表结构不符")
+    return True
+
+
+def create_papers(db):
+    from deploy.web.paper_schema import create
+    create(db)
+
+
+def validate_papers(conn):
+    actual = _catalog(conn, papers_only=True)
+    if not actual:
+        return False
+    with closing(sqlite3.connect(":memory:")) as db:
+        create_papers(db)
+        if actual != _catalog(db):
+            raise ValueError("Paper library schema mismatch")
     return True
 
 

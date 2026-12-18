@@ -351,6 +351,7 @@ def _run_certificate_jobs():
 
 def start_background_threads():
     global _LOGO_THREAD, _DONATIONS_THREAD, _ATLAS_PUBLISHER, _CERTIFICATE_THREAD
+    ZHIHU.start_paper_writer()
     if CERTIFICATE_JOBS is not None:
         _CERTIFICATE_THREAD = Thread(target=_run_certificate_jobs, name='certificate-copy', daemon=True)
         _CERTIFICATE_THREAD.start()
