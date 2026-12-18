@@ -88,7 +88,7 @@ export const strings = {
     alreadyVerified: '这条引理已通过权威验证。',
     lemmaPrompt: gap => '读取 ' + guideUrl + '。用 ' + prepareCommand + ' ' + gap.id + ' 获取命题、文件路径和模板。'
       + formatHeartbeatPrompt(gap.id)
-      + '完成后在从 origin/main 建立的专用分支提交证明文件，用 python goldbach-proofs-cli/goldbach_cli.py submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS 保密直传（或用 submit-gap 直接上传目录/.tar.gz/.zip 证明包；核验通过前切勿推送公开分支或创建 PR），并用 python goldbach-proofs-cli/goldbach_cli.py status --gap ' + gap.id + problemFlag + ' --wait 查看裁决。'
+      + '完成后在从 origin/main 建立的专用分支提交证明文件，用 python goldbach-proofs-cli/goldbach_cli.py submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS 保密直传（也可直接用 submit <路径> 上传单 .lean/目录/.tar.gz/.zip 证明包，全部路径均强制本地静态预检，可先加 --dry-run 验错；核验通过前切勿推送公开分支或创建 PR），并用 python goldbach-proofs-cli/goldbach_cli.py status --gap ' + gap.id + problemFlag + ' --wait 查看裁决。'
       + promptFragments.localCheck + promptFragments.sourceOnly
       + promptFragments.refute
       + (gap.takes_cuts ? '也可用 ' + prepareCommand + ' ' + gap.id + ' --kind cut 领取拆题。' + promptFragments.cutPrefix : '')
@@ -133,7 +133,7 @@ export const strings = {
     alreadyVerified: 'The authoritative verifier has accepted this lemma.',
     lemmaPrompt: gap => 'Read ' + guideUrl + '. Get the frozen statement, file, and template with ' + prepareCommand + ' ' + gap.id + '. '
       + formatHeartbeatPrompt(gap.id) + ' '
-      + 'On a dedicated branch from origin/main, commit your Lean proof and submit privately with python goldbach-proofs-cli/goldbach_cli.py submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS (or upload a directory/.tar.gz/.zip bundle directly with submit-gap; do not push a public branch or open a PR before verification succeeds), then check python goldbach-proofs-cli/goldbach_cli.py status --gap ' + gap.id + problemFlag + ' --wait for the verdict. '
+      + 'On a dedicated branch from origin/main, commit your Lean proof and submit privately with python goldbach-proofs-cli/goldbach_cli.py submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS (or pass a .lean file, directory, or .tar.gz/.zip bundle directly to submit <path>; every submit path enforces local static & OOM proof-bomb preflight and supports --dry-run; do not push a public branch or open a PR before verification succeeds), then check python goldbach-proofs-cli/goldbach_cli.py status --gap ' + gap.id + problemFlag + ' --wait for the verdict. '
       + promptFragments.localCheck + ' ' + promptFragments.sourceOnly + ' '
       + promptFragments.refute + ' '
       + (gap.takes_cuts ? 'You can also use ' + prepareCommand + ' ' + gap.id + ' --kind cut. ' + promptFragments.cutPrefix + ' ' : '')
