@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import bridge, ci_v4, console, policy
+from . import bridge, ci_v4, console, operations, operations_points, operations_settings, policy
 from ..metrics import read_body_chunk
 from .bundles import bounded_gzip_decompress, parse_submission_payload, parse_ticket_files
 from .store import (
@@ -872,6 +872,21 @@ class ControlPlane:
             case "traffic":
                 require_auth("admin")
                 return console.traffic(self.store, query)
+            case "operations/activity":
+                require_auth("admin")
+                return operations.activity(self.store, self.app_view, query)
+            case "operations/agent":
+                require_auth("admin")
+                return operations.agent(self.store, query)
+            case "operations/points":
+                require_auth("admin")
+                return operations_points.points(self.store, self.app_view, query)
+            case "operations/load":
+                require_auth("admin")
+                return operations.load(self.app_view)
+            case "operations/settings":
+                require_auth("admin")
+                return operations_settings.settings(self.store)
         raise StoreError("not_found", f"unknown GET {path}", status=404)
 
     def handle_request(self, handler: Any, method: str) -> None:

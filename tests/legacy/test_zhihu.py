@@ -142,6 +142,16 @@ class ZhihuLinkTests(unittest.TestCase):
         self.assertIn("Max-Age=0", headers["Set-Cookie"])
         self.assertFalse(self.app.can_upload_sponsor(canonical))
 
+    def test_page_views_only_attribute_current_canonical_logins(self):
+        signed_in, _ = self.login()
+        canonical = {"Host": "www.goldbach.tech", "Cookie": signed_in}
+        self.assertEqual(self.app.page_session(canonical), (None, "123"))
+        self.assertEqual(self.app.page_session({"Host": "www.goldbach.tech"}), (None, ""))
+        self.assertEqual(self.app.page_session(dict(canonical, Host="localhost")), (None, None))
+        with closing(sqlite3.connect(self.app.db)) as db, db:
+            db.execute("UPDATE sessions SET expires=0")
+        self.assertEqual(self.app.page_session(canonical), (None, ""))
+
     def login(self):
         cookie, state = self.start()
         code = "authorization-code-for-this-session"
@@ -800,11 +810,14 @@ class ZhihuLinkTests(unittest.TestCase):
         status, _, _ = self.request("POST", self.home + "/bind", bind, cookie)
         self.assertEqual(status, 303)
         self.assertIn("alice", self.app.public_profiles())
+        self.assertEqual(self.app.linked_subject("ALICE"), "123")
+        self.assertIsNone(self.app.linked_subject("ali"))
         self.verify.assert_called_once()
         cookie, csrf = self.page(cookie)
         status, _, _ = self.request("POST", self.home + "/unlink", {"csrf": csrf}, cookie)
         self.assertEqual(status, 303)
         self.assertFalse(self.app.public_profiles())
+        self.assertIsNone(self.app.linked_subject("alice"))
 
     def test_github_device_binding_confirms_public_consent_without_gist(self):
         self.app.github_device = github_identity.GithubDeviceAuth(self.directory / "devices.sqlite", "Iv1test12345")

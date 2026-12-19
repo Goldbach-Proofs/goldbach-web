@@ -219,23 +219,39 @@ class ZhihuOAuth:
         return digest(token) if token else ""
 
     def renew_cookie(self, headers):
+        return self.page_session(headers)[0]
+
+    def page_session(self, headers):
+        """Reuse the renewal lookup. None means unobserved, an empty subject means guest."""
         if not self.config or headers.get("Host", "").lower() not in CANONICAL_HOSTS:
-            return None
+            return None, None
         token = self.session_token(headers)
         if not token:
-            return None
+            return None, ""
         now = int(time.time())
         sid = digest(token)
         with closing(self._connect(timeout=5, write=True)) as db:
             cutoff = now + LOGIN_LIFETIME - RENEW_INTERVAL
             query = "WHERE sid=? AND subject IS NOT NULL AND expires>? AND expires<=?"
-            if db.execute("SELECT 1 FROM sessions " + query, (sid, now, cutoff)).fetchone():
+            row = db.execute("SELECT subject, expires FROM sessions WHERE sid=? AND subject IS NOT NULL AND expires>?",
+                             (sid, now)).fetchone()
+            if not row:
+                return None, ""
+            if row[1] <= cutoff:
                 with db:
                     renewed = db.execute("UPDATE sessions SET expires=? " + query,
                                          (now + LOGIN_LIFETIME, sid, now, cutoff)).rowcount
                 if renewed:
-                    return session_cookie(token, LOGIN_LIFETIME)
-        return None
+                    return session_cookie(token, LOGIN_LIFETIME), row[0]
+        return None, row[0]
+
+    def linked_subject(self, handle):
+        """Resolve only a current, exact link for a scoped account report."""
+        if not self.config or not handle:
+            return None
+        with closing(connect_service(self.db, read_only=True, pooled_read=True)) as db:
+            row = db.execute("SELECT subject FROM links WHERE lower(handle)=lower(?)", (handle,)).fetchone()
+        return row[0] if row else None
 
     def account_data(self, headers, lang):
         zh = lang == "zh"
