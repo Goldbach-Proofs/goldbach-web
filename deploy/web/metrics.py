@@ -11,7 +11,8 @@
 - `Metrics.snapshot(cache_stats=None)`：输出完整 JSON 快照供看门狗与监控面板消费。
 """
 
-from collections import Counter
+from collections import Counter, deque
+from dataclasses import dataclass
 from math import isfinite
 from threading import Lock
 import time
@@ -120,10 +121,32 @@ def _inflight_summary(requests, now):
     return rows
 
 
+@dataclass(slots=True)
+class _RouteSample:
+    requests: int = 0
+    client_errors: int = 0
+    limited: int = 0
+    failed: int = 0
+    slow: int = 0
+
+    def add(self, other):
+        self.requests += other.requests
+        self.client_errors += other.client_errors
+        self.limited += other.limited
+        self.failed += other.failed
+        self.slow += other.slow
+
+    def summary(self, seconds):
+        return dict(requests=self.requests, client_errors=self.client_errors,
+                    limited=self.limited, failed=self.failed, slow=self.slow,
+                    qps=round(self.requests / seconds, 3) if seconds else None)
+
+
 class Metrics:
     """In-memory request counters exposed by GET /api/metrics. No I/O on the hot path."""
 
     SELF_PATH = "/api/metrics"
+    WINDOW = 300
     METHODS = ("GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS")
     ENDPOINTS = ("/api/presence", "/api/track", "/health")
     ROUTE_GROUPS = (
@@ -143,7 +166,12 @@ class Metrics:
         self._lock = Lock()
         self._active = set()
         self._started_wall = time.time()
-        self._started_mono = time.monotonic()
+        # Bind the bucket clock once, independently of request-body timing.
+        self._window_clock = time.monotonic
+        self._started_mono = self._window_clock()
+        # One mutable second plus five minutes of closed buckets. Keys are
+        # restricted to ROUTE_GROUPS, independent of request volume.
+        self._seconds = deque(maxlen=self.WINDOW + 1)
         self._total = 0
         self._self = 0
         self._failed = 0
@@ -231,6 +259,8 @@ class Metrics:
                             slow["headers_ms"] += headers_ms
                             slow["body_ms"] += body_ms
                             slow["handler_ms"] += lat_val - headers_ms - body_ms
+                if not (method in ("GET", "HEAD") and route.startswith("/api/v1/console/operations/")):
+                    self._record_second(group, klass, status, bucket)
         except Exception:
             # Never let metrics break a response, but surface the loss instead of hiding it.
             try:
@@ -238,6 +268,53 @@ class Metrics:
                     self._failed += 1
             except Exception:
                 pass
+
+    def _record_second(self, group, klass, status, bucket):
+        """Called under the metric lock after all cumulative counters are complete."""
+        second = int(self._window_clock() - self._started_mono)
+        if not self._seconds or self._seconds[-1][0] != second:
+            self._seconds.append((second, {}))
+        routes = self._seconds[-1][1]
+        if group not in routes:
+            routes[group] = _RouteSample()
+        sample = routes[group]
+        sample.requests += 1
+        sample.client_errors += klass == "4xx"
+        sample.limited += status == "429"
+        sample.failed += klass == "5xx"
+        sample.slow += bucket == ">1000"
+
+    def request_window(self):
+        """Completed seconds since startup. Idle time counts, pre-start time does not."""
+        with self._lock:
+            end = int(self._window_clock() - self._started_mono)
+            start = max(0, end - self.WINDOW)
+            # Writers only mutate the current second. Aggregate closed seconds
+            # outside the request lock, even when every route has traffic.
+            buckets = {stamp: rows for stamp, rows in self._seconds if start <= stamp < end}
+        recent = min(60, end)
+        totals = _RouteSample()
+        groups = {}
+        series = []
+        for stamp in range(start, end):
+            row = _RouteSample()
+            for name, sample in buckets.get(stamp, {}).items():
+                row.add(sample)
+                if stamp >= end - recent:
+                    if name not in groups:
+                        groups[name] = _RouteSample()
+                    groups[name].add(sample)
+            series.append(dict(requests=row.requests, failed=row.failed, limited=row.limited, slow=row.slow))
+            if stamp >= end - recent:
+                totals.add(row)
+        last = series[-10:]
+        return {
+            "seconds": recent, "series": series, "recent": totals.summary(recent),
+            "qps_10s": round(sum(s["requests"] for s in last) / len(last), 3) if last else None,
+            "peak_qps": max((s["requests"] for s in series), default=None),
+            "routes": [{"group": name, **row.summary(recent)}
+                       for name, row in sorted(groups.items(), key=lambda x: (-x[1].requests, x[0]))],
+        }
 
     def snapshot(self, cache_stats=None):
         with self._lock:

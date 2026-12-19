@@ -44,6 +44,7 @@ _EXACT: dict[str, dict[str, Callable[[Request], None]]] = {
     },
     "POST": {
         "/api/v1/admin/bootstrap": tokens.bootstrap,
+        "/api/v1/admin/operations/settings": general.save_operations_settings,
         "/api/v1/prepare": tasks.prepare,
         "/api/v1/tasks": tasks.create_tasks,
         "/api/v1/tasks/batch-visibility": tasks.batch_visibility,

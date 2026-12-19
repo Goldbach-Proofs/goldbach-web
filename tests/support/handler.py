@@ -38,3 +38,13 @@ class FakeHandler:
 
     def json(self):
         return json.loads(self.resp_body.decode("utf-8"))
+
+
+def console_request(router, path, token="", status=200):
+    if not path.startswith("/"):
+        path = "/api/v1/console/" + path
+    handler = FakeHandler("GET", path, token=token)
+    router.handle_request(handler, "GET")
+    if handler.status != status:
+        raise AssertionError((handler.status, handler.json()))
+    return handler.json()

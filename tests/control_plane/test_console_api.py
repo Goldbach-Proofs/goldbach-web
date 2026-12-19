@@ -11,25 +11,15 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
 
-from deploy.web.control_plane import console
+from deploy.web.control_plane import console, operations_settings
 from deploy.web.control_plane.router import ControlPlane
 from deploy.web.control_plane.store import PlatformStore
 from deploy.web.desk.workbench import online_counts
 
 from tests.support import postgres as pg
 from tests.support.http_site import ThreeDatabaseHTTPFixture
-from tests.support.handler import FakeHandler
+from tests.support.handler import FakeHandler, console_request as request
 from tests.support.sqlite import bootstrap, raw_copy
-
-
-def request(router, path, token="", status=200):
-    if not path.startswith("/"):
-        path = "/api/v1/console/" + path
-    handler = FakeHandler("GET", path, token=token)
-    router.handle_request(handler, "GET")
-    if handler.status != status:
-        raise AssertionError((handler.status, handler.json()))
-    return handler.json()
 
 
 class ConsoleTests(unittest.TestCase):
@@ -537,6 +527,15 @@ class ThreeDatabaseConsoleTests(unittest.TestCase):
         self.assertEqual(points["records"][0]["points"], 3)
         self.assertNotIn("private notes", json.dumps(points))
         self.assertEqual(request(router, "records?kind=points&desk=erdos", token)["total"], 0)
+        with patch("deploy.web.control_plane.operations.time.time", return_value=6 * 86400 + 100):
+            self.assertEqual(request(router, "operations/activity", token)["activity"]["summary"]["agents"], 0)
+            report = request(router, "operations/points?ledger=desk&handle=ABC", token)
+            self.assertEqual(report["net"], 3)
+            self.assertEqual(report["items"][0]["kind"], "adjustment")
+            self.assertNotIn("private notes", json.dumps(report))
+            self.assertEqual(request(router, "operations/points?ledger=desk&desk=erdos", token)["total"], 0)
+            self.assertEqual(request(router, "operations/points", token)["total"], 0)
+            self.assertEqual(request(router, "operations/points?ledger=heartbeat", token)["net"], 1)
         for kind in ("proofs", "events", "strikes", "bans"):
             self.assertEqual(request(router, "records?kind=" + kind, token)["total"], 0)
         request(router, "records?kind=unknown", token, 400)
@@ -546,6 +545,32 @@ class ThreeDatabaseConsoleTests(unittest.TestCase):
 
 @unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL test database")
 class PostgresConsoleTests(pg.PostgresFixture, ThreeDatabaseHTTPFixture):
+    def test_html_pv_links_postgres_login_to_the_activity_store(self):
+        # Import after the HTTP fixture has initialized its local site.
+        from zhihu_oauth import CANONICAL_HOSTS, COOKIE
+
+        app = self.rt.current_app
+        self.enterContext(patch.object(app.ZHIHU, "config", {"app_id": "fixture", "app_key": "fixture"}))
+        with closing(app.ZHIHU._connect(write=True)) as db, db:
+            profile = dict(subject="pv-fixture", name="Reader", avatar_url="", profile_url="")
+            session = app.ZHIHU.session(db, "zh", profile)
+            db.execute("""INSERT INTO links(subject,github_id,handle,name,avatar_url,profile_url)
+                          VALUES('pv-fixture',12345,'console-reader','Reader','','')""")
+        host = {"Host": sorted(CANONICAL_HOSTS)[0]}
+        login = dict(host, Cookie=f"{COOKIE}={session}")
+        for method, path, headers in (("GET", "/", login), ("HEAD", "/", login),
+                                      ("GET", "/health", login), ("GET", "/", host)):
+            self.assertEqual(self._req(method, path, headers=headers)[0], 200)
+        token = app.CONTROL_PLANE.store.issue_token("console-admin", ["admin"])["token"]
+        status, _, raw = self._req("GET", "/api/v1/console/operations/activity?handle=Console-Reader",
+                                   headers={"X-Goldbach-Token": token})
+        self.assertEqual(status, 200)
+        report = json.loads(raw)["audience"]
+        self.assertTrue(report["linked"])
+        self.assertEqual(report["pv"], 2)
+        self.assertEqual(sum(day["selected"] or 0 for day in report["days"]), 1)
+        self.assertNotIn(b"pv-fixture", raw)
+
     def test_console_reads_active_postgres_core(self):
         store = self.rt.current_app.CONTROL_PLANE.store
         tokens = {role: store.issue_token("console-" + role, [role])["token"] for role in ("admin", "publish")}
@@ -571,6 +596,7 @@ class PostgresConsoleTests(pg.PostgresFixture, ThreeDatabaseHTTPFixture):
         self.assertEqual(get("dispatch?view=active")["job_ages"], {})
         created = store.create_submission(
             task_id=task["id"], kind="prove", actor=store.authenticate_token(tokens["publish"]),
+            model="demo-model", harness="demo-tool",
             files={task["file"]: f"theorem demo : {task['statement']} := by sorry_free_proof\n".encode()},
         )
         rows = get("submissions?handle=console-publish")
@@ -600,5 +626,36 @@ class PostgresConsoleTests(pg.PostgresFixture, ThreeDatabaseHTTPFixture):
         self.assertEqual(get("audit?q=token.issue", "admin")["total"], 2)
         self.assertGreaterEqual(get("jobs")["total"], 1)
         self.assertIn("donations", get("services", "admin"))
+        # Fix only the HTTP report's clock. A host clock adjustment between
+        # the write and the read must not move this fixture outside its window.
+        clock = self.enterContext(patch("web.control_plane.operations.time"))
+        clock.time.return_value = job["created_at"]
+        self.assertEqual(get("operations/activity", "admin")["activity"]["summary"]["attempts"], 1)
+        agent = get("operations/agent?handle=console-publish&model=demo-model&harness=demo-tool", "admin")
+        self.assertEqual(agent["days"][0]["pending"], 1)
+        self.assertIn("series", get("operations/load", "admin"))
+        for ledger in ("platform", "desk", "heartbeat", "impact"):
+            response = get("operations/points?ledger=" + ledger, "admin")
+            self.assertEqual(response["total"], 0)
+        cfg = get("operations/settings", "admin")
+        self.assertTrue(cfg["writable"])
+        operations_settings.save_settings(store, "console-admin", {
+            "values": dict(cfg["values"], qps=130), "revision": cfg["revision"], "note": "test",
+        })
+        self.assertEqual(get("operations/settings", "admin")["values"]["qps"], 130)
+        with store._tx():
+            store._conn.execute("""
+                INSERT INTO control_plane_settings(key,value_json,note,updated_by,updated_at)
+                VALUES('impact:v1:r:sample:123',?,'goldbach:sample','impact_score',?)
+            """, (json.dumps(dict(handle="console-publish", github_uid=123, numerator=10, denominator=3,
+                                  credited_at=job["created_at"])), job["created_at"]))
+        path = "operations/points?ledger=impact&handle=console-publish"
+        clock.time.return_value = job["created_at"] - 1
+        self.assertEqual(get(path, "admin")["total"], 0)
+        clock.time.return_value = job["created_at"]
+        reward = get(path, "admin")
+        self.assertEqual(reward["generated_at"], job["created_at"])
+        self.assertEqual(reward["net"], 10/3)
+        self.assertEqual(reward["items"][0]["task"], "sample")
         for kind in ("points", "proofs", "events", "strikes", "bans"):
             self.assertIn("records", get("records?kind=" + kind, "admin"))

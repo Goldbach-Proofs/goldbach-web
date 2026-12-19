@@ -784,9 +784,14 @@ class Handler(
         return self.reply(429, payload, retry_after=decision.retry_after, rate_limit=decision)
 
     def reply(self, status, body, content_type="application/json", language=None, encoding=None, static=False, cache=None, etag=None, vary=False, retry_after=None, rate_limit=None, close_connection=False, disposition=None):
+        renewed_cookie = None
         if status == 200 and self.command == "GET" and content_type == "text/html":
             try:
-                _storage.record_page_view(PAGE_VIEWS_DB, IP_KEY, self.client_ip())
+                renewed_cookie, subject = self.APP.ZHIHU.page_session(self.headers)
+            except sqlite3.Error:
+                subject = None
+            try:
+                _storage.record_page_view(PAGE_VIEWS_DB, IP_KEY, self.client_ip(), subject=subject)
             except sqlite3.Error:
                 METRICS.record_sqlite_error()
                 _logging_util.emit_event("sqlite_error", level="ERROR", detail="page_view_counter_unavailable")
@@ -813,8 +818,8 @@ class Handler(
             self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
             self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
             self.send_header("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
-            if self.command == "GET" and status == 200:
-                self.renew_zhihu_session()
+            if renewed_cookie:
+                self.send_header("Set-Cookie", renewed_cookie)
         if content_type == "application/json" or content_type.startswith("text/"):
             content_type += "; charset=utf-8"
         self.send_header("Content-Type", content_type)

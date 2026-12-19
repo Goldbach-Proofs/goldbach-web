@@ -615,6 +615,14 @@ CREATE TABLE visitor_ips_daily (
     PRIMARY KEY (day, digest)
 ) WITHOUT ROWID;
 
+-- [account-views]
+CREATE TABLE account_views_daily (
+    day TEXT NOT NULL,
+    account BLOB NOT NULL,
+    views INTEGER NOT NULL,
+    PRIMARY KEY (day, account)
+) WITHOUT ROWID;
+
 -- [link-clicks]
 CREATE TABLE link_clicks (
     key TEXT PRIMARY KEY,

@@ -4,6 +4,7 @@ The parent process reads one JSON line from stdout and closes stdin to exit.
 Only temporary credentials and synthetic activity are used.
 """
 
+from contextlib import closing
 from hashlib import sha256
 from http.server import ThreadingHTTPServer
 import importlib.util
@@ -13,6 +14,7 @@ from pathlib import Path
 from random import Random
 import secrets
 import shutil
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -190,6 +192,35 @@ def seed(store):
     return tokens
 
 
+def seed_operations(app):
+    """Only this disposable browser fixture has synthetic accounts and traffic."""
+    rng = Random(17)
+    now = int(time.time())
+    names = ("algebra", "lin", "euler", "noether")
+    app.ZHIHU.linked_subject = lambda handle: handle.lower() if handle.lower() in names else None
+    with closing(sqlite3.connect(app.PAGE_VIEWS_DB)) as db, db:
+        for age in range(30):
+            day = app._storage.utc_day(now - age * 86400)
+            uv = rng.randrange(140, 320)
+            pv = uv * 3 + rng.randrange(400)
+            db.execute("INSERT INTO page_views_daily VALUES(?,?)", (day, pv))
+            db.executemany("INSERT INTO visitor_ips_daily VALUES(?,?)",
+                           ((day, str(i).encode()) for i in range(age*30, age*30+uv)))
+            accounts = [(day, app._storage.account_day_key(app.IP_KEY, day, name), rng.randint(1, 15))
+                        for name in (*names, *(f"sample{i}" for i in range(rng.randrange(12, 36))))]
+            db.executemany("INSERT INTO account_views_daily VALUES(?,?,?)", accounts)
+            db.execute("INSERT INTO account_views_daily VALUES(?,?,?)", (day, b"", pv-sum(r[2] for r in accounts)))
+    with app.DESKS["goldbach"].transaction(write=True) as db:
+        db.execute("""INSERT INTO point_adjustments(handle,points,reason,gap,effective_at,created_at)
+                      VALUES ('algebra',-320,'fixture','L-goldbach-bound-000',?,?)""", (now-1, now-1))
+    # Backdate the origin of the fixture clock before opening the HTTP listener.
+    for _ in range(300):
+        for _ in range(rng.randrange(6, 40)):
+            app.METRICS.record("GET", rng.choice(["/api/tasks", "/api/overview", "/", "/api/v1/tasks"]),
+                               rng.choices([200, 429, 503], [99, 0.6, 0.4])[0], rng.randrange(3, 170))
+        app.METRICS._started_mono -= 1
+
+
 def seed_traffic_snapshot(root: Path) -> None:
     now = int(time.time())
     end_hour = (now // 3600) * 3600
@@ -255,6 +286,7 @@ def main(preview=False):
         app = load_site(root)
         try:
             tokens = seed(app.CONTROL_PLANE.store)
+            seed_operations(app)
             app.METRICS.record("POST", "/api/v1/ci-v4/events", 200, 62500, headers_ms=250, body_ms=500)
             app.METRICS.record("POST", "/api/desk/claim", 200, 1600, headers_ms=450, body_ms=150)
             app.METRICS.record("GET", "/api/tasks", 408, 1250)
