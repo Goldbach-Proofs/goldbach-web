@@ -192,7 +192,7 @@ class ThreeDatabaseReleaseTests(ApprovalFixture):
             self.assertTrue(self.request('/site.js', handoff=True))
             for path, field in [('/api/overview?lang=zh', 'counts'), ('/api/task-page', 'gaps'),
                                 ('/api/task-page?lang=zh&page=1&q=&state=all&program=', 'gaps'),
-                                ('/api/tasks?view=compact', 'tasks')]:
+                                ('/api/catalogue-status?view=compact', 'gaps')]:
                 self.assertIn(field, json.loads(self.request(path, handoff=True)))
             self.assertEqual(self.request('/', method='HEAD', handoff=True), b'')
             if self.env == 'staging':
@@ -204,12 +204,12 @@ class ThreeDatabaseReleaseTests(ApprovalFixture):
             incoming.result()
             self.assertTrue(health.result()['writes_enabled'])
             self.wait_for((new.parent/'warming').exists)
-            self.assertIn('tasks', json.loads(self.request('/api/tasks?view=compact', handoff=True)))
+            self.assertIn('counts', json.loads(self.request('/api/overview?lang=zh', handoff=True)))
             (new.parent/'finish-board').touch()
             self.wait_for((new.parent/'warmed').exists)
         self.assertTrue(self.request('/health')['writes_enabled'])
         self.assertEqual(self.request('/health')['site_revision'], NEXT)
-        self.assertIsInstance(json.loads(self.request('/api/tasks?view=compact'))['tasks'], list)
+        self.assertEqual(json.loads(self.request('/api/tasks?view=compact', status=410))['error'], 'endpoint_retired')
         self.request('/api/track', target=old, method='POST', data=CLICK, status=503)
         with closing(sqlite3.connect((self.work/'activity.sqlite3').as_uri()+'?mode=ro', uri=True)) as db:
             self.assertEqual(db.execute("SELECT total FROM link_click_targets WHERE target='release-test'").fetchone(), (3,))

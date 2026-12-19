@@ -217,10 +217,9 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         self.assertIn("control_plane", h)
         self.assertEqual(h["control_plane"]["policy_version"], "v3.2")
 
-        # All critical legacy routes remain 200 OK
+        # All active legacy routes remain 200 OK; legacy /api/tasks is retired (410 Gone)
         for legacy_path in (
             "/api/overview",
-            "/api/tasks",
             "/api/rankings",
             "/api/records",
             "/api/tools",
@@ -234,6 +233,9 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             st, _, body = self._req("GET", legacy_path)
             self.assertEqual(st, 200, f"legacy route {legacy_path} broke (status={st})")
             self.assertGreater(len(body), 0)
+        st, _, retired_body = self._req("GET", "/api/tasks")
+        self.assertEqual(st, 410)
+        self.assertEqual(json.loads(retired_body)["reason"], "legacy_api_tasks_retired")
 
         # Snapshot verified-imports.json MUST be preserved immediately on cold boot
         st, _, raw = self._req("GET", "/verified-imports.json")
@@ -257,8 +259,14 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         submitter = cp.store.issue_token("alice", ["submit", "publish"], label="test-submitter")
         worker_tok = cp.store.issue_token("ci-worker", ["worker"], label="test-worker")
 
-        # Pick an open seed task from the original fixture catalogue
-        st, _, raw = self._req("GET", "/api/v1/tasks?desk=goldbach&status=open&limit=1")
+        # Pick an open seed task from the original fixture catalogue (requires Bearer auth)
+        st, _, _ = self._req("GET", "/api/v1/tasks?desk=goldbach&status=open&limit=1")
+        self.assertEqual(st, 401)
+        st, _, raw = self._req(
+            "GET",
+            "/api/v1/tasks?desk=goldbach&status=open&limit=1",
+            headers={"Authorization": f"Bearer {submitter['token']}"},
+        )
         self.assertEqual(st, 200)
         tasks = json.loads(raw)["tasks"]
         self.assertTrue(tasks, "expected at least one open seed task")
@@ -442,7 +450,11 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
         cp = self.rt.current_app.CONTROL_PLANE
         submitter = cp.store.issue_token("cutter", ["submit"], label="test-cutter")
 
-        st, _, raw = self._req("GET", "/api/v1/tasks?desk=goldbach&status=open&limit=1")
+        st, _, raw = self._req(
+            "GET",
+            "/api/v1/tasks?desk=goldbach&status=open&limit=1",
+            headers={"Authorization": f"Bearer {submitter['token']}"},
+        )
         self.assertEqual(st, 200)
         task = json.loads(raw)["tasks"][0]
         task_id = task["id"]
@@ -693,15 +705,19 @@ class ControlPlaneIntegrationTests(unittest.TestCase):
             dconn.execute("INSERT OR IGNORE INTO verdicts VALUES (?, 1, ?)", (legacy_run_id, legacy_rec))
         self.rt.current_app.invalidate_desk_cache(desk_obj, verdicts=True)
 
-        # Fetch an open task and submit directly via /api/v1/submissions (no desk_submission_id)
-        st, _, raw = self._req("GET", "/api/v1/tasks?desk=goldbach&status=open&limit=1")
-        self.assertEqual(st, 200)
-        task = json.loads(raw)["tasks"][0]
-        task_id = task["id"]
-
         cp = self.rt.current_app.CONTROL_PLANE
         submitter = cp.store.issue_token("bob", ["submit"], label="sub-rej")
         worker_tok = cp.store.issue_token("w-rej", ["worker"], label="w-rej")
+
+        # Fetch an open task and submit directly via /api/v1/submissions (no desk_submission_id)
+        st, _, raw = self._req(
+            "GET",
+            "/api/v1/tasks?desk=goldbach&status=open&limit=1",
+            headers={"Authorization": f"Bearer {submitter['token']}"},
+        )
+        self.assertEqual(st, 200)
+        task = json.loads(raw)["tasks"][0]
+        task_id = task["id"]
         proof_src = f"import Mathlib\ntheorem {task['module']} : {task['statement']} := by trivial\n"
         st, _, raw = self._req(
             "POST",

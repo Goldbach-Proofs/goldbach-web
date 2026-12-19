@@ -77,6 +77,7 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.store = PlatformStore(self.tmp.name)
         self.admin_tok = self.store.issue_token("super-admin", ["admin", "publish", "submit"], label="super")["token"]
         self.member_tok = self.store.issue_token("task-publisher", ["publish"], label="member")["token"]
+        self.submit_tok = self.store.issue_token("task-submitter", ["submit"], label="submitter")["token"]
 
         self.goldbach_desk = _FakeDesk("goldbach")
         self.erdos_desk = _FakeDesk("erdos")
@@ -196,13 +197,14 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
             self._create_admin_task(f"L-goldbach-small-{i}", f"∀ n : Nat, n + {i} = n + {i}",
                                     visibility="reserve" if i == 3 else "public")
         path = "/api/v1/tasks?desk=goldbach&q=small-&offset=1&limit=2"
-        status, full = self._call("GET", path)
+        self.assertEqual(self._call("GET", path)[0], 401)
+        status, full = self._call("GET", path, token=self.submit_tok)
         self.assertEqual((status, full["total"]), (200, 3))
         statements = []
         self.store._conn.set_trace_callback(statements.append)
         try:
             with patch.object(self.store, "_hydrate_task", side_effect=AssertionError):
-                status, small = self._call("GET", path + "&summary=1")
+                status, small = self._call("GET", path + "&summary=1", token=self.submit_tok)
         finally:
             self.store._conn.set_trace_callback(None)
         self.assertEqual(status, 200)
@@ -216,7 +218,7 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertNotIn("t.*", pages[0])
         self.assertIn("d.visibility = 'public'", pages[0])
         self.assertIn("t.visibility = 'public'", pages[0])
-        self.assertEqual(self._call("GET", path + "&summary=1&visibility=reserve")[0], 403)
+        self.assertEqual(self._call("GET", path + "&summary=1&visibility=reserve", token=self.submit_tok)[0], 403)
 
     def test_member_can_publish_edit_copy_close_and_delete_but_cannot_move(self):
         # Member can publish (enqueues check_statement; cannot skip_lean_check)
@@ -375,13 +377,15 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertEqual(st, 202, mem_res)
         self.assertEqual(mem_res["status"], "checking")
 
-        # Admin-created reserve task: hidden from public frontend and anonymous API
+        # Admin-created reserve task: hidden from public frontend, anonymous API (401), and submit-only viewers
         self._create_admin_task("L-goldbach-res-a", "∀ x : Nat, 0 + x = x", visibility="reserve")
         self.assertNotIn("L-goldbach-res-a", self.goldbach_desk.gaps)
-        st, pub_tasks = self._call("GET", "/api/v1/tasks?desk=goldbach")
+        st, _ = self._call("GET", "/api/v1/tasks?desk=goldbach")
+        self.assertEqual(st, 401)
+        st, pub_tasks = self._call("GET", "/api/v1/tasks?desk=goldbach", token=self.submit_tok)
         self.assertEqual(st, 200)
         self.assertEqual([t["id"] for t in pub_tasks["tasks"]], [])
-        st, _ = self._call("GET", "/api/v1/tasks?visibility=reserve")
+        st, _ = self._call("GET", "/api/v1/tasks?visibility=reserve", token=self.submit_tok)
         self.assertEqual(st, 403)
         st, _ = self._call("GET", "/api/v1/tasks/L-goldbach-res-a")
         self.assertEqual(st, 404)

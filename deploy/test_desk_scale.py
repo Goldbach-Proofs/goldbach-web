@@ -148,13 +148,14 @@ class SharedRewardDeskTest(DeskServerTestCase):
         detail = self.request("/api/task?lemma=" + gap["id"])
         self.assertTrue(detail["claims_closed"])
         self.assertEqual(detail["reward_pool"]["closes_at"], now + 3600)
-        self.assertNotIn(gap["id"], [g["id"] for g in self.request("/api/tasks?limit=100")["tasks"]])
+        self.assertEqual(self.request("/api/tasks?limit=100", expected=410)["error"], "endpoint_retired")
+        self.assertNotIn(gap["id"], [g["id"] for g in self.request("/api/task-page?state=available&limit=48")["gaps"]])
         self.request("/api/desk/prepare-task", {"gap": gap["id"]}, expected=409)
 
     def test_private_submission_opens_public_grace_period_and_holds_source(self):
         from deploy.desk import contributor_pass
         desk = "/problems/log-rank"
-        ident = self.request(desk + "/api/tasks?limit=1")["tasks"][0]["id"]
+        ident = self.request(desk + "/api/task-page?state=available&limit=1")["gaps"][0]["id"]
         task = self.request(desk + "/api/desk/prepare-task", {"gap": ident})["gap"]
         now = int(time.time())
         sha = hashlib.sha256(task["statement"].encode()).hexdigest()
@@ -183,7 +184,7 @@ class SharedRewardDeskTest(DeskServerTestCase):
         self.assertEqual(pool["points"], sub["points"])
         self.assertEqual(pool["opener_handle"], "alice")
         self.assertIsNone(pool["finalized_at"])
-        self.assertIn(ident, {g["id"] for g in self.request(desk + "/api/tasks?limit=100")["tasks"]})
+        self.assertEqual(self.request(desk + "/api/tasks?limit=100", expected=410)["error"], "endpoint_retired")
         self.assertTrue(self.request(desk + "/api/desk/prepare-task", {"gap": ident}))
         gate = self.request("/api/desk/publication-window", {"gap": ident, "run_id": 501}, signed=True)
         self.assertTrue(gate["canonical"])
@@ -240,10 +241,11 @@ class DeskScaleTest(DeskServerTestCase):
             self.assertIn(gap["id"], self.request(path + "/api/task-search?" + token_query)["ids"])
             other_path = "/problems/log-rank" if not path else ""
             self.request(other_path + "/api/task?" + urlencode({"lemma": gap["id"]}), expected=404)
-            listing = self.request(path + "/api/tasks?limit=3")
-            self.assertEqual(listing["problem"], "log-rank" if path else "goldbach")
-            self.assertLessEqual(len(listing["tasks"]), 3)
-            self.assertNotIn(gap["id"], {task["id"] for task in listing["tasks"]})
+            retired = self.request(path + "/api/tasks?limit=3", expected=410)
+            self.assertEqual(retired["reason"], "legacy_api_tasks_retired")
+            page_listing = self.request(path + "/api/task-page?state=available&limit=3")
+            self.assertLessEqual(len(page_listing["gaps"]), 3)
+            self.assertNotIn(gap["id"], {task["id"] for task in page_listing["gaps"]})
             self.assertEqual({k: v for k, v in status["desk"]["agent_rankings"].items() if k != "providers"}, {
                 "models": [{"name": "model-test-v1", "accepted": 1, "points": 1}],
                 "harnesses": [{"name": "codex", "accepted": 1, "points": 1, "icon": "codex"}], "proofs": 1})
@@ -718,16 +720,15 @@ class RetiredStatusTest(DeskServerTestCase):
             self.assertNotIn("statement", catalogue["gaps"][0])
 
     def test_cached_task_reads_stay_fast_and_invalidate_on_verdict(self):
-        listing = self.request("/api/tasks?limit=20")
-        self.assertGreater(listing["available"], 0)
-        ids = [task["id"] for task in listing["tasks"]]
+        listing = self.request("/api/task-page?state=available&limit=20")
+        ids = [task["id"] for task in listing["gaps"]]
         self.assertTrue(ids)
 
         def fetch(i):
             if i % 4 == 0:
                 return self.request("/health")
             if i % 4 == 1:
-                return self.request("/api/tasks?limit=20")
+                return self.request("/api/task-page?state=available&limit=20")
             if i % 4 == 2:
                 return self.request("/problems/", text=True)
             return self.request("/api/task?" + urlencode({"lemma": ids[i % len(ids)]}))
@@ -770,8 +771,8 @@ class RetiredStatusTest(DeskServerTestCase):
         self.assertGreaterEqual(detail["claim_history"]["unique_claimers"], 1)
         self.assertNotIn("cachecheck", json.dumps(detail["claim_history"]))
         self.assertIsInstance(detail["dependents"], list)
-        after_listing = self.request("/api/tasks?limit=100")
-        self.assertNotIn(gap["id"], {task["id"] for task in after_listing["tasks"]})
+        after_listing = self.request("/api/task-page?state=available&limit=48")
+        self.assertNotIn(gap["id"], {task["id"] for task in after_listing["gaps"]})
 
         with closing(sqlite3.connect(self.folder / "verdicts.sqlite3")) as conn:
             indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
