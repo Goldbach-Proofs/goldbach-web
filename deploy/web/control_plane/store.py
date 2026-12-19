@@ -4015,7 +4015,7 @@ class PlatformStore:
                     post_commit_writes.extend(writes)
                     rebuild_index = True
                     outcome["impact"] = self._record_impact_locked(
-                        task, sub_id, sub["module"], entry_sha, raw_points, now
+                        task, sub_id, sub["module"], sub["entry_file"], entry_sha, raw_points, now
                     )
                     self._check_ready_assemblies_locked(task["id"], now)
                 elif sub["kind"] == "refute":
@@ -4076,7 +4076,7 @@ class PlatformStore:
                     post_commit_writes.extend(writes)
                     rebuild_index = True
                     outcome["impact"] = self._record_impact_locked(
-                        task, sub_id, sub["module"], entry_sha, raw_points, now
+                        task, sub_id, sub["module"], sub["entry_file"], entry_sha, raw_points, now
                     )
 
             final_body = {**body, "verdict": final_verdict, "diagnostic": final_diag}
@@ -4245,14 +4245,16 @@ class PlatformStore:
                 raise StoreError("module_already_verified", f"verified proof for {mod!r} already exists", status=409)
         return 1
 
-    def _record_impact_locked(self, task, submission_id, module, entry_sha, base_points, now):
+    def _record_impact_locked(self, task, submission_id, module, entry_file, entry_sha, base_points, now):
         """Add impact credit without making proof acceptance depend on this calculation."""
         if not impact_score.tables_ready(self._conn):
             return {"status": "unavailable"}
         savepoint = "impact_settlement"
         self._conn.execute(f"SAVEPOINT {savepoint}")
         try:
-            sources = self.read_submission_files(submission_id, as_paths=True)
+            # Only the adopted proof entry is direct-import evidence. Helper files
+            # inside a bundle are intermediate nodes, not additional scan roots.
+            sources = {entry_file: policy.safe_join(self.submissions_dir / submission_id, entry_file)}
             result = impact_score.settle(
                 self._conn,
                 desk=task["desk"],
