@@ -21,6 +21,7 @@ import time
 from typing import Any
 
 from . import policy
+from .errors import StoreError
 
 
 TASK_RATINGS_TABLE_NAMES = ("task_ratings",)
@@ -71,8 +72,6 @@ def _has_settings_table(db: Any) -> bool:
 
 def _ensure_settings_table_locked(conn: Any) -> None:
     import sqlite3
-    from .store import StoreError
-
     if _has_settings_table(conn):
         return
     if not isinstance(conn, sqlite3.Connection):
@@ -206,8 +205,6 @@ def save_label_settings(
     actor_handle: str,
     note: Any = "",
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     try:
         cfg = validate_label_config(payload)
     except ValueError as exc:
@@ -501,8 +498,6 @@ def upsert_rating(
     allow_hidden_task: bool = False,
 ) -> dict[str, Any]:
     """Create or update a task rating (1..5 stars + optional <=100-char private feedback)."""
-    from .store import StoreError
-
     clean_task_id = str(task_id or "").strip()
     if not clean_task_id or not policy.TASK_ID_RE.fullmatch(clean_task_id):
         raise StoreError("invalid_task_id", f"invalid task_id: {clean_task_id!r}", status=400)
@@ -677,8 +672,6 @@ def get_task_rating_detail(
     allow_hidden_task: bool = False,
 ) -> dict[str, Any]:
     """Return public rating summary for a task plus the caller's own rating(s) if signed in."""
-    from .store import StoreError
-
     clean_task_id = str(task_id or "").strip()
     if not clean_task_id or not policy.TASK_ID_RE.fullmatch(clean_task_id):
         raise StoreError("invalid_task_id", f"invalid task_id: {clean_task_id!r}", status=400)
@@ -764,8 +757,6 @@ def list_rating_board(
     caller_rater_type: str = "human",
 ) -> dict[str, Any]:
     """Return paginated public task rating board (strictly excluding others' private feedback)."""
-    from .store import StoreError
-
     clean_desk = str(desk or "").strip().lower()
     clean_label = str(label or "").strip().lower()
     if clean_label and clean_label != "all" and clean_label not in LABEL_DEFINITIONS:
@@ -984,8 +975,6 @@ def list_admin_ratings(
     offset: int = 0,
 ) -> dict[str, Any]:
     """Admin-only view with full rater identity, channel/model provenance, task origin, and private feedback."""
-    from .store import StoreError
-
     clean_desk = str(desk or "").strip().lower()
     clean_task = str(task_id or "").strip()
     clean_rater = str(rater_type or "").strip().lower()
@@ -1195,8 +1184,6 @@ def delete_admin_rating(
     reason: Any = "",
 ) -> dict[str, Any]:
     """Soft-delete a rating from admin console and record an audit log entry."""
-    from .store import StoreError
-
     clean_id = str(rating_id or "").strip()
     if not clean_id:
         raise StoreError("invalid_rating_id", "rating_id is required", status=400)

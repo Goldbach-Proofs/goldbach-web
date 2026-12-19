@@ -17,7 +17,8 @@ sys.path.insert(0, str(DEPLOY))
 
 from desk import Desk
 import reductions
-from web.control_plane import policy, store as store_mod
+from web.control_plane import policy
+from web.control_plane.persistence import vault
 from web.control_plane.store import PlatformStore, StoreError
 from web.desk.protocol import contributor_pass
 from web.share import share_recent_lemmas
@@ -284,8 +285,8 @@ class StoreLockDecouplingAndCachingTests(unittest.TestCase):
                 guard_free = []
                 write_free = []
                 orig_guard = policy.static_guard_files
-                orig_write = store_mod.atomic_write_bytes
-                orig_copy = store_mod.atomic_copy_path
+                orig_write = vault.atomic_write_bytes
+                orig_copy = vault.atomic_copy_path
 
                 def _spy_guard(*a, **kw):
                     guard_free.append(self._assert_store_lock_is_free_from_other_thread(store))
@@ -302,8 +303,8 @@ class StoreLockDecouplingAndCachingTests(unittest.TestCase):
                 proof_src = b"theorem Conjectures.Goldbach.LockTest : 1 = 1 := rfl\n"
                 with (
                     mock.patch.object(policy, "static_guard_files", side_effect=_spy_guard),
-                    mock.patch.object(store_mod, "atomic_write_bytes", side_effect=_spy_write),
-                    mock.patch.object(store_mod, "atomic_copy_path", side_effect=_spy_copy),
+                    mock.patch.object(vault, "atomic_write_bytes", side_effect=_spy_write),
+                    mock.patch.object(vault, "atomic_copy_path", side_effect=_spy_copy),
                 ):
                     sub = store.create_submission(
                         task_id="L-goldbach-locktest",
@@ -350,7 +351,7 @@ class StoreLockDecouplingAndCachingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             store, actor = self._setup_store_with_task(Path(folder))
             try:
-                orig_write = store_mod.atomic_write_bytes
+                orig_write = vault.atomic_write_bytes
 
                 def _close_task_after_write(path, data):
                     orig_write(path, data)
@@ -359,7 +360,7 @@ class StoreLockDecouplingAndCachingTests(unittest.TestCase):
                         store._conn.execute("UPDATE tasks SET status='proved' WHERE id='L-goldbach-locktest'")
 
                 proof_src = b"theorem Conjectures.Goldbach.LockTest : 1 = 1 := rfl\n"
-                with mock.patch.object(store_mod, "atomic_write_bytes", side_effect=_close_task_after_write):
+                with mock.patch.object(vault, "atomic_write_bytes", side_effect=_close_task_after_write):
                     with self.assertRaises(StoreError) as ctx:
                         store.create_submission(
                             task_id="L-goldbach-locktest",

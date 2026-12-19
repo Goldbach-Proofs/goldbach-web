@@ -10,7 +10,7 @@ import json
 from typing import Any
 
 from . import agent_exchange, bridge, policy, task_ratings
-from .store import StoreError
+from .errors import StoreError
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 SERVER_INFO = {

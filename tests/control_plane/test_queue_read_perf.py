@@ -442,6 +442,7 @@ class PostgresQueueTests(unittest.TestCase):
             store._conn.execute("""INSERT INTO jobs(id,kind,desk,target_id,payload_json,created_at)
                                     VALUES('j','assembly','hidden','g','{}',1)""")
         with patch("deploy.web.control_plane.store.time") as clock, \
+                patch("deploy.web.control_plane.persistence.tokens.time", clock), \
                 patch.object(store, "_overview_snapshot", wraps=store._overview_snapshot) as build:
             clock.monotonic.return_value = 10
             clock.time.return_value = 1800000000
