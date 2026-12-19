@@ -134,6 +134,25 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(len(library.catalogue(self.db)), 12)
         self.assertEqual(library.catalogue(self.db,True)[0]["title"],"custom")
 
+    def test_abstract_override_hides_stale_translation_until_cleared(self):
+        self.db.execute("INSERT INTO site_admins(subject) VALUES ('2')")
+        paper = next(item for item in library.catalogue(self.db, True)
+                     if item.get("abstract_zh"))
+        self.assertEqual(self.call("2", "save", id=paper["id"], revision=str(paper["revision"]),
+                                   abstract="Edited abstract"), 200)
+
+        public = next(item for item in library.catalogue(self.db) if item["id"] == paper["id"])
+        admin = next(item for item in library.catalogue(self.db, True) if item["id"] == paper["id"])
+        self.assertEqual(public["abstract"], "Edited abstract")
+        self.assertNotIn("abstract_zh", public)
+        self.assertNotIn("abstract_zh", admin)
+        self.assertNotIn("grade_reason", public)
+
+        self.assertEqual(self.call("2", "save", id=paper["id"], revision="2", abstract=""), 200)
+        restored = next(item for item in library.catalogue(self.db) if item["id"] == paper["id"])
+        self.assertEqual(restored["abstract_zh"], paper["abstract_zh"])
+        self.assertEqual(restored["abstract"], paper["abstract"])
+
     def test_revision(self):
         p = library.catalogue(self.db,True)[0]
         args = dict(id=p["id"], revision="1", status="deleted")
