@@ -131,5 +131,33 @@ class ImpactScoreTests(unittest.TestCase):
                 self.assertEqual(desk.wallet_earnings(conn, 11, now), 0)
 
 
+class ThreeDatabaseImpactTests(unittest.TestCase):
+    def test_public_status_reads_impact_with_shared_settings_present(self):
+        from deploy.desk import Desk
+        from ops.sqlite_3db import schema
+        from deploy.web.desk.three_db_lifecycle import CORE
+        from tests.support.sqlite import bootstrap, database, raw_copy
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw_copy(root)
+            with database(root / CORE) as db:
+                schema.create_agent_exchange(db)
+            bootstrap(root)
+            desk = Desk.from_three_db(root, [dict(id="g", statement="g")], b"local")
+
+            # Standby builds a board before the site ranking cache is warm.
+            before = desk.public_status()["rankings"]["all_time"]
+            self.assertFalse(any(row.get("impact_points") for row in before))
+            with database(root / CORE) as db:
+                impact._put_setting(
+                    db, impact.REWARD_PREFIX + "s:11",
+                    {"github_uid": 11, "handle": "alice", "numerator": 100,
+                     "denominator": 2, "credited_at": 100}, 100, "goldbach:T")
+            board = desk.public_status()["rankings"]["all_time"]
+            credited = {row["handle"]: row["impact_points"] for row in board if "impact_points" in row}
+            self.assertEqual(credited, {"alice": 50})
+
+
 if __name__ == "__main__":
     unittest.main()
