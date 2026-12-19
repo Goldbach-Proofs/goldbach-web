@@ -43,6 +43,26 @@ class ReadDesk:
         self.transaction = nullcontext
 
 
+class TrackRevisionTests(unittest.TestCase):
+    def test_unversioned_local_catalogue_can_publish_dynamic_tracks(self):
+        store = Mock()
+        store.list_routes.return_value = []
+        app = SimpleNamespace(RELEASE_SHA=None, GOLDBACH_CATALOGUE={},
+                              CONTROL_PLANE=SimpleNamespace(store=store))
+        self.assertEqual(board.goldbach_tracks(app), ([], None))
+
+        store.list_routes.return_value = [{"id": "added"}]
+        tracks, revision = board.goldbach_tracks(app)
+        self.assertEqual([t["id"] for t in tracks], ["added"])
+        self.assertRegex(revision, r"^local-[a-f0-9]{16}$")
+        self.assertEqual(board.goldbach_tracks(app), (tracks, revision))
+
+        app.RELEASE_SHA = "a" * 40
+        self.assertEqual(board.goldbach_tracks(app), (tracks, "a" * 12 + revision[5:]))
+        store.list_routes.return_value = [{"id": "changed"}]
+        self.assertNotEqual(board.goldbach_tracks(app)[1].split("-")[1], revision.split("-")[1])
+
+
 class BoardCacheTests(unittest.TestCase):
     def setUp(self):
         self.cache = board.BoardCache()
