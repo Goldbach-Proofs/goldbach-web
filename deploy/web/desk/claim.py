@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import re
 import secrets
+import sqlite3
 from urllib.parse import urlencode
 
 if __package__ and __package__.startswith("deploy."):
@@ -384,6 +385,71 @@ class ClaimMixin:
     def _priority_expiry(queued_at):
         return queued_at // _QUEUE_TICKS_PER_SECOND + CLAIM_PRIORITY_SECONDS
 
+    def _heal_legacy_cut_binding(self, conn, gap_id):
+        """Re-bind a legacy cut whose catalog evidence is complete but whose
+        lifecycle row is missing (working-copy staleness or a pre-lifecycle
+        commit).
+
+        Positive evidence is re-derived fresh inside the claim transaction --
+        descriptor parse, desk+statement id derivation, not claims-closed or
+        refuted -- and the binding itself goes through ``bind_cut`` in the same
+        transaction, which additionally requires the desk opening row and the
+        absence of a platform task. Never a historical desk row alone
+        (docs/sqlite-3db-lifecycle.md). Closed lifecycle rows, statement drift
+        and evidence gaps are not healed; they keep an actionable 409.
+        """
+        if gap_id in self.gaps:
+            return False
+        core = raw_core(conn)
+        row = core.execute(
+            "SELECT descriptor FROM main.cut_tasks WHERE id=?", (gap_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        try:
+            item = reductions.cut_descriptor(row[0])
+        except (ValueError, KeyError, TypeError):
+            return False
+        statement = item.get("statement")
+        if not isinstance(statement, str) or not statement.strip():
+            return False
+        if item.get("id") != gap_id:
+            return False
+        key = hashlib.sha256(
+            (self.slug + "\n" + statement).encode("utf-8")
+        ).hexdigest()[:24]
+        if gap_id != f"L-{self.slug}-cut-{key}":
+            return False
+        if item.get("claims_closed") or item.get("refutation"):
+            return False
+        try:
+            conn.bind_cut(gap_id, reductions.digest(statement))
+        except sqlite3.IntegrityError:
+            return False
+        return True
+
+    def _task_closed_detail(self, conn, gap_id, bound):
+        """Classify why a listed task has no usable open lifecycle binding."""
+        if bound.get(gap_id) is not None:
+            return "statement_drift"
+        core = raw_core(conn)
+        row = core.execute(
+            "SELECT status, closing_event FROM main.lifecycle_tasks"
+            " WHERE desk=? AND id=?",
+            (self.slug, gap_id),
+        ).fetchone()
+        if row is not None:
+            if row[0] != "open" or row[1] is not None:
+                return "closed"
+            return "missing_opening"
+        opening = core.execute(
+            "SELECT 1 FROM main.goldbach_task_openings WHERE desk=? AND gap=?",
+            (self.slug, gap_id),
+        ).fetchone()
+        if opening is None:
+            return "missing_opening"
+        return "no_binding"
+
     def claim(self, body, client_ip, now, fleet=None, auth=None):
         parsed, failure = self._validate_claim_request(body, client_ip, now, fleet, auth)
         if failure is not None:
@@ -419,6 +485,26 @@ class ClaimMixin:
                 cut_depths = reductions.live_depths(conn)[0]
 
             bound = conn.open_tasks(requested_gap) if getattr(conn, "desk_slug", None) else None
+            # Only re-bind when every other availability condition already
+            # passes and the lifecycle row is genuinely missing; a cut that is
+            # inactive / superseded / refuted / claims-closed must not leave a
+            # fresh open row behind when it returns its 409.
+            if (
+                bound is not None
+                and requested_gap is not None
+                and requested_gap not in bound
+                and requested_gap not in inactive
+                and requested_gap not in superseded
+                and not (refuted.get(requested_gap) or gaps.get(requested_gap, {}).get("refutation"))
+                and not gaps.get(requested_gap, {}).get("claims_closed")
+            ):
+                # Legacy cuts whose catalog evidence is still complete but that
+                # lost their lifecycle row get re-bound with freshly re-derived
+                # positive evidence inside this claim transaction (see
+                # _heal_legacy_cut_binding). Closed rows, drifted statements and
+                # evidence gaps are never healed; they keep an actionable 409.
+                if self._heal_legacy_cut_binding(conn, requested_gap):
+                    bound = conn.open_tasks(requested_gap)
 
             def unavailable(gap_id):
                 if gap_id in inactive:
@@ -439,6 +525,9 @@ class ClaimMixin:
 
             if requested_gap is not None:
                 if (reason := unavailable(requested_gap)):
+                    if reason == "task_closed":
+                        detail = self._task_closed_detail(conn, requested_gap, bound)
+                        return 409, {"error": "task_closed", "task_closed_detail": detail}
                     return error(409, reason)
 
             active_sql = """

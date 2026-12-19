@@ -266,11 +266,16 @@ class DeskConnection:
         """Register a newly committed premise in the same transaction as the cut."""
         if not self._write or not self._versioned or not self._db.in_transaction:
             raise LifecycleError('New cuts require a writable, versioned desk transaction')
+        # ON CONFLICT (desk,id) DO NOTHING keeps a pre-existing binding (any
+        # state, including a closed row) from aborting the transaction with a
+        # 23505->25P02 sequence on PostgreSQL, so the caller can still run its
+        # detail query and return an actionable 409.
         inserted = self._db.execute("""
             INSERT INTO main.lifecycle_cut_tasks(desk,id,statement_sha256,status)
             SELECT c.desk,c.id,?,'open' FROM main.cut_tasks c
             JOIN main.goldbach_task_openings o ON o.desk=c.desk AND o.gap=c.id
             WHERE c.desk=? AND c.id=? AND NOT EXISTS (SELECT 1 FROM main.tasks WHERE id=c.id)
+            ON CONFLICT (desk,id) DO NOTHING
         """, (statement_sha256, self.desk_slug, gap))
         if inserted.rowcount != 1:
             raise sqlite3.IntegrityError('Cut already owned by a platform task or missing its opening')

@@ -534,7 +534,15 @@ class SubmissionsMixin:
             return error(404, "unknown_gap")
         if (getattr(conn, "desk_slug", None)
                 and conn.open_tasks(gap_id).get(gap_id) != reductions.digest(gap["statement"])):
-            return error(409, "task_closed")
+            # Reuse the read-only diagnostic so prepare-task returns the same
+            # actionable detail as the claim path instead of a bare task_closed.
+            bound = conn.open_tasks(gap_id)
+            detail = (
+                self._task_closed_detail(conn, gap_id, bound)
+                if hasattr(self, "_task_closed_detail")
+                else None
+            )
+            return 409, {"error": "task_closed", "task_closed_detail": detail}
         if gap.get("answer_review"):
             return error(409, "answer_review_required")
         if gap.get("claims_closed"):
