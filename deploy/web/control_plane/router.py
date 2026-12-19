@@ -882,6 +882,9 @@ class ControlPlane:
             case "audit":
                 require_auth("admin")
                 return console.audit(self.store, query)
+            case "traffic":
+                require_auth("admin")
+                return console.traffic(self.store, query)
         raise StoreError("not_found", f"unknown GET {path}", status=404)
 
     def handle_request(self, handler: Any, method: str) -> None:

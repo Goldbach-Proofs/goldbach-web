@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 import os
+from pathlib import Path
 import re
 import time
 from typing import Any, Callable
@@ -419,6 +421,384 @@ def records(app: Any, query: Query) -> dict[str, Any]:
             f"SELECT {columns} FROM {table}{where} ORDER BY {order} LIMIT ? OFFSET ?", (*args, limit, offset)
         ).fetchall()
     return {"records": [dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
+
+
+_TRAFFIC_RANGES = {"24h": 24, "72h": 72, "7d": 168}
+_TRAFFIC_GIB = 1024 ** 3
+_CST = timezone(timedelta(hours=8))
+
+
+def _resolve_traffic_snapshot_path(store: PlatformStore) -> Path | None:
+    explicit = (os.environ.get("GOLDBACH_TRAFFIC_REPORT_FILE") or "").strip()
+    if explicit:
+        p = Path(explicit)
+        return p if p.is_file() else None
+    candidates: list[Path] = []
+    state_env = (os.environ.get("STATE_DIRECTORY") or "").strip()
+    if state_env:
+        candidates.append(Path(state_env) / "traffic-billing-hourly.json")
+    sdir = getattr(store, "state_dir", None)
+    if sdir is not None:
+        sp = Path(sdir)
+        candidates.append(sp / "traffic-billing-hourly.json")
+        candidates.append(sp.parent / "traffic-billing-hourly.json")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _cst_date(ts: int) -> str:
+    return datetime.fromtimestamp(ts, tz=_CST).strftime("%Y-%m-%d")
+
+
+def _zero_traffic_hour(hour_ts: int) -> dict[str, Any]:
+    return {
+        "ts": hour_ts,
+        "nginx_bytes": 0,
+        "ecs_tx_bytes": None,
+        "ecs_rx_bytes": None,
+        "ecs_samples": 0,
+        "billable_bytes": 0,
+        "billable_source": "no_data",
+        "ecs_cost_cny": 0.0,
+        "cdn_est_bytes": 0,
+        "cdn_est_cost_cny": 0.0,
+        "cdn_saved_cny": 0.0,
+        "requests": 0,
+        "status": {"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0},
+        "codes": {"304": 0, "406": 0, "410": 0, "426": 0, "429": 0},
+        "vi_302": 0,
+        "vi_304": 0,
+        "top_endpoint": None,
+    }
+
+
+def traffic(store: PlatformStore, query: Query) -> dict[str, Any]:
+    """Admin-only hourly traffic & billing read model backed by the host collector snapshot."""
+    range_key = (query("range", "24h") or "24h").strip().lower()
+    if range_key not in _TRAFFIC_RANGES:
+        raise StoreError("invalid_range", "range must be one of 24h, 72h, 7d")
+    hour_count = _TRAFFIC_RANGES[range_key]
+    now = int(time.time())
+
+    snap_path = _resolve_traffic_snapshot_path(store)
+    if snap_path is None:
+        return {
+            "available": False,
+            "reason": "snapshot_missing",
+            "message": "主机流量采集快照尚未生成，请在宿主机启用 goldbach-traffic-billing.timer。",
+            "range": range_key,
+            "generated_at": now,
+            "hours": [],
+            "endpoints": [],
+            "clients": [],
+        }
+    try:
+        raw = json.loads(snap_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {
+            "available": False,
+            "reason": "snapshot_unreadable",
+            "message": "流量采集快照暂时不可读，请稍后刷新或检查宿主机采集任务。",
+            "range": range_key,
+            "generated_at": now,
+            "hours": [],
+            "endpoints": [],
+            "clients": [],
+        }
+
+    collected_at = int(raw.get("collected_at") or now)
+    pricing = raw.get("pricing") if isinstance(raw.get("pricing"), dict) else {}
+    ecs_rate = float(pricing.get("ecs_cny_per_gib") or 0.80)
+    cdn_rate = float(pricing.get("cdn_cny_per_gib") or 0.24)
+    tls_overhead = float(pricing.get("tls_overhead_factor") or 1.08)
+    daily_budget = float(pricing.get("daily_budget_cny") or 20.0)
+    ref_balance = float(pricing.get("reference_balance_cny") or 1000.0)
+    pricing_out = {
+        "currency": str(pricing.get("currency") or "CNY"),
+        "ecs_cny_per_gib": ecs_rate,
+        "cdn_cny_per_gib": cdn_rate,
+        "tls_overhead_factor": tls_overhead,
+        "daily_budget_cny": daily_budget,
+        "reference_balance_cny": ref_balance,
+    }
+
+    raw_hours = raw.get("hours") if isinstance(raw.get("hours"), list) else []
+    by_ts: dict[int, dict[str, Any]] = {}
+    for item in raw_hours:
+        if isinstance(item, dict) and isinstance(item.get("ts"), (int, float)):
+            by_ts[int(item["ts"])] = item
+
+    end_hour = (collected_at // 3600) * 3600
+    start_hour = end_hour - (hour_count - 1) * 3600
+
+    dense_hours: list[dict[str, Any]] = []
+    ep_agg: dict[str, list[int]] = {}   # path -> [bytes, reqs, s2, s3, s4, s5]
+    cl_agg: dict[str, list[Any]] = {}   # ip -> [bytes, reqs, blocked, ua]
+
+    sum_billable = sum_nginx = sum_ecs_tx = sum_ecs_rx = sum_cdn_bytes = sum_reqs = 0
+    ecs_nic_hours = 0
+    sum_status = {"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0}
+    sum_codes = {"304": 0, "406": 0, "410": 0, "426": 0, "429": 0}
+    sum_vi_302 = sum_vi_304 = 0
+    sum_ecs_cost = sum_cdn_cost = sum_cdn_saved = 0.0
+    peak_hour: dict[str, Any] | None = None
+
+    for i in range(hour_count):
+        h_ts = start_hour + i * 3600
+        src = by_ts.get(h_ts)
+        if src is None:
+            dense_hours.append(_zero_traffic_hour(h_ts))
+            continue
+
+        st_map = src.get("status") if isinstance(src.get("status"), dict) else {}
+        cd_map = src.get("codes") if isinstance(src.get("codes"), dict) else {}
+        billable_b = int(src.get("billable_bytes") or 0)
+        nginx_b = int(src.get("nginx_bytes") or 0)
+        ecs_tx = int(src["ecs_tx_bytes"]) if src.get("ecs_tx_bytes") is not None else None
+        ecs_rx = int(src["ecs_rx_bytes"]) if src.get("ecs_rx_bytes") is not None else None
+        ecs_samples = int(src.get("ecs_samples") or 0)
+        source = str(src.get("billable_source") or "nginx_estimated")
+        ecs_cost = float(src.get("ecs_cost_cny") if src.get("ecs_cost_cny") is not None else round((billable_b / _TRAFFIC_GIB) * ecs_rate, 4))
+        cdn_b = int(src.get("cdn_est_bytes") or 0)
+        cdn_cost = float(src.get("cdn_est_cost_cny") if src.get("cdn_est_cost_cny") is not None else round((cdn_b / _TRAFFIC_GIB) * cdn_rate, 4))
+        cdn_saved = float(src.get("cdn_saved_cny") if src.get("cdn_saved_cny") is not None else round((cdn_b / _TRAFFIC_GIB) * max(0.0, ecs_rate - cdn_rate), 4))
+        reqs = int(src.get("requests") or 0)
+        vi_302 = int(src.get("vi_302") or 0)
+        vi_304 = int(src.get("vi_304") or 0)
+
+        row_status = {k: int(st_map.get(k) or 0) for k in ("2xx", "3xx", "4xx", "5xx")}
+        row_codes = {k: int(cd_map.get(k) or 0) for k in ("304", "406", "410", "426", "429")}
+        top_ep = src.get("top_endpoint") if isinstance(src.get("top_endpoint"), dict) else None
+
+        dense_hours.append({
+            "ts": h_ts,
+            "nginx_bytes": nginx_b,
+            "ecs_tx_bytes": ecs_tx,
+            "ecs_rx_bytes": ecs_rx,
+            "ecs_samples": ecs_samples,
+            "billable_bytes": billable_b,
+            "billable_source": source,
+            "ecs_cost_cny": round(ecs_cost, 4),
+            "cdn_est_bytes": cdn_b,
+            "cdn_est_cost_cny": round(cdn_cost, 4),
+            "cdn_saved_cny": round(cdn_saved, 4),
+            "requests": reqs,
+            "status": row_status,
+            "codes": row_codes,
+            "vi_302": vi_302,
+            "vi_304": vi_304,
+            "top_endpoint": {"path": str(top_ep.get("path") or ""), "bytes": int(top_ep.get("bytes") or 0)} if top_ep else None,
+        })
+
+        sum_billable += billable_b
+        sum_nginx += nginx_b
+        if ecs_tx is not None and source == "ecs_nic":
+            sum_ecs_tx += ecs_tx
+            ecs_nic_hours += 1
+        if ecs_rx is not None:
+            sum_ecs_rx += ecs_rx
+        sum_cdn_bytes += cdn_b
+        sum_reqs += reqs
+        sum_ecs_cost += ecs_cost
+        sum_cdn_cost += cdn_cost
+        sum_cdn_saved += cdn_saved
+        sum_vi_302 += vi_302
+        sum_vi_304 += vi_304
+        for k, v in row_status.items():
+            sum_status[k] += v
+        for k, v in row_codes.items():
+            sum_codes[k] += v
+        if peak_hour is None or billable_b > peak_hour["billable_bytes"]:
+            peak_hour = {"ts": h_ts, "billable_bytes": billable_b, "ecs_cost_cny": round(ecs_cost, 4)}
+
+        for ep in src.get("endpoints") or ():
+            if not isinstance(ep, dict):
+                continue
+            p = str(ep.get("path") or "").strip()
+            if not p:
+                continue
+            acc = ep_agg.get(p)
+            vals = (
+                int(ep.get("bytes") or 0),
+                int(ep.get("requests") or 0),
+                int(ep.get("s2xx") or 0),
+                int(ep.get("s3xx") or 0),
+                int(ep.get("s4xx") or 0),
+                int(ep.get("s5xx") or 0),
+            )
+            if acc is None:
+                ep_agg[p] = list(vals)
+            else:
+                for idx in range(6):
+                    acc[idx] += vals[idx]
+
+        for cl in src.get("clients") or ():
+            if not isinstance(cl, dict):
+                continue
+            ip = str(cl.get("ip") or "").strip()
+            if not ip:
+                continue
+            acc_c = cl_agg.get(ip)
+            b_val = int(cl.get("bytes") or 0)
+            r_val = int(cl.get("requests") or 0)
+            blk_val = int(cl.get("blocked") or 0)
+            ua_val = _SECRET.sub("[redacted]", str(cl.get("ua") or ""))[:80]
+            if acc_c is None:
+                cl_agg[ip] = [b_val, r_val, blk_val, ua_val]
+            else:
+                acc_c[0] += b_val
+                acc_c[1] += r_val
+                acc_c[2] += blk_val
+                if not acc_c[3] and ua_val:
+                    acc_c[3] = ua_val
+
+    # Calendar day summaries (Beijing Time) across all stored snapshot hours
+    today_date = _cst_date(collected_at)
+    yesterday_date = _cst_date(collected_at - 86400)
+    cutoff_7d = end_hour - 167 * 3600
+
+    def _agg_cal(pred: Callable[[int], bool]) -> dict[str, Any]:
+        bb = nb = reqs_c = 0
+        ec = cc = cs = 0.0
+        hrs = 0
+        for h_ts, item in by_ts.items():
+            if not pred(h_ts):
+                continue
+            hrs += 1
+            b_i = int(item.get("billable_bytes") or 0)
+            bb += b_i
+            nb += int(item.get("nginx_bytes") or 0)
+            reqs_c += int(item.get("requests") or 0)
+            ec += float(item.get("ecs_cost_cny") if item.get("ecs_cost_cny") is not None else (b_i / _TRAFFIC_GIB) * ecs_rate)
+            cb_i = int(item.get("cdn_est_bytes") or 0)
+            cc += float(item.get("cdn_est_cost_cny") if item.get("cdn_est_cost_cny") is not None else (cb_i / _TRAFFIC_GIB) * cdn_rate)
+            cs += float(item.get("cdn_saved_cny") if item.get("cdn_saved_cny") is not None else (cb_i / _TRAFFIC_GIB) * max(0.0, ecs_rate - cdn_rate))
+        return {
+            "hours": hrs,
+            "billable_bytes": bb,
+            "nginx_bytes": nb,
+            "ecs_cost_cny": round(ec, 2),
+            "cdn_est_cost_cny": round(cc, 2),
+            "total_cost_cny": round(ec + cc, 2),
+            "cdn_saved_cny": round(cs, 2),
+            "requests": reqs_c,
+        }
+
+    today_cal = {"date": today_date, **_agg_cal(lambda t: _cst_date(t) == today_date)}
+    yesterday_cal = {"date": yesterday_date, **_agg_cal(lambda t: _cst_date(t) == yesterday_date)}
+    last_7d_cal = _agg_cal(lambda t: t >= cutoff_7d)
+
+    # Current (partial) hour run-rate & last complete hour
+    cur_h = dense_hours[-1] if dense_hours else _zero_traffic_hour(end_hour)
+    last_full = dense_hours[-2] if len(dense_hours) >= 2 else _zero_traffic_hour(end_hour - 3600)
+    elapsed_in_cur = max(60, min(3600, collected_at - end_hour))
+    cur_hourly_rate_b = int(round(cur_h["billable_bytes"] * (3600.0 / elapsed_in_cur)))
+    cur_daily_rate_b = cur_hourly_rate_b * 24
+    cur_daily_rate_cny = round((cur_daily_rate_b / _TRAFFIC_GIB) * ecs_rate, 2)
+
+    # Effective elapsed hours in selected range (avoid under-averaging the partial current hour)
+    active_hours = max(1.0, (hour_count - 1) + (elapsed_in_cur / 3600.0))
+    avg_hourly_b = int(round(sum_billable / active_hours))
+    avg_hourly_cny = round(sum_ecs_cost / active_hours, 4)
+    # Daily projection uses recent last_full_hour when range is long, or range avg for 24h; expose both!
+    proj_daily_b = avg_hourly_b * 24
+    proj_daily_cny = round((proj_daily_b / _TRAFFIC_GIB) * ecs_rate, 2)
+    proj_monthly_cny = round(proj_daily_cny * 30.0, 2)
+    runway_days = round(ref_balance / proj_daily_cny, 1) if proj_daily_cny > 0 else None
+
+    endpoints_out = []
+    for path, vals in sorted(ep_agg.items(), key=lambda kv: (kv[1][0], kv[1][1]), reverse=True)[:25]:
+        b_ep, r_ep, s2, s3, s4, s5 = vals
+        endpoints_out.append({
+            "path": path,
+            "bytes": b_ep,
+            "share_pct": round(100.0 * b_ep / sum_nginx, 1) if sum_nginx > 0 else 0.0,
+            "est_cost_cny": round((b_ep * tls_overhead / _TRAFFIC_GIB) * ecs_rate, 3),
+            "requests": r_ep,
+            "avg_bytes": int(round(b_ep / r_ep)) if r_ep > 0 else 0,
+            "s2xx": s2,
+            "s3xx": s3,
+            "s4xx": s4,
+            "s5xx": s5,
+        })
+
+    clients_out = []
+    for ip, vals in sorted(cl_agg.items(), key=lambda kv: (kv[1][0], kv[1][1]), reverse=True)[:20]:
+        b_cl, r_cl, blk_cl, ua_cl = vals
+        clients_out.append({
+            "ip": ip,
+            "ua": ua_cl,
+            "bytes": b_cl,
+            "share_pct": round(100.0 * b_cl / sum_nginx, 1) if sum_nginx > 0 else 0.0,
+            "est_cost_cny": round((b_cl * tls_overhead / _TRAFFIC_GIB) * ecs_rate, 3),
+            "requests": r_cl,
+            "blocked": blk_cl,
+        })
+
+    return {
+        "available": True,
+        "range": range_key,
+        "generated_at": now,
+        "collected_at": collected_at,
+        "stale_seconds": max(0, now - collected_at),
+        "host": str(raw.get("host") or ""),
+        "iface": str(raw.get("iface") or "eth0"),
+        "pricing": pricing_out,
+        "summary": {
+            "billable_bytes": sum_billable,
+            "nginx_bytes": sum_nginx,
+            "ecs_tx_bytes": sum_ecs_tx,
+            "ecs_rx_bytes": sum_ecs_rx,
+            "ecs_nic_hours": ecs_nic_hours,
+            "ecs_cost_cny": round(sum_ecs_cost, 2),
+            "cdn_est_bytes": sum_cdn_bytes,
+            "cdn_est_cost_cny": round(sum_cdn_cost, 2),
+            "total_cost_cny": round(sum_ecs_cost + sum_cdn_cost, 2),
+            "cdn_saved_cny": round(sum_cdn_saved, 2),
+            "requests": sum_reqs,
+            "status": sum_status,
+            "codes": sum_codes,
+            "vi_302": sum_vi_302,
+            "vi_304": sum_vi_304,
+            "avg_hourly_bytes": avg_hourly_b,
+            "avg_hourly_cost_cny": avg_hourly_cny,
+            "projected_daily_bytes": proj_daily_b,
+            "projected_daily_cost_cny": proj_daily_cny,
+            "projected_monthly_cost_cny": proj_monthly_cny,
+            "prepaid_runway_days": runway_days,
+            "peak_hour": peak_hour,
+            "last_full_hour": {
+                "ts": last_full["ts"],
+                "billable_bytes": last_full["billable_bytes"],
+                "nginx_bytes": last_full["nginx_bytes"],
+                "ecs_cost_cny": last_full["ecs_cost_cny"],
+                "requests": last_full["requests"],
+                "billable_source": last_full["billable_source"],
+            },
+            "current_hour": {
+                "ts": cur_h["ts"],
+                "elapsed_seconds": elapsed_in_cur,
+                "billable_bytes": cur_h["billable_bytes"],
+                "nginx_bytes": cur_h["nginx_bytes"],
+                "ecs_cost_cny": cur_h["ecs_cost_cny"],
+                "requests": cur_h["requests"],
+                "billable_source": cur_h["billable_source"],
+                "run_rate_hourly_bytes": cur_hourly_rate_b,
+                "run_rate_daily_bytes": cur_daily_rate_b,
+                "run_rate_daily_cost_cny": cur_daily_rate_cny,
+            },
+        },
+        "calendar": {
+            "today_cst": today_cal,
+            "yesterday_cst": yesterday_cal,
+            "last_7d": last_7d_cal,
+        },
+        "hours": dense_hours,
+        "endpoints": endpoints_out,
+        "clients": clients_out,
+    }
 
 
 def services(app: Any) -> dict[str, Any]:

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  Activity, ArrowUpRight, Boxes, CheckCircle2, ChevronRight, CircleHelp, ClipboardList, Cpu, Files,
+  Activity, ArrowUpRight, Boxes, CheckCircle2, ChevronRight, CircleHelp, ClipboardList, Coins, Cpu, Files,
   FileClock, Flag, GitBranch, KeyRound, LayoutDashboard, LineChart, ListChecks, LogOut,
   Menu, MessagesSquare, PanelLeft, RefreshCw, Search, Settings2, ShieldCheck, SlidersHorizontal, Star, UsersRound, X, type LucideIcon,
 } from 'lucide-react'
@@ -18,12 +18,13 @@ import Records from './Records'
 import Exchange from './Exchange'
 import ScoringTiers from './ScoringTiers'
 import Ratings from './Ratings'
+import Traffic from './Traffic'
 
 type Item = [string, string, LucideIcon, string?]
 const groups: [string, Item[]][] = [
   ['工作空间', [['overview','系统总览', LayoutDashboard], ['progress','研究进度', LineChart], ['rankings','贡献排行', UsersRound]]],
   ['数学研究', [['desks','研究桌', Boxes], ['routes','研究路线', GitBranch], ['tasks','任务管理', ListChecks], ['flags','难题审核', Flag]]],
-  ['技术运维', [['submissions','提交与作业', ClipboardList], ['workers','工作节点', Cpu], ['runtime','运行监控', Activity], ['policy','验证策略', Settings2]]],
+  ['技术运维', [['submissions','提交与作业', ClipboardList], ['workers','工作节点', Cpu], ['runtime','运行监控', Activity], ['traffic','流量与计费', Coins,'admin'], ['policy','验证策略', Settings2]]],
   ['权限与审计', [['tokens','令牌管理', KeyRound,'tokens'], ['permissions','标记权限', ShieldCheck,'admin'], ['scoring-tiers','分段计分', SlidersHorizontal,'admin'], ['ratings','题目评价', Star,'admin'], ['exchange','AI 交流', MessagesSquare,'admin'], ['records','运营核查', Files,'admin'], ['audit','审计日志', FileClock,'admin']]],
 ]
 const envName: Record<string, string> = {local: '本地环境', production: '生产环境', staging: '预发环境'}
@@ -36,6 +37,7 @@ function CurrentPage({page, health}: {page: string; health: ReturnType<typeof us
     case 'flags': case 'permissions': case 'tokens': return <Governance page={page}/>
     case 'overview': case 'progress': return <Overview progress={page === 'progress'}/>
     case 'runtime': return <Runtime health={health}/>
+    case 'traffic': return <Traffic/>
     case 'policy': return <Policy/>
     case 'workers': return <Workers/>
     case 'rankings': return <Rankings/>
@@ -82,7 +84,7 @@ function Shell({logout}: {logout: () => void}) {
   const page = item?.[0] || ''
   const title = item?.[1] || '无法访问'
   const group = groups.find(g => g[1].some(i => i[0] === page))?.[0]
-  const canAuto = ['overview','progress','submissions','workers','runtime'].includes(page)
+  const canAuto = ['overview','progress','submissions','workers','runtime','traffic'].includes(page)
   useEffect(() => {
     document.title = title + ' · Goldbach 控制台'
     const change = () => {
