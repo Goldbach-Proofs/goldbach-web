@@ -4014,8 +4014,9 @@ class PlatformStore:
                     # must be allowed to finish verification and share points if uploaded in window.
                     post_commit_writes.extend(writes)
                     rebuild_index = True
-                    outcome["impact"] = self._record_impact_locked(
-                        task, sub_id, sub["module"], sub["entry_file"], entry_sha, raw_points, now
+                    outcome["_impact_pending"] = (
+                        task["desk"], task["id"], task["statement_sha256"],
+                        sub_id, sub["module"], sub["entry_file"], entry_sha, raw_points, now,
                     )
                     self._check_ready_assemblies_locked(task["id"], now)
                 elif sub["kind"] == "refute":
@@ -4075,8 +4076,9 @@ class PlatformStore:
                         outcome["affected_parents"] = affected_parents
                     post_commit_writes.extend(writes)
                     rebuild_index = True
-                    outcome["impact"] = self._record_impact_locked(
-                        task, sub_id, sub["module"], sub["entry_file"], entry_sha, raw_points, now
+                    outcome["_impact_pending"] = (
+                        task["desk"], task["id"], task["statement_sha256"],
+                        sub_id, sub["module"], sub["entry_file"], entry_sha, raw_points, now,
                     )
 
             final_body = {**body, "verdict": final_verdict, "diagnostic": final_diag}
@@ -4245,34 +4247,22 @@ class PlatformStore:
                 raise StoreError("module_already_verified", f"verified proof for {mod!r} already exists", status=409)
         return 1
 
-    def _record_impact_locked(self, task, submission_id, module, entry_file, entry_sha, base_points, now):
-        """Add impact credit without making proof acceptance depend on this calculation."""
-        if not impact_score.tables_ready(self._conn):
-            return {"status": "unavailable"}
-        savepoint = "impact_settlement"
-        self._conn.execute(f"SAVEPOINT {savepoint}")
+    def _settle_impact_after_commit(self, pending):
+        """Run the optional impact calculation after proof acceptance has committed."""
+        desk, task_id, statement_sha256, submission_id, module, entry_file, entry_sha, base_points, now = pending
         try:
             # Only the adopted proof entry is direct-import evidence. Helper files
             # inside a bundle are intermediate nodes, not additional scan roots.
             sources = {entry_file: policy.safe_join(self.submissions_dir / submission_id, entry_file)}
-            result = impact_score.settle(
-                self._conn,
-                desk=task["desk"],
-                task_id=task["id"],
-                statement_sha256=task["statement_sha256"],
-                proof_submission_id=submission_id,
-                proof_module=module,
-                proof_sha256=entry_sha,
-                base_points=int(base_points),
-                sources=sources,
-                now=now,
-            )
-            self._conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-            return result
+            with self._tx():
+                return impact_score.settle(
+                    self._conn, desk=desk, task_id=task_id,
+                    statement_sha256=statement_sha256, proof_submission_id=submission_id,
+                    proof_module=module, proof_sha256=entry_sha,
+                    base_points=int(base_points), sources=sources, now=now,
+                )
         except Exception as exc:
-            self._conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-            self._conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-            LOG.exception("Impact credit failed for task %s submission %s", task["id"], submission_id)
+            LOG.exception("Impact credit failed for task %s submission %s", task_id, submission_id)
             return {"status": "error", "reason": str(exc)}
 
     def _prepare_and_record_proof_locked(
@@ -5254,6 +5244,9 @@ class PlatformStore:
         if prune_sub_id:
             self.prune_submission_precompiled(prune_sub_id)
 
+        pending_impact = outcome.pop("_impact_pending", None)
+        if pending_impact is not None:
+            outcome["impact"] = self._settle_impact_after_commit(pending_impact)
         return {"ok": True, **outcome}
 
     def prune_submission_precompiled(self, submission_id: str) -> int:

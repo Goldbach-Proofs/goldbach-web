@@ -92,7 +92,9 @@ def _put_setting(conn, key, value, now, note):
     )
     if key.startswith(REWARD_PREFIX):
         owner = getattr(conn, "_db", conn)
-        _reward_presence[_cache_key(owner)] = (time.monotonic(), True)
+        cache_key = _cache_key(owner)
+        if cache_key is not None:
+            _reward_presence[cache_key] = (time.monotonic(), True)
 
 
 def _get_setting(conn, key):
@@ -245,7 +247,7 @@ def _has_any_rewards(conn):
     current = time.monotonic()
     owner = getattr(conn, "_db", conn)
     key = _cache_key(owner)
-    cached = _reward_presence.get(key)
+    cached = _reward_presence.get(key) if key is not None else None
     if cached is not None and current - cached[0] < 30:
         return cached[1]
     present = False
@@ -254,7 +256,8 @@ def _has_any_rewards(conn):
             "SELECT 1 FROM control_plane_settings WHERE key >= ? AND key < ? LIMIT 1",
             (REWARD_PREFIX, _REWARD_PREFIX_END),
         ).fetchone() is not None
-    _reward_presence[key] = (current, present)
+    if key is not None:
+        _reward_presence[key] = (current, present)
     return present
 
 
@@ -267,4 +270,5 @@ def _cache_key(owner):
                 return ("sqlite", path)
         except sqlite3.Error:
             pass
+        return None
     return ("connection", id(owner))
