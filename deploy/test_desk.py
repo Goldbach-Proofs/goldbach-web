@@ -1584,35 +1584,34 @@ class DeskTests(unittest.TestCase):
                 writer.rollback()
 
     def test_concurrent_desk_writes_and_beats_have_no_lock_errors(self):
-        import concurrent.futures
+        from threading import local
+
         tokens = [
             self.claim(handle=f"agent{i}", ip=f"2001:db8:{i}::1")
             for i in range(6)
         ]
-        errors = []
+        # Patch the desk's clock once. Overlapping patches of time.time in
+        # request() can restore another worker's mock into the entire process.
+        clock = local()
 
         def worker(idx):
-            try:
-                tok = tokens[idx % len(tokens)]
-                inst = f"{(idx % len(tokens)) + 1:032x}"
-                for step in range(8):
-                    if idx % 2 == 0:
-                        st, body = self.request("beat", {}, token=tok, now=START + step)
-                        assert st == 200, (st, body)
-                    else:
-                        st, body = self.request(
-                            "workbench-poll",
-                            {"instance_id": inst},
-                            token=tok,
-                            now=START + step,
-                        )
-                        assert st == 200, (st, body)
-            except Exception as exc:
-                errors.append(exc)
+            token = tokens[idx % len(tokens)]
+            headers = {"Authorization": "Bearer " + token}
+            if idx % 2 == 0:
+                path, payload = "beat", {}
+            else:
+                path = "workbench-poll"
+                payload = {"instance_id": f"{(idx % len(tokens)) + 1:032x}"}
+            raw = json.dumps(payload, separators=(",", ":")).encode()
+            for step in range(8):
+                clock.now = START + step
+                status, body = self.desk.dispatch(BASE + path, payload, headers, "2001:db8::1", raw)
+                self.assertEqual(status, 200, body)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-            list(pool.map(worker, range(12)))
-        self.assertEqual(errors, [])
+        with patch("deploy.desk.time") as desk_clock:
+            desk_clock.time.side_effect = lambda: clock.now
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                list(pool.map(worker, range(12)))
 
     def test_all_desks_block_challenge_only_in_shortlists_but_allow_explicit_claim(self):
         gaps = [
