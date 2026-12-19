@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from deploy.web.control_plane import _queue_reads, policy, three_db
 from deploy.web.control_plane.store import PlatformStore, StoreError
-from ops.bench_queue_reads import seed
+from benchmarks.queue_reads import seed
 
 from ops.postgres_core.schema import ident
 from tests.support import postgres as pg

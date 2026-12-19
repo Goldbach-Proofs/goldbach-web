@@ -1,6 +1,6 @@
 """Measure row conversion offline with synthetic PostgreSQL result metadata.
 
-Run python -B ops/bench_postgres_adapter.py --runs 20 on both revisions.
+Run python -B benchmarks/postgres_adapter.py --runs 20 on both revisions.
 Times include the row factory and Python projections. Database work, network
 latency and input creation are excluded. Memory uses a separate tracing pass.
 """

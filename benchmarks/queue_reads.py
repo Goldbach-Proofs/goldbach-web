@@ -4,7 +4,7 @@ Run the same file and arguments on both revisions. No dispatcher, network,
 live database, or production credentials are needed. Times include Python and
 disk work, exclude cache reset and setup. SQL counts use a separate invocation.
 
-    python ops/bench_queue_reads.py --tasks 22000 --jobs 11200 --queued 565 --proofs 21654 --runs 20
+    python benchmarks/queue_reads.py --tasks 22000 --jobs 11200 --queued 565 --proofs 21654 --runs 20
 
 All rows belong to one public desk. pending_all_desks queries every default
 desk including the empty ones. auth_overview models a same-second burst.

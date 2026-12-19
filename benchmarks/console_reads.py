@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Benchmark console read models against an isolated synthetic three-DB core.
 
-Run from the repository with python -B ops/bench_console_reads.py --runs 10.
+Run from the repository with python -B benchmarks/console_reads.py --runs 10.
 Excludes HTTP, authentication, donation sync and browser rendering. Concurrent
 reads include a SELECT 1 under the writer lock to measure reader interference.
 """

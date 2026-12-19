@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Time public board reads on disposable SQLite desks. No service or network required.
 
-Run python -B ops/bench_board_reads.py --rounds 21 with the same interpreter
+Run python -B benchmarks/board_reads.py --rounds 21 with the same interpreter
 on both revisions. Times exclude data setup, HTTP and response serialization.
 """
 import argparse

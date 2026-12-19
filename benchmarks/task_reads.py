@@ -23,7 +23,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy.web.control_plane import store as cp
 from deploy.web.control_plane.three_db import HARD_FLAGS_DDL
-from ops.bench_queue_reads import LockTimer, sample
+from benchmarks.queue_reads import LockTimer, sample
 
 
 NOW = 1800000000

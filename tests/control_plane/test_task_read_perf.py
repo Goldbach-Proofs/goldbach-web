@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from deploy.web.control_plane import _task_reads
 from deploy.web.control_plane.store import PlatformStore, StoreError
-from ops.bench_task_reads import NOW, seed, tid
+from benchmarks.task_reads import NOW, seed, tid
 
 from ops.postgres_core.schema import ident
 from tests.support import postgres as pg
