@@ -1058,5 +1058,51 @@ class ConfidentialDeskAndModerationTests(unittest.TestCase):
                 check(module, ("ResearchSupport.GRH",))
 
 
+    def test_record_diagnostic_requires_run_id_and_reports_misses(self):
+        # Issue #162: run_id is mandatory and a miss is reported, never answered with stored=true.
+        now = 2000
+        gap = SAMPLE_GAPS[0]
+        sha = hashlib.sha256(gap["statement"].encode()).hexdigest()
+        token = "Bearer " + secrets.token_urlsafe(32)
+        auth = desk_mod.contributor_pass(SECRET, 10001, "alice", 90000)
+        body = {"gap": gap["id"], "module": gap["module"], "statement_sha256": sha,
+                "source_sha256": "2" * 64, "agent": {"model": "demo", "harness": "codex"}}
+        status, sub = self.desk.submit_direct(body, token, auth, "192.0.2.8", now)
+        self.assertEqual(status, 200, sub)
+        sub_id = sub["submission_id"]
+        status, _ = self.signed_call("authorize", {"pr": 0, "head": sub_id, "handle": "alice",
+            "gap": gap["id"], "run_id": 501, "kind": "prove", "module": gap["module"],
+            "statement_sha256": sha}, now + 10)
+        self.assertEqual(status, 200)
+        status, result = self.signed_call("record_diagnostic", {"gap": gap["id"], "head": sub_id,
+            "run_id": 501, "diagnostic": "REJECTED (statement): type mismatch"}, now + 20)
+        self.assertEqual(status, 200)
+        self.assertTrue(result["stored"])
+        status, result = self.signed_call("record_diagnostic", {"gap": gap["id"], "head": sub_id,
+            "run_id": 999, "diagnostic": "late diagnostic"}, now + 30)
+        self.assertEqual((status, result["error"]), (409, "no_matching_run"))
+        status, result = self.signed_call("record_diagnostic", {"gap": gap["id"], "head": sub_id,
+            "diagnostic": "no run id"}, now + 40)
+        self.assertEqual((status, result["error"]), (400, "invalid_diagnostic"))
+
+    def test_submit_direct_pr_zero_marker_matches_other_paths(self):
+        # Issue #162: pr=0 is the private-direct storage marker accepted by /api/desk/submit,
+        # update_lease and the status surface, so submit-direct accepts it too; a non-zero pr
+        # still names a public PR and stays rejected here.
+        now = 2000
+        gap = SAMPLE_GAPS[0]
+        sha = hashlib.sha256(gap["statement"].encode()).hexdigest()
+        token = "Bearer " + secrets.token_urlsafe(32)
+        auth = desk_mod.contributor_pass(SECRET, 10002, "bob", 90000)
+        body = {"gap": gap["id"], "module": gap["module"], "statement_sha256": sha,
+                "source_sha256": "3" * 64, "agent": {"model": "demo", "harness": "codex"},
+                "pr": 0}
+        status, result = self.desk.submit_direct(body, token, auth, "192.0.2.9", now)
+        self.assertEqual(status, 200, result)
+        body["pr"] = 12
+        status, result = self.desk.submit_direct(body, token, auth, "192.0.2.9", now + 10)
+        self.assertEqual((status, result["error"]), (400, "invalid_submission"))
+
+
 if __name__ == "__main__":
     unittest.main()
