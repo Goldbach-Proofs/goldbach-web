@@ -699,13 +699,21 @@ class RetiredStatusTest(DeskServerTestCase):
         with patch.object(goldbach, "load_public_json", side_effect=load) as fetch:
             for desk, prefix in (("goldbach", ""), ("twin-primes", "/problems/twin-primes")):
                 original = self.request(prefix + "/api/catalogue-status")
-                self.assertEqual(goldbach.catalogue_status(desk, cache), original)
-                self.assertEqual(goldbach.catalogue_status(desk, cache), original)
+                # The frozen client only decodes proved. Check the other flags on the wire.
+                flags = ("resolved", "refuted", "claims_closed")
+                legacy = {**original, "gaps": [
+                    {k: v for k, v in gap.items() if k not in flags} for gap in original["gaps"]
+                ]}
+                self.assertEqual(goldbach.catalogue_status(desk, cache), legacy)
+                self.assertEqual(goldbach.catalogue_status(desk, cache), legacy)
                 warm_url = fetch.call_args.args[1]
                 self.assertIn("known_manifest=", warm_url)
-                self.assertNotIn("manifest", load(None, warm_url))
+                warm = load(None, warm_url)
+                self.assertNotIn("manifest", warm)
+                for field in flags:
+                    self.assertEqual(warm[field], [i for i, gap in enumerate(original["gaps"]) if gap[field]])
                 (cache / (desk + ".json")).write_text("[]", encoding="utf-8")
-                self.assertEqual(goldbach.catalogue_status(desk, cache), original)
+                self.assertEqual(goldbach.catalogue_status(desk, cache), legacy)
 
     def test_old_status_has_no_bulk_representation(self):
         for prefix in ("", "/problems/twin-primes"):
