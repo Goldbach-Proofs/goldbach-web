@@ -977,7 +977,9 @@ class ControlPlane:
                     )
                     if for_console:
                         res = console.research_list(self.store, "tasks", res, include_deleted=access["can_view_deleted"])
-                    self._send_conditional_json(handler, res)
+                        self._send_json(handler, 200, res)
+                    else:
+                        self._send_conditional_json(handler, res)
                     return
                 m = re.fullmatch(r"/api/v1/tasks/([^/]+)", path)
                 if m:

@@ -123,7 +123,7 @@ class ApprovalTests(ApprovalFixture):
         work = self.marker.parent / json.loads(binding.read_bytes())['batch'] / 'work'
         with self.running() as restarted:
             self.assertTrue(restarted()['writes_enabled'])
-            restarted('/api/tasks?view=compact')
+            restarted('/api/tasks?view=compact', expected=410)
             restarted('/api/presence')
             limits = json.loads(restarted('/api/metrics'))['rate_limit']
             self.assertGreater(limits['active_keys'], 0)

@@ -192,7 +192,7 @@ class ThreeDatabaseReleaseTests(ApprovalFixture):
             self.assertTrue(self.request('/site.js', handoff=True))
             for path, field in [('/api/overview?lang=zh', 'counts'), ('/api/task-page', 'gaps'),
                                 ('/api/task-page?lang=zh&page=1&q=&state=all&program=', 'gaps'),
-                                ('/api/catalogue-status?view=compact', 'gaps')]:
+                                ('/api/catalogue-status?view=compact', 'manifest')]:
                 self.assertIn(field, json.loads(self.request(path, handoff=True)))
             self.assertEqual(self.request('/', method='HEAD', handoff=True), b'')
             if self.env == 'staging':
