@@ -42,4 +42,4 @@ python3 -B deploy/ban_actor.py "${SITE[@]}" --ban --uid "$GITHUB_UID" --reason "
 
 公开快照使用两个数据库各自的只读快照，不能代替停写后的整组恢复点。原始工作库、临时副本、账号、凭据、回调和证明附件均不得同步到预发或公开目录。
 
-本地离线回归用 `python3 -B -m unittest discover -s tests -p 'test_three_db_admin.py'`，只生成一次性合成数据。
+本地离线回归用 `python3 -B -m unittest discover -s tests -t . -p 'test_three_db_admin.py'`，只生成一次性合成数据。

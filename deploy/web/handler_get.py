@@ -42,8 +42,8 @@ TASK_SUMMARY_FIELDS = frozenset({
     "hard_flag",
 })
 TASK_CLI_UPGRADE = (
-    "Update Goldbach CLI (git pull in the CLI checkout), then use tasks --compact "
-    "for smaller listings. https://github.com/Goldbach-Proofs/goldbach-proofs-cli"
+    "Install the latest wheel from https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest, run goldbach-cli doctor, then use goldbach-cli tasks --compact "
+    "for smaller listings."
 )
 LEGACY_TASK_PAGE_MAX_BYTES = 256 * 1024
 LEGACY_API_TASKS_RETIRED_BODY = json.dumps(
@@ -53,7 +53,7 @@ LEGACY_API_TASKS_RETIRED_BODY = json.dumps(
         "replacement": "/api/v1/tasks",
         "hint": (
             "Legacy /api/tasks has been retired. Please upgrade goldbach-proofs-cli "
-            "(https://github.com/Goldbach-Proofs/goldbach-proofs-cli) and use authenticated "
+            "(https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest). Run goldbach-cli auth, then goldbach-cli tasks --compact, or use authenticated "
             "GET /api/v1/tasks?summary=1 (with Accept-Encoding: gzip and either "
             "Authorization: Bearer <token> or X-Goldbach-Auth contributor pass); "
             "fetch individual task details via GET /api/v1/tasks/{task_id}."

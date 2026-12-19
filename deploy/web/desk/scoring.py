@@ -27,6 +27,7 @@ from .models import (
     provider_brand_icon,
 )
 from .protocol import positive_id
+from .wallet import raw_core
 
 
 class ScoringMixin:
@@ -158,8 +159,6 @@ class ScoringMixin:
         return earned + heartbeat
 
     def site_rankings(self, now):
-        from .wallet import raw_core
-
         boards = {"all_time": {}, "hour": {}}
         names = {}
 
@@ -170,6 +169,8 @@ class ScoringMixin:
                     continue
                 row = board.setdefault(uid, dict(points=0, accepted=0, cuts=0,
                                                  heartbeat_points=0, latest_accepted_at=at))
+                row.setdefault("impact_points", 0)
+                row.setdefault("impact_rewards", 0)
                 row["points"] += points
                 row["accepted"] += accepted
                 row["cuts"] += cuts
@@ -179,6 +180,22 @@ class ScoringMixin:
         with self.transaction() as conn:
             for uid, handle, at, num, den, proofs, cuts in self._site_credits(raw_core(conn), now):
                 add(uid, handle, at, Fraction(num, den), proofs, cuts)
+            from .. import impact as impact_score
+            impact_totals = impact_score.site_totals(raw_core(conn), now)
+            for uid, item in impact_totals.items():
+                for mode, board in boards.items():
+                    amount = item["total"] if mode == "all_time" else item["hour"]
+                    count = item["count"] if mode == "all_time" else item["hour_count"]
+                    if mode == "hour" and not count:
+                        continue
+                    row = board.get(uid)
+                    if row is None:
+                        add(uid, item["handle"], item["latest"], 0)
+                        row = board[uid]
+                    row["points"] += amount
+                    row["impact_points"] = row.get("impact_points", 0) + amount
+                    row["impact_rewards"] = row.get("impact_rewards", 0) + count
+                    row["latest_accepted_at"] = max(row["latest_accepted_at"], item["latest"])
         with self.three_db_lifecycle.activity_reader() as db:
             for uid, handle, at, points in db.execute("""
                 SELECT github_uid, handle, MAX(credited_at), SUM(points)
@@ -190,10 +207,12 @@ class ScoringMixin:
         result = {}
         for mode, board in boards.items():
             rows = [dict(row, handle=names[uid][1]) for uid, row in board.items()
-                    if row["points"] > 0 or row["accepted"] or row["cuts"]]
+            if row["points"] > 0 or row["accepted"] or row["cuts"] or row.get("impact_points", 0) > 0]
             rows.sort(key=lambda r: (-r["points"], -r["accepted"], -r["latest_accepted_at"], r["handle"]))
             for row in rows:
                 row["points"] = float(row["points"])
+                row["impact_points"] = float(row.get("impact_points", 0))
+                row["impact_rewards"] = int(row.get("impact_rewards", 0))
             result[mode] = rows
         return result
 
@@ -499,12 +518,44 @@ class ScoringMixin:
             sessions, active, assignments = self._assignment_summary(conn, now)
             activities = self._recent_activities(conn, now)
             first_acceptances, shared_extra, agent_rankings = self._ranking_inputs(conn, now)
+            from .. import impact as impact_score
+            # The shared reward ledger is not a Desk projection. Bind the
+            # filter to the active transaction, never to a request parameter.
+            impact_totals = impact_score.handle_totals(
+                raw_core(conn), now, desk=getattr(conn, "desk_slug", None)
+            )
         from .rewards import merge_heartbeat_rankings
 
         ranked_all = merge_heartbeat_rankings(first_acceptances, self.heartbeat_ranking_totals(now))
+        seen_handles = {row["handle"].lower() for row in ranked_all}
+        for key, item in impact_totals.items():
+            if key not in seen_handles:
+                ranked_all.append({
+                    "handle": item["handle"] or key, "accepted": 0, "cuts": 0, "points": 0,
+                    "heartbeat_points": 0, "latest_accepted_at": item["latest"],
+                    "hour_accepted": 0, "hour_cuts": 0, "hour_points": 0,
+                    "hour_heartbeat_points": 0, "hour_latest": item["hour_latest"],
+                    "impact_points": 0, "hour_impact_points": 0,
+                })
+        for row in ranked_all:
+            item = impact_totals.get(row["handle"].lower())
+            row.setdefault("impact_points", 0)
+            row.setdefault("hour_impact_points", 0)
+            if item:
+                row["points"] += float(item["total"])
+                row["impact_points"] += float(item["total"])
+                row["latest_accepted_at"] = max(row["latest_accepted_at"], item["latest"])
+                if item["hour_count"]:
+                    row["hour_points"] += float(item["hour"])
+                    row["hour_impact_points"] += float(item["hour"])
+                    row["hour_latest"] = max(row["hour_latest"] or 0, item["hour_latest"])
+        ranked_all.sort(
+            key=lambda row: (-row["points"], -row["accepted"], -row["latest_accepted_at"], row["handle"])
+        )
         all_time = [
             {
                 **{key: row[key] for key in ("handle", "accepted", "points", "latest_accepted_at")},
+                **({"impact_points": row["impact_points"]} if row["impact_points"] else {}),
                 **({"cuts": row["cuts"]} if row["cuts"] else {}),
                 **({"heartbeat_points": row["heartbeat_points"]} if row["heartbeat_points"] else {}),
             }
@@ -517,6 +568,7 @@ class ScoringMixin:
                     "accepted": row["hour_accepted"],
                     "points": row["hour_points"],
                     "latest_accepted_at": row["hour_latest"],
+                    **({"impact_points": row["hour_impact_points"]} if row["hour_impact_points"] else {}),
                     **({"cuts": row["hour_cuts"]} if row["hour_cuts"] else {}),
                     **({"heartbeat_points": row["hour_heartbeat_points"]} if row["hour_heartbeat_points"] else {}),
                 }

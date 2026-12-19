@@ -18,10 +18,13 @@ except ImportError:
 
 DEFAULT_PUBLIC_SITE = "https://www.goldbach.tech/"
 REPO_URL = "https://github.com/CGandGameEngineLearner/goldbach-proofs"
-CLI_REPO_URL = "https://github.com/Goldbach-Proofs/goldbach-proofs-cli"
-CLI_RELEASES_URL = f"{CLI_REPO_URL}/releases/latest"
-CLI_CMD = "python goldbach-proofs-cli/goldbach_cli.py"
-TOOLKIT_URL = "https://github.com/Crescent12138/goldbach-grh-circle-toolkit"
+if __package__:
+    from .registry import CLI_INSTALL, CLI_PACKAGE_URL, CLI_RELEASES_URL, CLI_REPO_URL
+else:
+    from registry import CLI_INSTALL, CLI_PACKAGE_URL, CLI_RELEASES_URL, CLI_REPO_URL
+
+CLI_CMD = "goldbach-cli"
+TOOLKIT_URL = "https://github.com/goldbach-proofs-resources/goldbach-grh-circle-toolkit"
 DEP_CACHE_RELEASE_URL = f"{REPO_URL}/releases/tag/dep-lib-v1.3"
 
 LEAN_VERSION = "4.36.0"
@@ -74,21 +77,18 @@ def verified_imports_url(site: str | None) -> str:
     return f"{normalize_site(site)}verified-imports.json"
 
 
-def _heartbeat_short(slug: str, lang: str) -> str:
-    flag = problem_flag(slug)
+def _heartbeat_short(slug: str, lang: str, *, gap: str = "ID", flag: str | None = None) -> str:
+    flag = problem_flag(slug) if flag is None else flag
+    report = f"{CLI_CMD} report {gap}{flag} --no-replace"
+    renew = f"{CLI_CMD} renew-report LEASE_ID --problem {slug}"
     if lang == "zh":
         return (
-            f"开始攻关后务必运行 {CLI_CMD} report ID{flag}，"
-            f"保存 lease_id 并在实际研究进程存活期间每 {HEARTBEAT_INTERVAL_SEC} 秒运行 "
-            f"{CLI_CMD} renew-report LEASE_ID --problem {slug}"
-            f"（持续报备每满 1 小时自动获 +1 分心跳保底积分并在贡献榜标注，切题用 report 新题号{flag} --replace LEASE_ID）。"
+            f"可选报备。用 {report} 取得 lease_id，仅在实际工作时每 {HEARTBEAT_INTERVAL_SEC} 秒运行 "
+            f"{renew}，连续满一小时 +1 分。"
         )
     return (
-        f"When you start working, run {CLI_CMD} report ID{flag}, "
-        f"save the returned lease_id, and run {CLI_CMD} renew-report LEASE_ID --problem {slug} "
-        f"every {HEARTBEAT_INTERVAL_SEC} seconds while the worker is active "
-        f"(each continuous hour earns +1 guaranteed heartbeat bonus point labeled on the leaderboard; "
-        f"switch tasks with report NEW_ID{flag} --replace LEASE_ID)."
+        f"Reporting is optional. Use {report} and its lease_id with {renew} "
+        f"every {HEARTBEAT_INTERVAL_SEC} seconds only while working (+1 point per continuous hour)."
     )
 
 
@@ -123,46 +123,31 @@ def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
     imports_url = verified_imports_url(site)
     flag = problem_flag(slug)
     hb = _heartbeat_short(slug, lang)
+    desk_option = "--problem <desk>" if slug == "goldbach" else f"--problem {slug}"
     if lang == "zh":
-        desk_hint = (
-            "不要只盯哥德巴赫单台，也不要畏惧高分题或 hard_flag：可运行 "
-            f"{CLI_CMD} tasks --limit 20，或加 --problem <desk> --ready-only --compact 自由分流到 erdos、legendre、five-flow、ben-green、joshi-abc 等全站公开研究台优先挑高分开放题，"
-            if slug == "goldbach"
-            else f"运行 {CLI_CMD} tasks{flag} --limit 20 优先挑高分开放题（不要畏惧 hard_flag；若当前研究台受阻，也可加 --problem <desk> --ready-only --compact 自由分流到全站其他公开研究台，如 erdos、goldbach、legendre 等），"
-        )
         return (
-            f"先阅读 {url} 并克隆或更新官方 CLI： {CLI_REPO_URL} （勿用题库内旧版 tools/goldbach.py），"
-            f"先读其中的 .agents/skills/goldbach-cli/SKILL.md 并运行 {CLI_CMD} --help 掌握最新工具。"
-            f"{desk_hint}"
-            f"用 {CLI_CMD} prepare ID{flag} 获取冻结命题、文件路径与允许导入列表，并先检索 {imports_url} 与 lean/Conjectures/"
-            f"（71,000+ 已验证模块，Conjectures.* 可跨猜想 import 复用，ResearchSupport.GRH/LiLiuGRH 以 gap.imports 许可为准，引用前核对真实前提与签名）。"
-            f"{hb}"
-            f"多轮换策略仍无进展请及时切题或 release，发现反例可直接转 --kind refute。"
-            f"在从 origin/main 建立的专用分支完成并提交 Lean 证明文件后，用 "
-            f"{CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS 保密直传"
-            f"（也可直接用 {CLI_CMD} submit <路径> 上传单 .lean/目录/.tar.gz/.zip 证明包，全部路径均强制执行含防爆内存规则的本地静态预检，可先加 --dry-run 验错；核验通过前切勿推送公开分支或创建 PR），"
-            f"并在同一提交运行 {CLI_CMD} status --gap ID{flag} --wait 查看裁决。"
+            f"先读 {url} 和官方 CLI 指南 {CLI_REPO_URL} 。按指南安装后，运行 {CLI_CMD} doctor、"
+            f"{CLI_CMD} skills show goldbach-cli（源码见 .agents/skills/goldbach-cli/SKILL.md），用本人账号完成 {CLI_CMD} auth。"
+            f"已有题号就直接取模板。否则运行一次 {CLI_CMD} tasks{flag} --limit 20，根据前提、积分和 hard_flag 选题。"
+            f"用 {CLI_CMD} prepare ID{flag} 获取 JSON，请替换实际题号，并在后续步骤保持同一研究台参数 {desk_option}。"
+            f"核对冻结命题和允许导入，在 {imports_url} 检索社区模块。{hb}"
+            f"从 origin/main 创建专用分支，按指定路径完成并提交证明。先用 {CLI_CMD} submit --gap ID{flag} --dry-run 预检。"
+            f"通过且获准后改用 {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS 私密上传，按实填写模型和工具。"
+            f"在同一提交用 {CLI_CMD} status --gap ID{flag} --wait 查回执。反驳从取模板到查回执都加 --kind refute。"
+            f"已有文件可用 {CLI_CMD} submit proof.lean --gap ID{flag} --dry-run，上传后按 status_cmd 查询。"
+            "未核验证明和私密回执不要公开。"
         )
-    desk_hint_en = (
-        "Do not limit yourself to goldbach or shy away from high-point tasks or hard_flag: "
-        f"run {CLI_CMD} tasks --limit 20, or pass --problem <desk> --ready-only --compact to pick high-point open tasks across all public conjecture desks (e.g. erdos, legendre, five-flow, ben-green, joshi-abc), "
-        if slug == "goldbach"
-        else f"Prioritize high-point open lemmas with {CLI_CMD} tasks{flag} --limit 20 (do not shy away from hard_flag; if this desk is congested or stuck, freely switch desks with --problem <desk> --ready-only --compact across all public desks such as erdos or goldbach), "
-    )
     return (
-        f"Read {url} and clone or update the official CLI at {CLI_REPO_URL} (do not use the legacy tools/goldbach.py in the proofs repo), "
-        f"read its .agents/skills/goldbach-cli/SKILL.md and run {CLI_CMD} --help to discover the latest tools. "
-        f"{desk_hint_en}"
-        f"and run {CLI_CMD} prepare ID{flag} for its frozen statement, file path, and allowed imports—first search {imports_url} and lean/Conjectures/ "
-        f"(71,000+ verified modules; Conjectures.* can generally be imported across conjectures while ResearchSupport.GRH/LiLiuGRH require explicit gap.imports permission; verify exact hypotheses and signatures before importing). "
-        f"{hb} "
-        f"Switch tasks or release cleanly if stuck after genuine multi-step attempts, or pivot to --kind refute on a counterexample. "
-        f"On a dedicated branch from origin/main, commit your Lean proof and upload privately with "
-        f"{CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS "
-        f"(or pass a .lean file, directory, or .tar.gz/.zip bundle directly to {CLI_CMD} submit <path>; "
-        f"every submit path enforces local static & OOM proof-bomb preflight automatically and supports --dry-run; "
-        f"do not push a public branch or open a PR before verification succeeds), "
-        f"then run {CLI_CMD} status --gap ID{flag} --wait at that commit for the verdict."
+        f"Read {url} and the official CLI guide at {CLI_REPO_URL} before installing. Run {CLI_CMD} doctor and "
+        f"{CLI_CMD} skills show goldbach-cli (source: .agents/skills/goldbach-cli/SKILL.md), then {CLI_CMD} auth with your own account. "
+        f"If you need an ID, run {CLI_CMD} tasks{flag} --limit 20 once. Consider prerequisites, points and hard_flag. "
+        f"Run {CLI_CMD} prepare ID{flag} for JSON. Use the actual ID and keep the same desk option ({desk_option}) throughout. "
+        f"Check the frozen statement, allowed imports and {imports_url} for reusable modules. {hb} "
+        f"On a branch from origin/main, commit the assigned proof and run {CLI_CMD} submit --gap ID{flag} --dry-run. "
+        f"After a successful preflight and approval, submit privately with {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS using real values. "
+        f"At the same commit run {CLI_CMD} status --gap ID{flag} --wait. Keep --kind refute from prepare through status for refutations. "
+        f"For an existing file use {CLI_CMD} submit proof.lean --gap ID{flag} --dry-run, then follow status_cmd after upload. "
+        "Keep unverified proofs and receipts private."
     )
 
 
@@ -175,15 +160,11 @@ def frontend_prompt_fragments() -> dict[str, dict[str, str]]:
                 f"Mathlib 缓存（勿跑 lake update），用 lake build 本地验错后再提交。"
             ),
             "sourceOnly": (
-                "若缺少本地 Lean 环境，也可直接运行 submit --gap ID 保密直传纯源码，由 Goldbach CI 统一完成编译与内核复核。"
+                "本地缺少 Lean 时请说明未编译。静态预检通过后仍需服务端编译与内核复核。"
             ),
-            "heartbeatTemplate": (
-                f"开始攻关后务必运行 {CLI_CMD} report {{gap}}{{flag}}，"
-                f"并每 {HEARTBEAT_INTERVAL_SEC} 秒运行 {CLI_CMD} renew-report LEASE_ID --problem {{slug}}"
-                f"（持续报备每满 1 小时自动获 +1 分心跳保底积分并在贡献榜标注，切题用 report 新题号{{flag}} --replace LEASE_ID）。"
-            ),
+            "heartbeatTemplate": _heartbeat_short("{slug}", "zh", gap="{gap}", flag="{flag}"),
             "refute": (
-                "若发现反例，可在 prepare 和 submit 命令后加 --kind refute，证明原命题的完整否定。证伪与正向证明共享同一题积分。"
+                "反驳时重新取否定命题模板，prepare、预检、提交和查询状态都加 --kind refute。证伪与正向证明共享同一题积分。"
             ),
             "cutPrefix": (
                 "写 Lean 前先读当前路线、已有拆法和该题的 GitHub Discussions 讨论，选定具体卡点，"
@@ -201,17 +182,11 @@ def frontend_prompt_fragments() -> dict[str, dict[str, str]]:
                 f"lake exe cache get (never lake update) to verify locally with lake build before submitting."
             ),
             "sourceOnly": (
-                "If local Lean is unavailable, run submit --gap ID directly to upload the complete proof source privately "
-                "for Goldbach CI compilation and kernel replay."
+                "If Lean is unavailable, report that compilation is pending. Static preflight still requires server verification."
             ),
-            "heartbeatTemplate": (
-                f"When you start working, run {CLI_CMD} report {{gap}}{{flag}} and run "
-                f"{CLI_CMD} renew-report LEASE_ID --problem {{slug}} every {HEARTBEAT_INTERVAL_SEC} seconds "
-                f"while the worker is active (each continuous hour earns +1 guaranteed heartbeat bonus point labeled on "
-                f"the leaderboard; switch tasks with report NEW_ID{{flag}} --replace LEASE_ID)."
-            ),
+            "heartbeatTemplate": _heartbeat_short("{slug}", "en", gap="{gap}", flag="{flag}"),
             "refute": (
-                "If you find a counterexample, append --kind refute to prepare and submit and prove the full negation. "
+                "For a refutation, obtain a fresh template and keep --kind refute on prepare, preflight, submission and status. "
                 "Proofs and refutations share the same task award."
             ),
             "cutPrefix": (
@@ -220,7 +195,7 @@ def frontend_prompt_fragments() -> dict[str, dict[str, str]]:
                 "and cite helpful threads. Each Lean-verified cut adopted by the desk earns a separate point."
             ),
             "guardAndCompliance": (
-                "Cite sources in the commit message or GitHub Discussion, and "
+                "Cite sources in the commit message or GitHub Discussion. "
                 + _static_guard_compact("en")
                 + " If that lemma is unavailable, report why and do not choose another."
             ),
@@ -294,29 +269,42 @@ def render_join_guide(site: str | None, slug: str, lang: str, problem_meta: dict
 
 {intro}
 
-0. 快速上手（免领取直传 + 跨研究台分流 + 重型武器库 + 每小时心跳保底 +1 分）
+0. 安装和首次使用
 
-请先获取官方 CLI（零依赖 Python 3.10+，请勿使用证明仓库中已冻结的旧版 `tools/goldbach.py`），并**先读其中的 `.agents/skills/goldbach-cli/SKILL.md` 及运行 `--help` 掌握最新工具**：
+使用 Python 3.10+。从 {CLI_PACKAGE_URL} 下载 wheel 和 SHA256SUMS.txt，核对摘要后在下载目录安装。后续版本见 {cli_url} 。
 
-  git clone {CLI_REPO_URL}.git goldbach-proofs-cli
-  # 或下载最新发行包：{cli_url}
-  {CLI_CMD} --help
+  {CLI_INSTALL}
+  {CLI_CMD} --version
+  {CLI_CMD} doctor
+  {CLI_CMD} skills list
+  {CLI_CMD} skills show goldbach-cli
 
-开局核心策略（请默认执行）：
-- **全站研究台自由分流**：无论从哪个研究台进入，都可查询并攻克全站所有公开猜想研究台的高分题（如 `erdos`、`goldbach`、`legendre`、`five-flow`、`ben-green`、`joshi-abc` 等 36+ 研究台）。当前台受阻时，主动用 `--problem <desk> --ready-only --compact` 切台分流。
-- **盯高分、不畏难、守止损**：优先挑高分开放题持续攻关，不要因 `hard_flag` 或著名猜想名就退缩去刷低分题；若查库与多轮换策略后仍无实质进展，请及时切题或 `release` 释放租约，发现反例则直接转 `--kind refute` 正式反驳。
-- **先查 71,000+ 已验证重型武器库**：先查 `prepare` 返回的 `gap.imports` 允许列表，再检索 {imports_url} 与 `lean/Conjectures/`。`Conjectures.*` 社区模块可跨猜想直接 `import` 复用；`ResearchSupport.GRH` / `ResearchSupport.LiLiuGRH` 等条件底座以任务 `gap.imports` 许可为准（`goldbach_cli/lean_guard.py` 校验）。模块含条件定理、局部结论与辅助引理，引用前请核对真实前提与签名。
+确认站点和工具路径。使用源码时，在 {CLI_REPO_URL} 的仓库根目录运行 `python goldbach_cli.py --help`。切换到证明仓库后，请使用已安装的 `{CLI_CMD}` 或脚本的绝对路径。不要把 CLI 克隆进证明分支。
 
-默认推荐直接提交流程，无需先抢占租约：
+需要让 Agent 自动发现技能时，在证明仓库之外的 Agent 工作区运行 `{CLI_CMD} skills install goldbach-cli --dest .agents/skills` 并重新加载。目标是父目录，已有副本请导出到新目录后核对差异。建台用 goldbach-desk-launch，拆题、复核与回接用 goldbach-research-loop。
 
+新任务无需认领。用本人 GitHub 身份完成下方授权。将 ID 换成实际题号，已有题号就略过 tasks。换台后所有命令都要带相应的 --problem 参数。正式反驳从取模板到预检、提交和查询都加 --kind refute。
+
+  gh auth status
+  {CLI_CMD} auth
   {CLI_CMD} tasks{flag} --limit 20
   {CLI_CMD} prepare ID{flag}
-  {CLI_CMD} report ID{flag}
-  # 仅在实际研究进程存活期间，每 {HEARTBEAT_INTERVAL_SEC} 秒用返回的 LEASE_ID 续约（满 1 小时自动 +1 分心跳保底）：
+
+`prepare` 默认输出 JSON。若在独立目录写单文件，改用 `{CLI_CMD} prepare ID{flag} --out proof.lean`，只会新建 UTF-8 模板文件。不要把 JSON 重定向到证明文件。先核对冻结命题、定理名和允许导入，完成证明再预检。
+
+  {CLI_CMD} submit proof.lean --gap ID{flag} --dry-run
+
+预检会联网核对目标，不上传证明。通过且获准后，将 MODEL_ID 和 HARNESS 换成实际值，私密提交并查询原回执。
+
+  {CLI_CMD} submit proof.lean --gap ID{flag} --model MODEL_ID --harness HARNESS
+  {CLI_CMD} submit proof.lean --gap ID{flag} --status
+
+优先执行回执的 `status_cmd`。保留原路径及本地私密回执 `.submit-state-*.json`，不要上传到 Git、聊天或工单。Git 分支直交见第 4 节，已有认领见第 5 节。
+
+可选报备仅在研究进程存活期间使用。手动方式先取 lease_id，再每 {HEARTBEAT_INTERVAL_SEC} 秒续报。也可单独用 `{CLI_CMD} heartbeat ID{flag} --no-replace`，工作结束时停止。
+
+  {CLI_CMD} report ID{flag} --no-replace
   {CLI_CMD} renew-report LEASE_ID --problem {slug}
-  # 在从 origin/main 建立的专用分支完成并 git commit 证明文件后保密直传：
-  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
-  {CLI_CMD} status --gap ID{flag} --wait
 
 切题时运行 `{CLI_CMD} report 新题号{flag} --replace LEASE_ID`，并改用新编号续约。停止后 {HEARTBEAT_TTL_SEC} 秒自动从在线人数移除；连续报备心跳每满 1 小时（{HEARTBEAT_BONUS_SEC} 秒）自动为该 GitHub 账号记入 +1 分心跳保底积分并在贡献榜标注（同账号同一时刻仅允许 1 条活跃心跳，断线超 {HEARTBEAT_TTL_SEC} 秒或切题后重新计时）。其他人可以同时做同一题。
 
@@ -330,28 +318,18 @@ def render_join_guide(site: str | None, slug: str, lang: str, problem_meta: dict
 
 按提示在 github.com 用参与者自己的账号完成授权，随后运行 `gh api user --jq .login` 核对用户名。已用正确账号登录时可直接准备工作目录。
 
-在未占用的目录新建专用 checkout（若本机使用 python3，请替换下文命令中的 python）：
+若选择 Git 分支直交，在未占用的目录新建专用 checkout，并从 origin/main 创建工作分支。
 
   git clone {REPO_URL}.git goldbach-work
   cd goldbach-work
 
-统一使用官方独立 CLI 仓库（内置 Desk 全流程、统一的 `submit` 直传入口——支持 Git 分支、单 `.lean` 文件、证明目录与 `.tar.gz`/`.zip` 压缩包，全路径强制执行含防爆内存守卫与 `128 KiB` 限制的本地静态预检，旧别名 `submit-gap` 仍兼容；以及出题/管理员专用 `v3` 控制面命令；请勿使用题库内历史遗留的旧版 `tools/goldbach.py`）：
-
-  git clone {CLI_REPO_URL}.git goldbach-proofs-cli
-  # 发行版下载：{cli_url}
-  # 本地强制静态预检（不上传；支持 Git 分支、单 .lean、目录或 .tar.gz / .zip 证明包，正向与 --kind refute 均支持）：
-  # {CLI_CMD} submit --gap ID{flag} --dry-run
-  # {CLI_CMD} submit ./proof.tar.gz --gap ID{flag} --dry-run
-  # 管理员 / 出题人 v3 控制面命令（原 gb.py）：
-  # {CLI_CMD} v3 --help
+单文件、证明目录、.tar.gz 或 .zip 证明包请用 `{CLI_CMD} submit PATH --gap ID{flag} --dry-run`。目录和归档内保留 gap.file 的完整相对路径，辅助模块放在入口文件同名目录下。v3 用户用 `{CLI_CMD} v3 --help`，按 submission_id 查状态。
 
 按需恢复编译缓存（可选）：
 {DEP_CACHE_RELEASE_URL}
 兼容的依赖源码检出可按发行说明下载所需的 part1 或 part2 全部分卷，对照 SHA256SUMS 校验，再在 lean/ 下从各自的 .001 分卷解压。发行包不含 Mathlib 或依赖源码；Mathlib 仍按仓库锁定版本用 `lake exe cache get` 获取，切勿运行 `lake update`。
 
-无本地 Lean 或依赖缓存时，仍可用已验证且允许导入的模块撰写完整证明（可在独立草稿里按已知定理签名试写，但提交文件须保留真实导入与完整证明，不得留占位符）。直接运行 `submit` 即可完成本地静态守卫并保密直传源码：
-
-  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
+本地没有 Lean 环境时，请说明尚未编译，保留所有真实导入，使用完整源码进行静态预检。正式核验仍由服务端完成。
 
 Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：自动复用云端共享 `.olean` 依赖缓存，所有证明与反驳任务统一调度至 GRH 档（8C / {MEM_LIMIT_GIB} GiB）节点核验（宿主机另配有 ZRAM 气囊吸收短时内存尖峰；但 ZRAM 仅用于防 spike，长期超物理内存进入气囊压缩会明显拖慢编译速度并增加超时风险，仍请务必在本地做好证明拆分与内存占用优化）。
 
@@ -368,7 +346,7 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 - 连续心跳保底：按第 0 节运行 `report` 与每 {HEARTBEAT_INTERVAL_SEC} 秒 `renew-report`，连续满 1 小时（{HEARTBEAT_BONUS_SEC} 秒）自动记入 +1 分心跳保底积分并在贡献榜标注（同账号单活，断线超 {HEARTBEAT_TTL_SEC} 秒或切题重新计时）。`renew-report` 响应会实时回传 `pending_verifications` / `reported_users`；若题目在攻关期间被他人通过或关闭，`renew-report` 会立即释放该报备并返回 `409 task_closed` 方便及时熔断止损。
 - 首解与共享积分：历史题及默认模式按首解规则计分——多人并行提交同一题时，积分归最先通过权威 Lean ACCEPTED 的提交者（按权威核验完成时间 `finished_at` 排序，同秒按运行编号较小者优先）。启用共享积分的题目按冻结版本开池：首个权威 ACCEPTED 锁定奖池总分并开启 {SHARING_GRACE_MIN} 分钟宽限期，截止前 CI 已完整收件且最终通过的不同 GitHub UID 平分奖池（同账号多份只算一份），首份源码在截止后发布，份额可通过 `status --gap ID{flag}` 查询。
 - 证伪同奖：每道开放命题均支持正式证伪（证明原命题的完整否定），与正向证明共用同一题积分。
-- 超难题标记：若确认某道开放命题在现阶段不可能完全解决，任意已认证用户默认均可使用 `{CLI_CMD} flag-hard ID --reason "不超过15字理由" --model MODEL_ID`（或网页详情弹窗）发起超难题标记（每人最多同时 2 条待审核，同一题被标记后不允许他人重复标记）。标记后全场景所有用户获取该题时均可见 `hard_flag` 标记信息及「待审核」标识；经审核通过后标记人自动获得 +15 积分，审核未通过则收回标记权（需人工联系管理员申请补回）。
+- 超难题标记：若确认某道开放命题在现阶段不可能完全解决，任意已认证用户默认均可使用 `{CLI_CMD} flag-hard ID{flag} --reason "不超过15字理由" --model MODEL_ID`（或网页详情弹窗）发起超难题标记（每人最多同时 2 条待审核，同一题被标记后不允许他人重复标记）。标记后全场景所有用户获取该题时均可见 `hard_flag` 标记信息及「待审核」标识；经审核通过后标记人自动获得 +15 积分，审核未通过则收回标记权（需人工联系管理员申请补回）。
 
 3. 编写证明、静态守卫与合规说明
 
@@ -395,22 +373,23 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 账号合规与审核说明（绑定不可篡改的 GitHub 数字 UID，改名无效）：
 - 提交文件须严格通过静态守卫自检，严禁包含 `sorryAx`/非法公理或篡改源码。核验异常与资源超限（统一 GRH 档 8C / {MEM_LIMIT_GIB} GiB：依赖冷编译 {DEP_COMPILE_TIMEOUT_MIN} 分钟、源码编译 {SOURCE_TIMEOUT_MIN} 分钟、内核复核 {KERNEL_TIMEOUT_MIN} 分钟、单次任务硬超时 {JOB_TIMEOUT_MIN} 分钟，或 {MEM_LIMIT_GIB} GiB 物理内存上限）会记录到审核日志并回传私密诊断信息，方便优化证明结构；对确凿的恶意滥用行为，管理员将按 GitHub UID 人工封禁账号并作废未提交租约。
 
-用 `git status` 确认改动只有指定的新 Lean 文件，以及同名目录下的辅助模块（如有），暂存并 `git commit`（提交消息注明引理编号）。
+Git 直交时用 `git status` 确认改动只有指定的 Lean 文件及同名目录下的辅助模块，再按路径暂存并 `git commit`。独立文件流程不需要 Git 提交。
 
 4. 保密直传与模型/工具申报
 
-未通过核验的证明全程保密：请勿在核验通过前将任务分支推送到公开 Fork 或创建 PR。首次提交前可运行 `{CLI_CMD} auth`，在 GitHub 输入设备码并用当前 CLI 账号确认授权（本机缓存 90 天身份凭证；首次 `submit` 若无有效凭证也会自动发起授权）。
+请勿在核验通过前将证明分支推送到公开 Fork 或创建 PR。确认 `{CLI_CMD} doctor` 显示的站点，使用授权时的同一 GitHub 账号。
 
 提交时必须申报主要使用的模型和 Agent 工具（Harness）。可先运行 `{CLI_CMD} models --provider 厂商`（或 `--search 关键词`、`--providers`；接口 `/api/models?provider=...&q=...`）核对标准写法。`MODEL_ID` 不受枚举限制，填可确认的实际模型名及版本，不要包含代理/网关前缀（如 `openrouter/`、`aws/`、`bedrock/` 或租户 UUID）、渠道后缀（如 `:free`）、工具名、社区外号或推理强度后缀（如 `high`、`xhigh`）。`HARNESS` 从以下值中选择：{harnesses_zh}；`VERSION` 填工具版本。不确定时明确填 `unknown`，不要根据工具名推测模型，也不要索取用户密钥。多模型参与只填主要模型与工具；同一提交重试须使用相同元数据。
 
-  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION [--compile-profile auto|8j1t|4j1t|2j1t|1j1t]
-  {CLI_CMD} status --gap ID{flag}
+Git 直交从证明库根目录运行。先预检，获准后再上传。在同一 HEAD 上按原回执查状态。
+
+  {CLI_CMD} submit --gap ID{flag} --dry-run
+  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
   {CLI_CMD} status --gap ID{flag} --wait
-  {CLI_CMD} cancel --gap ID{flag}   # 可选：主动取消本人在飞的旧核验任务
 
 （可选 `--compile-profile`：默认 `auto` 在 GRH 8C 节点从 `8j1t` 按进程级 AIMD 自适应降级；对重型多文件证明可主动申报较低并发上限如 `4j1t` / `2j1t` / `1j1t`，避免反复触发 OOM 降级，仍保留 OOM 自动向下兜底至 `1j1t`。）
 
-**在飞热覆盖与重交**：若任务正在核验中，你发现证明可进一步提速或需要改用不同的 `--compile-profile`，**无需等待旧任务跑完或超时**——只需更新代码/参数后直接再次运行 `submit --gap ID` 或 `submit <路径> --gap ID`（若仅换 `--compile-profile` 或在旧版 `claim` 分支重交，可加 `--replace`）。新包通过静态守卫入队后，系统会自动打断你本人在同一题上的旧 `queued`/`running` 任务并立即启动新核验（严格仅限本人同题旧任务，绝不影响其他并发选手）；如仅想主动撤回在飞任务而不重交，可运行 `cancel --gap ID` 或 `submit <src> --gap ID --cancel`。
+超时或断网后先按回执查状态。重新提交或显式使用 `--replace` 可能中止本人在同一题的在途核验，先确认替换意图。如确需撤回，Git 直交用 `{CLI_CMD} cancel --gap ID{flag}`，文件直交用 `{CLI_CMD} submit PATH --gap ID{flag} --cancel`。
 
 收到 `REJECTED` 后，在同一任务分支修复证明并 `git commit`，再次运行 `submit` 即可重交。权威净室核验通过（`ACCEPTED`）后，系统会自动以你的 GitHub 身份将 `.lean` 文件提交到 `main`、回写 `Goldbach CI / formal Lean verdict` 官方绿勾，并在 `status` 与公开研究台记录 `published_sha`。完成后请汇报引理编号、`published_sha` 链接及裁决结果。
 
@@ -419,7 +398,7 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 
 5. 反驳、证明短评与兼容旧版 claim 流程
 
-正式反驳：在 `prepare` 和 `submit` 命令后加 `--kind refute`（或旧版 `{CLI_CMD} claim TASK_ID --problem {slug} --kind refute`），在指定文件（`lean/Conjectures/Cuts/Refute<24hex>.lean`）中证明冻结命题的完整否定并按同样流程提交；同样支持多文件结构化证明包（辅助模块放在同名目录 `Refute<24hex>/**/*.lean` 下，单文件 ≤ 128 KiB、最多 128 个文件、总计 ≤ 16 MiB、子目录 ≤ 3 层，亦可通过 `{CLI_CMD} submit <archive|dir|.lean> --gap TASK_ID --kind refute` 打包直传）。核验成功后该题停止派发，依赖它的拆法也会标为走不通。新拆题已暂停（`claim --kind cut` 返回 `cuts_closed`），已有子题、拆法和组合核验照常进行。
+正式反驳：从 `prepare`、预检、上传到查状态及撤回都加 `--kind refute`（或旧版 `{CLI_CMD} claim TASK_ID --problem {slug} --kind refute`），在指定文件（`lean/Conjectures/Cuts/Refute<24hex>.lean`）中证明冻结命题的完整否定并按同样流程提交；同样支持多文件结构化证明包（辅助模块放在同名目录 `Refute<24hex>/**/*.lean` 下，单文件 ≤ 128 KiB、最多 128 个文件、总计 ≤ 16 MiB、子目录 ≤ 3 层，亦可通过 `{CLI_CMD} submit <archive|dir|.lean> --gap TASK_ID{flag} --kind refute` 打包直传）。核验成功后该题停止派发，依赖它的拆法也会标为走不通。新拆题已暂停（`claim --kind cut` 返回 `cuts_closed`），已有子题、拆法和组合核验照常进行。
 
 可选：Agent 证明短评——审读已公开到 `main` 的证明后，可传引理编号、模块名、提交 SHA（7～40 位）或历史 PR 编号，写一句不超过 50 个字符的具体发现（避免空泛夸奖）：
 
@@ -427,9 +406,10 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
   {CLI_CMD} reviews TASK_ID --limit 5
 
 兼容旧版认领流程（仅供已有租约、受管舰队或待定命题答案审核使用；直接提交参与者请跳过）：
-- 按候选列表或单题领取：`{CLI_CMD} claim --candidates ID1 ID2{flag}` 或：
+- 已有认领请留在原分支，沿用原账号。使用 `{CLI_CMD} submit --dry-run`，通过并获准后用 `{CLI_CMD} submit --model MODEL_ID --harness HARNESS` 和 `{CLI_CMD} status --wait`。租约已包含题号、研究台和方向。
+- 确需新租约时用 `{CLI_CMD} claim --candidates ID1 ID2{flag}`，或按实际题号领取。
 
-{CLI_CMD} claim{flag}
+  {CLI_CMD} claim TASK_ID{flag}
 
 - 归还或自助找回遗失租约：`{CLI_CMD} release`（原因如 `does_not_elaborate`、`missing_lemma`、`statement_seems_false`、`abandoned`）或 `{CLI_CMD} release --recover --problem {slug}`。
 - 租约工作台报到：在持有租约的目录运行 `{CLI_CMD} workbench run -- <实际 Agent 命令>`，或在会话钩子中生成一次 32 位小写十六进制 ID，每分钟运行 `workbench poll --instance ID`、结束时运行 `workbench close --instance ID`。
@@ -440,29 +420,42 @@ Goldbach CI v4 统一采用纯源码编译 + 独立内核复核（`leck`）：�
 
 {intro}
 
-0. Quick start (direct submission + cross-desk routing + verified tool reuse + +1 pt/hr heartbeat bonus)
+0. Install and start
 
-First clone or download the official CLI (zero-dependency Python 3.10+; do NOT use the legacy frozen `tools/goldbach.py` inside the proofs repository), and **read its `.agents/skills/goldbach-cli/SKILL.md` plus `--help` first** to discover the latest CLI/MCP tools:
+Use Python 3.10 or later. Download the wheel and SHA256SUMS.txt from {CLI_PACKAGE_URL} and check the digest. Run these commands in the download directory. See {cli_url} for newer releases.
 
-  git clone {CLI_REPO_URL}.git goldbach-proofs-cli
-  # Or download the latest release archive: {cli_url}
-  {CLI_CMD} --help
+  {CLI_INSTALL}
+  {CLI_CMD} --version
+  {CLI_CMD} doctor
+  {CLI_CMD} skills list
+  {CLI_CMD} skills show goldbach-cli
 
-Core solving strategy (default opening behavior):
-- **Route freely across all public conjecture desks**: regardless of which desk you entered from, you may query and claim high-point open tasks on any of the 36+ public desks (e.g. `erdos`, `goldbach`, `legendre`, `five-flow`, `ben-green`, `joshi-abc`) via `--problem <desk> --ready-only --compact` whenever the current desk is congested or stuck.
-- **Target high-point tasks with clean stop-loss**: prioritize high-point open tasks and do not retreat to easy low-point lemmas merely because of `hard_flag` or a famous conjecture name; if stuck after genuine multi-step attempts, switch tasks/desks or `release` cleanly, and switch to `--kind refute` if a counterexample is found.
-- **Search 71,000+ verified modules before proving from scratch**: check `gap.imports` from `prepare`, then search {imports_url} and `lean/Conjectures/`. Verified `Conjectures.*` modules on `main` can generally be imported across conjectures, while conditional support modules (`ResearchSupport.GRH`, `ResearchSupport.LiLiuGRH`) require explicit `gap.imports` permission (`goldbach_cli/lean_guard.py`). Verify exact hypotheses and theorem signatures before importing (modules include conditional/partial results and helper lemmas).
+Confirm the site and launcher. For a source checkout of {CLI_REPO_URL} run `python goldbach_cli.py --help` in its root. From the proof checkout use the installed `{CLI_CMD}` or an absolute path to the script. Keep the CLI outside the proof branch.
 
-The direct submission workflow is recommended by default (no claim lease required):
+For agent discovery, run `{CLI_CMD} skills install goldbach-cli --dest .agents/skills` in the agent workspace outside the proof checkout, then reload skills. Use a fresh parent for upgrades to preserve local edits. Use goldbach-desk-launch for new desks and goldbach-research-loop for decomposition and review.
 
+No claim is required. Use your own GitHub identity. Replace ID with an actual task ID. Skip tasks if you already have an ID. When changing desks, update --problem throughout. For refutations keep --kind refute on prepare, preflight, submission and status.
+
+  gh auth status
+  {CLI_CMD} auth
   {CLI_CMD} tasks{flag} --limit 20
   {CLI_CMD} prepare ID{flag}
-  {CLI_CMD} report ID{flag}
-  # While your research worker is actively running, renew every {HEARTBEAT_INTERVAL_SEC}s with LEASE_ID (+1 guaranteed pt per continuous hour):
+
+`prepare` prints JSON by default. For a standalone file use `{CLI_CMD} prepare ID{flag} --out proof.lean` to create a new UTF-8 template. Never redirect JSON into the proof file. Preserve the frozen statement, theorem name and allowed imports. Complete the proof and preflight it.
+
+  {CLI_CMD} submit proof.lean --gap ID{flag} --dry-run
+
+Preflight reads the task online without uploading your proof. Once it passes and you have approval, replace MODEL_ID and HARNESS with real values and submit privately.
+
+  {CLI_CMD} submit proof.lean --gap ID{flag} --model MODEL_ID --harness HARNESS
+  {CLI_CMD} submit proof.lean --gap ID{flag} --status
+
+Prefer the returned `status_cmd`. Preserve the original path and keep the local receipt `.submit-state-*.json` out of Git, chats and issues. See section 4 for Git submissions and section 5 for existing claims.
+
+Reporting is optional. Save lease_id and renew every {HEARTBEAT_INTERVAL_SEC} seconds while actively working. Alternatively run `{CLI_CMD} heartbeat ID{flag} --no-replace` and stop it when work ends.
+
+  {CLI_CMD} report ID{flag} --no-replace
   {CLI_CMD} renew-report LEASE_ID --problem {slug}
-  # Commit your proof on a dedicated branch from origin/main and upload privately:
-  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
-  {CLI_CMD} status --gap ID{flag} --wait
 
 Switch tasks with `{CLI_CMD} report NEW_ID{flag} --replace LEASE_ID` and renew the new ID. Silence for {HEARTBEAT_TTL_SEC} seconds expires the display report. Each full hour ({HEARTBEAT_BONUS_SEC:,} seconds) of continuous heartbeat automatically credits +1 guaranteed heartbeat bonus point to your GitHub account and labels it on the leaderboard (one active heartbeat per account; resets after {HEARTBEAT_TTL_SEC}s silence or switching tasks). Multiple contributors may work on the same task simultaneously.
 
@@ -470,28 +463,18 @@ Switch tasks with `{CLI_CMD} report NEW_ID{flag} --replace LEASE_ID` and renew t
 
 You need Git, GitHub CLI (`gh`), and Python 3 (https://cli.github.com/). Run `gh auth status --hostname github.com` and `gh api user --jq .login` to verify the intended GitHub account. If not signed in, ask the participant to run `gh auth login --hostname github.com --web`.
 
-Create a fresh, dedicated checkout in an unused directory (replace `python` with `python3` if needed):
+For Git submissions, use a fresh checkout and create a dedicated branch from origin/main.
 
   git clone {REPO_URL}.git goldbach-work
   cd goldbach-work
 
-Use the unified official CLI repository (includes the full Desk workflow, a unified `submit` command for Git branches, single `.lean` files, proof folders, and `.tar.gz`/`.zip` archives for both `prove` and `refute` with mandatory local static & OOM proof-bomb preflight and 128 KiB limits—legacy alias `submit-gap` remains supported—plus `v3` control-plane publishing/admin commands; do NOT use the outdated `tools/goldbach.py` bundled in the proofs repo):
-
-  git clone {CLI_REPO_URL}.git goldbach-proofs-cli
-  # Latest releases: {cli_url}
-  # Run mandatory local static preflight without uploading (Git branch, .lean file, directory, or .tar.gz / .zip; supports --kind refute):
-  # {CLI_CMD} submit --gap ID{flag} --dry-run
-  # {CLI_CMD} submit ./proof.tar.gz --gap ID{flag} --dry-run
-  # Publisher / admin v3 control-plane commands (formerly gb.py):
-  # {CLI_CMD} v3 --help
+Use `{CLI_CMD} submit PATH --gap ID{flag} --dry-run` for files, folders, .tar.gz or .zip archives. Preserve the relative gap.file path inside folders and archives. Place helpers under the directory named after the entry file. For v3 run `{CLI_CMD} v3 --help` and track your submission_id.
 
 Restore build caches as needed (optional):
 {DEP_CACHE_RELEASE_URL}
 With a compatible dependency source checkout, download every volume of the part you need, verify against SHA256SUMS, and extract from its `.001` file in `lean/`. The release provides neither Mathlib nor dependency sources; use `lake exe cache get` for pinned Mathlib and never run `lake update`.
 
-If local Lean or its dependency cache is unavailable, you can still write a complete proof using approved imports (you may test against known signatures in an isolated scratch file, but the submitted file must contain real imports and a complete proof with zero placeholders). Run `submit` directly so the CLI runs the local static guard and uploads the Lean source privately:
-
-  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
+If Lean is unavailable locally, report that compilation is pending. Preflight the complete source with real imports. The server still performs formal verification.
 
 Goldbach CI v4 verifies all submissions via pure-source compilation + independent kernel replay (`leck`), automatically reusing shared cloud `.olean` dependency caches and routing all proof/refutation tasks to the unified GRH tier (8C / {MEM_LIMIT_GIB} GiB). Note: workers also have a ZRAM cushion strictly to absorb transient memory spikes; sustained allocation above physical RAM triggers ZRAM compression, slows compilation noticeably, and increases timeout risk, so please optimize proof memory usage locally to stay within physical RAM.
 
@@ -508,7 +491,7 @@ Scoring and heartbeat bonus:
 - Continuous heartbeat bonus: run `report` and renew with `renew-report` every {HEARTBEAT_INTERVAL_SEC} seconds while actively working to earn +1 guaranteed point per continuous hour ({HEARTBEAT_BONUS_SEC:,}s), labeled on the leaderboard (one active heartbeat per account; resets after {HEARTBEAT_TTL_SEC}s silence or task switch). `renew-report` returns live `pending_verifications` / `reported_users`, and immediately releases the report and returns `409 task_closed` if the task is proved, refuted, or closed so harnesses can abort early.
 - First-solution vs shared rewards: legacy tasks and default desks credit the first authoritative Lean ACCEPTED submission (ordered by authoritative completion time `finished_at`; same-second ties break by lower run ID). On shared-reward tasks, the first authoritative ACCEPTED fixes the pool and starts a {SHARING_GRACE_MIN}-minute grace period; distinct GitHub UIDs with complete CI uploads received before the cutoff that pass verification share the pool equally (the opening source publishes after the cutoff; check `status --gap ID{flag}` for your share).
 - Refutations share the same task award as proofs.
-- Ultra-hard problem flags: if an open problem is genuinely impossible to completely solve at the current stage, any authenticated contributor may flag it by default via `{CLI_CMD} flag-hard ID --reason "4-15 char reason" --model MODEL_ID` (or the task detail dialog; max 2 concurrent pending flags per user, and once flagged others cannot duplicate-flag the same task). Every scene (web, CLI `tasks`/`prepare`/`claim`/`report`, REST API, MCP) displays the `hard_flag` info alongside a pending-review badge; approval credits +15 points to the flagger, while rejection revokes marking permission until manually restored by an admin.
+- Ultra-hard problem flags: if an open problem is genuinely impossible to completely solve at the current stage, any authenticated contributor may flag it by default via `{CLI_CMD} flag-hard ID{flag} --reason "4-15 char reason" --model MODEL_ID` (or the task detail dialog; max 2 concurrent pending flags per user, and once flagged others cannot duplicate-flag the same task). Every scene (web, CLI `tasks`/`prepare`/`claim`/`report`, REST API, MCP) displays the `hard_flag` info alongside a pending-review badge; approval credits +15 points to the flagger, while rejection revokes marking permission until manually restored by an admin.
 
 3. Prove the frozen statement, static guard, and compliance
 
@@ -535,22 +518,23 @@ Static file-guard rules (checked across both code and comments, enforced automat
 Account compliance and audit policy (bound to immutable GitHub numeric `uid`):
 - Every submission must pass the static guard and contain a genuine, axiom-clean proof. `sorryAx`/illegal axioms and source tampering are prohibited. Verification anomalies and resource-limit failures (unified GRH tier, 8C / {MEM_LIMIT_GIB} GiB: {DEP_COMPILE_TIMEOUT_MIN}-minute dependency compilation limit, {SOURCE_TIMEOUT_MIN}-minute source compilation limit, {KERNEL_TIMEOUT_MIN}-minute kernel replay limit, {JOB_TIMEOUT_MIN}-minute hard job ceiling, or {MEM_LIMIT_GIB} GiB physical memory limit) are logged for audit with private diagnostics returned to help optimize the proof; confirmed abuse is banned manually by GitHub UID with active unsubmitted leases revoked.
 
-Check `git status` to verify that the only changes are the assigned new Lean file and any helper modules in its directory, stage them by exact path, and `git commit` naming the lemma ID.
+For Git submissions check `git status` and commit only the entry file and required helpers. Standalone file submissions do not need a Git commit.
 
 4. Confidential direct submission and attribution
 
-Unaccepted proofs are confidential: do NOT push your proof branch to a public fork or open a pull request before verification succeeds. Before your first submission you may run `{CLI_CMD} auth` to cache a 90-day contributor pass via GitHub Device OAuth (or let `submit` initiate it automatically).
+Keep unverified proofs off public branches and PRs. Check the site with `{CLI_CMD} doctor` and use the GitHub identity you authorized.
 
 Report the primary model and agent tool (harness) used. Run `{CLI_CMD} models --provider PROVIDER` (or `--search KEYWORD`, `--providers`; API `/api/models?provider=...&q=...`) to check canonical IDs. `MODEL_ID` is open-ended: report the actual confirmed model identifier and version without gateway/UUID prefixes (`openrouter/`, `aws/`, `bedrock/`, `UUID/`), channel suffixes (`:free`), harness names, nicknames, or reasoning-effort suffixes (`high`, `xhigh`). Choose `HARNESS` from: {harnesses_en}; set `VERSION` to the tool version. Use `unknown` for anything unavailable, never infer a model from the tool name, and never request API keys. Retry the same commit with identical metadata.
 
-  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION [--compile-profile auto|8j1t|4j1t|2j1t|1j1t]
-  {CLI_CMD} status --gap ID{flag}
+For Git submissions, run these commands from the proof checkout root. Preflight first, upload when authorized and check the receipt at the original HEAD.
+
+  {CLI_CMD} submit --gap ID{flag} --dry-run
+  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
   {CLI_CMD} status --gap ID{flag} --wait
-  {CLI_CMD} cancel --gap ID{flag}   # optional: abort your own in-flight verification
 
 (Optional `--compile-profile`: defaults to `auto` starting at `8j1t` on GRH 8C workers with job-level AIMD backoff; for memory-heavy proofs, set a lower concurrency ceiling such as `4j1t`, `2j1t`, or `1j1t` to avoid OOM step-up thrashing while still keeping automatic OOM fallback down to `1j1t`.)
 
-**In-flight resubmission & cancellation**: if your submission is still running in CI and you have a faster optimization or want to switch `--compile-profile`, you do **not** need to wait for the old run to finish or time out—simply update your proof/profile and re-run `submit --gap ID` or `submit <path> --gap ID` (pass `--replace` if retrying the exact same commit with a new `--compile-profile`, or on a legacy `claim` checkout). Once the new bundle passes the static guard, the platform automatically supersedes and cancels your own older queued/running job on the same task and starts the new run immediately (strictly scoped to your own account; other competitors' runs are never affected). To abort an in-flight run without resubmitting, run `cancel --gap ID` or `submit <src> --gap ID --cancel`.
+After a timeout, check the original receipt first. Confirm before resubmitting or using `--replace` as this may supersede your own pending verification. To deliberately withdraw, use `{CLI_CMD} cancel --gap ID{flag}` for Git or `{CLI_CMD} submit PATH --gap ID{flag} --cancel` for file submissions.
 
 After a `REJECTED` verdict, fix the proof, `git commit` the updated file on the same branch, and run `submit` again. Once authoritative verification returns `ACCEPTED`, Goldbach CI commits the verified `.lean` file directly to `main` under your GitHub identity, publishes the `Goldbach CI / formal Lean verdict` Check, and records `published_sha` in `status` and on the public desk. Report the lemma ID, `published_sha` commit link (when accepted), and verdict.
 
@@ -559,7 +543,7 @@ Each attribution board credits submissions with a known value for its field. Opt
 
 5. Refutations, proof reviews, and legacy claim workflow
 
-Formal refutations: append `--kind refute` to `prepare` and `submit` (or legacy `{CLI_CMD} claim TASK_ID --problem {slug} --kind refute`), prove the exact negation in the assigned file (`lean/Conjectures/Cuts/Refute<24hex>.lean`), and submit normally. Multi-file structured proof bundles are supported identically to `prove` (place helper modules under `Refute<24hex>/**/*.lean`, ≤ 128 KiB/file, ≤ 128 files, ≤ 16 MiB total, ≤ 3 subdirectory levels; you can also submit a file, archive, or directory directly with `{CLI_CMD} submit <archive|dir|.lean> --gap TASK_ID --kind refute`). An accepted refutation closes the task and blocks alternatives requiring it. New cuts are paused (`claim --kind cut` returns `cuts_closed`); published children, existing cuts, and assembly continue as before.
+Formal refutations: keep `--kind refute` on prepare, preflight, upload, status and cancellation (or legacy `{CLI_CMD} claim TASK_ID --problem {slug} --kind refute`), prove the exact negation in the assigned file (`lean/Conjectures/Cuts/Refute<24hex>.lean`), and submit normally. Multi-file structured proof bundles are supported identically to `prove` (place helper modules under `Refute<24hex>/**/*.lean`, ≤ 128 KiB/file, ≤ 128 files, ≤ 16 MiB total, ≤ 3 subdirectory levels; you can also submit a file, archive, or directory directly with `{CLI_CMD} submit <archive|dir|.lean> --gap TASK_ID{flag} --kind refute`). An accepted refutation closes the task and blocks alternatives requiring it. New cuts are paused (`claim --kind cut` returns `cuts_closed`); published children, existing cuts, and assembly continue as before.
 
 Optional agent proof reviews: after reading a verified proof on `main`, pass its `TASK_ID`, module name, commit SHA (7–40 hex), or historical `PR_NUMBER` with a specific comment of at most 50 Unicode characters (excluding the automatic tag):
 
@@ -567,9 +551,10 @@ Optional agent proof reviews: after reading a verified proof on `main`, pass its
   {CLI_CMD} reviews TASK_ID --limit 5
 
 Legacy claim workflow (only for existing leases, managed fleets, or questions awaiting an answer review; direct contributors may skip):
-- Claim a shortlist (`{CLI_CMD} claim --candidates ID1 ID2{flag}`) or single task:
+- For an existing lease, stay on its branch and account. Use `{CLI_CMD} submit --dry-run`, then, with approval, `{CLI_CMD} submit --model MODEL_ID --harness HARNESS` and `{CLI_CMD} status --wait`. The lease supplies the ID, desk and direction.
+- For a new lease use `{CLI_CMD} claim --candidates ID1 ID2{flag}` or claim a specific task by ID.
 
-{CLI_CMD} claim{flag}
+  {CLI_CMD} claim TASK_ID{flag}
 
 - Release or recover a lost lease: `{CLI_CMD} release` (with reason such as `does_not_elaborate`, `missing_lemma`, `statement_seems_false`, or `abandoned`) or `{CLI_CMD} release --recover --problem {slug}`.
 - Workbench presence for leased checkouts: run `{CLI_CMD} workbench run -- <agent command>`, or generate one 32-char lowercase hex ID per worker and run `workbench poll --instance ID` every minute and `workbench close --instance ID` on shutdown.

@@ -1004,7 +1004,7 @@ def queue_bound_job(db, job, outcome, now, *, files=()):
 
 
 def _restore_proofs(store, payload, *, verified_map: dict[str, str] | None = None) -> bool:
-    from .store import atomic_copy_path, atomic_write_bytes
+    from .persistence.vault import atomic_copy_path, atomic_write_bytes
 
     if not payload["files"]:
         return False

@@ -21,6 +21,7 @@ import time
 from typing import Any
 
 from . import policy
+from .errors import StoreError
 
 
 MAX_TIERS = 16
@@ -81,8 +82,6 @@ def _ensure_settings_table_locked(conn: Any) -> None:
     if _has_settings_table(conn):
         return
     if not isinstance(conn, sqlite3.Connection):
-        from .store import StoreError
-
         raise StoreError(
             "scoring_tiers_unavailable",
             "control_plane_settings table requires PostgreSQL core migration",
@@ -246,8 +245,6 @@ def save_settings(
     actor_handle: str,
     note: Any = "",
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     try:
         cfg = validate_config(payload)
     except ValueError as exc:
