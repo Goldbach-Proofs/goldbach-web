@@ -30,6 +30,7 @@ TERMINAL_FAILED_SUBMISSION_STATES = frozenset({"rejected", "superseded", "cancel
 from ..core_pool import NoSpareSession
 from ..desk.models import submission_telemetry
 from ..desk.schema import ensure_submission_telemetry_columns
+from .. import impact as impact_score
 from . import _queue_reads, _task_batch, _task_reads, ci_v4, policy, verification
 from ._queue_reads import _PUBLIC_SUBMISSION, _PUBLIC_SUBMISSIONS_SCAN
 
@@ -585,6 +586,7 @@ class PlatformStore:
             self._conn = connect_store(self.three_db_lifecycle)
             try:
                 with self._lock:
+                    impact_score.ensure_schema(self._conn)
                     self._ensure_submission_priority_column_locked()
                     if isinstance(self._conn, sqlite3.Connection):
                         with self._tx():
@@ -624,6 +626,7 @@ class PlatformStore:
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute("PRAGMA busy_timeout=30000")
             self._conn.executescript(SCHEMA_SQL)
+            impact_score.ensure_schema(self._conn)
             self._ensure_archive_columns_locked()
             self._ensure_governance_columns_locked()
             self._ensure_ci_v4_columns_locked()
@@ -2334,6 +2337,10 @@ class PlatformStore:
             {key: row["_proof_" + key] for key in _task_reads.PROOF_FIELDS}
             if row["_proof_module"] is not None else None
         )
+        task["impact"] = None
+        if task.get("resolved_module") or task.get("verified_proof"):
+            with self._lock:
+                task["impact"] = impact_score.task_impact(self._conn, task_id, task.get("desk"))
         return task
 
     def _check_desk_dag_locked(self, desk: str, overrides: dict[str, set[str]], *, allow_cross_desk: bool = False) -> None:
@@ -4008,6 +4015,9 @@ class PlatformStore:
                     # must be allowed to finish verification and share points if uploaded in window.
                     post_commit_writes.extend(writes)
                     rebuild_index = True
+                    outcome["impact"] = self._record_impact_locked(
+                        task, sub_id, sub["module"], entry_sha, raw_points, now
+                    )
                     self._check_ready_assemblies_locked(task["id"], now)
                 elif sub["kind"] == "refute":
                     from . import scoring_tiers
@@ -4066,6 +4076,9 @@ class PlatformStore:
                         outcome["affected_parents"] = affected_parents
                     post_commit_writes.extend(writes)
                     rebuild_index = True
+                    outcome["impact"] = self._record_impact_locked(
+                        task, sub_id, sub["module"], entry_sha, raw_points, now
+                    )
 
             final_body = {**body, "verdict": final_verdict, "diagnostic": final_diag}
             job_state = "completed" if final_verdict in ("accepted", "rejected") else "failed"
@@ -4232,6 +4245,32 @@ class PlatformStore:
             if conflict:
                 raise StoreError("module_already_verified", f"verified proof for {mod!r} already exists", status=409)
         return 1
+
+    def _record_impact_locked(self, task, submission_id, module, entry_sha, base_points, now):
+        """Add impact credit without making proof acceptance depend on this calculation."""
+        savepoint = "impact_settlement"
+        self._conn.execute(f"SAVEPOINT {savepoint}")
+        try:
+            sources = self.read_submission_files(submission_id)
+            result = impact_score.settle(
+                self._conn,
+                desk=task["desk"],
+                task_id=task["id"],
+                statement_sha256=task["statement_sha256"],
+                proof_submission_id=submission_id,
+                proof_module=module,
+                proof_sha256=entry_sha,
+                base_points=int(base_points),
+                sources=sources,
+                now=now,
+            )
+            self._conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+            return result
+        except Exception as exc:
+            self._conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            self._conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+            LOG.exception("Impact credit failed for task %s submission %s", task["id"], submission_id)
+            return {"status": "error", "reason": str(exc)}
 
     def _prepare_and_record_proof_locked(
         self, sub: sqlite3.Row, manifest: dict[str, Any], now: int, *, ci_backend: str = "v3"

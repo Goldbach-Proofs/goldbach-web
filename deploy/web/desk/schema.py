@@ -409,6 +409,8 @@ def init_desk_db(desk, openings):
         )""")
         conn.execute("CREATE INDEX IF NOT EXISTS additional_proofs_gap ON additional_proofs(gap, original_submitted_at, id)")
         conn.execute("CREATE INDEX IF NOT EXISTS additional_proofs_handle ON additional_proofs(handle)")
+        from .. import impact as impact_score
+        impact_score.ensure_schema(conn)
         conn.execute("""INSERT OR IGNORE INTO goldbach_task_openings
             SELECT p.child, MIN(l.finished_at) FROM cut_premises p
             JOIN cut_tasks t ON t.id=p.child JOIN goldbach_leases l ON l.run_id=p.run
