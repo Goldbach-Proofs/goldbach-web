@@ -109,12 +109,15 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   assert.equal(await metrics.count(),0)
   assert.equal(await modal.getByText('作业结果').count(),0)
   await page.keyboard.press('Escape')
-  for(const id of ['tokens','audit','permissions','ratings','exchange','records']) assert.equal(await nav(id).count(),0)
+  for(const id of ['traffic','tokens','audit','permissions','ratings','exchange','records']) assert.equal(await nav(id).count(),0)
+  await page.evaluate(()=>{location.hash='traffic'})
+  await page.getByText(/该页面不存在/).waitFor()
   await page.evaluate(()=>{location.hash='tokens'})
   await page.getByText(/该页面不存在/).waitFor()
   await button('退出登录').click()
   await login(fixture.admin)
   await nav('audit').waitFor()
+  await nav('traffic').waitFor()
   assert.equal(await nav('tokens').count(),0)
   await button('退出登录').click()
   const homeStart = requests.length
@@ -137,7 +140,7 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
   await page.locator('.recent .task-ref').first().click()
   await modal.getByText('job_0001').waitFor()
   await page.keyboard.press('Escape')
-  const pages = ['progress','rankings','desks','routes','tasks','flags','submissions','workers','runtime','policy','tokens','permissions','ratings','exchange','records','audit']
+  const pages = ['progress','rankings','desks','routes','tasks','flags','submissions','workers','runtime','traffic','policy','tokens','permissions','ratings','exchange','records','audit']
   for (const id of pages) {
     const before = requests.length
     await visit(id)
@@ -163,6 +166,26 @@ test('Goldbach console against a temporary Python site', {timeout: 110000}, asyn
       await ages.getByRole('cell',{name:'v4 运行中'}).waitFor()
       assert.equal(dispatchViews.at(-1),'active')
       assert.deepEqual(requests.slice(before).filter(p=>p.startsWith('/api/v1/')),['/api/v1/console/dispatch'])
+    }
+    if (id==='traffic') {
+      await page.getByRole('heading',{name:'小时级流量与计费趋势'}).waitFor()
+      await page.getByRole('table',{name:'小时级流量与计费明细'}).waitFor()
+      assert.deepEqual(requests.slice(before).filter(p=>p.startsWith('/api/v1/')),['/api/v1/console/traffic'])
+      await Promise.all([
+        page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/console/traffic' && new URL(r.url()).searchParams.get('range')==='72h'),
+        button('72 小时').click(),
+      ])
+      await button('计费 ¥').click()
+      await page.locator('.plot').press('ArrowLeft')
+      await page.locator('.tooltip').waitFor()
+      await page.getByRole('button',{name:/^Top 接口/}).click()
+      const epTable = page.getByRole('table',{name:'Top 耗流接口'})
+      await epTable.getByText('/api/catalogue-status (bare)',{exact:true}).waitFor()
+      await page.getByRole('button',{name:/^Top 来源 IP/}).click()
+      const clTable = page.getByRole('table',{name:'Top 耗流来源 IP'})
+      await clTable.getByText('203.0.113.42',{exact:true}).waitFor()
+      await page.getByRole('button',{name:/^小时明细/}).click()
+      await page.getByRole('table',{name:'小时级流量与计费明细'}).waitFor()
     }
     if (id==='runtime') {
       const times = page.getByRole('table',{name:'各类请求耗时'})

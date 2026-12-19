@@ -190,9 +190,69 @@ def seed(store):
     return tokens
 
 
+def seed_traffic_snapshot(root: Path) -> None:
+    now = int(time.time())
+    end_hour = (now // 3600) * 3600
+    hours = []
+    for i in range(48):
+        h_ts = end_hour - (47 - i) * 3600
+        nginx_b = (320 + (i % 7) * 45) * 1024 * 1024
+        is_nic = i >= 24
+        ecs_tx = int(nginx_b * 1.12) if is_nic else None
+        billable = ecs_tx if ecs_tx is not None else int(nginx_b * 1.08)
+        vi_302 = 12 + (i % 5)
+        cdn_b = vi_302 * 491520
+        hours.append({
+            "ts": h_ts,
+            "nginx_bytes": nginx_b,
+            "ecs_tx_bytes": ecs_tx,
+            "ecs_rx_bytes": int(nginx_b * 0.15) if is_nic else None,
+            "ecs_samples": 60 if is_nic else 0,
+            "billable_bytes": billable,
+            "billable_source": "ecs_nic" if is_nic else "nginx_estimated",
+            "ecs_cost_cny": round((billable / (1024 ** 3)) * 0.80, 4),
+            "cdn_est_bytes": cdn_b,
+            "cdn_est_cost_cny": round((cdn_b / (1024 ** 3)) * 0.24, 4),
+            "cdn_saved_cny": round((cdn_b / (1024 ** 3)) * 0.56, 4),
+            "requests": 4200 + i * 15,
+            "status": {"2xx": 2800, "3xx": 410, "4xx": 990 + i * 15, "5xx": 1 if i == 45 else 0},
+            "codes": {"304": 390, "406": 210, "410": 620, "426": 3, "429": 140},
+            "vi_302": vi_302,
+            "vi_304": 180,
+            "top_endpoint": {"path": "/api/catalogue-status (bare)", "bytes": int(nginx_b * 0.42)},
+            "endpoints": [
+                {"path": "/api/catalogue-status (bare)", "bytes": int(nginx_b * 0.42), "requests": 45, "s2xx": 28, "s3xx": 0, "s4xx": 17, "s5xx": 0},
+                {"path": "/api/v1/tasks", "bytes": int(nginx_b * 0.14), "requests": 220, "s2xx": 180, "s3xx": 15, "s4xx": 25, "s5xx": 0},
+            ],
+            "clients": [
+                {"ip": "203.0.113.42", "ua": "Python-urllib/3.13", "bytes": int(nginx_b * 0.35), "requests": 65, "blocked": 19},
+                {"ip": "198.51.100.7", "ua": "goldbach-proofs-cli-v3/2.11.1", "bytes": int(nginx_b * 0.12), "requests": 140, "blocked": 0},
+            ],
+        })
+    snapshot = {
+        "schema_version": 1,
+        "collected_at": now - 15,
+        "host": "goldbach-fixture",
+        "iface": "eth0",
+        "pricing": {
+            "currency": "CNY",
+            "ecs_cny_per_gib": 0.80,
+            "cdn_cny_per_gib": 0.24,
+            "tls_overhead_factor": 1.08,
+            "daily_budget_cny": 20.0,
+            "reference_balance_cny": 1000.0,
+        },
+        "verified_imports_gz_bytes": 491520,
+        "hours": hours,
+    }
+    (root / "traffic-billing-hourly.json").write_text(json.dumps(snapshot, separators=(",", ":")), encoding="utf-8")
+
+
 def main(preview=False):
     with TemporaryDirectory() as directory:
-        app = load_site(Path(directory))
+        root = Path(directory)
+        seed_traffic_snapshot(root)
+        app = load_site(root)
         try:
             tokens = seed(app.CONTROL_PLANE.store)
             app.METRICS.record("POST", "/api/v1/ci-v4/events", 200, 62500, headers_ms=250, body_ms=500)
