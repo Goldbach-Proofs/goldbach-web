@@ -386,7 +386,7 @@ class DeskScaleTest(DeskServerTestCase):
             for material in problem["materials"]:
                 self.assertIn(material["url"], page)
                 self.assertIn(material["url"], guide)
-            self.assertIn("claim --problem log-rank", guide)
+            self.assertIn("claim TASK_ID --problem log-rank", guide)
             self.assertNotIn('data-roadmap-task=', page)
             for stage in problem["roadmap"]:
                 key = stage.get("route_id") or stage["route_source"]
@@ -416,12 +416,12 @@ class DeskScaleTest(DeskServerTestCase):
             self.assertNotIn('data-roadmap-task=', page)
             self.assertTrue(self.request(f"{path}/api/task-page?limit=48")["gaps"])
             guide = self.request(f"{path}/join{suffix}.txt", text=True)
-            self.assertIn(f"python goldbach-proofs-cli/goldbach_cli.py claim --problem {slug}\n", guide)
-            self.assertNotIn("python goldbach-proofs-cli/goldbach_cli.py claim\n", guide)
+            self.assertIn(f"goldbach-cli claim TASK_ID --problem {slug}\n", guide)
+            self.assertNotIn("goldbach-cli claim TASK_ID\n", guide)
             self.assertIn(f"{path}/?lang={lang}#records", guide)
             self.assertIn("discussion.search_url", guide)
             goldbach_guide = self.request(f"/join{suffix}.txt", text=True)
-            self.assertIn("python goldbach-proofs-cli/goldbach_cli.py claim", goldbach_guide)
+            self.assertIn("goldbach-cli claim TASK_ID", goldbach_guide)
             self.assertNotIn(f"--problem {slug}", goldbach_guide)
             self.assertIn("discussion.search_url", goldbach_guide)
 
