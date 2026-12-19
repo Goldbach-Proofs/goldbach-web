@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from deploy.web import core_postgres
+from deploy.web import core_postgres, impact
 from deploy.web.control_plane import ci_v4, policy
 from deploy.web.control_plane.store import PlatformStore, StoreError
 
@@ -101,6 +101,35 @@ class ProofPublicationTests(unittest.TestCase):
             self.assertEqual(json.loads(row["manifest_json"]), self.event["manifest"])
             self.assertEqual(row["ci_backend"], "v4")
             self.assertEqual((self.store.proofs_dir / path).read_bytes(), self.sources[path])
+
+    def test_impact_failure_cannot_roll_back_an_accepted_proof(self):
+        self.submit(1)
+        observed = []
+        query = "SELECT state, diagnostic FROM submissions WHERE id=?"
+
+        def fail_credit(db, **_):
+            # A separate connection must already see the acceptance. A nested
+            # store read would reuse the writer and hide a missing commit.
+            core = self.store.three_db_lifecycle
+            with core._db(core.core_path) as reader:
+                observed.append(tuple(reader.execute(query, (self.sub_id,)).fetchone()))
+            db.execute("UPDATE submissions SET diagnostic='partial credit' WHERE id=?", (self.sub_id,))
+            raise RuntimeError("simulated credit failure")
+
+        with patch.object(impact, "settle", side_effect=fail_credit) as settle:
+            with self.assertLogs("deploy.web.control_plane.store", level="ERROR"):
+                result = self.store.apply_ci_v4_event(self.event)
+            self.assertTrue(self.store.apply_ci_v4_event(self.event)["duplicate"])
+            settle.assert_called_once()
+            self.assertEqual(set(settle.call_args.kwargs["sources"]), {self.entry})
+        self.assertEqual(result["submission_state"], "accepted")
+        self.assertEqual(result["impact"], {"status": "error", "reason": "simulated credit failure"})
+        self.assertNotIn("_impact_pending", result)
+        current = tuple(self.db.execute(query, (self.sub_id,)).fetchone())
+        self.assertEqual(current[0], "accepted")
+        self.assertNotEqual(current[1], "partial credit")
+        self.assertEqual(observed, [current])
+        self.assertEqual((self.store.proofs_dir / self.entry).read_bytes(), self.sources[self.entry])
 
     def test_corrupt_last_blob_rolls_back_previous_batch_and_allows_retry(self):
         files = self.submit(64)
