@@ -474,7 +474,7 @@ class SubmissionToolTests(unittest.TestCase):
     def test_cli_accepts_new_harnesses(self):
         lease = self.path.parent / 'goldbach-lease.json'
         lease.write_text(json.dumps(self.state))
-        for harness in ('kimi-code', 'qwen-code', 'codebuddy', 'github-copilot', 'cline', 'mistral-vibe', 'deepseek-harness'):
+        for harness in ('kimi-code', 'qwen-code', 'codebuddy', 'github-copilot', 'cline', 'mistral-vibe', 'deepseek-harness', 'vela'):
             with self.subTest(harness=harness), \
                  patch.object(sys, 'argv', ['goldbach.py', 'submit', '8', '--model', 'new-model-v1', '--harness', harness]), \
                  patch.object(goldbach, 'command', return_value=str(self.path.parent)), \

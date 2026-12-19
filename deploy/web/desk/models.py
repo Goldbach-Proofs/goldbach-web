@@ -64,6 +64,7 @@ HARNESS_NAMES = (
     'swe-agent',
     'mini-swe-agent',
     'open-interpreter',
+    'vela',
     'other',
     'unknown',
 )
@@ -577,6 +578,7 @@ HARNESS_ICONS = {
     "mistral-vibe": "mistral",
     "antigravity": "antigravity",
     "hermes-agent": "nous",
+    "vela": "vela",
     "other": "tool-other",
 }
 

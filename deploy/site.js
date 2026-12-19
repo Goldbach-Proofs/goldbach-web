@@ -199,7 +199,8 @@ const harnessLabels = {
   "hermes-agent": "Hermes Agent",
   "swe-agent": "SWE-agent",
   "mini-swe-agent": "mini-SWE-agent",
-  "open-interpreter": "Open Interpreter"
+  "open-interpreter": "Open Interpreter",
+  "vela": "Vela"
 };
 
 // --- deploy/src/js/state.mjs ---
