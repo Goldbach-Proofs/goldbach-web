@@ -133,6 +133,16 @@ class TrafficCollectorTests(unittest.TestCase):
             self.assertEqual(h_cur["codes"]["429"], 1)
             self.assertEqual(h_cur["requests"], 2)
 
+    def test_iptables_public_tx_parser_excludes_private_cidrs(self) -> None:
+        sample = (
+            "Chain GB_PUBLIC_TX (1 references)\n"
+            "    pkts      bytes target     prot opt in     out     source               destination\n"
+            "     120     980000 RETURN     0    --  *      *       0.0.0.0/0            100.64.0.0/10\n"
+            "    5400  123456789 RETURN     0    --  *      *       0.0.0.0/0            0.0.0.0/0            /* gb_public_tx_v4 */\n"
+        )
+        self.assertEqual(collector._parse_iptables_counter(sample, "gb_public_tx_v4"), 123456789)
+        self.assertIsNone(collector._parse_iptables_counter(sample, "gb_public_tx_v6"))
+
 
 class ConsoleTrafficApiTests(unittest.TestCase):
     def setUp(self) -> None:
