@@ -24,7 +24,8 @@ _reward_presence = {}
 
 def tables_ready(conn):
     """The shared settings table owns all impact records; no DDL is needed."""
-    return conn.execute("PRAGMA table_info(control_plane_settings)").fetchone() is not None
+    # Pooled PostgreSQL readers may have a desk projection as their read schema.
+    return conn.execute("PRAGMA main.table_info(control_plane_settings)").fetchone() is not None
 
 
 def module_from_path(path):
@@ -185,12 +186,16 @@ def task_impact(conn, desk, task_id, statement_sha256):
     return _get_setting(conn, SETTLEMENT_PREFIX + _sid(desk, task_id, statement_sha256))
 
 
-def _reward_records(conn):
-    rows = conn.execute(
-        "SELECT value_json FROM control_plane_settings WHERE key >= ? AND key < ?",
-        (REWARD_PREFIX, _REWARD_PREFIX_END),
-    ).fetchall()
-    for row in rows:
+def _reward_records(conn, *, desk=None):
+    sql = "SELECT value_json FROM main.control_plane_settings WHERE key >= ? AND key < ?"
+    params = (REWARD_PREFIX, _REWARD_PREFIX_END)
+    if desk is not None:
+        # All v1 rewards were written with a "<desk>:<task>" note. Match
+        # the exact prefix, including the separator and any literal underscores.
+        prefix = desk + ":"
+        sql += " AND substr(note, 1, ?) = ?"
+        params += (len(prefix), prefix)
+    for row in conn.execute(sql, params):
         yield json.loads(row[0])
 
 
@@ -218,12 +223,12 @@ def site_totals(conn, now):
     return out
 
 
-def handle_totals(conn, now):
-    """Totals by legacy desk handle, for the per-desk public_status view."""
+def handle_totals(conn, now, *, desk=None):
+    """Group credits by handle. Standalone legacy databases already hold one desk."""
     if not _has_any_rewards(conn):
         return {}
     out = {}
-    for reward in _reward_records(conn):
+    for reward in _reward_records(conn, desk=desk):
         if reward["credited_at"] > now:
             continue
         key = reward["handle"].lower()
@@ -253,7 +258,7 @@ def _has_any_rewards(conn):
     present = False
     if tables_ready(conn):
         present = conn.execute(
-            "SELECT 1 FROM control_plane_settings WHERE key >= ? AND key < ? LIMIT 1",
+            "SELECT 1 FROM main.control_plane_settings WHERE key >= ? AND key < ? LIMIT 1",
             (REWARD_PREFIX, _REWARD_PREFIX_END),
         ).fetchone() is not None
     if key is not None:
@@ -271,4 +276,8 @@ def _cache_key(owner):
         except sqlite3.Error:
             pass
         return None
-    return ("connection", id(owner))
+    # A pool checkout creates a new wrapper each time. Share invalidation
+    # with the writer and keep independent workspace generations separate.
+    if getattr(owner, "schema", None) and getattr(owner, "workspace", None):
+        return ("postgres", owner.schema, owner.workspace)
+    return None

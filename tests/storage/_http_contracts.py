@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import json
 import sqlite3
+import time
 from contextlib import closing
 from io import BytesIO
 from unittest.mock import patch
@@ -324,6 +325,39 @@ class VisibilityContract:
             self.assertEqual(db.execute("SELECT gap,opened_at FROM goldbach_task_openings WHERE desk='erdos'").fetchall(),
                              promoted_rows)
             self.assertEqual(db.execute("SELECT id,origin FROM tasks WHERE desk='erdos'").fetchall(), [(self.tid, "seed")])
+
+    def test_impact_rankings_separate_desks_on_a_shared_core(self):
+        from ops.sqlite_3db.schema import create_agent_exchange
+        from web import impact
+
+        now = int(time.time())
+        with self.connection("goldbach.sqlite3", write=True) as db, db:
+            if isinstance(db, sqlite3.Connection):
+                create_agent_exchange(db)  # Optional in older SQLite snapshots, installed on PostgreSQL.
+        # Preview an empty ledger, then publish rewards through another checkout.
+        self.assertEqual(self.app.DESK.public_status()["rankings"]["all_time"], [])
+        with self.connection("goldbach.sqlite3", write=True) as db, db:
+            for desk, uid, handle, points, age in (
+                ("goldbach", 11, "alice", 60, 30),
+                ("erdos", 11, "alice", 20, 7200),
+                ("erdos", 12, "bob", 40, 60),
+            ):
+                task = f"T-{uid}"
+                key = impact.REWARD_PREFIX + impact._sid(desk, task, "sha") + ":" + str(uid)
+                reward = dict(github_uid=uid, handle=handle, numerator=points, denominator=1, credited_at=now - age)
+                impact._put_setting(db, key, reward, now, f"{desk}:{task}")
+
+        self.call("/api/v1/desks/erdos/visibility", method="POST", scope="admin", visibility="public")
+
+        def scores(url):
+            rows = json.loads(self.call(url))["items"]
+            return [(row["handle"], row["points"], row["impact_points"]) for row in rows]
+
+        self.assertEqual(scores("/api/rankings"), [("alice", 60, 60)])
+        self.assertEqual(scores("/problems/erdos/api/rankings"), [("bob", 40, 40), ("alice", 20, 20)])
+        self.assertEqual(scores("/problems/erdos/api/rankings?mode=hour"), [("bob", 40, 40)])
+        self.assertEqual(scores("/api/rankings?scope=site"), [("alice", 80, 80), ("bob", 40, 40)])
+        self.assertEqual(scores("/api/rankings?scope=site&mode=hour"), [("alice", 60, 60), ("bob", 40, 40)])
 
     def test_models_and_rankings_revalidate_encoded_bytes_and_hidden_desks(self):
         visibility = "/api/v1/desks/erdos/visibility"

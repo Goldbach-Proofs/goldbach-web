@@ -27,6 +27,7 @@ from .models import (
     provider_brand_icon,
 )
 from .protocol import positive_id
+from .wallet import raw_core
 
 
 class ScoringMixin:
@@ -158,8 +159,6 @@ class ScoringMixin:
         return earned + heartbeat
 
     def site_rankings(self, now):
-        from .wallet import raw_core
-
         boards = {"all_time": {}, "hour": {}}
         names = {}
 
@@ -520,7 +519,11 @@ class ScoringMixin:
             activities = self._recent_activities(conn, now)
             first_acceptances, shared_extra, agent_rankings = self._ranking_inputs(conn, now)
             from .. import impact as impact_score
-            impact_totals = impact_score.handle_totals(conn, now)
+            # The shared reward ledger is not a Desk projection. Bind the
+            # filter to the active transaction, never to a request parameter.
+            impact_totals = impact_score.handle_totals(
+                raw_core(conn), now, desk=getattr(conn, "desk_slug", None)
+            )
         from .rewards import merge_heartbeat_rankings
 
         ranked_all = merge_heartbeat_rankings(first_acceptances, self.heartbeat_ranking_totals(now))

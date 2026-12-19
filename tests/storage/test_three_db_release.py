@@ -14,6 +14,7 @@ import time
 import unittest
 
 from ops import phase1_writer as writer
+from ops.sqlite_3db.schema import create_agent_exchange
 
 from tests import ROOT
 from tests.support.approval import ApprovalFixture, SHA
@@ -169,6 +170,11 @@ class ThreeDatabaseReleaseTests(ApprovalFixture):
 
     def ordinary_release(self):
         self.approve()
+        if self.env == 'staging':
+            # Preview warms every desk even when the shared settings table
+            # has no impact rewards. Keep the older layout in the other run.
+            with closing(sqlite3.connect(self.work / 'goldbach.sqlite3')) as db, db:
+                create_agent_exchange(db)
         self.switch('blue')
         old = self.start('blue', SHA)
         self.healthy_home(self.active)

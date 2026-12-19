@@ -33,9 +33,9 @@ class ImpactScoreTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
-    def settle(self, sources, points=1000):
+    def settle(self, sources, points=1000, *, desk="goldbach"):
         return impact.settle(
-            self.db, desk="goldbach", task_id="T", statement_sha256="target-sha",
+            self.db, desk=desk, task_id="T", statement_sha256="target-sha",
             proof_submission_id="target", proof_module="Research.T",
             proof_sha256="proof-sha", base_points=points, sources=sources, now=100,
         )
@@ -86,6 +86,13 @@ class ImpactScoreTests(unittest.TestCase):
         self.assertAlmostEqual(totals[1]["total"], 100 / 3)
         self.assertAlmostEqual(totals[1]["hour"], 100 / 3)
         self.assertEqual(totals[1]["count"], 1)
+
+    def test_desk_filter_matches_the_whole_slug_literally(self):
+        for desk, points in (("lab_a", 10), ("lab_ab", 20), ("labxa", 40)):
+            self.settle({"lean/Research/T.lean": b"import Research.A\n"}, points, desk=desk)
+        self.assertEqual(impact.handle_totals(self.db, 100, desk="lab_a")["alice"]["total"], 10)
+        self.assertEqual(impact.handle_totals(self.db, 100, desk="lab"), {})
+        self.assertEqual(impact.site_totals(self.db, 100)[1]["total"], 70)
 
     def test_unmigrated_database_reads_as_no_impact(self):
         empty = sqlite3.connect(":memory:")
