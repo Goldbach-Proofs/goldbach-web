@@ -10,8 +10,8 @@ from deploy.desk import Desk
 from deploy.presence import SitePresence
 from deploy.web.desk.three_db_lifecycle import Lifecycle, LifecycleError
 
-from tests.storage.test_sqlite_3db_lifecycle import bootstrap, claim, database, raw_copy
-from tests.storage import test_postgres_core as pg
+from tests.support.sqlite import bootstrap, claim, database, raw_copy
+from tests.support import postgres as pg
 
 
 class PresenceReadTests(unittest.TestCase):

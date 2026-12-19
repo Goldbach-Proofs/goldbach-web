@@ -201,7 +201,7 @@ class TokenPriorityQueueTest(unittest.TestCase):
         # Issue a plain admin token whose label mentions "super-admin" and reopen DB:
         # one-shot migration must neither revert teacher-1 nor promote the new admin token!
         tricky = self.store.issue_token("helper-admin", ["admin"], label="issued-by-super-admin")
-        self.store.close()
+        self.router.close()
         reopened = PlatformStore(self.state_dir)
         self.store = reopened
         self.router = ControlPlane(self.store, public_origin="https://test.goldbach.tech")

@@ -8,7 +8,7 @@ from unittest.mock import patch
 from ops import migrate_sqlite_3db, phase1_drafts as drafts
 from ops.sqlite_3db import convert
 
-from tests.storage.test_sqlite_3db_migration import SnapshotFixture
+from tests.support.snapshots import SnapshotFixture
 
 
 class DraftPreservationTests(SnapshotFixture):

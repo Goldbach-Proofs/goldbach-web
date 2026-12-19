@@ -13,7 +13,7 @@ from deploy.web.control_plane import bridge
 from deploy.web.control_plane.three_db import TASK_EVENT, sync_task_fences
 from deploy.web.desk.three_db_lifecycle import Lifecycle
 
-from tests.storage.test_sqlite_3db_lifecycle import bootstrap, database, raw_copy
+from tests.support.sqlite import bootstrap, database, raw_copy
 
 
 class OutboxReadTests(unittest.TestCase):

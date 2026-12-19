@@ -15,8 +15,9 @@ from deploy.web.control_plane import _queue_reads, policy, three_db
 from deploy.web.control_plane.store import PlatformStore, StoreError
 from ops.bench_queue_reads import seed
 
-from tests.storage import test_postgres_core as pg
-from tests.storage.test_sqlite_3db_lifecycle import bootstrap, raw_copy
+from ops.postgres_core.schema import ident
+from tests.support import postgres as pg
+from tests.support.sqlite import bootstrap, raw_copy
 
 
 @contextmanager
@@ -467,7 +468,7 @@ class PostgresQueueTests(unittest.TestCase):
         import psycopg
         store = self.store
         with psycopg.connect(pg.TEST_DSN, autocommit=True) as other, patch("time.time", return_value=1800000000):
-            other.execute(f"SET search_path TO {pg.ident(self.schema)}")
+            other.execute(f"SET search_path TO {ident(self.schema)}")
             token = store.issue_token("fresh", ["submit"])["token"]
             actor = store.authenticate_token(token)
             generation = other.execute("SELECT generation FROM core_authority").fetchone()

@@ -10,7 +10,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import sys
 import tempfile
 import time
 import unittest
@@ -18,9 +17,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tests import ROOT
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
 from deploy.web.board import BoardCache, desk_routes
 from deploy.web.control_plane import bridge, ci_v4

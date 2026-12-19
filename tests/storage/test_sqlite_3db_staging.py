@@ -1,34 +1,8 @@
 """Reviewed staging variants, generated locally. Never use a live snapshot in CI."""
-from contextlib import closing
-import sqlite3
 
 from ops.sqlite_3db import convert, schema
 
-from tests.storage.test_sqlite_3db_migration import SnapshotFixture
-
-
-def add_staging_desks(case):
-    """Mirror the 15 desk inventories, including four opening-only databases."""
-    case.edit("platform", """
-        INSERT INTO desks(slug,title_zh,title_en,created_at)
-        VALUES('planar-jacobian','','',1),('tfc','','',2);
-    """)
-    for name in ("planar-jacobian", "tfc"):
-        case.paths[name] = case.state / (name + ".sqlite3")
-        with closing(sqlite3.connect(case.paths[name])) as db:
-            schema.create_empty(db, name, include_recovery=True)
-    for name in schema.DESKS:
-        case.edit(name, schema._sections()["open-gap"] +
-                  ("" if name == "erdos" else schema._sections()["recovery"]))
-    for i, name in enumerate(("legendre", "sieve-parity", "planar-jacobian", "tfc"), 1):
-        case.edit(name, f"""
-            DROP TABLE verdicts;
-            INSERT INTO goldbach_task_openings(gap,opened_at) VALUES('shared',{i});
-        """)
-    case.edit("contributor-links", """
-        CREATE TABLE mirrored_cdn_logos (logo_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
-        INSERT INTO mirrored_cdn_logos VALUES(7,13),(11,42);
-    """)
+from tests.support.snapshots import SnapshotFixture, add_staging_desks
 
 
 class StagingMigrationTests(SnapshotFixture):

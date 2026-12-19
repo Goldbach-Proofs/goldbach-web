@@ -14,8 +14,8 @@ from deploy.web import board, core_postgres as core
 from deploy.web.control_plane.store import PlatformStore
 from deploy.web.control_plane.three_db import callback_reader
 
-from tests.storage import test_postgres_core as pg
-from tests.storage.test_sqlite_3db_lifecycle import bootstrap, raw_copy
+from tests.support import postgres as pg
+from tests.support.sqlite import bootstrap, raw_copy
 
 requires_pg = unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL database")
 

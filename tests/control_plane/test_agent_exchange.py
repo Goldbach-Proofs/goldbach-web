@@ -26,7 +26,6 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -34,8 +33,6 @@ import unittest
 from unittest.mock import patch
 
 from tests import ROOT
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
 from deploy.web.control_plane import agent_exchange, policy
 from deploy.web.control_plane.router import ControlPlane

@@ -3,15 +3,11 @@
 from __future__ import annotations
 
 import json
-import sys
 import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from tests import ROOT
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
 from deploy.web.control_plane import policy  # noqa: E402
 from deploy.web.control_plane.store import PlatformStore, StoreError  # noqa: E402

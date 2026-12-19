@@ -5,12 +5,12 @@ import os
 import unittest
 from unittest.mock import patch
 
-from tests.control_plane import test_control_plane_integration as control
+from tests.support.runtime import RuntimeFixture
 
 
 class RuntimeAssetTests(unittest.TestCase):
     def setUp(self):
-        self.site = control.ControlPlaneIntegrationTests()
+        self.site = RuntimeFixture()
         self.site.setUp()
         self.addCleanup(self.site.tearDown)
         self.app = self.site.rt.current_app

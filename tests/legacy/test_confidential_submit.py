@@ -15,8 +15,6 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tests import DEPLOY, ROOT
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 if str(DEPLOY) not in sys.path:
     sys.path.insert(0, str(DEPLOY))
 

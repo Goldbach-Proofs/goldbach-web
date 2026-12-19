@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from tests.control_plane import test_control_plane_integration as control
+from tests.support.runtime import RuntimeFixture
 
 from web import logging_util
 
@@ -17,7 +17,7 @@ from web import logging_util
 class RuntimeAccessTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {"LOG_DIR": ""}))
-        self.site = control.ControlPlaneIntegrationTests()
+        self.site = RuntimeFixture()
         self.site.setUp()
         self.addCleanup(self.site.tearDown)
         self.rt = self.site.rt

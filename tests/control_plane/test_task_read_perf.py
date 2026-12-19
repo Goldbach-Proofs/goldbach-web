@@ -13,8 +13,9 @@ from deploy.web.control_plane import _task_reads
 from deploy.web.control_plane.store import PlatformStore, StoreError
 from ops.bench_task_reads import NOW, seed, tid
 
-from tests.storage import test_postgres_core as pg
-from tests.storage.test_sqlite_3db_lifecycle import bootstrap, raw_copy
+from ops.postgres_core.schema import ident
+from tests.support import postgres as pg
+from tests.support.sqlite import bootstrap, raw_copy
 
 
 class CatalogueChecks:
@@ -272,7 +273,7 @@ class PostgresCatalogueTests(CatalogueChecks, unittest.TestCase):
         self.addCleanup(core_postgres.close_pools)
         self.store = self.enterContext(closing(PlatformStore(self.parent / "vault", three_db_dir=self.work)))
         self.other = self.enterContext(closing(psycopg.connect(pg.TEST_DSN, autocommit=True)))
-        self.other.execute(f"SET search_path TO {pg.ident(self.schema)}")
+        self.other.execute(f"SET search_path TO {ident(self.schema)}")
         self.clock = self.enterContext(patch("time.time", return_value=NOW))
 
 

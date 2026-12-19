@@ -12,7 +12,7 @@ from deploy.web.control_plane.three_db import TASK_EVENT, check_desks
 from deploy.web.desk.three_db_lifecycle import CORE, ACTIVITY, LifecycleError
 
 from tests.storage import test_sqlite_3db_bridge as synthetic
-from tests.storage.test_sqlite_3db_lifecycle import bootstrap, database, raw_copy, CUT
+from tests.support.sqlite import bootstrap, database, raw_copy, CUT
 
 
 class PlatformTests(unittest.TestCase):

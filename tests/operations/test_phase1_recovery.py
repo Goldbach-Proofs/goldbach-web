@@ -12,7 +12,7 @@ from ops import phase1_recovery as recovery, phase1_writer as writer, switch_cor
 from ops.sqlite_3db import convert, schema
 
 from tests.operations import test_phase1_catalogue as fixtures, test_phase1_release as release
-from tests.storage.test_sqlite_3db_staging import add_staging_desks
+from tests.support.snapshots import add_staging_desks
 
 
 class RecoveryTests(release.ApprovalFixture):

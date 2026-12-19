@@ -21,8 +21,6 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from tests import DEPLOY, ROOT
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
 from deploy.web.control_plane import policy
 from deploy.web.control_plane.router import ControlPlane

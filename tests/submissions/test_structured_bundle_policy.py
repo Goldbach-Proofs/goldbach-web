@@ -3,12 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-import sys
 import unittest
 
-from tests import ROOT
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
 from deploy.web.control_plane import policy  # noqa: E402
 from deploy.web.desk.protocol import MAX_PROOF_FILE_BYTES, submission_files_digest, valid_folder_submission  # noqa: E402

@@ -18,9 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tests import DEPLOY, ROOT
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+from tests import DEPLOY
 if str(DEPLOY) not in sys.path:
     sys.path.insert(0, str(DEPLOY))
 

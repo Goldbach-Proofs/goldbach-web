@@ -5,7 +5,7 @@ import sqlite3
 from deploy import donations
 from ops.prepare_sqlite_3db import prepare
 
-from tests.storage.test_sqlite_3db_migration import SnapshotFixture
+from tests.support.snapshots import SnapshotFixture
 
 
 class DonationSyncTests(SnapshotFixture):

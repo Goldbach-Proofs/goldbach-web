@@ -11,7 +11,8 @@ from deploy.web.control_plane import bridge, policy
 from deploy.web.control_plane.store import PlatformStore
 from deploy.web.desk.protocol import submission_files_digest
 
-from tests.storage import test_postgres_core as pg, test_sqlite_3db_bridge as fixture
+from tests.storage import test_sqlite_3db_bridge as fixture
+from tests.support import postgres as pg
 
 
 class ArchiveReceiptTests(unittest.TestCase):

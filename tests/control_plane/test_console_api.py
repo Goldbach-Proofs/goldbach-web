@@ -16,9 +16,10 @@ from deploy.web.control_plane.router import ControlPlane
 from deploy.web.control_plane.store import PlatformStore
 from deploy.web.desk.workbench import online_counts
 
-from tests.storage import test_postgres_core as pg
+from tests.support import postgres as pg
+from tests.support.http_site import ThreeDatabaseHTTPFixture
 from tests.control_plane.test_control_plane_governance import _FakeHandler
-from tests.storage.test_sqlite_3db_lifecycle import bootstrap, raw_copy
+from tests.support.sqlite import bootstrap, raw_copy
 
 
 def request(router, path, token="", status=200):
@@ -544,7 +545,7 @@ class ThreeDatabaseConsoleTests(unittest.TestCase):
 
 
 @unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL test database")
-class PostgresConsoleTests(pg.PostgresFixture, pg.http.ThreeDatabaseHTTPFixture):
+class PostgresConsoleTests(pg.PostgresFixture, ThreeDatabaseHTTPFixture):
     def test_console_reads_active_postgres_core(self):
         store = self.rt.current_app.CONTROL_PLANE.store
         tokens = {role: store.issue_token("console-" + role, [role])["token"] for role in ("admin", "publish")}

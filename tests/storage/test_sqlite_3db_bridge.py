@@ -17,7 +17,7 @@ from deploy.web.control_plane.three_db import callback_reader
 from deploy.web.desk.protocol import submission_files_digest
 from deploy.web.desk.three_db_lifecycle import CORE
 
-from tests.storage.test_sqlite_3db_lifecycle import bootstrap, database, raw_copy
+from tests.support.sqlite import bootstrap, database, raw_copy
 
 
 HEAD = "a" * 40

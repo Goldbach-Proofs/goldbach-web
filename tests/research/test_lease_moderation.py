@@ -18,8 +18,8 @@ from deploy.web.desk.postgres_scope import PostgresDesk
 from deploy.web.desk.protocol import fleet_pass
 from deploy.web.desk.three_db_lifecycle import CORE
 
-from tests.storage import test_postgres_core as pg
-from tests.storage.test_sqlite_3db_lifecycle import bootstrap, database, raw_copy
+from tests.support import postgres as pg
+from tests.support.sqlite import bootstrap, database, raw_copy
 
 
 SECRET = b"synthetic-lease-secret"

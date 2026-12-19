@@ -11,7 +11,7 @@ from unittest.mock import patch
 from deploy.web.desk import display_reads
 from deploy.web.desk.three_db_lifecycle import Lifecycle, LifecycleError
 
-from tests.storage.test_sqlite_3db_lifecycle import bootstrap, database, raw_copy
+from tests.support.sqlite import bootstrap, database, raw_copy
 
 
 KEY = ("goldbach", 3600)

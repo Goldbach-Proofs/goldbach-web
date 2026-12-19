@@ -8,8 +8,8 @@ from ops import prepare_sqlite_3db as working
 from ops import verify_sqlite_3db as independent
 from ops.sqlite_3db import convert
 
-from tests.storage.test_sqlite_3db_migration import SnapshotFixture
-from tests.storage.test_sqlite_3db_staging import add_staging_desks
+from tests.support.snapshots import SnapshotFixture
+from tests.support.snapshots import add_staging_desks
 
 
 class StagingAuditTests(SnapshotFixture):

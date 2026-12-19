@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT))
 from deploy.desk import Desk, WORKBENCH_WINDOW
 from deploy.web.control_plane import console
 from deploy.web.control_plane.store import PlatformStore
-from tests.storage.test_sqlite_3db_lifecycle import bootstrap, raw_copy
+from tests.support.sqlite import bootstrap, raw_copy
 
 DESKS = ["goldbach", "erdos"] + [f"desk{i}" for i in range(14)]
 

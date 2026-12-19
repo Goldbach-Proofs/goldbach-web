@@ -11,8 +11,8 @@ from deploy.web import core_postgres
 from deploy.web.control_plane import ci_v4, policy
 from deploy.web.control_plane.store import PlatformStore, StoreError
 
-from tests.storage.test_postgres_core import PostgresFixture, TEST_DSN
-from tests.storage.test_sqlite_3db_lifecycle import bootstrap, raw_copy
+from tests.support.postgres import PostgresFixture, TEST_DSN
+from tests.support.sqlite import bootstrap, raw_copy
 
 
 class ProofPublicationTests(unittest.TestCase):

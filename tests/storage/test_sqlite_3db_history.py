@@ -8,7 +8,7 @@ from unittest.mock import patch
 from ops import audit_sqlite_3db_history as history
 from ops.sqlite_3db import convert, files
 
-from tests.storage.test_sqlite_3db_migration import SnapshotFixture
+from tests.support.snapshots import SnapshotFixture
 
 
 class HistoryTests(SnapshotFixture):

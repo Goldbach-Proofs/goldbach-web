@@ -5,11 +5,12 @@ from contextlib import closing
 import json
 import unittest
 
-from tests.storage import test_postgres_core as pg
+from tests.support import postgres as pg
+from tests.support.http_site import ThreeDatabaseHTTPFixture
 
 
 @unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL test database")
-class PublicReadTests(pg.PostgresFixture, pg.http.ThreeDatabaseHTTPFixture):
+class PublicReadTests(pg.PostgresFixture, ThreeDatabaseHTTPFixture):
     def get(self, name):
         status, _, body = self._req("GET", "/api/frontend/" + name)
         self.assertEqual(status, 200)

@@ -6,13 +6,9 @@ import io
 import json
 from pathlib import Path
 import sqlite3
-import sys
 import tempfile
 import unittest
 
-from tests import ROOT
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
 from deploy.web.control_plane import policy, scoring_tiers
 from deploy.web.control_plane.router import ControlPlane
@@ -454,7 +450,7 @@ class ScoringTiersModeBindingTest(unittest.TestCase):
         from deploy.web.control_plane import init_control_plane
         from deploy.web.desk.protocol import contributor_pass
         from deploy.web.desk.three_db_lifecycle import ACTIVITY, CORE
-        from tests.storage.test_sqlite_3db_lifecycle import bootstrap, database, raw_copy
+        from tests.support.sqlite import bootstrap, database, raw_copy
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

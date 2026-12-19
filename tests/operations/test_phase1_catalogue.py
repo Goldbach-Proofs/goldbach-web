@@ -19,7 +19,7 @@ from ops.phase1_catalogue import stage_catalogue
 from ops.serve_sqlite_3db import catalogue
 from ops.sqlite_3db import convert, files
 
-from tests.storage.test_sqlite_3db_lifecycle import bootstrap, database, raw_copy
+from tests.support.sqlite import bootstrap, database, raw_copy
 
 
 def write(path, value):

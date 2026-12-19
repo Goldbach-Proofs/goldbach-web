@@ -15,8 +15,8 @@ from deploy.web import core_postgres as core
 from deploy.web.desk import three_db as adapter
 from deploy.web.desk.three_db_lifecycle import ACTIVITY, CORE, LifecycleError
 
-from tests.storage import test_postgres_core as pg
-from tests.storage.test_sqlite_3db_lifecycle import bootstrap, raw_copy
+from tests.support import postgres as pg
+from tests.support.sqlite import bootstrap, raw_copy
 
 
 class DeskWriterTests(unittest.TestCase):

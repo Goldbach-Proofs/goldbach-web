@@ -12,7 +12,7 @@ from deploy.desk import Desk, contributor_pass
 from ops.phase1_reverse import export
 from ops.prepare_sqlite_3db import prepare
 
-from tests.storage.test_sqlite_3db_migration import SnapshotFixture
+from tests.support.snapshots import SnapshotFixture
 
 
 SECRET = b'synthetic-3db-test-secret'

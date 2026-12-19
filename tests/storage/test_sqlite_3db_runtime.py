@@ -11,7 +11,7 @@ from deploy.web.desk.three_db_lifecycle import LifecycleError
 from ops.prepare_sqlite_3db import prepare
 from ops.sqlite_3db import files
 
-from tests.storage.test_sqlite_3db_migration import SnapshotFixture
+from tests.support.snapshots import SnapshotFixture
 
 
 class RuntimeTests(SnapshotFixture):

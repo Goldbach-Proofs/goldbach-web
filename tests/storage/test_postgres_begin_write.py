@@ -125,8 +125,8 @@ class PostgresWriterTimeoutTests(unittest.TestCase):
 class PostgresAuthorizationTests(unittest.TestCase):
     def test_waiting_authentication_sees_the_revocation_that_releases_the_lock(self):
         from deploy.web.control_plane.store import PlatformStore, StoreError
-        from tests.storage.test_postgres_core import PostgresFixture
-        from tests.storage.test_sqlite_3db_lifecycle import bootstrap, raw_copy
+        from tests.support.postgres import PostgresFixture
+        from tests.support.sqlite import bootstrap, raw_copy
 
         self.parent = Path(self.enterContext(TemporaryDirectory()))
         self.work, creds = self.parent / "work", self.parent / "creds"

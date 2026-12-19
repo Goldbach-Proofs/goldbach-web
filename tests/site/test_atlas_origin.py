@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from deploy.web import handler_get, metrics
-from tests.storage.test_three_db_http import ThreeDatabaseHTTPFixture
+from tests.support.http_site import ThreeDatabaseHTTPFixture
 
 
 class EncodedBoardTest(unittest.TestCase):

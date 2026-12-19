@@ -14,8 +14,8 @@ from unittest.mock import Mock, patch
 from deploy.desk import Desk
 from deploy.web import board, core_postgres
 
-from tests.storage import test_postgres_core as pg
-from tests.storage.test_sqlite_3db_lifecycle import bootstrap, raw_copy
+from tests.support import postgres as pg
+from tests.support.sqlite import bootstrap, raw_copy
 
 
 class PeerPrefetchTests(unittest.TestCase):

@@ -13,7 +13,7 @@ from unittest.mock import patch
 from ops import phase1_writer
 from ops.snapshots import snapshot
 
-from tests.storage.test_sqlite_3db_migration import SnapshotFixture
+from tests.support.snapshots import SnapshotFixture
 
 from tests import DEPLOY, ROOT
 

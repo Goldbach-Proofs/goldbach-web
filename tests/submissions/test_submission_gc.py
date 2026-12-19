@@ -4,14 +4,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import sys
 import tempfile
 import time
 import unittest
 
-from tests import ROOT
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
 from deploy.web.control_plane.ci_v4 import CiV4Client, CiV4Dispatcher
 from deploy.web.control_plane.store import PlatformStore

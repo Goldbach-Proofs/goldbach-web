@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import sys
 
-from tests.storage.test_sqlite_3db_migration import SnapshotFixture
+from tests.support.snapshots import SnapshotFixture
 
 from tests import ROOT
 SHA = 'e' * 40
