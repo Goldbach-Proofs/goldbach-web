@@ -14,6 +14,7 @@ import time
 import unittest
 
 from ops import phase1_writer as writer
+from ops.sqlite_3db.schema import create_agent_exchange
 
 if __package__:
     from .test_phase1_release import ApprovalFixture, ROOT, SHA
@@ -149,7 +150,13 @@ class ThreeDatabaseReleaseTests(ApprovalFixture):
             headers = {'Host': 'www.goldbach.tech'}
             if self.env == 'staging' and authenticated:
                 headers['Authorization'] = BASIC
-            conn.request(method, path, body=data, headers=headers)
+            try:
+                conn.request(method, path, body=data, headers=headers)
+            except BrokenPipeError:
+                # A standby slot may send its 503 and close after reading just
+                # the headers. Still require a complete response on this socket.
+                if status != 503 or not data:
+                    raise
             response = conn.getresponse()
             body = response.read()
             self.assertEqual(response.status, status, (path, body[:220]))
@@ -165,6 +172,11 @@ class ThreeDatabaseReleaseTests(ApprovalFixture):
 
     def ordinary_release(self):
         self.approve()
+        if self.env == 'staging':
+            # Preview warms every desk even when the shared settings table
+            # has no impact rewards. Keep the older layout in the other run.
+            with closing(sqlite3.connect(self.work / 'goldbach.sqlite3')) as db, db:
+                create_agent_exchange(db)
         self.switch('blue')
         old = self.start('blue', SHA)
         self.healthy_home(self.active)
