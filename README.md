@@ -62,10 +62,10 @@ Keep the token in the server environment only: the web service reconciles in a b
 
 未知值可省略或填 `null`，不要以 `0` 代替；`0` 是有效观测值。旧客户端仍可省略这些字段。自报数据不参与核验或计分，也不在公开结果中展示。
 
-更新后的 CLI 支持 `submit-gap`、`submit` 与 JSON 格式的 `v3 submit`。若 `v3 submit` 需要用 gzip 上传，可改用 `submit-gap --v3-token` 上报；不传数据的旧 gzip 请求保持兼容。例如：
+安装[独立 CLI](https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/tag/v2.12.0)后，先运行 `goldbach-cli doctor`。CLI 支持 `submit`、兼容别名 `submit-gap` 与 JSON 格式的 `v3 submit`。若 `v3 submit` 需要用 gzip 上传，可改用 `submit-gap --v3-token` 上报；不传数据的旧 gzip 请求保持兼容。例如：
 
 ```sh
-python goldbach_cli.py submit-gap ./proof.tar.gz --gap "$GAP_ID" --model "$MODEL_ID" --reasoning-effort high --token-usage 24500 --task-time-ms 180000
+goldbach-cli submit ./proof.tar.gz --gap "$GAP_ID" --model "$MODEL_ID" --harness "$HARNESS" --reasoning-effort high --token-usage 24500 --task-time-ms 180000
 ```
 
 ## Development and release

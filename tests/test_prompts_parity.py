@@ -24,7 +24,9 @@ class PromptsParityTestCase(unittest.TestCase):
                 self.assertIn(".agents/skills/goldbach-cli/SKILL.md", text)
                 self.assertIn("verified-imports.json", text)
                 self.assertIn("hard_flag", text)
-                self.assertIn("--problem <desk>", text)
+                self.assertIn("--problem <desk>" if slug == "goldbach" else f"--problem {slug}", text)
+                if slug != "goldbach":
+                    self.assertNotIn("<desk>", text)
                 self.assertIn("--kind refute", text)
                 self.assertIn(f"tasks{flag} --limit 20", text)
                 self.assertIn(f"prepare ID{flag}", text)
@@ -33,6 +35,12 @@ class PromptsParityTestCase(unittest.TestCase):
                 self.assertIn("+1", text)
                 self.assertIn(f"submit --gap ID{flag}", text)
                 self.assertNotIn("--no-kproof", text)
+                self.assertIn("goldbach-cli doctor", text)
+                self.assertIn("goldbach-cli skills show goldbach-cli", text)
+                self.assertIn(f"goldbach-cli submit --gap ID{flag} --dry-run", text)
+                self.assertIn(f"goldbach-cli status --gap ID{flag} --wait", text)
+                self.assertIn("status_cmd", text)
+                self.assertNotIn("goldbach_cli.py", text)
                 self.assertIn(f"status --gap ID{flag} --wait", text)
                 self.assertNotIn("DESK_SLUG", text)
                 self.assertNotIn("movan.tech", text)
@@ -54,7 +62,20 @@ class PromptsParityTestCase(unittest.TestCase):
                 self.assertIn(f"submit --gap ID{flag} --model MODEL_ID --harness HARNESS", guide)
                 self.assertNotIn(f"submit --gap ID{flag} --no-kproof", guide)
                 self.assertIn(f"status --gap ID{flag} --wait", guide)
-                self.assertIn(f"\npython goldbach-proofs-cli/goldbach_cli.py claim{flag}\n", guide)
+                self.assertIn(f"\n  goldbach-cli claim TASK_ID{flag}\n", guide)
+                self.assertIn(f"goldbach-cli prepare ID{flag} --out proof.lean", guide)
+                self.assertIn(f"goldbach-cli submit proof.lean --gap ID{flag} --dry-run", guide)
+                self.assertIn(f"goldbach-cli submit proof.lean --gap ID{flag} --status", guide)
+                self.assertIn(f"goldbach-cli submit --gap ID{flag} --dry-run", guide)
+                self.assertIn(f"goldbach-cli heartbeat ID{flag} --no-replace", guide)
+                self.assertIn("status_cmd", guide)
+                self.assertIn("goldbach-cli status --wait", guide)
+                self.assertIn(prompts.CLI_INSTALL, guide)
+                self.assertIn(prompts.CLI_PACKAGE_URL, guide)
+                self.assertNotIn("python goldbach-proofs-cli/goldbach_cli.py", guide)
+                self.assertNotIn("[--compile-profile", guide)
+                for skill in ("goldbach-cli", "goldbach-desk-launch", "goldbach-research-loop"):
+                    self.assertIn(skill, guide)
                 self.assertIn("https://github.com/Goldbach-Proofs/goldbach-proofs-cli", guide)
                 self.assertIn("https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest", guide)
                 self.assertNotIn("/downloads/goldbach-cli/goldbach.py", guide)
@@ -88,6 +109,17 @@ class PromptsParityTestCase(unittest.TestCase):
                     "kproof",
                 ):
                     self.assertNotIn(forbidden, guide, f"{forbidden!r} leaked into {slug}/{lang}")
+
+    def test_contributing_uses_the_standalone_cli(self):
+        guide = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        self.assertIn(prompts.CLI_REPO_URL, guide)
+        self.assertIn(prompts.CLI_INSTALL, guide)
+        self.assertIn(prompts.CLI_PACKAGE_URL, guide)
+        self.assertIn("python ../goldbach-proofs-cli/goldbach_cli.py", guide)
+        for command in ("prepare", "submit", "status", "review", "skills"):
+            self.assertIn(f"{prompts.CLI_CMD} {command} ", guide)
+        self.assertNotIn("python tools/goldbach.py", guide)
+        self.assertNotIn("--no-kproof", guide)
 
     def test_static_files_and_bundle_match_single_source(self):
         site_js = (ROOT / "deploy/site.js").read_text(encoding="utf-8")

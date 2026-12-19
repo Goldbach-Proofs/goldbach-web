@@ -151,6 +151,15 @@ class WebModulesTests(unittest.TestCase):
             self.assertEqual(payload["cli"]["download_url"], "https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest")
             self.assertEqual(payload["cli"]["legacy_shim_url"], "https://staging.goldbach.tech/downloads/goldbach-cli/goldbach.py")
             self.assertGreaterEqual(len(payload["skills"]), 4)
+            bundled = {
+                row["id"]: row["path"] for row in payload["skills"]
+                if row["repo"] == "Goldbach-Proofs/goldbach-proofs-cli"
+            }
+            self.assertEqual(bundled, {
+                name: f".agents/skills/{name}"
+                for name in ("goldbach-cli", "goldbach-desk-launch", "goldbach-research-loop")
+            })
+            self.assertNotIn("goldbach-research-tasks", {row["id"] for row in payload["skills"]})
             self.assertEqual(payload["lean_toolkits"]["total_modules"], 4)
 
             (snap / "tools-manifest.json").write_text(json.dumps({
@@ -664,6 +673,9 @@ class WebModulesTests(unittest.TestCase):
         ast.parse(shim_text, filename="goldbach.py")
         self.assertIn("https://github.com/Goldbach-Proofs/goldbach-proofs-cli", shim_text)
         self.assertIn("goldbach_cli.py", shim_text)
+        self.assertIn("goldbach-cli doctor", shim_text)
+        self.assertIn("goldbach-cli skills list", shim_text)
+        self.assertIn("SHA256SUMS.txt", shim_text)
 
         with tempfile.TemporaryDirectory() as folder:
             shim_file = Path(folder) / "goldbach.py"
