@@ -4252,7 +4252,7 @@ class PlatformStore:
         savepoint = "impact_settlement"
         self._conn.execute(f"SAVEPOINT {savepoint}")
         try:
-            sources = self.read_submission_files(submission_id)
+            sources = self.read_submission_files(submission_id, as_paths=True)
             result = impact_score.settle(
                 self._conn,
                 desk=task["desk"],

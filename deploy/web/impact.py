@@ -11,7 +11,7 @@ import hashlib
 import json
 import sqlite3
 
-from .dep_overlay import parse_lean_imports
+from .dep_overlay import parse_lean_imports, parse_lean_imports_file
 
 
 KEY_ROOT = "impact:v1:"
@@ -21,9 +21,7 @@ REWARD_PREFIX = KEY_ROOT + "r:"
 
 def tables_ready(conn):
     """The shared settings table owns all impact records; no DDL is needed."""
-    return conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_plane_settings'"
-    ).fetchone() is not None
+    return conn.execute("PRAGMA table_info(control_plane_settings)").fetchone() is not None
 
 
 def module_from_path(path):
@@ -45,9 +43,13 @@ def direct_imports(sources):
         name = str(path).replace("\\", "/")
         if not name.endswith(".lean"):
             continue
-        raw = Path(value).read_bytes() if isinstance(value, Path) else value
-        text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8", errors="replace")
-        for imported in parse_lean_imports(text):
+        if isinstance(value, Path):
+            imported_names = parse_lean_imports_file(value)
+        else:
+            raw = value
+            text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8", errors="replace")
+            imported_names = parse_lean_imports(text)
+        for imported in imported_names:
             if imported not in own_modules:
                 found.setdefault(imported, []).append(module_from_path(name))
     return {name: sorted(set(parents)) for name, parents in sorted(found.items())}
