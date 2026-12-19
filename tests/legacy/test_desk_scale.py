@@ -228,10 +228,13 @@ class DeskScaleTest(DeskServerTestCase):
                     if mode == "fleet":
                         ticket = fleet_pass(self.secret, "lab", int(time.time()) + 3600)
 
+                    # Keep each simulated client on its original network throughout
+                    # the lease. Otherwise both waves share one loopback rate bucket.
+                    ips = ["192.0.2.200" if ticket else f"192.0.2.{i + 1}" for i in range(SESSIONS)]
+
                     def claim(i):
                         handle = "lab" if ticket else f"researcher-{i}"
-                        ip = "192.0.2.200" if ticket else f"192.0.2.{i + 1}"
-                        return self.request(api + "claim", {"handle": handle}, ticket=ticket, ip=ip, expected=201)
+                        return self.request(api + "claim", {"handle": handle}, ticket=ticket, ip=ips[i], expected=201)
 
                     claims = self.wave(pool, mode, "claims", claim)
                     tokens = [item["lease"]["token"] for item in claims]
@@ -248,12 +251,16 @@ class DeskScaleTest(DeskServerTestCase):
                     self.assertEqual(set(status["assignments"]), gaps)
                     self.assertEqual(status["active"], SESSIONS)
                     if ticket:
-                        self.request(api + "claim", {"handle": "lab"}, ticket=ticket, expected=429)
-                        self.request(api + "claim", {"handle": "outsider"}, ticket=ticket, expected=401)
-                    self.wave(pool, mode, "renewals", lambda i: self.request(api + "beat", {}, token=tokens[i]))
-                    self.wave(pool, mode, "submissions", lambda i: self.request(
-                        api + "submit", {"pr": i + 1, "head": f"{i + 1:040x}", "agent": {"model": "test-model", "harness": "codex"}}, token=tokens[i],
-                    ))
+                        self.request(api + "claim", {"handle": "lab"}, ticket=ticket, ip=ips[0], expected=429)
+                        self.request(api + "claim", {"handle": "outsider"}, ticket=ticket, ip=ips[0], expected=401)
+
+                    def lease_request(i, action, body):
+                        return self.request(api + action, body, token=tokens[i], ip=ips[i])
+
+                    self.wave(pool, mode, "renewals", lambda i: lease_request(i, "beat", {}))
+                    self.wave(pool, mode, "submissions", lambda i: lease_request(i, "submit", {
+                        "pr": i + 1, "head": f"{i + 1:040x}", "agent": {"model": "test-model", "harness": "codex"},
+                    }))
                     pending = []
                     for _ in range(0, SESSIONS, QUEUE_BATCH):
                         page = self.request(api + "pending", {}, signed=True)["pending"]
@@ -263,9 +270,7 @@ class DeskScaleTest(DeskServerTestCase):
                     self.assertEqual({row["gap"] for row in pending}, gaps)
                     self.assertEqual({row["pr"] for row in pending}, set(range(1, SESSIONS + 1)))
                     self.assertEqual(self.request(api + "pending", {}, signed=True)["pending"], [])
-                    self.wave(pool, mode, "returns", lambda i: self.request(
-                        api + "release", {"reason": "abandoned"}, token=tokens[i],
-                    ))
+                    self.wave(pool, mode, "returns", lambda i: lease_request(i, "release", {"reason": "abandoned"}))
                     self.assertEqual(self.request("/fixture-status")["desk"]["active"], 0)
 
     def test_parallel_problems_keep_independent_leases_and_verdicts(self):
@@ -319,13 +324,14 @@ class DeskScaleTest(DeskServerTestCase):
     def test_simultaneous_fleet_claims_and_submissions_across_problems(self):
         paths = ["", *(f"/problems/{slug}" for slug in PROBLEMS)]
         ticket = fleet_pass(self.secret, "lab", int(time.time()) + 3600)
+        fleet_ip = "192.0.2.7"
         expected_claims = Counter(paths[i % len(paths)] for i in range(SESSIONS))
         quota = max(1, QUEUE_BATCH // len(paths))
 
         def claim(i):
             path = paths[i % len(paths)]
             result = self.request(path + "/api/desk/claim", {"handle": "lab"},
-                                  ticket=ticket, ip="192.0.2.7", expected=201)
+                                  ticket=ticket, ip=fleet_ip, expected=201)
             return path, result["lease"]["token"], result["gap"]["id"]
 
         with ThreadPoolExecutor(max_workers=SESSIONS) as pool:
@@ -342,7 +348,9 @@ class DeskScaleTest(DeskServerTestCase):
                 self.assertTrue(set(expected) <= catalogue)
                 self.assertEqual(len(set(expected)), min(len(expected), len(catalogue)))
             self.wave(pool, f"{len(paths)} problems", "submissions", lambda i: self.request(
-                claims[i][0] + "/api/desk/submit", {"pr": i + 1, "head": f"{i + 1:040x}", "agent": {"model": "test-model", "harness": "codex"}}, token=claims[i][1]
+                claims[i][0] + "/api/desk/submit",
+                {"pr": i + 1, "head": f"{i + 1:040x}", "agent": {"model": "test-model", "harness": "codex"}},
+                token=claims[i][1], ip=fleet_ip,
             ))
             queued = []
             remaining = expected_claims.copy()
@@ -357,7 +365,7 @@ class DeskScaleTest(DeskServerTestCase):
             self.assertCountEqual(queued, [(i + 1, gap) for i, (_, _, gap) in enumerate(claims)])
             self.assertEqual(self.request("/api/desk/pending", {}, signed=True)["pending"], [])
             self.wave(pool, f"{len(paths)} problems", "returns", lambda i: self.request(
-                claims[i][0] + "/api/desk/release", {"reason": "abandoned"}, token=claims[i][1]
+                claims[i][0] + "/api/desk/release", {"reason": "abandoned"}, token=claims[i][1], ip=fleet_ip
             ))
         for path in paths:
             self.assertEqual(self.request(path + "/fixture-status")["desk"]["active"], 0)
