@@ -19,6 +19,7 @@ from tests import ROOT, enable_deploy_imports
 enable_deploy_imports()
 
 from deploy import ban_actor, desk as desk_mod, github_identity
+from deploy.web.desk import moderation
 from deploy.web.handler_post import PostRoutesMixin
 from tests.legacy import _legacy_cli_fixture as cli
 
@@ -833,9 +834,13 @@ class ConfidentialDeskAndModerationTests(unittest.TestCase):
         self.assertEqual(r_status, 403)
         self.assertTrue(r_err["permanent"])
 
-        # Admin CLI ban_actor.py --unban lifts the permanent ban cleanly.
+        # Same-size writes can share the same modification time. Warm the cache
+        # under a fixed signature and require the admin command to invalidate it.
+        self.enterContext(patch.object(moderation, "_moderation_file_sig", return_value=("same",)))
+        self.assertTrue(self.desk.ban_status(90001, "freshname", t_ban + 365 * 86400)["permanent"])
         out = io.StringIO()
-        with patch.object(sys, "argv", ["ban_actor.py", "--state-dir", str(self.state_dir), "--unban", "--uid", "90001"]),              contextlib.redirect_stdout(out):
+        argv = ["ban_actor.py", "--state-dir", str(self.state_dir), "--unban", "--uid", "90001"]
+        with patch.object(sys, "argv", argv), contextlib.redirect_stdout(out):
             ban_actor.main()
         self.assertTrue(json.loads(out.getvalue())["unbanned"])
         self.assertIsNone(self.desk.ban_status(90001, "freshname", t_ban + 365 * 86400))

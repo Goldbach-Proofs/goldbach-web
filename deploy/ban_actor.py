@@ -11,9 +11,11 @@ from pathlib import Path
 if __package__:
     from . import admin_db
     from .desk import canonical_handle
+    from .web.desk.moderation import _invalidate_ban_cache
 else:
     import admin_db
     from desk import canonical_handle
+    from web.desk.moderation import _invalidate_ban_cache
 
 
 def open_moderation(state_dir):
@@ -164,6 +166,11 @@ def main():
                     removed += conn.execute("DELETE FROM actor_bans WHERE handle = ?", (handle,)).rowcount
                     conn.execute("DELETE FROM actor_strikes WHERE handle = ?", (handle,))
                 print(json.dumps({"unbanned": True, "github_uid": uid, "handle": handle, "removed": removed}))
+
+    # A caller can run main() in a process that already serves this legacy DB.
+    # Two rapid writes can have identical file metadata even after commit.
+    if not args.environment:
+        _invalidate_ban_cache(admin_db.state_dir(args, parser) / "actor-moderation.sqlite3")
 
 
 if __name__ == "__main__":
