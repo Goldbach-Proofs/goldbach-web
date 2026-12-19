@@ -1,0 +1,211 @@
+"""Short reads must not exhaust the core pool or split a task's visibility snapshot."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from threading import Event
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from deploy.web import core_postgres as core
+from deploy.web.control_plane import _task_reads
+from deploy.web.control_plane.router import ControlPlane
+from deploy.web.control_plane.store import PlatformStore
+from deploy.web.core_pool import NoSpareSession, SessionPool
+
+from tests.support import postgres as pg
+from tests.support.sqlite import bootstrap, raw_copy
+
+requires_pg = unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL test database")
+
+
+class ShortReaderTests(unittest.TestCase):
+    def start(self, *, postgres=False):
+        self.parent = Path(self.enterContext(TemporaryDirectory()))
+        self.work = self.parent / "work"
+        self.work.mkdir()
+        raw_copy(self.work)
+        (self.work / "workspace.json").write_text(json.dumps(bootstrap(self.work)), encoding="utf-8")
+        if postgres:
+            creds = self.parent / "credentials"
+            creds.mkdir()
+            self.enterContext(patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(creds), GOLDBACH_PG_POOL_SIZE="4"))
+            pg.PostgresFixture.configure_core(self, creds)
+            core.close_pools()
+            self.addCleanup(core.close_pools)
+        self.store = PlatformStore(self.parent / "vault", three_db_dir=self.work)
+        self.addCleanup(self.store.close)
+        self.worker = self.enterContext(ThreadPoolExecutor(1))
+        return self.store
+
+    def short_connection(self):
+        with self.store._read_core(short=True) as db:
+            return db
+
+    def test_last_slot_is_reserved_and_closed_pool_is_an_error(self):
+        pool = SessionPool(1, 0, 60, 600)
+        with self.assertRaises(NoSpareSession):
+            pool.checkout((), self.fail, None, spare_only=True)
+        self.assertEqual(pool.stats()["timeouts"], 0)
+        pool.close()
+        with self.assertRaisesRegex(sqlite3.OperationalError, "closed"):
+            pool.checkout((), self.fail, None, spare_only=True)
+
+    def test_sqlite_point_reads_keep_the_platform_connection_under_contention(self):
+        store = self.start()
+        ready = Event()
+
+        def read():
+            ready.set()
+            return self.short_connection()
+
+        with patch.object(store.three_db_lifecycle, "_db", side_effect=AssertionError("unexpected checkout")):
+            with store._lock:
+                pending = self.worker.submit(read)
+                self.assertTrue(ready.wait(5))
+            self.assertIs(pending.result(timeout=5), store._conn)
+
+    @requires_pg
+    def test_disabled_full_and_last_slot_reuse_the_writer_without_a_pool_wait(self):
+        store = self.start(postgres=True)
+        self.assertIs(self.short_connection(), store._conn)
+        connect = core.connect
+        unavailable = Event()
+
+        def borrow(*args, **kwargs):
+            try:
+                return connect(*args, **kwargs)
+            except NoSpareSession:
+                unavailable.set()
+                raise
+
+        for size, busy in ((0, 0), (1, 0), (3, 2), (3, 3)):
+            with self.subTest(size=size, busy=busy), ExitStack() as stack:
+                core.close_pools()
+                stack.enter_context(patch.dict(os.environ, GOLDBACH_PG_POOL_SIZE=str(size), GOLDBACH_PG_POOL_WAIT="0"))
+                for _ in range(busy):
+                    stack.enter_context(store._read_core())
+                unavailable.clear()
+                with patch.object(core, "connect", borrow), store._lock:
+                    pending = self.worker.submit(self.short_connection)
+                    self.assertTrue(unavailable.wait(5))
+                    self.assertFalse(pending.done())
+                self.assertIs(pending.result(timeout=5), store._conn)
+                stats = core.pool_stats() or {}
+                self.assertEqual(stats.get("timeouts", 0), 0)
+                self.assertEqual(stats.get("opened", 0), busy)
+
+    @requires_pg
+    def test_rollback_reuse_and_shutdown_do_not_retry_the_reader_body(self):
+        store = self.start(postgres=True)
+        core.close_pools()
+        seen = []
+
+        def read(action):
+            with store._read_core(short=True) as db:
+                self.assertIsNot(db, store._conn)
+                seen.append(db.pg)
+                self.assertEqual(db.execute("PRAGMA query_only").fetchone()[0], 1)
+                if action == "error":
+                    db.execute("SELECT 1/0")
+                if action == "body":
+                    raise NoSpareSession("body")
+                if action == "close":
+                    core.close_pools()
+                return db.execute("SELECT 1").fetchone()[0]
+
+        with store._lock:
+            with self.assertRaisesRegex(sqlite3.OperationalError, "22012"):
+                self.worker.submit(read, "error").result(timeout=5)
+            self.assertEqual(core.pool_stats()["busy"], 0)
+            with self.assertRaisesRegex(NoSpareSession, "body"):
+                self.worker.submit(read, "body").result(timeout=5)
+            self.assertEqual(self.worker.submit(read, "close").result(timeout=5), 1)
+        self.assertEqual(len(seen), 3)
+        self.assertTrue(all(pg is seen[0] for pg in seen))
+        self.assertTrue(seen[0].closed)
+
+    @requires_pg
+    def test_missing_or_mismatched_workspace_and_permission_errors_propagate(self):
+        store = self.start(postgres=True)
+        with store._lock:
+            for binding in (None, (("core_" + "0" * 32, store._conn.workspace), False)):
+                with patch.object(core, "_receipt", return_value=binding):
+                    with self.assertRaisesRegex(ValueError, "workspace"):
+                        self.worker.submit(store.get_task, "g").result(timeout=5)
+            with patch.object(core, "_validate", side_effect=PermissionError("denied")):
+                with self.assertRaisesRegex(PermissionError, "denied"):
+                    self.worker.submit(store.get_task, "g").result(timeout=5)
+        self.assertEqual(core.pool_stats()["busy"], 0)
+
+    @requires_pg
+    def test_token_checks_still_wait_for_revocation_and_nested_reads_follow_rollback(self):
+        store = self.start(postgres=True)
+        cp = ControlPlane(store, public_origin="", ci_v4_client=SimpleNamespace(token=""),
+                          start_ci_v4_dispatcher=False)
+        token = store.issue_token("author", ["publish"])
+
+        def request(auth=False):
+            headers = {"Authorization": "Bearer " + token["token"]} if auth else {}
+            replies = []
+            cp.handle_request(SimpleNamespace(path="/api/v1/tasks/g", headers=headers,
+                                              reply=lambda code, *_args, **_kw: replies.append(code)), "GET")
+            return replies
+
+        hide = "UPDATE tasks SET visibility='reserve' WHERE id='g'"
+        with self.assertRaisesRegex(RuntimeError, "undo"):
+            with store._tx():
+                store._conn.execute(hide)
+                self.assertIs(self.short_connection(), store._conn)
+                self.assertEqual(request(), [404])
+                self.assertEqual(self.worker.submit(request).result(timeout=5), [200])
+                raise RuntimeError("undo")
+        self.assertEqual(request(), [200])
+        with store._tx():
+            store._conn.execute(hide)
+        self.assertEqual(request(True), [200])
+        checking = Event()
+        authenticate = store.authenticate_token
+
+        def auth(*args, **kwargs):
+            checking.set()
+            return authenticate(*args, **kwargs)
+
+        with patch.object(store, "authenticate_token", auth), store._lock:
+            self.assertEqual(self.worker.submit(request).result(timeout=5), [404])
+            pending = self.worker.submit(request, True)
+            self.assertTrue(checking.wait(5))
+            self.assertTrue(store.revoke_token(token["token_id"]))
+        self.assertEqual(pending.result(timeout=5), [404])
+
+    @requires_pg
+    def test_public_metadata_cannot_include_cuts_added_after_the_task_is_hidden(self):
+        store = self.start(postgres=True)
+        ready, resume = Event(), Event()
+        reductions = _task_reads.reductions
+
+        def add(key):
+            store._conn.execute("""INSERT INTO reductions(id,desk,parent_id,submission_id,module,file,created_at)
+                                   VALUES(?,'goldbach','g','sub',?,?,1)""", (key, key, key + ".lean"))
+
+        def pause(db, task_id):
+            ready.set()
+            self.assertTrue(resume.wait(5))
+            return reductions(db, task_id)
+
+        with store._tx():
+            add("public")
+        with patch.object(_task_reads, "reductions", pause), store._lock:
+            pending = self.worker.submit(store.get_task, "g", can_view_reserve=False, can_view_deleted=False)
+            try:
+                self.assertTrue(ready.wait(5))
+                with store._tx():
+                    store._conn.execute("UPDATE tasks SET visibility='reserve' WHERE id='g'")
+                    add("private")
+            finally:
+                resume.set()
+            self.assertEqual([r["id"] for r in pending.result(timeout=5)["reductions"]], ["public"])

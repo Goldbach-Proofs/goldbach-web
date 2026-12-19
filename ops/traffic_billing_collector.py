@@ -22,7 +22,9 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -82,6 +84,87 @@ def normalize_uri(uri: str, *, known: Any = None) -> str:
     if _RE_ASSET.match(path):
         return "/assets/*"
     return path[:120]
+
+
+_PRIVATE_V4_CIDRS = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "224.0.0.0/4",
+)
+_PRIVATE_V6_CIDRS = (
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+)
+_IPTABLES_CHAIN = "GB_PUBLIC_TX"
+
+
+def _parse_iptables_counter(output: str, comment_tag: str) -> int | None:
+    for line in output.splitlines():
+        if comment_tag in line:
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return int(parts[1])
+                except ValueError:
+                    return None
+    return None
+
+
+def _ensure_chain(binary: str, iface: str, cidrs: tuple[str, ...], comment_tag: str) -> bool:
+    if not shutil.which(binary):
+        return False
+    chk = subprocess.run([binary, "-t", "mangle", "-L", _IPTABLES_CHAIN, "-n"], capture_output=True, text=True)
+    if chk.returncode != 0:
+        if subprocess.run([binary, "-t", "mangle", "-N", _IPTABLES_CHAIN], capture_output=True, text=True).returncode != 0:
+            return False
+        for cidr in cidrs:
+            subprocess.run([binary, "-t", "mangle", "-A", _IPTABLES_CHAIN, "-d", cidr, "-j", "RETURN"], capture_output=True, text=True)
+        subprocess.run(
+            [binary, "-t", "mangle", "-A", _IPTABLES_CHAIN, "-m", "comment", "--comment", comment_tag, "-j", "RETURN"],
+            capture_output=True,
+            text=True,
+        )
+    jump_chk = subprocess.run(
+        [binary, "-t", "mangle", "-C", "POSTROUTING", "-o", iface, "-j", _IPTABLES_CHAIN],
+        capture_output=True,
+        text=True,
+    )
+    if jump_chk.returncode != 0:
+        if subprocess.run(
+            [binary, "-t", "mangle", "-A", "POSTROUTING", "-o", iface, "-j", _IPTABLES_CHAIN],
+            capture_output=True,
+            text=True,
+        ).returncode != 0:
+            return False
+    return True
+
+
+def read_public_tx_bytes(iface: str) -> int | None:
+    """Read exact kernel public-IP-only outbound bytes on iface (excluding RFC1918 & Aliyun 100.64/10 VPC)."""
+    if not iface:
+        return None
+    total = 0
+    ok_any = False
+    for binary, cidrs, tag in (
+        ("iptables", _PRIVATE_V4_CIDRS, "gb_public_tx_v4"),
+        ("ip6tables", _PRIVATE_V6_CIDRS, "gb_public_tx_v6"),
+    ):
+        if not _ensure_chain(binary, iface, cidrs, tag):
+            continue
+        r = subprocess.run([binary, "-t", "mangle", "-L", _IPTABLES_CHAIN, "-x", "-n", "-v"], capture_output=True, text=True)
+        if r.returncode != 0:
+            continue
+        val = _parse_iptables_counter(r.stdout, tag)
+        if val is not None:
+            total += val
+            ok_any = True
+    return total if ok_any else None
 
 
 def read_nic_bytes(iface: str, proc_net_dev: pathlib.Path = DEFAULT_PROC_NET_DEV) -> tuple[int, int] | None:
@@ -359,15 +442,25 @@ def _update_nic(
     iface: str,
     now: int,
     proc_net_dev: pathlib.Path = DEFAULT_PROC_NET_DEV,
+    *,
+    public_accounting: bool = False,
 ) -> None:
-    sample = read_nic_bytes(iface, proc_net_dev)
-    if sample is None:
+    nic_sample = read_nic_bytes(iface, proc_net_dev)
+    pub_tx = read_public_tx_bytes(iface) if public_accounting else None
+    if pub_tx is not None:
+        counter_mode = "public_iptables"
+        tx_now = pub_tx
+        rx_now = nic_sample[0] if nic_sample is not None else 0
+    elif nic_sample is not None:
+        counter_mode = "proc_net_dev"
+        rx_now, tx_now = nic_sample
+    else:
         return
-    rx_now, tx_now = sample
+
     prev = state.get("nic")
     hours = state.setdefault("hours", {})
     hour_ts = (now // 3600) * 3600
-    if isinstance(prev, dict) and prev.get("iface") == iface:
+    if isinstance(prev, dict) and prev.get("iface") == iface and prev.get("mode", "proc_net_dev") == counter_mode:
         prev_tx = int(prev.get("tx_bytes", tx_now))
         prev_rx = int(prev.get("rx_bytes", rx_now))
         prev_ts = int(prev.get("ts", now))
@@ -393,13 +486,13 @@ def _update_nic(
         b_cur["ecs_rx_bytes"] = int(b_cur.get("ecs_rx_bytes") or 0) + rx_cur_h
         b_cur["ecs_samples"] = int(b_cur.get("ecs_samples") or 0) + 1
     else:
-        # First observation establishes baseline counter without emitting a bogus spike
+        # First observation (or counter mode transition) establishes baseline without a bogus spike
         b_cur = _get_hour(hours, hour_ts)
         if b_cur.get("ecs_tx_bytes") is None:
             b_cur["ecs_tx_bytes"] = 0
             b_cur["ecs_rx_bytes"] = 0
         b_cur["ecs_samples"] = int(b_cur.get("ecs_samples") or 0) + 1
-    state["nic"] = {"iface": iface, "tx_bytes": tx_now, "rx_bytes": rx_now, "ts": now}
+    state["nic"] = {"iface": iface, "mode": counter_mode, "tx_bytes": tx_now, "rx_bytes": rx_now, "ts": now}
 
 
 def build_snapshot(
@@ -580,6 +673,7 @@ def collect_once(
     daily_budget_cny: float = DEFAULT_DAILY_BUDGET_CNY,
     reference_balance_cny: float = DEFAULT_REFERENCE_BALANCE_CNY,
     include_archives: bool = True,
+    public_accounting: bool = False,
     now: int | None = None,
 ) -> dict[str, Any]:
     ts_now = int(time.time()) if now is None else int(now)
@@ -595,7 +689,7 @@ def collect_once(
             pass
 
     lines_read = _ingest_files(log_dir, log_glob, state, min_hour_ts, include_archives=include_archives)
-    _update_nic(state, iface, ts_now, proc_net_dev)
+    _update_nic(state, iface, ts_now, proc_net_dev, public_accounting=public_accounting)
 
     # Prune expired hours and trim high-cardinality maps
     hours = state.setdefault("hours", {})
@@ -639,6 +733,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tls-overhead", type=float, default=float(os.environ.get("GOLDBACH_TLS_OVERHEAD", DEFAULT_TLS_OVERHEAD)))
     parser.add_argument("--daily-budget-cny", type=float, default=float(os.environ.get("GOLDBACH_DAILY_BUDGET_CNY", DEFAULT_DAILY_BUDGET_CNY)))
     parser.add_argument("--reference-balance-cny", type=float, default=float(os.environ.get("GOLDBACH_REFERENCE_BALANCE_CNY", DEFAULT_REFERENCE_BALANCE_CNY)))
+    parser.add_argument("--public-accounting", action="store_true", help="Measure public-IP-only TX via iptables/ip6tables mangle GB_PUBLIC_TX chain (excludes RFC1918 & 100.64/10 VPC)")
     parser.add_argument("--skip-archives", action="store_true", help="Skip rotated .gz logs")
     args = parser.parse_args(argv)
 
@@ -665,6 +760,7 @@ def main(argv: list[str] | None = None) -> int:
             daily_budget_cny=args.daily_budget_cny,
             reference_balance_cny=args.reference_balance_cny,
             include_archives=not args.skip_archives,
+            public_accounting=args.public_accounting,
         )
     print(f"goldbach-traffic-billing: ok lines={summary['lines_read']} hours={summary['hours']} output={summary['output']}")
     return 0

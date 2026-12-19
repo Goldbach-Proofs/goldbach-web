@@ -581,7 +581,7 @@ HARNESS_ICONS = {
 }
 
 # Canonical model catalog snapshot for client discovery (`GET /api/models`,
-# `python tools/goldbach.py models`) and Tier-2 classification.
+# `goldbach-cli models`) and Tier-2 classification.
 # Never put raw aliases from deploy/model-aliases.json here.
 # Synced offline via `python tools/sync_models.py sync`.
 # BEGIN MODEL_CATALOG

@@ -2,7 +2,6 @@
 from collections import Counter, deque
 from contextlib import closing
 import datetime
-import json
 from pathlib import Path
 import sqlite3
 from threading import Lock

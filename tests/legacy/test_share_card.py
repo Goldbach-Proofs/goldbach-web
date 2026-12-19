@@ -1,0 +1,186 @@
+"""Share card identity gating and payload. Run with python -B -m unittest tests.legacy.test_share_card."""
+
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from tests import DEPLOY, ROOT, enable_deploy_imports
+
+enable_deploy_imports()
+import zhihu_oauth as oauth  # noqa: E402
+
+HOST = {"Host": "www.goldbach.tech"}
+
+
+class ShareIdentityTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.db = Path(directory) / "identity.sqlite3"
+        self.config = {"app_id": "1043", "app_key": "dummy-test-secret"}
+        self.app = oauth.ZhihuOAuth(self.db, self.config)
+
+    def session(self, subject=None, lifetime=600):
+        token = "session-token-" + secrets.token_urlsafe(16)
+        profile = json.dumps({"subject": subject, "name": "测试昵称", "avatar_url": "", "profile_url": ""}) if subject else None
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO sessions(sid,csrf,lang,expires,subject,profile) VALUES(?,?,?,?,?,?)",
+                       (oauth.digest(token), "csrf", "zh", int(time.time()) + lifetime, subject, profile))
+        return f"{oauth.COOKIE}={token}"
+
+    def link(self, subject="123", handle="alice"):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO links VALUES(?,?,?,?,?,?)", (subject, 77, handle, "测试昵称", "", ""))
+
+    def test_states_follow_the_zhihu_session_and_github_link(self):
+        self.assertEqual(self.app.share_identity(HOST), ("login", None))
+        self.assertEqual(self.app.share_identity({**HOST, "Cookie": self.session()}), ("login", None))
+        self.assertEqual(self.app.share_identity({**HOST, "Cookie": self.session("123")}), ("link", None))
+        self.link()
+        state, identity = self.app.share_identity({**HOST, "Cookie": self.session("123")})
+        self.assertEqual(state, "ready")
+        self.assertEqual(identity, {"handle": "alice", "name": "测试昵称", "avatar_url": "", "profile_url": "",
+                                     "github_id": 77})
+
+    def test_expired_other_host_and_unconfigured_states(self):
+        self.link()
+        self.assertEqual(self.app.share_identity({**HOST, "Cookie": self.session("123", lifetime=-1)}), ("login", None))
+        self.assertEqual(self.app.share_identity({"Host": "www.movan.tech", "Cookie": self.session("123")}),
+                         ("canonical", None))
+        bare = oauth.ZhihuOAuth(self.db, None)
+        self.assertEqual(bare.share_identity(HOST), ("unavailable", None))
+
+    def test_card_next_step_returns_to_the_share_card(self):
+        status, headers, body = self.app.handle("GET", oauth.BASE, {"lang": "zh", "next": "card"}, HOST)
+        self.assertEqual(status, 200)
+        cookie = headers["Set-Cookie"].split(";", 1)[0]
+        csrf = re.search(r'name="csrf" value="([^"]+)"', body.decode())[1]
+        self.assertIn('name="next" value="card"', body.decode())
+        status, headers, _ = self.app.handle("POST", oauth.BASE + "/start", {"csrf": csrf, "next": "card"},
+                                             {**HOST, "Cookie": cookie, "Origin": oauth.ORIGIN}, network="fixture")
+        self.assertEqual(status, 303)
+        state = parse_qs(urlsplit(headers["Location"]).query)["state"][0]
+        with patch.object(oauth, "exchange_profile", return_value={
+                "subject": "123", "name": "测试昵称", "avatar_url": "", "profile_url": ""}):
+            status, headers, _ = self.app.handle("GET", oauth.BASE + "/callback",
+                                                 {"state": state, "authorization_code": "code"},
+                                                 {**HOST, "Cookie": cookie})
+        self.assertEqual(status, 303)
+        self.assertEqual(headers["Location"], "/?lang=zh#share-card")
+        self.assertEqual(oauth.ZhihuOAuth.destination("card", "en"), "/?lang=en#share-card")
+        self.assertEqual(oauth.ZhihuOAuth.destination("sponsors", "zh"), "/auth/zhihu?lang=zh")
+
+
+class SharePayloadTests(unittest.TestCase):
+    FILES = ("server.py", "desk.py", "reductions.py", "landau.py", "presence.py", "zhihu_oauth.py",
+             "github_identity.py", "sponsors.py", "donations.py", "donations.css", "qr.py", "site.js", "site.css",
+             "share-card.js", "share-card.css", "agent-icons.svg", "model-aliases.json", "join.txt", "join-zh.txt",
+             "zh.html", "en.html")
+    SCRIPT = """
+import json, time
+from server import DESK, share_card_payload
+now = int(time.time())
+gap = next(iter(DESK.gaps))
+with DESK.transaction(write=True) as conn:
+    for token, handle, run, points in (("t1", "Alice", 1, 7), ("t2", "bob", 2, 3)):
+        conn.execute('''INSERT INTO goldbach_leases (token_hash, gap, statement_sha256, handle, ip_key,
+                       claimed_at, expires_at, absolute_expires_at, run_id, finished_at, verdict, points)
+                       VALUES (?, ?, 'hash', ?, 'net', 0, 0, 0, ?, ?, 'ACCEPTED', ?)''',
+                     (token, gap, handle, run, now - 60, points))
+identity = {"handle": "alice", "name": "爱丽丝", "avatar_url": "https://picx.zhimg.com/avatar.jpg",
+            "profile_url": "", "github_id": 77}
+stranger = {"handle": "carol", "name": "卡罗尔", "avatar_url": "", "profile_url": "", "github_id": 78}
+print(json.dumps({"gap": gap, "zh": share_card_payload(DESK, identity, "zh"),
+                  "en": share_card_payload(DESK, identity, "en"),
+                  "none": share_card_payload(DESK, stranger, "zh")}, ensure_ascii=False))
+"""
+
+    def test_public_desk_totals_and_recent_proofs(self):
+        from deploy.web import share
+
+        def rankings(cache, desk):
+            rows = [{"handle": "Alice" if desk == 1 else "alice", "accepted": 2,
+                     "points": 3 * desk, "latest_accepted_at": desk}]
+            if desk == 1:
+                rows.append({"handle": "bob", "accepted": 1, "points": 8, "latest_accepted_at": 4})
+            return {"all_time": rows}, {}
+
+        def recent(desk, handle, lang):
+            return [{"finished_at": desk + offset} for offset in (0, 2)]
+
+        identity = {"handle": "ALICE", "name": "Alice", "avatar_url": "", "github_id": 77}
+        with patch.object(share, "rankings_snapshot", rankings), patch.object(share, "share_recent_lemmas", recent):
+            card = share.share_card_payload(None, [(1, "A"), (2, "B")],
+                                            lambda d: {"counts": {"published": d + 2, "accepted": d}},
+                                            identity, "en")
+        self.assertEqual([cell["value"] for cell in card["stats"]], ["1", "9", "4"])
+        self.assertEqual(card["desk_count"], 2)
+        self.assertEqual(card["overview"], {"desks": 2, "published": 7, "accepted": 3})
+        self.assertEqual([item["desk"] for item in card["lemmas"]], ["B", "A", "B"])
+
+    def payload(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in self.FILES:
+            shutil.copy(DEPLOY / name, folder / name)
+        shutil.copytree(DEPLOY / "web", folder / "web")
+        for name in ("gaps.json", "problems.json"):
+            shutil.copy(ROOT / "tests/fixtures" / name, folder / name)
+        (folder / "china-apnic.txt").write_bytes(b"")
+        (folder / "webhook").write_bytes(b"test-secret")
+        result = subprocess.run([sys.executable, "-B", "-c", self.SCRIPT], cwd=folder,
+                                env={**os.environ, "CREDENTIALS_DIRECTORY": str(folder), "STATE_DIRECTORY": str(folder)},
+                                capture_output=True, text=True, timeout=180)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout.strip().splitlines()[-1])
+
+    def test_payload_reports_the_signed_in_contributor_only(self):
+        data = self.payload()
+        zh, en, none = data["zh"], data["en"], data["none"]
+        self.assertEqual(zh["state"], "ready")
+        self.assertEqual(zh["profile"]["name"], "爱丽丝")
+        self.assertEqual(zh["profile"]["handle"], "alice")
+        self.assertEqual((zh["profile"]["avatar_url"], zh["profile"]["github_id"]),
+                         ("https://picx.zhimg.com/avatar.jpg", 77))
+        self.assertEqual((none["profile"]["avatar_url"], none["profile"]["github_id"]), (None, 78))
+        for card in (zh, en):
+            self.assertEqual(len(card["achievements"]), 2)
+            self.assertGreaterEqual(card["achievements"][0]["date"], card["achievements"][1]["date"])
+            self.assertTrue(card["achievements"][0]["title"])
+        self.assertEqual(zh["desk_count"], 1)
+        self.assertEqual(none["desk_count"], 0)
+        self.assertGreater(zh["overview"]["published"], 0)
+        self.assertEqual([cell["value"] for cell in zh["stats"]], ["1", "7", "1"])
+        self.assertEqual([cell["value"] for cell in en["stats"]], ["1", "7", "1"])
+        self.assertEqual([cell["value"] for cell in none["stats"]], ["尚未上榜", "0", "0"])
+        first_gap = json.loads((ROOT / "tests/fixtures/gaps.json").read_text(encoding="utf-8"))["gaps"][0]["id"]
+        self.assertEqual(data["gap"], first_gap)
+        self.assertEqual([lemma["id"] for lemma in zh["lemmas"]], [first_gap])
+        self.assertEqual(zh["lemmas"][0]["points"], 7)
+        self.assertTrue(zh["lemmas"][0]["brief"])
+        self.assertEqual(zh["lemmas"][0]["desk"], "强哥德巴赫猜想")
+        self.assertEqual(none["lemmas"], [])
+        self.assertEqual((zh["locale"], en["locale"]), ("zh-CN", "en-GB"))
+        self.assertEqual(zh["invite"]["url"], "https://www.goldbach.tech/join-zh.txt")
+        self.assertEqual(en["invite"]["url"], "https://www.goldbach.tech/join.txt")
+        self.assertEqual([site["url"] for site in zh["sites"]],
+                         ["https://www.goldbach.tech/", "https://our-proof.com/goldbach"])
+        sys.path.insert(0, str(ROOT))
+        from deploy import qr
+        for site in zh["sites"]:
+            self.assertEqual(site["size"], len(qr.encode(site["url"])))
+            self.assertEqual(site["matrix"], qr.matrix_payload(site["url"])[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

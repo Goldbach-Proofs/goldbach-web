@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from . import policy
+from .errors import StoreError
 
 
 _UNSET = object()
@@ -95,8 +96,6 @@ def is_enabled_on_conn(db: Any) -> tuple[bool, dict[str, Any]]:
 
 
 def _require_enabled_locked(store: Any) -> None:
-    from .store import StoreError
-
     enabled, meta = is_enabled_on_conn(store._conn)
     if not enabled:
         reason = (
@@ -321,8 +320,6 @@ def set_enabled(
     actor_handle: str,
     note: Any = "",
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     if not isinstance(enabled, bool):
         raise StoreError("invalid_setting", "enabled must be a boolean")
     try:
@@ -419,8 +416,6 @@ def create_entry(
     source_channel: str = "mcp",
     can_view_reserve: bool = False,
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     tid = str(task_id or "").strip()
     if not policy.TASK_ID_RE.fullmatch(tid):
         raise StoreError("invalid_task_id", f"invalid task_id: {task_id!r}")
@@ -591,8 +586,6 @@ def list_entries(
     limit: int = 20,
     offset: int = 0,
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     lim = max(1, min(100 if admin_view else 50, int(limit)))
     off = max(0, int(offset))
     tid = str(task_id or "").strip() or None
@@ -811,8 +804,6 @@ def admin_update_entry(
     pr_url: Any = _UNSET,
     edit_reason: Any = "",
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     eid = str(entry_id or "").strip()
     if not eid:
         raise StoreError("invalid_entry_id", "entry_id is required")
@@ -891,8 +882,6 @@ def admin_delete_entry(
     actor_handle: str,
     reason: Any = "",
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     eid = str(entry_id or "").strip()
     if not eid:
         raise StoreError("invalid_entry_id", "entry_id is required")
@@ -933,8 +922,6 @@ def admin_restore_entry(
     actor_handle: str,
     note: Any = "",
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     eid = str(entry_id or "").strip()
     if not eid:
         raise StoreError("invalid_entry_id", "entry_id is required")
@@ -997,8 +984,6 @@ def mute_user(
     duration_hours: Any = None,
     expires_at: Any = None,
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     clean_handle = str(handle or "").strip()
     raw_key = str(identity_key or "").strip()
     if not clean_handle and not raw_key:
@@ -1117,8 +1102,6 @@ def unmute_user(
     actor_handle: str,
     note: Any = "",
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     clean_target = str(target or "").strip()
     if not clean_target:
         raise StoreError("invalid_target", "target identity_key or handle is required")
