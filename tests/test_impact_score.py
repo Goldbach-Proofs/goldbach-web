@@ -16,6 +16,9 @@ class ImpactScoreTests(unittest.TestCase):
             CREATE TABLE verified_proofs(module TEXT PRIMARY KEY, submission_id TEXT);
             CREATE TABLE submissions(id TEXT PRIMARY KEY, handle TEXT);
             CREATE TABLE actor_identities(github_uid INTEGER, handle TEXT, updated_at INTEGER);
+            CREATE TABLE control_plane_settings(
+                key TEXT PRIMARY KEY, value_json TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+                updated_by TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL);
         """)
         for i, module, handle in (
             (1, "Research.A", "alice"), (2, "Research.B", "bob"),
@@ -26,7 +29,6 @@ class ImpactScoreTests(unittest.TestCase):
             self.db.execute("INSERT INTO submissions VALUES (?,?)", (sid, handle))
             self.db.execute("INSERT INTO actor_identities VALUES (?,?,?)", (i, handle, i))
             self.db.execute("INSERT INTO verified_proofs VALUES (?,?)", (module, sid))
-        impact.ensure_schema(self.db)
 
     def tearDown(self):
         self.db.close()
@@ -57,7 +59,9 @@ class ImpactScoreTests(unittest.TestCase):
         first = self.settle(sources)
         second = self.settle(sources)
         self.assertEqual(first["id"], second["id"])
-        count = self.db.execute("SELECT count(*) FROM impact_rewards").fetchone()[0]
+        count = self.db.execute(
+            "SELECT count(*) FROM control_plane_settings WHERE key LIKE 'impact:v1:r:%'"
+        ).fetchone()[0]
         self.assertEqual(count, 1)
 
     def test_no_platform_imports_is_a_zero_settlement(self):
@@ -89,7 +93,7 @@ class ImpactScoreTests(unittest.TestCase):
         self.assertFalse(impact.tables_ready(empty))
         self.assertEqual(impact.site_totals(empty, 100), {})
         self.assertEqual(impact.handle_totals(empty, 100), {})
-        self.assertIsNone(impact.task_impact(empty, "T"))
+        self.assertIsNone(impact.task_impact(empty, "goldbach", "T", "sha"))
 
     def test_desk_public_status_adds_impact_to_points_but_not_available_wallet(self):
         from deploy.desk import Desk
@@ -97,19 +101,13 @@ class ImpactScoreTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             desk = Desk(Path(directory) / "impact.sqlite", [], b"test-secret")
             with desk.transaction(write=True) as conn:
-                conn.execute(
-                    """INSERT INTO impact_settlements
-                       (id,desk,task_id,statement_sha256,proof_submission_id,proof_module,
-                        proof_sha256,base_points,status,contributor_count,created_at,settled_at)
-                       VALUES ('s','goldbach','T','sha','p','M','sha',1000,'settled',1,?,?)""",
-                    (now - 100, now - 90),
-                )
-                conn.execute(
-                    """INSERT INTO impact_rewards
-                       (settlement_id,github_uid,handle,numerator,denominator,credited_at)
-                       VALUES ('s',11,'alice',1000,1,?)""",
-                    (now - 90,),
-                )
+                conn.execute("""CREATE TABLE control_plane_settings(
+                    key TEXT PRIMARY KEY, value_json TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+                    updated_by TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL)""")
+                impact._put_setting(
+                    conn, impact.REWARD_PREFIX + "s:11",
+                    {"github_uid": 11, "handle": "alice", "numerator": 1000,
+                     "denominator": 1, "credited_at": now - 90}, now - 90, "test")
             with patch("deploy.web.desk.scoring.time.time", return_value=now):
                 board = desk.public_status()["rankings"]["all_time"]
             self.assertEqual(board[0]["points"], 1000)

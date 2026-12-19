@@ -586,8 +586,6 @@ class PlatformStore:
             self._conn = connect_store(self.three_db_lifecycle)
             try:
                 with self._lock:
-                    if isinstance(self._conn, sqlite3.Connection):
-                        impact_score.ensure_schema(self._conn)
                     self._ensure_submission_priority_column_locked()
                     if isinstance(self._conn, sqlite3.Connection):
                         with self._tx():
@@ -627,7 +625,6 @@ class PlatformStore:
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute("PRAGMA busy_timeout=30000")
             self._conn.executescript(SCHEMA_SQL)
-            impact_score.ensure_schema(self._conn)
             self._ensure_archive_columns_locked()
             self._ensure_governance_columns_locked()
             self._ensure_ci_v4_columns_locked()
@@ -2340,7 +2337,9 @@ class PlatformStore:
         )
         if task.get("resolved_module") or task.get("verified_proof"):
             with self._lock:
-                task["impact"] = impact_score.task_impact(self._conn, task_id, task.get("desk"))
+                task["impact"] = impact_score.task_impact(
+                    self._conn, task["desk"], task_id, task["statement_sha256"]
+                )
         return task
 
     def _check_desk_dag_locked(self, desk: str, overrides: dict[str, set[str]], *, allow_cross_desk: bool = False) -> None:

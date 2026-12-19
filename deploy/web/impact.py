@@ -1,68 +1,28 @@
-"""One-hop Lean import impact credits.
+"""One-hop Lean import impact credits stored in the existing settings table.
 
-Only the source files received with an accepted proof are scanned. Imported
-modules are never opened recursively, and no compiler or CI callback is
-required for this calculation.
+Only source files received with an accepted proof are scanned. Imported modules
+are never opened recursively, and no compiler or CI callback is required.
+The JSON records live in ``control_plane_settings`` so PostgreSQL production
+cores do not need a schema migration before using the feature.
 """
 
 from pathlib import Path
 import hashlib
+import json
 import sqlite3
 
 from .dep_overlay import parse_lean_imports
 
 
-DDL = (
-    """CREATE TABLE IF NOT EXISTS impact_settlements (
-        id TEXT PRIMARY KEY,
-        desk TEXT NOT NULL,
-        task_id TEXT NOT NULL,
-        statement_sha256 TEXT NOT NULL,
-        proof_submission_id TEXT NOT NULL,
-        proof_module TEXT NOT NULL,
-        proof_sha256 TEXT NOT NULL,
-        base_points INTEGER NOT NULL CHECK (base_points >= 0),
-        status TEXT NOT NULL,
-        reason TEXT NOT NULL DEFAULT '',
-        contributor_count INTEGER NOT NULL DEFAULT 0,
-        created_at BIGINT NOT NULL,
-        settled_at BIGINT,
-        UNIQUE (desk, task_id, statement_sha256)
-    )""",
-    """CREATE TABLE IF NOT EXISTS impact_imports (
-        settlement_id TEXT NOT NULL REFERENCES impact_settlements(id) ON DELETE CASCADE,
-        module TEXT NOT NULL,
-        submission_id TEXT,
-        github_uid BIGINT,
-        handle TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL,
-        PRIMARY KEY (settlement_id, module)
-    )""",
-    """CREATE TABLE IF NOT EXISTS impact_rewards (
-        settlement_id TEXT NOT NULL REFERENCES impact_settlements(id) ON DELETE CASCADE,
-        github_uid BIGINT NOT NULL CHECK (github_uid > 0),
-        handle TEXT NOT NULL DEFAULT '',
-        numerator INTEGER NOT NULL CHECK (numerator >= 0),
-        denominator INTEGER NOT NULL CHECK (denominator > 0),
-        credited_at BIGINT NOT NULL,
-        PRIMARY KEY (settlement_id, github_uid)
-    )""",
-    "CREATE INDEX IF NOT EXISTS impact_rewards_uid_time ON impact_rewards (github_uid, credited_at)",
-    "CREATE INDEX IF NOT EXISTS impact_rewards_time ON impact_rewards (credited_at)",
-    "CREATE INDEX IF NOT EXISTS impact_settlements_task ON impact_settlements (task_id, created_at)",
-    "CREATE INDEX IF NOT EXISTS impact_settlements_desk_task ON impact_settlements (desk, task_id, created_at)",
-)
-
-
-def ensure_schema(conn):
-    for statement in DDL:
-        conn.execute(statement)
+KEY_ROOT = "impact:v1:"
+SETTLEMENT_PREFIX = KEY_ROOT + "s:"
+REWARD_PREFIX = KEY_ROOT + "r:"
 
 
 def tables_ready(conn):
-    """Read-only table check; never run DDL on a scoped PostgreSQL connection."""
+    """The shared settings table owns all impact records; no DDL is needed."""
     return conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='impact_rewards'"
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_plane_settings'"
     ).fetchone() is not None
 
 
@@ -86,10 +46,7 @@ def direct_imports(sources):
         if not name.endswith(".lean"):
             continue
         raw = Path(value).read_bytes() if isinstance(value, Path) else value
-        if isinstance(raw, str):
-            text = raw
-        else:
-            text = bytes(raw).decode("utf-8", errors="replace")
+        text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8", errors="replace")
         for imported in parse_lean_imports(text):
             if imported not in own_modules:
                 found.setdefault(imported, []).append(module_from_path(name))
@@ -111,66 +68,42 @@ def _resolve_uid(conn, handle):
     return int(row[0]) if row is not None else None
 
 
-def _summary(row, imports=(), rewards=()):
-    return {
-        "id": row["id"],
-        "status": row["status"],
-        "reason": row["reason"],
-        "task_id": row["task_id"],
-        "statement_sha256": row["statement_sha256"],
-        "base_points": int(row["base_points"]),
-        "contributor_count": int(row["contributor_count"]),
-        "created_at": row["created_at"],
-        "settled_at": row["settled_at"],
-        "imports": list(imports),
-        "rewards": [
-            {
-                "github_uid": int(r["github_uid"]),
-                "handle": r["handle"],
-                "numerator": int(r["numerator"]),
-                "denominator": int(r["denominator"]),
-            }
-            for r in rewards
-        ],
-    }
+def _sid(desk, task_id, statement_sha256):
+    return hashlib.sha256(f"{desk}\n{task_id}\n{statement_sha256}".encode("utf-8")).hexdigest()[:32]
 
 
-def _load(conn, settlement_id):
-    row = conn.execute("SELECT * FROM impact_settlements WHERE id=?", (settlement_id,)).fetchone()
-    imports = conn.execute(
-        """SELECT module, submission_id, github_uid, handle, status
-           FROM impact_imports WHERE settlement_id=? ORDER BY module""",
-        (settlement_id,),
-    ).fetchall()
-    rewards = conn.execute(
-        """SELECT github_uid, handle, numerator, denominator, credited_at
-           FROM impact_rewards WHERE settlement_id=? ORDER BY handle, github_uid""",
-        (settlement_id,),
-    ).fetchall()
-    return _summary(row, imports, rewards)
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _put_setting(conn, key, value, now, note):
+    conn.execute(
+        """INSERT INTO control_plane_settings(key,value_json,note,updated_by,updated_at)
+           VALUES(?,?,?,'impact_score',?)
+           ON CONFLICT(key) DO UPDATE SET
+             value_json=excluded.value_json, note=excluded.note,
+             updated_by=excluded.updated_by, updated_at=excluded.updated_at""",
+        (key, _json(value), note[:240], now),
+    )
+
+
+def _get_setting(conn, key):
+    row = conn.execute("SELECT value_json FROM control_plane_settings WHERE key=?", (key,)).fetchone()
+    return json.loads(row[0]) if row is not None else None
 
 
 def settle(conn, *, desk, task_id, statement_sha256, proof_submission_id,
            proof_module, proof_sha256, base_points, sources, now):
     """Idempotently settle one accepted task version inside the caller's transaction."""
-    sid = "impact_" + hashlib.sha256(
-        f"{desk}\n{task_id}\n{statement_sha256}".encode("utf-8")
-    ).hexdigest()[:32]
-    old = conn.execute("SELECT * FROM impact_settlements WHERE id=?", (sid,)).fetchone()
-    if old is not None and old["status"] == "settled":
-        return _load(conn, sid)
+    if not tables_ready(conn):
+        return {"status": "unavailable"}
+    sid = _sid(desk, task_id, statement_sha256)
+    key = SETTLEMENT_PREFIX + sid
+    old = _get_setting(conn, key)
+    if old is not None and old.get("status") == "settled":
+        return old
     if old is not None:
-        conn.execute("DELETE FROM impact_rewards WHERE settlement_id=?", (sid,))
-        conn.execute("DELETE FROM impact_imports WHERE settlement_id=?", (sid,))
-    else:
-        conn.execute(
-            """INSERT INTO impact_settlements
-               (id, desk, task_id, statement_sha256, proof_submission_id, proof_module,
-                proof_sha256, base_points, status, reason, contributor_count, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', 0, ?)""",
-            (sid, desk, task_id, statement_sha256, proof_submission_id, proof_module,
-             proof_sha256, int(base_points), now),
-        )
+        conn.execute("DELETE FROM control_plane_settings WHERE key LIKE ?", (REWARD_PREFIX + sid + ":%",))
 
     direct = direct_imports(sources)
     mapped = {}
@@ -182,117 +115,111 @@ def settle(conn, *, desk, task_id, statement_sha256, proof_submission_id,
                 WHERE v.module IN ({marks})""",
             tuple(direct),
         ).fetchall():
-            mapped[row["module"]] = row
+            mapped[row[0]] = (row[1], row[2])
 
+    imports = []
     seen_uids = {}
     unresolved = []
     for module in direct:
         proof = mapped.get(module)
         if proof is None:
             continue  # Lean / Mathlib / any module outside our verified vault.
-        submission_id = proof["submission_id"]
+        submission_id, handle = proof
         if submission_id == proof_submission_id or module == proof_module:
             continue
-        handle = proof["handle"] or ""
+        handle = handle or ""
         uid = _resolve_uid(conn, handle)
         status = "eligible" if uid else "unresolved"
         if not uid:
             unresolved.append(module)
-        conn.execute(
-            """INSERT INTO impact_imports
-               (settlement_id, module, submission_id, github_uid, handle, status)
-               VALUES (?, ?, ?, ?, ?, ?)
-               ON CONFLICT (settlement_id, module) DO UPDATE SET
-                 submission_id=excluded.submission_id, github_uid=excluded.github_uid,
-                 handle=excluded.handle, status=excluded.status""",
-            (sid, module, submission_id, uid, handle, status),
-        )
+        imports.append({"module": module, "submission_id": submission_id,
+                        "github_uid": uid, "handle": handle, "status": status})
         if uid:
             seen_uids.setdefault(uid, handle)
 
+    record = {
+        "id": "impact_" + sid, "status": "pending", "reason": "",
+        "desk": desk, "task_id": task_id, "statement_sha256": statement_sha256,
+        "proof_submission_id": proof_submission_id, "proof_module": proof_module,
+        "proof_sha256": proof_sha256, "base_points": int(base_points),
+        "contributor_count": 0, "created_at": old["created_at"] if old else now,
+        "settled_at": None, "imports": imports, "rewards": [],
+    }
     if unresolved:
-        conn.execute(
-            """UPDATE impact_settlements
-               SET status='pending_author', reason=?, contributor_count=0, settled_at=NULL
-               WHERE id=?""",
-            ("未确认贡献者账号: " + ", ".join(sorted(unresolved)), sid),
-        )
-        return _load(conn, sid)
+        record["status"] = "pending_author"
+        record["reason"] = "未确认贡献者账号: " + ", ".join(sorted(unresolved))
+        _put_setting(conn, key, record, now, f"{desk}:{task_id}")
+        return record
 
     count = len(seen_uids)
+    rewards = []
     for uid, handle in seen_uids.items():
-        conn.execute(
-            """INSERT INTO impact_rewards
-               (settlement_id, github_uid, handle, numerator, denominator, credited_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (sid, uid, handle, int(base_points), count, now),
-        )
-    conn.execute(
-        """UPDATE impact_settlements
-           SET status='settled', reason='', contributor_count=?, settled_at=?
-           WHERE id=?""",
-        (count, now, sid),
-    )
-    return _load(conn, sid)
+        reward = {"github_uid": int(uid), "handle": handle, "numerator": int(base_points),
+                  "denominator": count}
+        rewards.append(reward)
+        _put_setting(conn, REWARD_PREFIX + sid + ":" + str(uid), {**reward, "credited_at": now}, now, f"{desk}:{task_id}")
+    record.update(status="settled", contributor_count=count, settled_at=now, rewards=rewards)
+    _put_setting(conn, key, record, now, f"{desk}:{task_id}")
+    return record
 
 
-def task_impact(conn, task_id, desk=None):
+def task_impact(conn, desk, task_id, statement_sha256):
     if not tables_ready(conn):
         return None
-    sql = "SELECT * FROM impact_settlements WHERE task_id=?"
-    args = [task_id]
-    if desk is not None:
-        sql += " AND desk=?"
-        args.append(desk)
-    row = conn.execute(sql + " ORDER BY created_at DESC, id LIMIT 1", tuple(args)).fetchone()
-    return _load(conn, row["id"]) if row is not None else None
+    return _get_setting(conn, SETTLEMENT_PREFIX + _sid(desk, task_id, statement_sha256))
+
+
+def _reward_records(conn):
+    rows = conn.execute(
+        "SELECT value_json FROM control_plane_settings WHERE key LIKE ?", (REWARD_PREFIX + "%",)
+    ).fetchall()
+    for row in rows:
+        yield json.loads(row[0])
 
 
 def site_totals(conn, now):
-    """Aggregate in SQL: leaderboard refreshes must not materialize every reward row."""
+    """Aggregate small per-recipient records without loading settlement evidence."""
     if not tables_ready(conn):
         return {}
-    rows = conn.execute(
-        """SELECT github_uid, MAX(handle) AS handle,
-                  SUM(numerator * 1.0 / denominator) AS total,
-                  SUM(CASE WHEN credited_at >= ? THEN numerator * 1.0 / denominator ELSE 0 END) AS hour,
-                  COUNT(*) AS count,
-                  SUM(CASE WHEN credited_at >= ? THEN 1 ELSE 0 END) AS hour_count,
-                  MAX(credited_at) AS latest
-           FROM impact_rewards WHERE credited_at <= ? GROUP BY github_uid""",
-        (now - 3600, now - 3600, now),
-    ).fetchall()
-    return {
-        int(row["github_uid"]): {
-            "handle": row["handle"], "total": float(row["total"] or 0),
-            "hour": float(row["hour"] or 0), "count": int(row["count"] or 0),
-            "hour_count": int(row["hour_count"] or 0), "latest": row["latest"],
-        }
-        for row in rows
-    }
+    out = {}
+    for reward in _reward_records(conn):
+        if reward["credited_at"] > now:
+            continue
+        uid = int(reward["github_uid"])
+        value = reward["numerator"] / reward["denominator"]
+        item = out.setdefault(uid, {
+            "handle": reward["handle"], "total": 0.0, "hour": 0.0,
+            "count": 0, "hour_count": 0, "latest": reward["credited_at"],
+        })
+        item["total"] += value
+        item["count"] += 1
+        item["handle"] = reward["handle"] or item["handle"]
+        item["latest"] = max(item["latest"], reward["credited_at"])
+        if reward["credited_at"] >= now - 3600:
+            item["hour"] += value
+            item["hour_count"] += 1
+    return out
 
 
 def handle_totals(conn, now):
     """Totals by legacy desk handle, for the per-desk public_status view."""
     if not tables_ready(conn):
         return {}
-    rows = conn.execute(
-        """SELECT lower(handle) AS key, MAX(handle) AS handle,
-                  SUM(numerator * 1.0 / denominator) AS total,
-                  SUM(CASE WHEN credited_at >= ? THEN numerator * 1.0 / denominator ELSE 0 END) AS hour,
-                  COUNT(*) AS count,
-                  SUM(CASE WHEN credited_at >= ? THEN 1 ELSE 0 END) AS hour_count,
-                  MAX(credited_at) AS latest,
-                  COALESCE(MAX(CASE WHEN credited_at >= ? THEN credited_at END), 0) AS hour_latest
-           FROM impact_rewards WHERE credited_at <= ? GROUP BY lower(handle)""",
-        (now - 3600, now - 3600, now - 3600, now),
-    ).fetchall()
-    return {
-        row["key"]: {
-            "handle": row["handle"], "total": float(row["total"] or 0),
-            "hour": float(row["hour"] or 0), "count": int(row["count"] or 0),
-            "hour_count": int(row["hour_count"] or 0), "latest": row["latest"],
-            "hour_latest": row["hour_latest"],
-        }
-        for row in rows
-    }
+    out = {}
+    for reward in _reward_records(conn):
+        if reward["credited_at"] > now:
+            continue
+        key = reward["handle"].lower()
+        value = reward["numerator"] / reward["denominator"]
+        item = out.setdefault(key, {
+            "handle": reward["handle"], "total": 0.0, "hour": 0.0,
+            "count": 0, "hour_count": 0, "latest": 0, "hour_latest": 0,
+        })
+        item["total"] += value
+        item["count"] += 1
+        item["latest"] = max(item["latest"], reward["credited_at"])
+        if reward["credited_at"] >= now - 3600:
+            item["hour"] += value
+            item["hour_count"] += 1
+            item["hour_latest"] = max(item["hour_latest"], reward["credited_at"])
+    return out
