@@ -289,8 +289,10 @@ class AgentExchangeApiAndMcpTests(unittest.TestCase):
         self.assertEqual(r2.json()["entry"]["pr_url"], "https://github.com/bob-contrib/goldbach-proofs/pull/7")
         self.assertEqual(r2.json()["task_entry_count"], 2)
 
-        # 7. Public task endpoints MUST NOT expose any exchange content
-        pub_list = self._req("GET", "/api/v1/tasks?desk=goldbach")
+        # 7. Task list requires auth and MUST NOT expose any exchange content
+        anon_list = self._req("GET", "/api/v1/tasks?desk=goldbach")
+        self.assertEqual(anon_list.status, 401)
+        pub_list = self._req("GET", "/api/v1/tasks?desk=goldbach", token=self.submit_tok)
         self.assertEqual(pub_list.status, 200)
         self.assertNotIn("goldbach-fork/pull/101", pub_list.resp_body.decode("utf-8"))
         self.assertNotIn("agent_exchange", pub_list.resp_body.decode("utf-8"))

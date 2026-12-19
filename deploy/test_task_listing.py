@@ -10,21 +10,17 @@ from urllib.parse import urlsplit
 from deploy import _legacy_cli_fixture as goldbach
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from web.handler_get import GetRoutesMixin, LEGACY_TASK_PAGE_MAX_BYTES, TASK_CLI_UPGRADE, json_bytes
+from web.handler_get import GetRoutesMixin, LEGACY_API_TASKS_RETIRED_BODY
 
 
 class TaskListingTests(unittest.TestCase):
-    def test_preview_and_handoff_serve_the_same_task_bytes(self):
+    def test_legacy_api_tasks_is_retired_with_410_and_excluded_from_handoff_snapshot(self):
         from ops.phase1_handoff import public_responses
         from ops.serve_sqlite_3db import make_handler
 
         app = MagicMock(ASSET_VERSIONS={})
         for name in ("board_overview", "task_page", "catalogue_status", "counts", "rankings_page"):
             getattr(app, name).return_value = {}
-        task = {"id": "L-example", "plain_statement": "证明"}
-        app.available_tasks_cached.side_effect = lambda *args, **kwargs: {
-            "problem": "goldbach", "available": 1, "tasks": [task],
-        }
         local = make_handler(app, published=True)
         handler = object.__new__(local)
         handler.send_response = MagicMock()
@@ -32,67 +28,31 @@ class TaskListingTests(unittest.TestCase):
         handler.end_headers = MagicMock()
         frozen = public_responses(app)
         for path in ("/api/tasks", "/api/tasks?limit=3", "/api/tasks?view=compact"):
-            body, mime = frozen[path]
-            self.assertEqual(mime, "application/json")
-            self.assertEqual(json.loads(body)["tasks"][0]["id"], task["id"])
-            if "compact" not in path:
-                self.assertIn("证明".encode(), body)
-                self.assertEqual(json.loads(body)["cli_upgrade"], TASK_CLI_UPGRADE)
-            for accept, compressed in ((None, False), ("gzip;q=0", False), ("br, gzip;q=0.8", True)):
-                handler.headers = {"Accept-Encoding": accept} if accept else {}
-                expected = gzip.compress(body, compresslevel=3, mtime=0) if compressed else body
-                for method in ("GET", "HEAD"):
-                    handler.send_header.reset_mock()
-                    handler.send_response.reset_mock()
-                    handler.command = method
-                    handler.wfile = io.BytesIO()
-                    handler._get_api_tasks(app.DESK, urlsplit(path))
-                    handler.send_response.assert_called_with(200)
-                    headers = dict(call.args for call in handler.send_header.call_args_list)
-                    self.assertEqual(headers["Content-Length"], str(len(expected)))
-                    self.assertEqual(headers["Cache-Control"], "no-store")
-                    self.assertEqual(headers["Vary"], "Accept-Encoding")
-                    self.assertEqual(headers.get("Content-Encoding"), "gzip" if compressed else None)
-                    self.assertEqual(handler.wfile.getvalue(), expected if method == "GET" else b"")
+            self.assertNotIn(path, frozen)
+            for method in ("GET", "HEAD"):
+                handler.send_header.reset_mock()
+                handler.send_response.reset_mock()
+                handler.headers = {"Accept-Encoding": "gzip"}
+                handler.command = method
+                handler.wfile = io.BytesIO()
+                handler._get_api_tasks(app.DESK, urlsplit(path))
+                handler.send_response.assert_called_with(410)
+                body = handler.wfile.getvalue()
+                if method == "GET":
+                    self.assertEqual(body, LEGACY_API_TASKS_RETIRED_BODY)
+                    payload = json.loads(body)
+                    self.assertEqual(payload["error"], "endpoint_retired")
+                    self.assertEqual(payload["reason"], "legacy_api_tasks_retired")
+                    self.assertEqual(payload["replacement"], "/api/v1/tasks")
+                else:
+                    self.assertEqual(body, b"")
 
-    def test_legacy_response_reuses_utf8_bytes_at_exact_limit(self):
-        task = {"id": "L-example", "plain_statement": "证明"}
-        payload = {"problem": "goldbach", "available": 1, "tasks": [task]}
-        base_size = len(json_bytes({**payload, "cli_upgrade": TASK_CLI_UPGRADE}))
-        task["plain_statement"] += "x" * (LEGACY_TASK_PAGE_MAX_BYTES - base_size)
+    def test_legacy_api_tasks_returns_410_regardless_of_view_or_query(self):
         handler = MagicMock()
-        handler.APP.available_tasks_cached.side_effect = lambda *a, **kw: payload.copy()
-        with patch("web.handler_get.json_bytes", wraps=json_bytes) as encode:
-            GetRoutesMixin._get_api_tasks(handler, object(), urlsplit("/api/tasks"))
-            self.assertEqual(encode.call_count, 1)
-        handler.public_json.assert_not_called()
-        raw = handler.public_json_body.call_args.args[0]
-        self.assertEqual(len(raw), LEGACY_TASK_PAGE_MAX_BYTES)
-        self.assertEqual(json.loads(raw), {**payload, "cli_upgrade": TASK_CLI_UPGRADE})
-        self.assertTrue(handler.public_json_body.call_args.kwargs["reuse_encoding"])
-        task["plain_statement"] += "x"
-        GetRoutesMixin._get_api_tasks(handler, object(), urlsplit("/api/tasks"))
-        self.assertTrue(handler.public_json.call_args.args[0]["upgrade_required"])
-        handler.public_json_body.assert_called_once()
-
-    def test_large_legacy_page_returns_notice_and_new_views_select_payload(self):
-        task = {"id": "L-example", "plain_statement": "x" * (256 * 1024), "statement_preview": "summary"}
-        handler = MagicMock()
-        handler.APP.available_tasks_cached.side_effect = lambda *args, **kwargs: {
-            "problem": "goldbach", "available": 1, "tasks": [task],
-        }
-        for query in ("", "?view=full", "?view=compact"):
+        for query in ("", "?limit=20", "?view=full", "?view=compact", "?view=invalid"):
+            handler.reply.reset_mock()
             GetRoutesMixin._get_api_tasks(handler, object(), urlsplit("/api/tasks" + query))
-            payload = handler.public_json.call_args.args[0]
-            if not query:
-                self.assertEqual(payload["tasks"], [])
-                self.assertTrue(payload["upgrade_required"])
-                self.assertIn("git pull", payload["cli_upgrade"])
-            elif query == "?view=full":
-                self.assertEqual(payload["tasks"], [task])
-                self.assertNotIn("cli_upgrade", payload)
-            else:
-                self.assertEqual(payload["tasks"], [{"id": "L-example", "statement_preview": "summary"}])
+            handler.reply.assert_called_once_with(410, LEGACY_API_TASKS_RETIRED_BODY, cache="public, max-age=3600")
 
     def test_downloads_only_the_requested_count_from_the_tasks_api(self):
         payload = {"problem": "twin-primes", "available": 10, "tasks": [{"id": "one"}]}

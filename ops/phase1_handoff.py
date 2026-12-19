@@ -65,8 +65,6 @@ def snapshot_key(target):
         return target.split('&', 1)[0]
     if path == '/api/catalogue-status' and re.fullmatch(r'view=compact&known_manifest=[0-9a-f]{64}', query):
         return target.split('&', 1)[0]
-    if path == '/api/tasks' and re.fullmatch(r'limit=100&offset=[0-9]{1,6}&view=compact', query):
-        return target.replace('&offset=0&', '&')
     return target
 
 
@@ -98,19 +96,9 @@ def public_responses(app):
     responses['/api/catalogue-status?view=compact'] = capture.public_json(
         app.catalogue_status(app.DESK, board, {'view': 'compact'}))
     responses['/api/presence'] = capture.public_json(app.counts())
-    compact = '/api/tasks?limit=100&view=compact'
-    for path in ('/api/tasks', '/api/tasks?view=compact', '/api/tasks?limit=3', '/api/rankings', compact):
-        method = capture._get_api_rankings if path == '/api/rankings' else capture._get_api_tasks
-        body = method(app.DESK, urlsplit(path))
-        if body is not None:
-            responses[path] = body
-    if compact in responses:
-        available = json.loads(responses[compact])['available']
-        for offset in range(100, min(available, 1000), 100):
-            path = f'/api/tasks?limit=100&offset={offset}&view=compact'
-            body = capture._get_api_tasks(app.DESK, urlsplit(path))
-            if body is not None:
-                responses[path] = body
+    rankings_body = capture._get_api_rankings(app.DESK, urlsplit('/api/rankings'))
+    if rankings_body is not None:
+        responses['/api/rankings'] = rankings_body
     frozen = {path: (body, 'application/json') for path, body in responses.items()}
     # Staging and clients without a CDN route load the homepage bundle on this socket.
     for name in ('site.css', 'site.js', 'theme.js', 'presence.js', 'agent-icons.svg',
@@ -185,7 +173,7 @@ class Handoff:
             method, path = request_line(request)
             if (method in (b'GET', b'HEAD') and snapshot_key(path) in self.paths
                     and gate.handoff is self and time.monotonic() < self.expires):
-                board = path.partition('?')[0] in ('/api/overview', '/api/task-page', '/api/tasks', '/api/catalogue-status')
+                board = path.partition('?')[0] in ('/api/overview', '/api/task-page', '/api/catalogue-status')
                 if not self.ready.is_set() or (board and self.result is gate.writer):
                     return self.snapshot(request, address, server)
         else:

@@ -1199,8 +1199,10 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
         desk.refutation_targets["L-bounty-lab-neg"] = "L-bounty-lab-main"
         self.assertEqual(desk.points("L-bounty-lab-neg", opened + 360), 122)
 
-        # Public listing and detail APIs immediately reflect points_base
+        # Legacy /api/tasks is retired (410); v1 listing and detail APIs immediately reflect points_base
         st, raw = call("GET", "/problems/bounty-lab/api/tasks?view=compact&limit=10")
+        self.assertEqual(st, 410, raw)
+        st, raw = call("GET", "/api/v1/tasks?desk=bounty-lab&limit=10&summary=1", token=admin_tok)
         self.assertEqual(st, 200, raw)
         by_id = {t["id"]: t for t in json.loads(raw)["tasks"]}
         self.assertGreaterEqual(by_id["L-bounty-lab-main"]["points"], 120)
@@ -1331,6 +1333,8 @@ class DynamicDeskLiveHttpTests(unittest.TestCase):
         self.assertIsInstance(json.loads(body), dict)
 
         st, _, body = self._http("GET", "/problems/collatz-lab/api/tasks?view=compact&limit=5")
+        self.assertEqual(st, 410)
+        st, _, body = self._http("GET", "/api/v1/tasks?desk=collatz-lab&limit=5&summary=1", token=pub_tok)
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(body)["tasks"], [])
 
@@ -1367,13 +1371,13 @@ class DynamicDeskLiveHttpTests(unittest.TestCase):
         )
         self.assertEqual(st, 201, raw)
         st, _, body = self._http("GET", "/problems/collatz-lab/api/tasks?view=compact&limit=5")
+        self.assertEqual(st, 410)
+        st, _, body = self._http("GET", "/api/v1/tasks?desk=collatz-lab&limit=10", token=pub_tok)
         self.assertEqual(st, 200)
-        self.assertEqual([t["id"] for t in json.loads(body)["tasks"]], ["L-collatz-lab-base"])
-        st, _, body = self._http("GET", "/problems/collatz-lab/api/tasks?view=compact&limit=10&include_challenges=1")
-        self.assertEqual(st, 200)
-        tasks_with_chall = {t["id"]: t for t in json.loads(body)["tasks"]}
-        self.assertIn("L-collatz-lab-barrier", tasks_with_chall)
-        self.assertIs(tasks_with_chall["L-collatz-lab-barrier"]["challenge_only"], True)
+        tasks_v1 = {t["id"]: t for t in json.loads(body)["tasks"]}
+        self.assertIn("L-collatz-lab-base", tasks_v1)
+        self.assertIn("L-collatz-lab-barrier", tasks_v1)
+        self.assertIs(tasks_v1["L-collatz-lab-barrier"]["challenge_only"], True)
 
         # 4. PATCH metadata via publish token refreshes live HTML immediately (including LaTeX backslashes)
         st, _, raw = self._http(
