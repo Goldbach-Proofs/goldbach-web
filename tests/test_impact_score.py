@@ -79,8 +79,8 @@ class ImpactScoreTests(unittest.TestCase):
     def test_totals_include_recent_hour_and_exact_share(self):
         self.settle({"lean/Research/T.lean": b"import Research.A\nimport Research.B\nimport Research.C\n"}, points=100)
         totals = impact.site_totals(self.db, 100)
-        self.assertEqual(totals[1]["total"], Fraction(100, 3))
-        self.assertEqual(totals[1]["hour"], Fraction(100, 3))
+        self.assertAlmostEqual(totals[1]["total"], 100 / 3)
+        self.assertAlmostEqual(totals[1]["hour"], 100 / 3)
         self.assertEqual(totals[1]["count"], 1)
 
     def test_desk_public_status_adds_impact_to_points_but_not_available_wallet(self):

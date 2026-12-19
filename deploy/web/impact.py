@@ -5,8 +5,6 @@ modules are never opened recursively, and no compiler or CI callback is
 required for this calculation.
 """
 
-from collections import defaultdict
-from fractions import Fraction
 from pathlib import Path
 import hashlib
 import sqlite3
@@ -50,7 +48,9 @@ DDL = (
         PRIMARY KEY (settlement_id, github_uid)
     )""",
     "CREATE INDEX IF NOT EXISTS impact_rewards_uid_time ON impact_rewards (github_uid, credited_at)",
+    "CREATE INDEX IF NOT EXISTS impact_rewards_time ON impact_rewards (credited_at)",
     "CREATE INDEX IF NOT EXISTS impact_settlements_task ON impact_settlements (task_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS impact_settlements_desk_task ON impact_settlements (desk, task_id, created_at)",
 )
 
 
@@ -241,50 +241,46 @@ def task_impact(conn, task_id, desk=None):
 
 
 def site_totals(conn, now):
-    """Exact totals by GitHub UID for the all-time and rolling hourly boards."""
+    """Aggregate in SQL: leaderboard refreshes must not materialize every reward row."""
     rows = conn.execute(
-        """SELECT github_uid, handle, credited_at, numerator, denominator
-           FROM impact_rewards WHERE credited_at <= ?""",
-        (now,),
+        """SELECT github_uid, MAX(handle) AS handle,
+                  SUM(numerator * 1.0 / denominator) AS total,
+                  SUM(CASE WHEN credited_at >= ? THEN numerator * 1.0 / denominator ELSE 0 END) AS hour,
+                  COUNT(*) AS count,
+                  SUM(CASE WHEN credited_at >= ? THEN 1 ELSE 0 END) AS hour_count,
+                  MAX(credited_at) AS latest
+           FROM impact_rewards WHERE credited_at <= ? GROUP BY github_uid""",
+        (now - 3600, now - 3600, now),
     ).fetchall()
-    out = {}
-    for row in rows:
-        uid = int(row["github_uid"])
-        item = out.setdefault(uid, {
-            "handle": row["handle"], "total": Fraction(0), "hour": Fraction(0),
-            "count": 0, "hour_count": 0, "latest": row["credited_at"],
-        })
-        value = Fraction(int(row["numerator"]), int(row["denominator"]))
-        item["total"] += value
-        item["count"] += 1
-        item["latest"] = max(item["latest"], row["credited_at"])
-        item["handle"] = row["handle"] or item["handle"]
-        if row["credited_at"] >= now - 3600:
-            item["hour"] += value
-            item["hour_count"] += 1
-    return out
+    return {
+        int(row["github_uid"]): {
+            "handle": row["handle"], "total": float(row["total"] or 0),
+            "hour": float(row["hour"] or 0), "count": int(row["count"] or 0),
+            "hour_count": int(row["hour_count"] or 0), "latest": row["latest"],
+        }
+        for row in rows
+    }
 
 
 def handle_totals(conn, now):
     """Totals by legacy desk handle, for the per-desk public_status view."""
     rows = conn.execute(
-        """SELECT lower(handle) AS key, handle, credited_at, numerator, denominator
-           FROM impact_rewards WHERE credited_at <= ?""",
-        (now,),
+        """SELECT lower(handle) AS key, MAX(handle) AS handle,
+                  SUM(numerator * 1.0 / denominator) AS total,
+                  SUM(CASE WHEN credited_at >= ? THEN numerator * 1.0 / denominator ELSE 0 END) AS hour,
+                  COUNT(*) AS count,
+                  SUM(CASE WHEN credited_at >= ? THEN 1 ELSE 0 END) AS hour_count,
+                  MAX(credited_at) AS latest,
+                  COALESCE(MAX(CASE WHEN credited_at >= ? THEN credited_at END), 0) AS hour_latest
+           FROM impact_rewards WHERE credited_at <= ? GROUP BY lower(handle)""",
+        (now - 3600, now - 3600, now - 3600, now),
     ).fetchall()
-    out = defaultdict(lambda: {
-        "handle": "", "total": Fraction(0), "hour": Fraction(0),
-        "count": 0, "hour_count": 0, "latest": 0, "hour_latest": 0,
-    })
-    for row in rows:
-        item = out[row["key"]]
-        value = Fraction(int(row["numerator"]), int(row["denominator"]))
-        item["handle"] = row["handle"] or item["handle"]
-        item["total"] += value
-        item["count"] += 1
-        item["latest"] = max(item["latest"], row["credited_at"])
-        if row["credited_at"] >= now - 3600:
-            item["hour"] += value
-            item["hour_count"] += 1
-            item["hour_latest"] = max(item["hour_latest"], row["credited_at"])
-    return out
+    return {
+        row["key"]: {
+            "handle": row["handle"], "total": float(row["total"] or 0),
+            "hour": float(row["hour"] or 0), "count": int(row["count"] or 0),
+            "hour_count": int(row["hour_count"] or 0), "latest": row["latest"],
+            "hour_latest": row["hour_latest"],
+        }
+        for row in rows
+    }
