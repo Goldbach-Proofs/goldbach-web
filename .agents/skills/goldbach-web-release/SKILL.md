@@ -33,14 +33,14 @@ description: Release and troubleshoot the Goldbach website through GitHub Action
 
 ## goldbach-web 保留页面的资源与打包
 
-- `deploy/site.css` 被 `deploy/web/published-images.json` 回执固定：改它必须先用 OSS 凭据 `python tools/publish_image_assets.py --upload`（或 `bash deploy/upload-assets.sh`）上传新 bundle 并提交回执，否则 `tests/test_image_cdn.py` 会失败。只加一个区块样式时，避开共享 bundle 的内联方式见 `deploy/donations.css`（由 `donations.py` 读入注入 `<head>`）。
-- 改 `deploy/src/js/**`、`deploy/src/css/**`、`tools/cli/**` 后必须 `python tools/build_assets.py` 重新生成 `deploy/site.js`、`deploy/site.css`、`tools/goldbach.py`；`--check` 必须通过。Windows 工作区若是 CRLF，`--check` 会误报，先归一化或改用 LF worktree。
+- `deploy/site.css` 被 `deploy/web/published-images.json` 回执固定：改它必须先用 OSS 凭据 `python tools/publish_image_assets.py --upload`（或 `bash deploy/upload-assets.sh`）上传新 bundle 并提交回执，否则 `tests/site/test_image_cdn.py` 会失败。只加一个区块样式时，避开共享 bundle 的内联方式见 `deploy/donations.css`（由 `donations.py` 读入注入 `<head>`）。
+- 改 `deploy/src/js/**`、`deploy/src/css/**`、`deploy/web/prompts.py` 后必须运行 `python tools/build_assets.py` 更新 `deploy/site.js`、`deploy/latex-boot.js`、`deploy/site.css` 和参与提示词产物。`--check` 必须通过。Windows 工作区若是 CRLF，`--check` 会误报，先归一化或改用 LF worktree。
 - 新增静态文件要同时登记 `deploy/web/storage.py` 的 `ASSETS`/`VERSIONED_ASSETS`（需要 CDN 时再登记 `deploy/web/static_release.py` 的 `EXTRA_FILES`）。
 
 ## 验证清单
 
 - goldbach-frontend 本地运行 npm ci 和 npm run check。
-- goldbach-web 本地运行 `bash ops/check.sh`；局部至少跑改动相关的 `python -B -m unittest deploy.test_*`、`node --test deploy/tests/*`、`python tools/build_assets.py --check`。
+- goldbach-web 本地运行 `bash ops/check.sh`；局部至少跑改动相关的 `python -B -m unittest tests.legacy.test_desk`、`node --test tests/frontend/*`、`python tools/build_assets.py --check`。
 - 线上核对前端和后端各自的 SHA、目标区块是否渲染、相关 JSON 接口是否返回预期数据、合计数字与数据源一致。
 - 汇报时给出合并 SHA、实际改动、线上核对结果和回滚手段；不要贴 token。
 

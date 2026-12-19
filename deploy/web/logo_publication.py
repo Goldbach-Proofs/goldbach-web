@@ -3,7 +3,6 @@ from contextlib import closing, contextmanager
 import json
 import logging
 import os
-import sqlite3
 from .three_db_guard import connect_service
 from threading import Thread
 from urllib.error import HTTPError

@@ -33,7 +33,7 @@ if __package__:
     from .web.desk import submissions as _submissions
     from .web.desk import verdicts as _verdicts
 else:
-    import github_identity
+    import github_identity as github_identity
     import reductions
     from web.desk import auth_recover as _auth_recover, three_db as _three_db
     from web.desk import claim as _claim
