@@ -153,6 +153,12 @@ def settle(conn, *, desk, task_id, statement_sha256, proof_submission_id,
         _put_setting(conn, key, record, now, f"{desk}:{task_id}")
         return record
 
+    if not imports:
+        # By far the common case. Do not add a row on every ordinary solved task;
+        # with no previous code imported there is no evidence to display or pay.
+        record.update(status="settled", settled_at=now)
+        return record
+
     count = len(seen_uids)
     rewards = []
     for uid, handle in seen_uids.items():
