@@ -9,7 +9,7 @@ from contextlib import closing
 from http.client import HTTPSConnection
 from unittest.mock import patch
 
-from tests.legacy.test_desk_scale import DeskServerTestCase
+from tests.support.legacy_site import DeskServerTestCase
 from deploy.desk import contributor_pass
 from tests.legacy import _legacy_cli_fixture as cli
 

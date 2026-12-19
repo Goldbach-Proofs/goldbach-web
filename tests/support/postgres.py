@@ -1,10 +1,10 @@
 """Create a private role and schema in an explicitly selected test database."""
-from contextlib import closing
 import json
 import os
 import secrets
 import sqlite3
 import uuid
+from contextlib import closing
 
 from ops.postgres_core.schema import ident, read_schema
 from ops.postgres_core.transfer import export_sqlite, import_sqlite

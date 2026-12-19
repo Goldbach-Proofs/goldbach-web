@@ -10,7 +10,6 @@ import hashlib
 import hmac
 import io
 import json
-import sys
 import tempfile
 import time
 import unittest
@@ -18,9 +17,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tests import DEPLOY
-if str(DEPLOY) not in sys.path:
-    sys.path.insert(0, str(DEPLOY))
+from tests import enable_deploy_imports
+
+enable_deploy_imports()
 
 from deploy import credit_points, proofmesh_receiver as receiver
 from deploy.web.handler_get import GetRoutesMixin

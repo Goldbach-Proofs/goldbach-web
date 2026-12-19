@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-
 
 from deploy.web.control_plane import policy, scoring_tiers
 from deploy.web.control_plane.router import ControlPlane
@@ -119,7 +119,7 @@ class ScoringTiersIntegrationTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = PlatformStore(Path(self.tmp.name) / "cp")
-        self.cp = ControlPlane(self.store, public_origin="http://127.0.0.1")
+        self.cp = ControlPlane(self.store, public_origin="http://127.0.0.1", start_ci_v4_dispatcher=False)
         self.admin_tok = self.store.issue_token("admin-user", ["admin", "publish", "submit"])["token"]
         self.worker_tok = self.store.issue_token("worker-1", ["worker"])["token"]
         self.high_tok = self.store.issue_token("top-solver", ["submit"])["token"]
@@ -415,7 +415,7 @@ class ScoringTiersModeBindingTest(unittest.TestCase):
         from deploy.web.desk.three_db_lifecycle import ACTIVITY, CORE
         from tests.support.sqlite import bootstrap, database, raw_copy
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as resources:
             root = Path(tmp).resolve()
             work = root / "working"
             vault = root / "cp-vault"
@@ -488,7 +488,7 @@ class ScoringTiersModeBindingTest(unittest.TestCase):
                 app_view=SimpleNamespace(DESKS=desks, BOARD_CACHE=None),
                 three_db_dir=work,
             )
-            self.addCleanup(cp.close)
+            resources.callback(cp.close)
 
             # 1. Both store.contributor_points_fn and every desk's scoring_tier_evaluator are wired.
             self.assertIsNotNone(cp.store.contributor_points_fn)
@@ -585,7 +585,7 @@ class ScoringTiersModeBindingTest(unittest.TestCase):
         from deploy.desk import Desk
         from deploy.web.control_plane import init_control_plane
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as resources:
             root = Path(tmp).resolve()
             now = int(time.time())
             secret = b"legacy-tier-secret"
@@ -610,7 +610,7 @@ class ScoringTiersModeBindingTest(unittest.TestCase):
                 public_origin="http://127.0.0.1",
                 app_view=SimpleNamespace(DESKS=desks, BOARD_CACHE=None),
             )
-            self.addCleanup(cp.close)
+            resources.callback(cp.close)
 
             # Previously threw NameError: name 'app' is not defined and silently returned 0.
             self.assertEqual(cp.store.contributor_points_fn("veteran"), 15000)

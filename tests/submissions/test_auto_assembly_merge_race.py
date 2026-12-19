@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import sys
 import tempfile
 import time
 import unittest
 
-from tests import DEPLOY
-sys.path.insert(0, str(DEPLOY))
+from tests import enable_deploy_imports
+
+enable_deploy_imports()
 
 from web.control_plane.ci_v4 import (
     ASSEMBLY_UNMERGED_MAX_RETRIES,

@@ -1,6 +1,5 @@
 import ipaddress
 import json
-import sys
 import tempfile
 import time
 import unittest
@@ -8,8 +7,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from tests import DEPLOY
-sys.path.insert(0, str(DEPLOY))
+from tests import enable_deploy_imports
+
+enable_deploy_imports()
 
 import desk as desk_mod
 from presence import SitePresence

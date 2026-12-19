@@ -5,16 +5,15 @@ from __future__ import annotations
 import io
 import json
 import sqlite3
-import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from tests import DEPLOY
-if str(DEPLOY) not in sys.path:
-    sys.path.insert(0, str(DEPLOY))
+from tests import enable_deploy_imports
+
+enable_deploy_imports()
 
 from deploy.web.control_plane import router as cp_router, store as cp_store, task_ratings
 from deploy.web.desk.protocol import contributor_pass
@@ -158,7 +157,7 @@ class TaskRatingsTest(unittest.TestCase):
             )
 
     def tearDown(self):
-        self.store.close()
+        self.cp.close()
         self.tmp.cleanup()
 
     def _req(self, method: str, path: str, *, payload=None, headers=None) -> tuple[int, dict]:
@@ -482,6 +481,7 @@ class TaskRatingsTest(unittest.TestCase):
 
     def test_sqlite_3db_and_pg_schema_layout(self):
         db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
         s3_schema.create_empty(
             db,
             "platform",

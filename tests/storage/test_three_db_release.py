@@ -15,7 +15,8 @@ import unittest
 
 from ops import phase1_writer as writer
 
-from tests.operations.test_phase1_release import ApprovalFixture, ROOT, SHA
+from tests import ROOT
+from tests.support.approval import ApprovalFixture, SHA
 
 
 NEXT = 'b' * 40
@@ -146,7 +147,13 @@ class ThreeDatabaseReleaseTests(ApprovalFixture):
             headers = {'Host': 'www.goldbach.tech'}
             if self.env == 'staging' and authenticated:
                 headers['Authorization'] = BASIC
-            conn.request(method, path, body=data, headers=headers)
+            try:
+                conn.request(method, path, body=data, headers=headers)
+            except BrokenPipeError:
+                # A standby slot may send its 503 and close after reading just
+                # the headers. Still require a complete response on this socket.
+                if status != 503 or not data:
+                    raise
             response = conn.getresponse()
             body = response.read()
             self.assertEqual(response.status, status, (path, body[:220]))

@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPSConnection
 
-from tests.legacy.test_desk_scale import DeskServerTestCase
+from tests.support.legacy_site import DeskServerTestCase
 
 
 # Counting happens in Handler.log_request, so the fixture must silence log_message

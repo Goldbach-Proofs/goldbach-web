@@ -7,7 +7,6 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
-import sys
 import tempfile
 import time
 import unittest
@@ -15,9 +14,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tests import DEPLOY
-if str(DEPLOY) not in sys.path:
-    sys.path.insert(0, str(DEPLOY))
+from tests import enable_deploy_imports
+
+enable_deploy_imports()
 
 from ops import sync_verified_imports_cdn as vi_sync
 from web.control_plane.router import ControlPlane, MAX_FULL_TASK_LIST_LIMIT

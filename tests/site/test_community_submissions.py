@@ -1,8 +1,7 @@
-from tests import DEPLOY
+from tests import enable_deploy_imports
 import io
 import re
 import sqlite3
-import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +13,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlsplit
 from unittest.mock import Mock, patch
 
-sys.path.insert(0, str(DEPLOY))
+enable_deploy_imports()
 import zhihu_oauth as oauth
 from web.handler_auth import AuthAndSponsorMixin
 

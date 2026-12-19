@@ -17,13 +17,12 @@ from deploy.desk import (
     harness_brand_icon, model_brand_icon, model_catalog_payload,
     model_provider, model_ranking_name, provider_brand_icon,
 )
-from tests.legacy import test_desk as desk_tests
-from tests.legacy.test_desk import GAPS, START
+from tests.support.legacy_desk import DeskFixture, GAPS, START
 from tests.legacy import _legacy_cli_fixture as goldbach
 from tools import build_icons, sync_models
 
 
-class AttributionTests(unittest.TestCase):
+class AttributionTests(DeskFixture):
     def test_model_provider_recognizes_author_and_family_aliases(self):
         for name, provider in {
             "gpt-6.2-sol": "OpenAI",
@@ -172,10 +171,7 @@ class AttributionTests(unittest.TestCase):
         self.assertNotIn("minimax-m78", MODEL_CATALOG)
 
     def setUp(self):
-        self.helper = desk_tests.DeskTests()
-        self.helper.setUp()
-        self.addCleanup(self.helper.doCleanups)
-        self.desk = self.helper.desk
+        super().setUp()
         self.agent = dict(model='Model-A-2026', harness='codex', harness_version='1.2.3')
 
     def submit(self, token, agent=None, **options):
@@ -183,7 +179,7 @@ class AttributionTests(unittest.TestCase):
         body.update(options)
         if agent is not None:
             body['agent'] = agent
-        return self.helper.request('submit', body, token=token)
+        return self.request('submit', body, token=token)
 
     def test_validation_and_normalization(self):
         self.assertEqual(agent_metadata(self.agent)['model'], 'model-a-2026')
@@ -193,7 +189,7 @@ class AttributionTests(unittest.TestCase):
                       {'model': '99bee5af-9ad7-44ea-afea-3d9db1bf1f2d/glm-5.4', 'harness': 'codex'}):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 agent_metadata(value)
-        token = self.helper.claim()
+        token = self.claim()
         self.assertEqual(self.submit(token, {'harness': 'made-up'})[0], 400)
         self.assertEqual(self.submit(token, self.agent)[0], 200)
 
@@ -265,7 +261,7 @@ class AttributionTests(unittest.TestCase):
                  absolute_expires_at,run_id,finished_at,verdict,model,harness)
                 VALUES ('later','lemma-1','hash','bob','network',0,0,0,99,?,
                         'ACCEPTED','6.2 astrahigh','cline')""", (START+99,))
-        ranks = self.helper.status(now=START+100)['agent_rankings']
+        ranks = self.status(now=START+100)['agent_rankings']
         self.assertEqual(ranks['models'], [
             {'name': 'gpt-6.2-astra', 'accepted': 26, 'points': 26, 'provider': 'OpenAI', 'icon': 'openai'},
             {'name': 'gpt-6.1-astra', 'accepted': 1, 'points': 1, 'provider': 'OpenAI', 'icon': 'openai'},
@@ -294,7 +290,7 @@ class AttributionTests(unittest.TestCase):
                      absolute_expires_at,pr,head,run_id,finished_at,verdict,model,harness,agent_reported,points)
                     VALUES (?,?,'hash','alice','network',0,0,0,?,'head',?,?,'ACCEPTED',?,'opencode',1,?)
                 """, (str(run), gap, run, run, START + run, model, pts))
-        ranks = self.helper.status(now=START + 10)['agent_rankings']
+        ranks = self.status(now=START + 10)['agent_rankings']
         self.assertEqual(ranks['models'], [
             {'name': 'deepseek-v4.1-flash', 'accepted': 2, 'points': 114, 'provider': 'DeepSeek', 'icon': 'deepseek'},
         ])
@@ -318,7 +314,7 @@ class AttributionTests(unittest.TestCase):
                      absolute_expires_at,pr,head,run_id,finished_at,verdict,model,harness,agent_reported,points)
                     VALUES (?,?,'hash','alice','network',0,0,0,?,'head',?,?,'ACCEPTED',?,'minimax-code',1,?)
                 """, (str(run), gap, run, run, START + run, model, pts))
-        ranks = self.helper.status(now=START + 10)['agent_rankings']
+        ranks = self.status(now=START + 10)['agent_rankings']
         self.assertEqual(ranks['models'], [
             {'name': 'minimax-m4', 'accepted': 3, 'points': 90, 'provider': 'MiniMax', 'icon': 'minimax'},
         ])
@@ -338,7 +334,7 @@ class AttributionTests(unittest.TestCase):
         self.assertEqual([m['id'] for m in payload['observed']], ['minimax-m4'])
 
     def test_ranking_alias_does_not_change_frozen_retry_metadata(self):
-        token = self.helper.claim()
+        token = self.claim()
         agent = dict(self.agent, model='gpt-6.2 astra high', harness='kimi-code')
         self.assertEqual(self.submit(token, agent)[0], 200)
         self.assertEqual(self.submit(token, agent)[0], 200)
@@ -346,16 +342,16 @@ class AttributionTests(unittest.TestCase):
                          (409, {'error': 'submission_metadata_frozen'}))
 
     def test_new_submissions_require_both_fields_without_consuming_lease(self):
-        token = self.helper.claim()
+        token = self.claim()
         for fields in ({}, {"agent": None}, {"agent": {}}, {"agent": {"model": "a"}},
                        {"agent": {"harness": "codex"}}):
             body = {"pr": 8, "head": "a"*40, **fields}
-            self.assertEqual(self.helper.request("submit", body, token=token),
+            self.assertEqual(self.request("submit", body, token=token),
                              (400, {"error": "agent_model_and_harness_required"}))
         self.assertEqual(self.submit(token, {"model": "model-a", "harness": "codex"})[0], 200)
 
     def test_metadata_frozen_and_legacy_retry_does_not_erase_it(self):
-        token = self.helper.claim()
+        token = self.claim()
         self.assertEqual(self.submit(token, self.agent)[0], 200)
         self.assertEqual(self.submit(token, self.agent)[0], 200)
         self.assertEqual(self.submit(token)[0], 200)
@@ -367,25 +363,25 @@ class AttributionTests(unittest.TestCase):
         self.assertEqual(tuple(row), ('model-a-2026', 'codex', '1.2.3'))
 
     def test_changed_head_keeps_its_own_attribution_and_authorized_run(self):
-        token = self.helper.claim()
+        token = self.claim()
         self.submit(token, self.agent)
-        self.assertEqual(self.helper.request('authorize', self.helper.authorization(), sign=True)[0], 200)
+        self.assertEqual(self.request('authorize', self.authorization(), sign=True)[0], 200)
         with patch('deploy.desk.time.time', return_value=START+10):
-            self.helper.record(102, GAPS[0]['id'], 'REJECTED')
-        token2 = self.helper.claim(now=START+20)
+            self.record(102, GAPS[0]['id'], 'REJECTED')
+        token2 = self.claim(now=START+20)
         self.assertEqual(self.submit(token2, dict(self.agent, model='model-b'), head='b'*40)[0], 200)
-        self.assertEqual(self.helper.request('authorize', self.helper.authorization(head='a'*40, run_id=103), sign=True)[0], 409)
-        self.assertEqual(self.helper.request('authorize', self.helper.authorization(head='b'*40, run_id=103), sign=True)[0], 200)
+        self.assertEqual(self.request('authorize', self.authorization(head='a'*40, run_id=103), sign=True)[0], 409)
+        self.assertEqual(self.request('authorize', self.authorization(head='b'*40, run_id=103), sign=True)[0], 200)
         with patch('deploy.desk.time.time', return_value=START+30):
-            self.helper.record(103, GAPS[0]['id'], 'ACCEPTED')
-            self.helper.record(103, GAPS[0]['id'], 'ACCEPTED', attempt=2)
-            self.helper.record(103, GAPS[0]['id'], 'REJECTED', attempt=3)
+            self.record(103, GAPS[0]['id'], 'ACCEPTED')
+            self.record(103, GAPS[0]['id'], 'ACCEPTED', attempt=2)
+            self.record(103, GAPS[0]['id'], 'REJECTED', attempt=3)
         records = [{'run_id': 102, 'lemma_id': GAPS[0]['id']}, {'run_id': 103, 'lemma_id': GAPS[0]['id']}, {'run_id': 103, 'lemma_id': GAPS[1]['id']}]
         with self.desk.transaction() as conn:
             self.desk.annotate_verdicts(records, conn)
         self.assertEqual([r['agent']['model'] for r in records], ['model-a-2026', 'model-b', 'unknown'])
         self.assertEqual(records[0]['agent']['source'], 'self_reported')
-        ranks = self.helper.status(now=START+40)['agent_rankings']
+        ranks = self.status(now=START+40)['agent_rankings']
         self.assertEqual({k: v for k, v in ranks.items() if k != 'providers'}, {'models': [{'name': 'model-b', 'accepted': 1, 'points': 1}], 'harnesses': [{'name': 'codex', 'accepted': 1, 'points': 1, 'icon': 'codex'}], 'proofs': 1})
 
     def test_first_acceptance_unknown_history_and_separate_models(self):
@@ -401,7 +397,7 @@ class AttributionTests(unittest.TestCase):
             ]:
                 conn.execute("""INSERT INTO goldbach_leases (token_hash,gap,statement_sha256,handle,ip_key,claimed_at,expires_at,absolute_expires_at,run_id,finished_at,verdict,model,harness)
                     VALUES (?,?,'hash','alice','network',0,0,0,?,?,?,?,?)""", (str(run),gap,run,START+run,verdict,model,harness))
-        status = self.helper.status(now=START+20)
+        status = self.status(now=START+20)
         ranks = status['agent_rankings']
         self.assertEqual(ranks['proofs'], 4)
         self.assertEqual(status['rankings']['proofs'], 5)
@@ -422,13 +418,13 @@ class AttributionTests(unittest.TestCase):
         self.assertNotIn('token_hash', json.dumps(status))
 
     def test_additive_migration_and_missing_metadata(self):
-        token = self.helper.claim()
+        token = self.claim()
         self.assertEqual(self.submit(token, self.agent)[0], 200)
-        with closing(sqlite3.connect(self.helper.db)) as conn, conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             for column in ('model', 'harness', 'harness_version', 'agent_reported'):
                 conn.execute(f'ALTER TABLE goldbach_leases DROP COLUMN {column}')
         for _ in range(2):
-            migrated = Desk(self.helper.db, GAPS, b'test-secret')
+            migrated = Desk(self.db, GAPS, b'test-secret')
             with migrated.transaction() as conn:
                 row = conn.execute('SELECT model,harness,harness_version,agent_reported,pr,head FROM goldbach_leases').fetchone()
             self.assertEqual(tuple(row), ('unknown', 'unknown', 'unknown', 0, 8, 'a'*40))

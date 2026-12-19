@@ -1,15 +1,14 @@
-from tests import DEPLOY
+from tests import enable_deploy_imports
 import gzip
 import io
 import json
-import sys
 import unittest
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlsplit
 
 from tests.legacy import _legacy_cli_fixture as goldbach
 
-sys.path.insert(0, str(DEPLOY))
+enable_deploy_imports()
 from web.handler_get import GetRoutesMixin, LEGACY_API_TASKS_RETIRED_BODY
 
 

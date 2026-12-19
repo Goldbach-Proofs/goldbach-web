@@ -4,9 +4,7 @@ from contextlib import redirect_stderr
 import io
 import json
 import logging
-import os
 import time
-import unittest
 from unittest.mock import patch
 
 from tests.support.runtime import RuntimeFixture
@@ -14,14 +12,10 @@ from tests.support.runtime import RuntimeFixture
 from web import logging_util
 
 
-class RuntimeAccessTests(unittest.TestCase):
+class RuntimeAccessTests(RuntimeFixture):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"LOG_DIR": ""}))
-        self.site = RuntimeFixture()
-        self.site.setUp()
-        self.addCleanup(self.site.tearDown)
-        self.rt = self.site.rt
-        self.logs = self.site.state_dir / "logs"
+        super().setUp()
+        self.logs = self.state_dir / "logs"
         self.addCleanup(self.close_logs)
 
     def close_logs(self):
@@ -41,9 +35,9 @@ class RuntimeAccessTests(unittest.TestCase):
         before = app.METRICS.snapshot()
         stderr = io.StringIO()
         with redirect_stderr(stderr):
-            status, headers, _ = self.site._req("GET", "/api/tools?probe=private")
+            status, headers, _ = self._req("GET", "/api/tools?probe=private")
             self.assertEqual(status, 200)
-            self.assertEqual(self.site._req("HEAD", "/api/metrics")[0], 200)
+            self.assertEqual(self._req("HEAD", "/api/metrics")[0], 200)
         self.assertNotIn("/api/tools", stderr.getvalue())
         self.assertNotIn("/api/metrics", stderr.getvalue())
         first, second = self.records()
@@ -61,20 +55,20 @@ class RuntimeAccessTests(unittest.TestCase):
             with self.subTest(rotate=rotate), redirect_stderr(stderr), patch.object(logging, "raiseExceptions", False), \
                     patch.object(handler, "shouldRollover", return_value=rotate), \
                     patch.object(target, method, side_effect=OSError("log unavailable")):
-                status, headers, _ = self.site._req("GET", "/api/tools?probe=private")
+                status, headers, _ = self._req("GET", "/api/tools?probe=private")
                 self.assertEqual(status, 200)
                 row = json.loads(stderr.getvalue())
                 self.assertEqual(row["request_id"], headers["X-Request-Id"])
                 self.assertEqual(row["path"], "/api/tools")
                 self.assertNotIn("private", stderr.getvalue())
         self.assertEqual(self.records(), [])
-        self.assertEqual(self.site._req("GET", "/api/tools")[0], 200)
+        self.assertEqual(self._req("GET", "/api/tools")[0], 200)
         self.assertEqual(len(self.records()), 1)
 
     def test_record_construction_error_logs_only_request_id_and_status(self):
         stderr = io.StringIO()
         with redirect_stderr(stderr), patch.object(self.rt, "classify_client", side_effect=ValueError("private")):
-            status, headers, _ = self.site._req("GET", "/api/tools?probe=private")
+            status, headers, _ = self._req("GET", "/api/tools?probe=private")
         self.assertEqual(status, 200)
         self.assertEqual(stderr.getvalue().strip(),
                          f"access_log_error request_id={headers['X-Request-Id']} status=200")
@@ -83,11 +77,11 @@ class RuntimeAccessTests(unittest.TestCase):
     def test_rotation_preserves_concurrent_requests_and_auth_rejections(self):
         limiter = self.rt.current_app.RATE_LIMITER
         before = limiter.snapshot()["auth_failures"]
-        self.assertEqual(self.site._req("GET", "/health", headers={"X-Goldbach-Staging-Auth": ""})[0], 401)
+        self.assertEqual(self._req("GET", "/health", headers={"X-Goldbach-Staging-Auth": ""})[0], 401)
         self.assertEqual(limiter.snapshot()["auth_failures"], before + 1)
         self.rt.ACCESS_LOGGER.handlers[0].rolloverAt = int(time.time()) - 1
         with ThreadPoolExecutor(6) as pool:
-            replies = list(pool.map(lambda _: self.site._req("GET", "/api/tools"), range(12)))
+            replies = list(pool.map(lambda _: self._req("GET", "/api/tools"), range(12)))
         self.assertEqual(len(list(self.logs.glob("access.jsonl*"))), 2)
         rows = self.records()
         self.assertEqual(sum(row["status"] == 401 for row in rows), 1)
@@ -98,7 +92,7 @@ class RuntimeAccessTests(unittest.TestCase):
         stderr = io.StringIO()
         with redirect_stderr(stderr), patch.object(self.rt, "ACCESS_LOGGER", None), \
                 patch.object(self.rt, "_build_access_logger", return_value=None):
-            self.assertEqual(self.site._req("GET", "/api/tools?probe=private")[0], 200)
+            self.assertEqual(self._req("GET", "/api/tools?probe=private")[0], 200)
         self.assertIn("GET /api/tools HTTP", stderr.getvalue())
         self.assertNotIn("private", stderr.getvalue())
         self.assertEqual(self.records(), [])
@@ -111,7 +105,7 @@ class RuntimeAccessTests(unittest.TestCase):
             original(handler)
 
         with redirect_stderr(stderr), patch.object(self.rt.handler, "do_GET", warn):
-            status, headers, _ = self.site._req("GET", "/api/tools")
+            status, headers, _ = self._req("GET", "/api/tools")
         self.assertEqual(status, 200)
         self.assertIn("test diagnostic", stderr.getvalue())
         self.assertEqual(self.records()[0]["request_id"], headers["X-Request-Id"])

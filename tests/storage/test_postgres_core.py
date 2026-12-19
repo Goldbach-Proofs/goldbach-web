@@ -1,21 +1,19 @@
 """The signed HTTP suite on a native PostgreSQL core, including export of post-cutover writes."""
-from tests import FIXTURES
-from contextlib import closing
 import json
-from pathlib import Path
 import sqlite3
-from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
 import uuid
-
-from tests.storage import test_three_db_http as http
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from ops.postgres_core.schema import ident, read_schema
 from ops.postgres_core.transfer import export_sqlite, import_sqlite
-
-from tests.support.postgres import PostgresFixture, TEST_DSN
-
+from tests import FIXTURES
+from tests.storage._http_contracts import SubmissionContract, VisibilityContract
+from tests.support.http_site import ThreeDatabaseHTTPFixture
+from tests.support.postgres import TEST_DSN, PostgresFixture
 
 LEGACY_DDL = FIXTURES / "core-staging-schema.sql"
 TELEMETRY = "reasoning_effort, token_usage, task_time_ms"
@@ -157,9 +155,14 @@ class PostgresTelemetryTests(unittest.TestCase):
                 f"SELECT {TELEMETRY} FROM {schema}.submissions").fetchall(), [expected])
 
     def test_owner_migrates_legacy_core_and_preserves_web_grants_on_replay(self):
-        from ops.phase1_writer import _validate_postgres_telemetry
-        from ops.postgres_core.transfer import add_telemetry_columns, migrate_submission_telemetry, pg_columns
         import psycopg
+
+        from ops.phase1_writer import _validate_postgres_telemetry
+        from ops.postgres_core.transfer import (
+            add_telemetry_columns,
+            migrate_submission_telemetry,
+            pg_columns,
+        )
 
         with patch("ops.postgres_core.transfer.add_telemetry_columns"):
             schema, scope = self.import_core(self.template)
@@ -207,6 +210,7 @@ class PostgresTelemetryTests(unittest.TestCase):
 
     def test_owner_points_migration_fences_writes_and_exports_with_old_template(self):
         import psycopg
+
         from ops.postgres_core.transfer import migrate_points
 
         schema, _ = self.import_core(self.template)
@@ -262,11 +266,11 @@ class PostgresTelemetryTests(unittest.TestCase):
 
 
 @unittest.skipUnless(TEST_DSN, "requires a disposable PostgreSQL test database")
-class PostgresHTTPTests(PostgresFixture, http.ThreeDatabaseHTTPTests):
+class PostgresHTTPTests(PostgresFixture, SubmissionContract, ThreeDatabaseHTTPFixture):
     def test_submission_priority_survives_legacy_template_and_reimport(self):
         import psycopg
 
-        self.test_native_submission_and_signed_completion()
+        self.complete_native_submission()
         output = self.parent / "with-priority.sqlite3"
         second = "core_" + uuid.uuid4().hex
         with closing(psycopg.connect(TEST_DSN, autocommit=True)) as pg:
@@ -287,7 +291,7 @@ class PostgresHTTPTests(PostgresFixture, http.ThreeDatabaseHTTPTests):
 
 
 @unittest.skipUnless(TEST_DSN, "requires a disposable PostgreSQL test database")
-class PostgresVisibilityTests(PostgresFixture, http.DeskVisibilityTests):
+class PostgresVisibilityTests(PostgresFixture, VisibilityContract, ThreeDatabaseHTTPFixture):
     def test_handoff_public_projection_is_stable_and_tracks_visibility(self):
         from ops.phase1_handoff import public_scope
         before = public_scope(self.work)

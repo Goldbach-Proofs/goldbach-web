@@ -1,4 +1,4 @@
-from tests import DEPLOY, ROOT
+from tests import DEPLOY, ROOT, enable_deploy_imports
 import io
 import json
 import unittest
@@ -11,7 +11,7 @@ from uuid import uuid4
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(DEPLOY))
+enable_deploy_imports()
 from web.analytics import Analytics, browser_event, page_event
 from web.handler_post import PostRoutesMixin
 

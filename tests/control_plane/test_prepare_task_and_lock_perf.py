@@ -5,15 +5,15 @@ display_lease write-lock minimization, and ban_status caching).
 
 import json
 from pathlib import Path
-import sys
 import tempfile
 import threading
 import time
 import unittest
 from unittest import mock
 
-from tests import DEPLOY
-sys.path.insert(0, str(DEPLOY))
+from tests import enable_deploy_imports
+
+enable_deploy_imports()
 
 from desk import Desk
 import reductions

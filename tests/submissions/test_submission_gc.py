@@ -7,8 +7,9 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
-
+from deploy.web.control_plane import store as store_module
 from deploy.web.control_plane.ci_v4 import CiV4Client, CiV4Dispatcher
 from deploy.web.control_plane.store import PlatformStore
 
@@ -115,8 +116,18 @@ class SubmissionGcTests(unittest.TestCase):
         self.assertTrue((dir_acc / task2["file"]).is_file())
         self.assertTrue(list(dir_acc.rglob("*.olean")), msg="accepted .olean stays intact during immediate retention")
 
-        stats = self.store.prune_terminal_submission_dirs(olean_retention_seconds=0)
-        self.assertGreater(stats["olean_bytes_reclaimed"], 0)
+        # Compare both sides of the cutoff at the recorded completion time.
+        # Only the store clock is replaced. Other test threads keep real time.
+        self.assertEqual(res_acc["submission_state"], "accepted")
+        with self.store._read_core(short=False) as db:
+            finished_at = db.execute("SELECT finished_at FROM submissions WHERE id = ?", (sub_acc,)).fetchone()[0]
+        self.assertIsInstance(finished_at, int)
+        with patch.object(store_module, "time", wraps=time) as clock:
+            clock.time.return_value = finished_at
+            retained = self.store.prune_terminal_submission_dirs(olean_retention_seconds=1)
+            self.assertEqual(retained["olean_bytes_reclaimed"], 0)
+            stats = self.store.prune_terminal_submission_dirs(olean_retention_seconds=0)
+        self.assertEqual(stats["olean_bytes_reclaimed"], 4 * 4096)
         self.assertTrue((dir_acc / task2["file"]).is_file())
         for suffix in (".olean", ".olean.server", ".olean.private", ".ilean"):
             self.assertEqual(list(dir_acc.rglob(f"*{suffix}")), [], msg=f"expected {suffix} pruned by GC")

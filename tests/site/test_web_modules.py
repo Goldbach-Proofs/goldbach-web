@@ -1,15 +1,15 @@
 import json
 import os
 import sqlite3
-import sys
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from tests import DEPLOY, ROOT
-sys.path.insert(0, str(DEPLOY))
+from tests import DEPLOY, ROOT, enable_deploy_imports
+
+enable_deploy_imports()
 
 from web.board import BoardCache, accepts_gzip, verdict_summary
 from web.graph import build_fact_graph_db, query_graph_summary, query_subgraph
@@ -639,12 +639,15 @@ class WebModulesTests(unittest.TestCase):
         sync_text = (ROOT / "tools/sync_models.py").read_text(encoding="utf-8")
         self.assertIn('"web" / "desk" / "models.py"', sync_text)
 
-        # Verify assembled site.js, site.css, and standalone tools/goldbach.py match modular sources.
+        # Verify the assembled assets and generated participation guides.
         spec = importlib.util.spec_from_file_location("build_assets", ROOT / "tools/build_assets.py")
         builder = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(builder)
         self.assertEqual(builder.main(["--check"]), 0)
+        bundled = set()
         for rel_src, module_names, _, mode in builder.BUNDLES:
+            self.assertEqual(len(module_names), len(set(module_names)), rel_src)
+            bundled.update(ROOT / rel_src / name for name in module_names)
             min_modules = 2 if mode == "js-esm-lite" else 9
             self.assertGreaterEqual(len(module_names), min_modules)
             for mod_name in module_names:
@@ -652,6 +655,11 @@ class WebModulesTests(unittest.TestCase):
                 self.assertTrue(part.is_file(), f"Missing modular source {part}")
                 nlines = len(part.read_text(encoding="utf-8").splitlines())
                 self.assertLessEqual(nlines, 1200, f"Modular source {part.name} grew to {nlines} lines")
+
+        # Comparing generated files alone cannot detect a source omitted from every bundle.
+        for source in ("js/**/*.mjs", "css/**/*.css"):
+            for path in (DEPLOY / "src").glob(source):
+                self.assertIn(path, bundled, f"Register {path.name} in tools/build_assets.py")
 
     def test_cli_deprecation_shim_is_valid_python_and_points_to_official_repo(self):
         import ast

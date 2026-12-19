@@ -1,12 +1,12 @@
 """Pristine source databases and optional staging inventory for migration tests."""
-from contextlib import closing
-from functools import cache
 import os
-from pathlib import Path
 import sqlite3
 import tempfile
-from threading import Lock
 import unittest
+from contextlib import closing
+from functools import cache
+from pathlib import Path
+from threading import Lock
 
 from ops import migrate_sqlite_3db as cli
 from ops.sqlite_3db import convert, files, schema

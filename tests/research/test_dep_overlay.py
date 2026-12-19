@@ -4,15 +4,14 @@ from graphlib import TopologicalSorter
 import json
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 
-from tests import DEPLOY, ROOT
-sys.path.insert(0, str(DEPLOY))
-sys.path.insert(0, str(ROOT / "ops"))
+from tests import enable_deploy_imports
 
-from content import activate
+enable_deploy_imports()
+
+from ops.content import activate
 from web.dep_overlay import (
     apply_dependency_overlay,
     apply_runtime_proof_imports,

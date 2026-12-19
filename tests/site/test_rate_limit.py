@@ -11,15 +11,14 @@ import json
 import os
 from pathlib import Path
 import socket
-import sys
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
 
-from tests import DEPLOY
-if str(DEPLOY) not in sys.path:
-    sys.path.insert(0, str(DEPLOY))
+from tests import DEPLOY, enable_deploy_imports
+
+enable_deploy_imports()
 
 from web import logging_util
 from web.rate_limit import (

@@ -1,10 +1,10 @@
 """Synthetic desk state for lifecycle, read-path and benchmark tests."""
-from contextlib import closing, contextmanager
-from functools import cache
 import hashlib
 import json
-from pathlib import Path
 import sqlite3
+from contextlib import closing, contextmanager
+from functools import cache
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
 

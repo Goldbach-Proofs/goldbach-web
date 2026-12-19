@@ -5,15 +5,14 @@ from __future__ import annotations
 import gzip
 import json
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tests import DEPLOY
-if str(DEPLOY) not in sys.path:
-    sys.path.insert(0, str(DEPLOY))
+from tests import enable_deploy_imports
+
+enable_deploy_imports()
 
 from ops import traffic_billing_collector as collector
 from web.control_plane.router import ControlPlane

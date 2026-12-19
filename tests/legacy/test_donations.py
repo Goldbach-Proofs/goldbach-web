@@ -1,13 +1,12 @@
 """Community donation disclosure: signatures, idempotent storage, reconciliation, and rendering."""
 
-from tests import DEPLOY
+from tests import enable_deploy_imports
 import base64
 import hashlib
 import io
 import json
 import os
 import sqlite3
-import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -17,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-sys.path.insert(0, str(DEPLOY))
+enable_deploy_imports()
 import donations
 from web.handler_post import PostRoutesMixin
 

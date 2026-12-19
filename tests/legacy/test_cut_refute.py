@@ -13,7 +13,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from unittest import skipUnless
 
-from tests.legacy.test_desk_scale import DeskServerTestCase, PROBLEMS, ROOT
+from tests import ROOT
+from tests.support.legacy_site import DeskServerTestCase, PROBLEMS
 
 if "GOLDBACH_TEST_CI_TREE" not in os.environ:
     from unittest import SkipTest
@@ -36,11 +37,13 @@ A = "∀ n : ℕ, n = 0"
 B = "∀ n : ℕ, n + 0 = n"
 C = "∀ n : ℕ, n = n"
 
-# Cuts are frozen in production; this suite exercises the enabled behaviour end to end.
-os.environ["GOLDBACH_CUTS_ENABLED"] = "1"
-
 
 class CutFlow(DeskServerTestCase):
+    def setUp(self):
+        # Enable cuts only for the local test server and this test's CLI.
+        self.enterContext(patch.dict(os.environ, GOLDBACH_CUTS_ENABLED="1"))
+        super().setUp()
+
     def configure_catalogue(self, folder):
         data = json.loads((folder / "gaps.json").read_bytes())
         root = {**data["gaps"][0], "id": PARENT, "statement": P, "parallel": True,

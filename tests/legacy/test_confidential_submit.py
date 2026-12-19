@@ -14,9 +14,9 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from tests import DEPLOY, ROOT
-if str(DEPLOY) not in sys.path:
-    sys.path.insert(0, str(DEPLOY))
+from tests import ROOT, enable_deploy_imports
+
+enable_deploy_imports()
 
 from deploy import ban_actor, desk as desk_mod, github_identity
 from deploy.web.handler_post import PostRoutesMixin

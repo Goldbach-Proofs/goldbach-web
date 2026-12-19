@@ -12,17 +12,18 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from tests import ROOT as REPO_ROOT
-if str(REPO_ROOT / "deploy") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "deploy"))
+from tests import FIXTURES, ROOT, enable_deploy_imports
+
+enable_deploy_imports()
 
 
 def _load_runtime_module():
-    ops_dir = str(REPO_ROOT / "ops")
+    ops_dir = str(ROOT / "ops")
     if ops_dir not in sys.path:
         sys.path.insert(0, ops_dir)
-    spec = importlib.util.spec_from_file_location("goldbach_runtime_cp_test", REPO_ROOT / "ops" / "runtime.py")
+    spec = importlib.util.spec_from_file_location("goldbach_runtime_cp_test", ROOT / "ops" / "runtime.py")
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -30,6 +31,22 @@ def _load_runtime_module():
 
 
 class SignedRequests:
+    _ci_v4_token = "test-ci-v4-secret-token"
+
+    def start_site(self):
+        self.addCleanup(self.rt.current_app.stop_background_threads)
+        # These scenarios send signed responses themselves. Do not race them
+        # against the dispatcher or send jobs to a developer's local CI.
+        self.rt.current_app.CONTROL_PLANE.ci_v4_dispatcher.stop()
+        self._v4_evt_seq = 0
+        server = self.rt.Server(("127.0.0.1", 0), None)
+        self.addCleanup(server.server_close)
+        self.port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+
     def _req(self, method: str, path: str, *, headers: dict[str, str] | None = None, body: bytes | None = None):
         hdrs = {"X-Goldbach-Staging-Auth": self.basic_header}
         if headers:
@@ -65,8 +82,7 @@ class SignedRequests:
 
 class RuntimeFixture(SignedRequests, unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.data_root = self.root / "data"
         self.state_dir = self.root / "state"
         self.cred_dir = self.root / "creds"
@@ -85,8 +101,8 @@ class RuntimeFixture(SignedRequests, unittest.TestCase):
         else:
             snap = self.data_root / "current"
             snap.mkdir(parents=True)
-        shutil.copyfile(REPO_ROOT / "tests" / "fixtures" / "gaps.json", snap / "gaps.json")
-        shutil.copyfile(REPO_ROOT / "tests" / "fixtures" / "problems.json", snap / "problems.json")
+        shutil.copyfile(FIXTURES / "gaps.json", snap / "gaps.json")
+        shutil.copyfile(FIXTURES / "problems.json", snap / "problems.json")
         (snap / "revision").write_text("a" * 40, encoding="ascii")
         (snap / "history.json").write_text("[]", encoding="utf-8")
         (snap / "openings.json").write_text("{}", encoding="utf-8")
@@ -98,10 +114,7 @@ class RuntimeFixture(SignedRequests, unittest.TestCase):
             encoding="utf-8",
         )
 
-        self._ci_v4_token = "test-ci-v4-secret-token"
-        self._v4_evt_seq = 0
-        self._saved_env = dict(os.environ)
-        os.environ.update({
+        self.enterContext(patch.dict(os.environ, {
             "DATA_ROOT": str(self.data_root),
             "STATE_DIRECTORY": str(self.state_dir),
             "CREDENTIALS_DIRECTORY": str(self.cred_dir),
@@ -112,23 +125,10 @@ class RuntimeFixture(SignedRequests, unittest.TestCase):
             "GOLDBACH_STATIC_CDN": "0",
             "GOLDBACH_IMAGE_CDN": "0",
             "GOLDBACH_CI_V4_TOKEN": self._ci_v4_token,
-        })
+            "GOLDBACH_CI_V4_URL": "http://127.0.0.1:1",
+        }, clear=True))
 
         self.rt = _load_runtime_module()
         self.rt.request_handler = self.rt.legacy_request_handler
         self.rt.request_handler()
-        self.server = self.rt.Server(("127.0.0.1", 0), None)
-        self.port = self.server.server_port
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.base_url = f"http://127.0.0.1:{self.port}"
-
-    def tearDown(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=3)
-        if getattr(self.rt, "current_app", None) is not None:
-            self.rt.current_app.stop_background_threads()
-        os.environ.clear()
-        os.environ.update(self._saved_env)
-        self._tmp.cleanup()
+        self.start_site()

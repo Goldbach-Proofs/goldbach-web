@@ -11,23 +11,20 @@ from deploy.web.control_plane import bridge, policy
 from deploy.web.control_plane.store import PlatformStore
 from deploy.web.desk.protocol import submission_files_digest
 
-from tests.storage import test_sqlite_3db_bridge as fixture
+from tests.support import archive as fixture
 from tests.support import postgres as pg
 
 
-class ArchiveReceiptTests(unittest.TestCase):
+class ArchiveReceiptTests(fixture.BridgeFixture):
     def setUp(self):
         self.parent = Path(self.enterContext(TemporaryDirectory()))
-        case = fixture.BridgeTests()
-        self.addCleanup(case.doCleanups)
-        case.setUp()
-        self.work = case.root
-        self.db = case.db
+        super().setUp()
+        self.work = self.root
         self.modules = [fixture.M] + [f"{fixture.M}.Part{i}" for i in range(4)]
         self.files = [dict(path=policy.module_to_relpath(module), sha256=fixture.SHA, bytes=3)
                       for module in self.modules]
-        case.payload["files"] = self.files
-        self.db.execute("UPDATE jobs SET payload_json=?", (json.dumps(case.payload),))
+        self.payload["files"] = self.files
+        self.db.execute("UPDATE jobs SET payload_json=?", (json.dumps(self.payload),))
         self.db.execute("UPDATE submissions SET files_json=?,file_count=?", (json.dumps(self.files), len(self.files)))
         self.db.execute("UPDATE goldbach_leases SET source_sha256=? WHERE desk='goldbach' AND token_hash='old'",
                         (submission_files_digest(self.files),))
@@ -36,9 +33,9 @@ class ArchiveReceiptTests(unittest.TestCase):
             entry_file,entry_sha256,files_json,verified_at)
             VALUES(?,'goldbach','g','s',?,?,?,2)""",
             [(module, f["path"], f["sha256"], json.dumps([f])) for module, f in zip(self.modules[1:], self.files[1:])])
-        case.verified()
+        self.verified()
         self.event = dict(event_id="archive", job_id="j", archive_status="archived", **fixture.ARCHIVE)
-        self.workspace = case.desk.three_db_lifecycle._workspace
+        self.workspace = self.desk.three_db_lifecycle._workspace
 
     def open_store(self, postgres=False):
         if postgres:

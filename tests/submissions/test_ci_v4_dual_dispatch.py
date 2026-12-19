@@ -7,7 +7,6 @@ import hashlib
 import io
 import json
 import os
-import sys
 import struct
 import tarfile
 import tempfile
@@ -17,10 +16,9 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from tests import ROOT as REPO_ROOT
-DEPLOY_DIR = REPO_ROOT / "deploy"
-if str(DEPLOY_DIR) not in sys.path:
-    sys.path.insert(0, str(DEPLOY_DIR))
+from tests import enable_deploy_imports
+
+enable_deploy_imports()
 
 from web.control_plane import ci_v4, policy  # noqa: E402
 from web.control_plane.router import ControlPlane, _bounded_gzip_decompress  # noqa: E402

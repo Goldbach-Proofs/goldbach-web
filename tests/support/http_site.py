@@ -1,11 +1,10 @@
 """Run a signed test site on a migrated database snapshot."""
 import base64
-from contextlib import closing
 import hashlib
 import json
 import os
 import sqlite3
-import threading
+from contextlib import closing
 from unittest.mock import patch
 
 from ops.prepare_sqlite_3db import prepare
@@ -32,8 +31,6 @@ class ThreeDatabaseHTTPFixture(SignedRequests, SnapshotFixture):
         (creds / "webhook").write_bytes(b"test-webhook-secret")
         (creds / "staging-basic").write_bytes(b"stage:pass123")
         self.basic_header = "Basic " + base64.b64encode(b"stage:pass123").decode()
-        self._ci_v4_token = "test-ci-v4-secret-token"
-        self._v4_evt_seq = 0
         self.events = []
         self.seed_mod = "Conjectures.Goldbach.SnapshotExisting"
         self.seed_sha = "1" * 64
@@ -59,29 +56,18 @@ class ThreeDatabaseHTTPFixture(SignedRequests, SnapshotFixture):
         self.before = self.snapshot()
         prepare(self.out, self.work)
 
-        env = patch.dict(os.environ, {
+        self.enterContext(patch.dict(os.environ, {
             "DATA_ROOT": str(snapshot.parent), "STATE_DIRECTORY": str(self.state_dir),
             "CREDENTIALS_DIRECTORY": str(creds), "RELEASE_ROOT": str(self.parent),
             "WEB_ENV": "staging", "SITE_SHA": "b" * 40, "PUBLIC_ORIGIN": "http://127.0.0.1",
             "GOLDBACH_STATIC_CDN": "0", "GOLDBACH_IMAGE_CDN": "0",
             "GOLDBACH_CI_V4_TOKEN": self._ci_v4_token, "GOLDBACH_CI_V4_URL": "http://127.0.0.1:1",
-        }, clear=True)
-        env.start()
-        self.addCleanup(env.stop)
+        }, clear=True))
         self.configure_core(creds)
         self.rt = _load_runtime_module()
         handler = self.rt._load_site(snapshot, self.work)
-        self.addCleanup(self.rt.current_app.stop_background_threads)
-        # The tests deliver signed worker responses directly over HTTP.
-        self.rt.current_app.CONTROL_PLANE.ci_v4_dispatcher.stop()
         self.rt.request_handler = lambda: handler
-        server = self.rt.Server(("127.0.0.1", 0), None)
-        self.addCleanup(server.server_close)
-        self.port = server.server_port
-        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
-        thread.start()
-        self.addCleanup(thread.join, 3)
-        self.addCleanup(server.shutdown)
+        self.start_site()
 
     def configure_core(self, creds):
         pass

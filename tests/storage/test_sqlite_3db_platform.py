@@ -11,7 +11,7 @@ from deploy.web.control_plane.store import PlatformStore, StoreError
 from deploy.web.control_plane.three_db import TASK_EVENT, check_desks
 from deploy.web.desk.three_db_lifecycle import CORE, ACTIVITY, LifecycleError
 
-from tests.storage import test_sqlite_3db_bridge as synthetic
+from tests.support import archive as synthetic
 from tests.support.sqlite import bootstrap, database, raw_copy, CUT
 
 
@@ -102,15 +102,12 @@ class PlatformTests(unittest.TestCase):
                          [("closed", 2)])
 
 
-class CallbackRecoveryTests(unittest.TestCase):
+class CallbackRecoveryTests(synthetic.BridgeFixture):
     def setUp(self):
-        fixture = synthetic.BridgeTests()
-        self.addCleanup(fixture.doCleanups)
-        fixture.setUp()
-        self.app, self.db, self.lease = fixture.app, fixture.db, fixture.lease
+        super().setUp()
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.store = PlatformStore(tmp.name, three_db_dir=fixture.root)
+        self.store = PlatformStore(tmp.name, three_db_dir=self.root)
         self.addCleanup(self.store.close)
 
     def test_completed_receipt_crash_replays_once(self):

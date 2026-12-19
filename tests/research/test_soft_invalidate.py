@@ -1,15 +1,15 @@
 import io
 import json
 import sqlite3
-import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from tests import DEPLOY
-sys.path.insert(0, str(DEPLOY))
+from tests import enable_deploy_imports
+
+enable_deploy_imports()
 
 from web.board import SNAPSHOT_STALE_MAX, BoardCache, board_snapshot_bundle
 from web.handler_post import PostRoutesMixin

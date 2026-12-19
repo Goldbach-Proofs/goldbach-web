@@ -16,9 +16,9 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from tests import DEPLOY, ROOT
+from tests import DEPLOY, ROOT, enable_deploy_imports
 
-sys.path.insert(0, str(DEPLOY))
+enable_deploy_imports()
 import zhihu_oauth as oauth  # noqa: E402
 
 HOST = {"Host": "www.goldbach.tech"}

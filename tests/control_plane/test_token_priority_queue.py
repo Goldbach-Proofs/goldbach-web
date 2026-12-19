@@ -5,16 +5,14 @@ from __future__ import annotations
 import gzip
 import io
 import json
-import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
-from tests import DEPLOY
-DEPLOY_DIR = DEPLOY
-if str(DEPLOY_DIR) not in sys.path:
-    sys.path.insert(0, str(DEPLOY_DIR))
+from tests import enable_deploy_imports
+
+enable_deploy_imports()
 
 from web.control_plane.ci_v4 import CiV4Dispatcher
 from web.control_plane.router import ControlPlane
@@ -85,7 +83,8 @@ class TokenPriorityQueueTest(unittest.TestCase):
             actor={"actor_id": admin["actor_id"], "handle": admin["handle"], "scopes": admin["scopes"]},
             skip_lean_check=True,
         )
-        self.router = ControlPlane(self.store, public_origin="https://test.goldbach.tech")
+        self.router = ControlPlane(self.store, public_origin="https://test.goldbach.tech",
+                                   start_ci_v4_dispatcher=False)
 
     def tearDown(self) -> None:
         self.router.close()
@@ -120,7 +119,8 @@ class TokenPriorityQueueTest(unittest.TestCase):
         # Re-open store to trigger idempotent startup migration
         self.router.close()
         self.store = PlatformStore(self.state_dir)
-        self.router = ControlPlane(self.store, public_origin="https://test.goldbach.tech")
+        self.router = ControlPlane(self.store, public_origin="https://test.goldbach.tech",
+                                   start_ci_v4_dispatcher=False)
         by_id = {t["id"]: set(t["scopes"]) for t in self.store.list_tokens()}
 
         self.assertEqual(by_id["tok_leg_pub"], {"publish", "priority_queue", "submit"})
@@ -204,7 +204,8 @@ class TokenPriorityQueueTest(unittest.TestCase):
         self.router.close()
         reopened = PlatformStore(self.state_dir)
         self.store = reopened
-        self.router = ControlPlane(self.store, public_origin="https://test.goldbach.tech")
+        self.router = ControlPlane(self.store, public_origin="https://test.goldbach.tech",
+                                   start_ci_v4_dispatcher=False)
         by_id = {t["id"]: set(t["scopes"]) for t in reopened.list_tokens()}
         self.assertEqual(by_id[issued["token_id"]], {"publish", "submit"})
         self.assertNotIn("super_admin", by_id[tricky["token_id"]])

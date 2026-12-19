@@ -8,7 +8,6 @@ import json
 import logging
 from pathlib import Path
 import sqlite3
-import sys
 import tempfile
 import threading
 import time
@@ -17,8 +16,9 @@ import unittest
 from unittest import mock
 from urllib.parse import urlsplit
 
-from tests import DEPLOY
-sys.path.insert(0, str(DEPLOY))
+from tests import enable_deploy_imports
+
+enable_deploy_imports()
 
 from web import board as web_board
 from web.board import (

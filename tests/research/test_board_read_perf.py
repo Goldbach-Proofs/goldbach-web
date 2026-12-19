@@ -1,10 +1,9 @@
 """Deterministic work bounds and public contracts for the board read paths."""
-from tests import DEPLOY
+from tests import enable_deploy_imports
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
-import sys
 import tempfile
 from threading import Barrier, Event, local
 import time
@@ -12,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-sys.path.insert(0, str(DEPLOY))
+enable_deploy_imports()
 
 from desk import Desk
 from web import board

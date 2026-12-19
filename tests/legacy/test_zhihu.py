@@ -1,12 +1,11 @@
 """Exercise identity linking with isolated sessions and stubbed provider network calls."""
 
-from tests import DEPLOY
+from tests import enable_deploy_imports
 import re
 import io
 import os
 import json
 import sqlite3
-import sys
 import tempfile
 import unittest
 from contextlib import closing
@@ -15,7 +14,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
-sys.path.insert(0, str(DEPLOY))
+enable_deploy_imports()
 import zhihu_oauth as oauth
 import github_identity
 

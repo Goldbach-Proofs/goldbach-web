@@ -1,12 +1,10 @@
-from tests import ROOT
 import json
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
-sys.path.insert(0,str(ROOT/"ops"))
-from content import activate, compare, resolve, source
+
+from ops.content import activate, compare, resolve, source
 
 
 class Versions(unittest.TestCase):

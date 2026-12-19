@@ -7,13 +7,12 @@ cursor.rowcount instead, so this suite pins the rowcount semantics of the
 exact statement on a real PostgreSQL, plus the mechanism that broke.
 """
 import os
-import sys
 import unittest
 import uuid
 
-from tests import DEPLOY
-if str(DEPLOY) not in sys.path:
-    sys.path.insert(0, str(DEPLOY))
+from tests import enable_deploy_imports
+
+enable_deploy_imports()
 
 TEST_DSN = os.environ.get("GOLDBACH_TEST_POSTGRES")
 

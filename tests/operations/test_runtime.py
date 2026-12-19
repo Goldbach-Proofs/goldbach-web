@@ -54,7 +54,7 @@ class RuntimeVerifiedImports(unittest.TestCase):
                 SITE_SHA="b" * 40,
             )
             proc = subprocess.Popen(
-                [sys.executable, str(ROOT / "tests/legacy_runtime_fixture.py")],
+                [sys.executable, str(ROOT / "tests/support/legacy_runtime.py")],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
@@ -673,7 +673,7 @@ print(counts)
                 SITE_SHA="c" * 40,
             )
             proc = subprocess.Popen(
-                [sys.executable, str(ROOT / "tests/legacy_runtime_fixture.py")],
+                [sys.executable, str(ROOT / "tests/support/legacy_runtime.py")],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
@@ -804,7 +804,7 @@ print(counts)
                 SITE_SHA="d" * 40,
             )
             proc = subprocess.Popen(
-                [sys.executable, str(ROOT / "tests/legacy_runtime_fixture.py")],
+                [sys.executable, str(ROOT / "tests/support/legacy_runtime.py")],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,

@@ -158,7 +158,7 @@ class FrontendPublicationTests(unittest.TestCase):
         env = dict(os.environ, WEB_ENV="production", SITE_SHA=sha, PUBLIC_ORIGIN="https://www.goldbach.tech",
                    GOLDBACH_UPLOADS_CDN="0", GOLDBACH_IMAGE_CDN="0", STATE_DIRECTORY=str(self.root),
                    RELEASE_ROOT=str(self.root), DATA_ROOT=str(snapshot.parent), CREDENTIALS_DIRECTORY=str(self.root))
-        with subprocess.Popen([sys.executable, str(build_assets.ROOT / "tests/legacy_runtime_fixture.py")], env=env,
+        with subprocess.Popen([sys.executable, str(build_assets.ROOT / "tests/support/legacy_runtime.py")], env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
             try:
                 port = proc.stdout.readline().strip()

@@ -11,7 +11,7 @@ from ops import migrate_sqlite_3db as migrate
 from ops import phase1_recovery as recovery, phase1_writer as writer, switch_core_database as switch
 from ops.sqlite_3db import convert, schema
 
-from tests.operations import test_phase1_catalogue as fixtures, test_phase1_release as release
+from tests.support import approval as release, catalogue as fixtures
 from tests.support.snapshots import add_staging_desks
 
 
