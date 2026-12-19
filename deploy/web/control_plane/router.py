@@ -38,6 +38,7 @@ from .store import (
 LOG = logging.getLogger("goldbach.control_plane")
 
 MAX_REQUEST_BODY_BYTES = 24 * 1024 * 1024  # 24 MiB
+MAX_FULL_TASK_LIST_LIMIT = 50
 
 # SHA-256 of the one-time staging bootstrap secret (only active when WEB_ENV == "staging" and 0 tokens exist).
 STAGING_BOOTSTRAP_SHA256 = "f81f0809c9502b67d6b67fdd98a53be8a67f7031c8e4d0d27a49e207509d7dbb"
@@ -789,6 +790,34 @@ class ControlPlane:
         else:
             handler.reply(status, raw, "application/json")
 
+    @staticmethod
+    def _send_conditional_json(
+        handler: Any,
+        payload: Any,
+        *,
+        cache: str = "private, no-cache",
+        vary: str = "Accept-Encoding, Authorization",
+    ) -> None:
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+        headers = getattr(handler, "headers", None)
+        inm = headers.get("If-None-Match", "") if headers is not None else ""
+        validators = {
+            item.strip().removeprefix("W/").removeprefix("w/").strip()
+            for item in str(inm).split(",")
+            if item.strip()
+        }
+        if etag in validators or "*" in validators:
+            try:
+                handler.reply(304, b"", "application/json", cache=cache, etag=etag, vary=vary)
+            except TypeError:
+                handler.reply(304, b"", "application/json")
+            return
+        try:
+            handler.reply(200, raw, "application/json", cache=cache, etag=etag, vary=vary)
+        except TypeError:
+            handler.reply(200, raw, "application/json")
+
     def _console_view(
         self, path: str, require_auth: Callable[[str], dict[str, Any]], query: console.Query,
     ) -> dict[str, Any]:
@@ -903,25 +932,54 @@ class ControlPlane:
                     return
                 if path == "/api/v1/tasks":
                     for_console = q1("view") == "console"
-                    access = task_access(for_console=for_console)
+                    viewer = require_auth("publish") if for_console else require_auth()
+                    scopes = set(viewer.get("scopes", ()))
+                    access = {
+                        "can_view_reserve": bool(scopes & {"admin", "publish"}),
+                        "can_view_deleted": "admin" in scopes,
+                    }
                     can_view_reserve = access["can_view_reserve"]
                     req_vis = (q1("visibility", "public") or "public").strip().lower()
                     if req_vis != "public" and not can_view_reserve:
                         raise StoreError("forbidden", "viewing reserve-pool tasks requires publish or admin scope", status=403)
+                    summary = q1("summary") in ("1", "true", "yes")
+                    try:
+                        limit = int(q1("limit", "50"))
+                        offset = int(q1("offset", "0"))
+                    except ValueError:
+                        raise StoreError("invalid_query", "limit and offset must be integers", status=400)
+                    if not for_console and not summary and limit > MAX_FULL_TASK_LIST_LIMIT:
+                        self._send_json(
+                            handler,
+                            426,
+                            {
+                                "error": "summary_required_for_large_page",
+                                "reason": "limit_gt_50_requires_summary",
+                                "max_full_limit": MAX_FULL_TASK_LIST_LIMIT,
+                                "hint": (
+                                    "Full-payload listing on GET /api/v1/tasks is capped at limit<=50. "
+                                    "Pass summary=1 for large listings (limit up to 200, ~9x smaller) "
+                                    "and fetch individual details via GET /api/v1/tasks/{task_id}."
+                                ),
+                            },
+                        )
+                        return
                     res = self.store.list_tasks(
                         desk=q1("desk") or None,
                         status=q1("status", "open"),
                         ready_only=q1("ready_only") in ("1", "true", "yes"),
-                        summary=q1("summary") in ("1", "true", "yes"),
+                        summary=summary,
                         query=q1("q") or None,
                         visibility=req_vis if can_view_reserve else "public",
                         **access,
-                        limit=int(q1("limit", "50")),
-                        offset=int(q1("offset", "0")),
+                        limit=limit,
+                        offset=offset,
                     )
                     if for_console:
                         res = console.research_list(self.store, "tasks", res, include_deleted=access["can_view_deleted"])
-                    self._send_json(handler, 200, res)
+                        self._send_json(handler, 200, res)
+                    else:
+                        self._send_conditional_json(handler, res)
                     return
                 m = re.fullmatch(r"/api/v1/tasks/([^/]+)", path)
                 if m:

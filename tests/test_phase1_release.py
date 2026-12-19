@@ -81,10 +81,8 @@ class ApprovalTests(ApprovalFixture):
             self.assertFalse(get()['writes_enabled'])
             self.assertNotIn('服务器维护中'.encode(),get('/'))
             get('/api/overview?lang=zh')
-            self.assertEqual(json.loads(get('/api/tasks?view=compact'))['tasks'], [])
-            self.assertNotIn('cli_upgrade', json.loads(get('/api/tasks?view=full')))
-            self.assertIn('cli_upgrade', json.loads(get('/api/tasks')))
-            get('/api/tasks?view=compact&full_statement=1', expected=400)
+            for retired_path in ('/api/tasks?view=compact', '/api/tasks?view=full', '/api/tasks'):
+                self.assertEqual(json.loads(get(retired_path, expected=410))['error'], 'endpoint_retired')
             get('/api/desk/claim','POST',503)
             with self.running('f'*40) as other:
                 self.assertEqual(other(expected=503)['mode'], 'unavailable')
@@ -125,7 +123,7 @@ class ApprovalTests(ApprovalFixture):
         work = self.marker.parent / json.loads(binding.read_bytes())['batch'] / 'work'
         with self.running() as restarted:
             self.assertTrue(restarted()['writes_enabled'])
-            restarted('/api/tasks?view=compact')
+            restarted('/api/tasks?view=compact', expected=410)
             restarted('/api/presence')
             limits = json.loads(restarted('/api/metrics'))['rate_limit']
             self.assertGreater(limits['active_keys'], 0)

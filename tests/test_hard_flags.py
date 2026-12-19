@@ -676,16 +676,11 @@ class HardFlagThreeDbFullSceneTests(unittest.TestCase):
         fid = flagged["flag_id"]
 
         # 3. Verify FULL-SCENE visibility with pending_review=True across EVERY surface!
-        # 3a) GET /api/tasks (full & compact)
+        # 3a) Legacy GET /api/tasks is retired (410 Gone)
         for q in ("?limit=20&view=full", "?limit=20&view=compact"):
             st, tasks_res = call("GET", f"/api/tasks{q}")
-            self.assertEqual(st, 200, tasks_res)
-            item = next(t for t in tasks_res["tasks"] if t["id"] == gap_id)
-            self.assertIsNotNone(item.get("hard_flag"), f"missing hard_flag on /api/tasks{q}")
-            self.assertTrue(item["hard_flag"]["pending_review"])
-            self.assertEqual(item["hard_flag"]["reason_short"], "依赖未证广义黎曼猜想")
-            self.assertEqual(item["hard_flag"]["flagged_by"], "cli-flagger")
-            self.assertEqual(item["hard_flag"]["model"], "claude-opus-4-6")
+            self.assertEqual(st, 410, tasks_res)
+            self.assertEqual(tasks_res["reason"], "legacy_api_tasks_retired")
 
         # 3b) GET /api/task?lemma=...
         st, detail = call("GET", f"/api/task?lemma={gap_id}")
@@ -698,8 +693,10 @@ class HardFlagThreeDbFullSceneTests(unittest.TestCase):
         page_item = next(g for g in page_res["gaps"] if g["id"] == gap_id)
         self.assertTrue(page_item["hard_flag"]["pending_review"])
 
-        # 3d) GET /api/v1/tasks & GET /api/v1/tasks/{id} & POST /api/v1/prepare
-        st, v1_tasks = call("GET", "/api/v1/tasks?desk=goldbach")
+        # 3d) GET /api/v1/tasks (authenticated) & GET /api/v1/tasks/{id} & POST /api/v1/prepare
+        st, _ = call("GET", "/api/v1/tasks?desk=goldbach")
+        self.assertEqual(st, 401)
+        st, v1_tasks = call("GET", "/api/v1/tasks?desk=goldbach", token=pub_tok)
         self.assertEqual(st, 200)
         self.assertTrue(next(t for t in v1_tasks["tasks"] if t["id"] == gap_id)["hard_flag"]["pending_review"])
 

@@ -540,11 +540,12 @@ class DeskVisibilityTests(ThreeDatabaseHTTPFixture):
         expected = 200 if public else 404
         self.assertEqual(b'href="erdos/' in self.call("/problems/"), public)
         self.assertEqual(b'"erdos"' in self.call("/api/v1/desks"), public)
-        self.assertEqual(self.tid.encode() in self.call("/api/v1/tasks?desk=erdos"), public)
+        self.call("/api/v1/tasks?desk=erdos", 401)
+        self.assertEqual(self.tid.encode() in self.call("/api/v1/tasks?desk=erdos", scope="submit"), public)
         self.assertEqual(json.loads(self.call("/api/v1/overview"))["tasks"]["open"], 1 + int(public))
         self.assertEqual(self.tid.encode() in self.call("/api/graph/summary"), public)
         self.call("/problems/erdos/", expected)
-        self.call("/problems/erdos/api/tasks", expected)
+        self.call("/problems/erdos/api/tasks", 410 if public else 404)
         self.call("/problems/erdos/api/task?lemma=" + self.tid, expected)
         self.call("/api/graph/summary?desk=erdos", expected)
         self.call("/api/graph/subgraph?root=" + self.tid, expected)
@@ -561,27 +562,26 @@ class DeskVisibilityTests(ThreeDatabaseHTTPFixture):
     def test_compact_and_full_listings_revalidate_after_hiding_a_desk(self):
         visibility = "/api/v1/desks/erdos/visibility"
         self.call(visibility, method="POST", scope="admin", visibility="public")
-        url = "/problems/erdos/api/tasks?view=compact"
-        request_headers = {"Accept-Encoding": "gzip"}
+        self.call("/problems/erdos/api/tasks?view=compact", 410)
+        url = "/api/v1/tasks?desk=erdos&limit=200&summary=1"
+        request_headers = {"Authorization": "Bearer " + self.tokens["submit"]}
         status, headers, body = self._req("GET", url, headers=request_headers)
         self.assertEqual(status, 200)
-        self.assertEqual(headers["Content-Encoding"], "gzip")
-        self.assertEqual(headers["Cache-Control"], "public, no-cache")
-        compact = json.loads(gzip.decompress(body))
-        full = json.loads(self.call("/problems/erdos/api/tasks?view=full"))
-        legacy = json.loads(self.call("/problems/erdos/api/tasks"))
-        self.assertEqual(compact["available"], full["available"])
+        self.assertIn("ETag", headers)
+        self.assertEqual(headers["Cache-Control"], "private, no-cache")
+        compact = json.loads(body)
         self.assertEqual([item["id"] for item in compact["tasks"]], [self.tid])
-        self.assertEqual(full["tasks"], legacy["tasks"])
-        self.assertIn("cli_upgrade", legacy)
-        self.assertNotIn("cli_upgrade", full)
         self.assertNotIn("plain_statement", compact["tasks"][0])
+        self.call("/api/v1/tasks?desk=erdos&limit=51", 426, scope="submit")
+        full = json.loads(self.call("/api/v1/tasks?desk=erdos&limit=50", scope="submit"))
         self.assertIn("plain_statement", full["tasks"][0])
-        self.call(url + "&full_statement=1", 400)
         request_headers["If-None-Match"] = headers["ETag"]
         self.assertEqual(self._req("GET", url, headers=request_headers)[0], 304)
         self.call(visibility, method="POST", scope="admin", visibility="reserve")
-        self.assertEqual(self._req("GET", url, headers=request_headers)[0], 404)
+        status_hidden, _, body_hidden = self._req("GET", url, headers=request_headers)
+        self.assertEqual(status_hidden, 200)
+        self.assertEqual(json.loads(body_hidden)["tasks"], [])
+        self.call("/problems/erdos/api/tasks?view=compact", 404)
 
     def test_promote_hide_restore_and_soft_delete(self):
         self.check_public(False)

@@ -1,0 +1,12 @@
+[Unit]
+Description=Sync live Goldbach verified-imports.json to Aliyun OSS/CDN and update Nginx redirect
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/goldbach-web-compose/prod.env
+ExecStart=/usr/local/sbin/goldbach-sync-verified-imports.py
+TimeoutStartSec=120
+Nice=10
+IOSchedulingClass=best-effort
