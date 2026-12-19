@@ -520,7 +520,9 @@ class ScoringMixin:
             activities = self._recent_activities(conn, now)
             first_acceptances, shared_extra, agent_rankings = self._ranking_inputs(conn, now)
             from .. import impact as impact_score
-            impact_totals = impact_score.handle_totals(conn, now)
+            from .wallet import raw_core
+            # The impact ledger lives in shared settings, outside the desk views.
+            impact_totals = impact_score.handle_totals(raw_core(conn), now)
         from .rewards import merge_heartbeat_rankings
 
         ranked_all = merge_heartbeat_rankings(first_acceptances, self.heartbeat_ranking_totals(now))
