@@ -206,6 +206,8 @@ CREATE TABLE verified_proofs (
     archived_at INTEGER,
     ci_backend TEXT NOT NULL DEFAULT 'v3'
 );
+CREATE INDEX IF NOT EXISTS idx_verified_proofs_archived
+    ON verified_proofs(archived_at, task_id) WHERE archived_at IS NOT NULL;
 CREATE TABLE workers (
     worker_id TEXT PRIMARY KEY,
     actor_id INTEGER NOT NULL,

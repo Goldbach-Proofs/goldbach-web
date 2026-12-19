@@ -663,6 +663,8 @@ CREATE TABLE verified_proofs (
     manifest_json  TEXT NOT NULL DEFAULT '{}',
     verified_at    INTEGER NOT NULL
 , archived_commit_sha TEXT, archived_pr_url TEXT, archived_at INTEGER, ci_backend TEXT NOT NULL DEFAULT 'v3');
+CREATE INDEX IF NOT EXISTS idx_verified_proofs_archived
+    ON verified_proofs(archived_at, task_id) WHERE archived_at IS NOT NULL;
 
 CREATE TABLE workbench_sessions (
     desk TEXT NOT NULL REFERENCES desks(slug),
