@@ -131,6 +131,8 @@ class PromptsParityTestCase(unittest.TestCase):
                     self.assertIn("goldbach-cli mcp --list-tools", guide)
                     self.assertIn("goldbach-cli mcp --tool goldbach_launch_desk_bundle", guide)
                     self.assertIn("https://staging.goldbach.tech/api/skills", guide)
+                    self.assertIn(prompts.LEAN_INSTALL_URL, guide)
+                    self.assertRegex(guide, r"(?m)^  goldbach-cli review TASK_ID .* --dry-run$")
                     self.assertIn("state=completed", guide)
                     self.assertIn("result.verdict=accepted", guide)
                     if slug == "legendre":
