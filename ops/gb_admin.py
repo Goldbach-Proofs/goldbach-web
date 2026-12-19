@@ -32,7 +32,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from deploy.web.control_plane.local_tokens import (  # noqa: E402
-    ENVIRONMENTS,
     TokenOps,
     open_core_db,
     resolve_workspace_work_dir,

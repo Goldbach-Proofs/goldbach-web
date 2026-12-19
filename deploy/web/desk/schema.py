@@ -31,7 +31,7 @@ from .sqlite_util import (
     _DESK_SCHEMA_READY,
     configure_connection,
     db_write_lock,
-    ensure_verdicts_table,
+    ensure_verdicts_table as ensure_verdicts_table,
     is_schema_ready as _is_schema_ready,
     mark_schema_ready as _mark_schema_ready,
     sync_desk_openings_fast,
