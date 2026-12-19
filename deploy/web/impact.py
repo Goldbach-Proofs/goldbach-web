@@ -18,7 +18,11 @@ from .dep_overlay import parse_lean_imports, parse_lean_imports_file
 KEY_ROOT = "impact:v1:"
 SETTLEMENT_PREFIX = KEY_ROOT + "s:"
 REWARD_PREFIX = KEY_ROOT + "r:"
-_REWARD_PREFIX_END = KEY_ROOT + "r;"
+# Keep the indexed range between the reward and settlement namespaces.
+# Punctuation order differs between C and en_US.utf8, so ':' and ';'
+# cannot delimit the range. Exclude unrelated keys inside it explicitly.
+_REWARD_FILTER = "key >= ? AND key < ? AND substr(key, 1, ?) = ?"
+_REWARD_PARAMS = (REWARD_PREFIX, SETTLEMENT_PREFIX, len(REWARD_PREFIX), REWARD_PREFIX)
 _reward_presence = {}
 
 
@@ -187,8 +191,8 @@ def task_impact(conn, desk, task_id, statement_sha256):
 
 
 def _reward_records(conn, *, desk=None):
-    sql = "SELECT value_json FROM main.control_plane_settings WHERE key >= ? AND key < ?"
-    params = (REWARD_PREFIX, _REWARD_PREFIX_END)
+    sql = "SELECT value_json FROM main.control_plane_settings WHERE " + _REWARD_FILTER
+    params = _REWARD_PARAMS
     if desk is not None:
         # All v1 rewards were written with a "<desk>:<task>" note. Match
         # the exact prefix, including the separator and any literal underscores.
@@ -258,8 +262,8 @@ def _has_any_rewards(conn):
     present = False
     if tables_ready(conn):
         present = conn.execute(
-            "SELECT 1 FROM main.control_plane_settings WHERE key >= ? AND key < ? LIMIT 1",
-            (REWARD_PREFIX, _REWARD_PREFIX_END),
+            "SELECT 1 FROM main.control_plane_settings WHERE " + _REWARD_FILTER + " LIMIT 1",
+            _REWARD_PARAMS,
         ).fetchone() is not None
     if key is not None:
         _reward_presence[key] = (current, present)

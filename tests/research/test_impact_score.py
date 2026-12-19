@@ -94,6 +94,14 @@ class ImpactScoreTests(unittest.TestCase):
         self.assertEqual(impact.handle_totals(self.db, 100, desk="lab"), {})
         self.assertEqual(impact.site_totals(self.db, 100)[1]["total"], 70)
 
+    def test_reward_range_ignores_other_settings_in_both_queries(self):
+        for suffix in ("report", "revision:1", "s:unrelated"):
+            impact._put_setting(self.db, impact.KEY_ROOT + suffix, {"other": 1}, 90, "goldbach:T")
+        self.assertFalse(impact._has_any_rewards(self.db))
+        self.settle({"lean/Research/T.lean": b"import Research.A\n"})
+        self.assertEqual(impact.site_totals(self.db, 100)[1]["total"], 1000)
+        self.assertEqual(impact.handle_totals(self.db, 100, desk="goldbach")["alice"]["total"], 1000)
+
     def test_unmigrated_database_reads_as_no_impact(self):
         empty = sqlite3.connect(":memory:")
         self.addCleanup(empty.close)
