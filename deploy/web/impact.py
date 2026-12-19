@@ -10,6 +10,7 @@ from pathlib import Path
 import hashlib
 import json
 import sqlite3
+import time
 
 from .dep_overlay import parse_lean_imports, parse_lean_imports_file
 
@@ -17,6 +18,8 @@ from .dep_overlay import parse_lean_imports, parse_lean_imports_file
 KEY_ROOT = "impact:v1:"
 SETTLEMENT_PREFIX = KEY_ROOT + "s:"
 REWARD_PREFIX = KEY_ROOT + "r:"
+_REWARD_PREFIX_END = KEY_ROOT + "r;"
+_reward_presence = {}
 
 
 def tables_ready(conn):
@@ -87,6 +90,9 @@ def _put_setting(conn, key, value, now, note):
              updated_by=excluded.updated_by, updated_at=excluded.updated_at""",
         (key, _json(value), note[:240], now),
     )
+    if key.startswith(REWARD_PREFIX):
+        owner = getattr(conn, "_db", conn)
+        _reward_presence[_cache_key(owner)] = (time.monotonic(), True)
 
 
 def _get_setting(conn, key):
@@ -179,7 +185,8 @@ def task_impact(conn, desk, task_id, statement_sha256):
 
 def _reward_records(conn):
     rows = conn.execute(
-        "SELECT value_json FROM control_plane_settings WHERE key LIKE ?", (REWARD_PREFIX + "%",)
+        "SELECT value_json FROM control_plane_settings WHERE key >= ? AND key < ?",
+        (REWARD_PREFIX, _REWARD_PREFIX_END),
     ).fetchall()
     for row in rows:
         yield json.loads(row[0])
@@ -187,7 +194,7 @@ def _reward_records(conn):
 
 def site_totals(conn, now):
     """Aggregate small per-recipient records without loading settlement evidence."""
-    if not tables_ready(conn):
+    if not _has_any_rewards(conn):
         return {}
     out = {}
     for reward in _reward_records(conn):
@@ -211,7 +218,7 @@ def site_totals(conn, now):
 
 def handle_totals(conn, now):
     """Totals by legacy desk handle, for the per-desk public_status view."""
-    if not tables_ready(conn):
+    if not _has_any_rewards(conn):
         return {}
     out = {}
     for reward in _reward_records(conn):
@@ -231,3 +238,33 @@ def handle_totals(conn, now):
             item["hour_count"] += 1
             item["hour_latest"] = max(item["hour_latest"], reward["credited_at"])
     return out
+
+
+def _has_any_rewards(conn):
+    """Short process-local negative cache; the website runs one core per process."""
+    current = time.monotonic()
+    owner = getattr(conn, "_db", conn)
+    key = _cache_key(owner)
+    cached = _reward_presence.get(key)
+    if cached is not None and current - cached[0] < 30:
+        return cached[1]
+    present = False
+    if tables_ready(conn):
+        present = conn.execute(
+            "SELECT 1 FROM control_plane_settings WHERE key >= ? AND key < ? LIMIT 1",
+            (REWARD_PREFIX, _REWARD_PREFIX_END),
+        ).fetchone() is not None
+    _reward_presence[key] = (current, present)
+    return present
+
+
+def _cache_key(owner):
+    if isinstance(owner, sqlite3.Connection):
+        try:
+            rows = owner.execute("PRAGMA database_list").fetchall()
+            path = next((row[2] for row in rows if row[1] == "main"), "")
+            if path:
+                return ("sqlite", path)
+        except sqlite3.Error:
+            pass
+    return ("connection", id(owner))
