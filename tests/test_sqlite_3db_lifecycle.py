@@ -300,6 +300,44 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(register(svc, gap=CUT, uid=5)[0], 409)
         self.assertEqual(svc.close("goldbach", CUT, **CLOSE)["removed"], 1)
 
+    @unittest.skipIf(sys.version_info < (3, 10), "dev reductions requires Python 3.10+")
+    def test_nested_cut_renewal_requires_a_live_path_to_a_served_root(self):
+        child = "L-goldbach-cut-" + hashlib.sha256(b"goldbach\ngrandchild").hexdigest()[:24]
+        with database(self.root / CORE) as db:
+            db.execute("INSERT INTO goldbach_task_openings VALUES('goldbach',?,0)", (child,))
+            db.execute("INSERT INTO cut_tasks VALUES('goldbach',?,?)",
+                       (child, json.dumps(dict(id=child, statement="grandchild"))))
+            db.execute("INSERT INTO desk_reductions VALUES('goldbach',12,?,'child','live',NULL)", (CUT,))
+            db.execute("INSERT INTO cut_premises VALUES('goldbach',12,1,?)", (child,))
+        svc = self.start()
+        catalogue = {"g": {"statement": "g"}}
+        status, receipt = register(svc, gap=child, uid=4, catalogue=catalogue)
+        self.assertEqual(status, 200)
+        with database(svc.core_path) as db:
+            db.execute("UPDATE desk_reductions SET state='surplus',reason='duplicate_cut' "
+                       "WHERE desk='goldbach' AND run=11")
+            # A live path on another desk or a cycle cannot keep this child active.
+            db.execute("INSERT INTO desk_reductions VALUES('erdos',11,'g','foreign','live',NULL)")
+            db.execute("INSERT INTO cut_premises VALUES('erdos',11,1,?)", (child,))
+            db.execute("INSERT INTO desk_reductions VALUES('goldbach',13,?,'cycle','live',NULL)", (child,))
+            db.execute("INSERT INTO cut_premises VALUES('goldbach',13,1,?)", (CUT,))
+        status, result = svc.display("renew", uid=4, handle="a", desk="goldbach", now=3604,
+                                     lease_id=receipt["lease_id"], catalogue=catalogue)
+        self.assertEqual(status, 409)
+        self.assertEqual(result["gap_status"], "cut_inactive")
+        self.assertTrue(result["lease_released"])
+        self.assertEqual(register(svc, gap=child, uid=4)[0], 409)
+        self.assertEqual(register(svc, gap=child, uid=4, catalogue=catalogue)[0], 409)
+        with database(svc.core_path) as db:
+            # A non-cut parent must still be present in the served catalogue.
+            db.execute("INSERT INTO desk_reductions VALUES('goldbach',14,'removed','m2','live',NULL)")
+            db.execute("INSERT INTO cut_premises VALUES('goldbach',14,1,?)", (CUT,))
+        self.assertEqual(register(svc, gap=child, uid=4, catalogue=catalogue)[0], 409)
+        with database(svc.core_path) as db:
+            db.execute("INSERT INTO desk_reductions VALUES('goldbach',15,'g','alternative','live',NULL)")
+            db.execute("INSERT INTO cut_premises VALUES('goldbach',15,1,?)", (child,))
+        self.assertEqual(register(svc, gap=child, uid=4, catalogue=catalogue)[0], 200)
+
     def test_pool_number_alone_never_holds_an_unsubmitted_formal_lease(self):
         svc = self.start()
         with database(svc.core_path) as db:

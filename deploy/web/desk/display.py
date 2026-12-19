@@ -84,13 +84,8 @@ class DisplayMixin:
                 else "claims_closed"
             )
             return {"closed": True, "http_status": 409, "error": "task_closed", "gap_status": status_name}
-        if is_cut_task:
-            live_parent = conn.execute(
-                "SELECT 1 FROM cut_premises p JOIN reductions r ON r.run = p.run WHERE p.child = ? AND r.state = 'live' LIMIT 1",
-                (gap_id,),
-            ).fetchone()
-            if live_parent is None:
-                return {"closed": True, "http_status": 409, "error": "task_closed", "gap_status": "cut_inactive"}
+        if is_cut_task and not reductions.is_cut_task_active(conn, gap_id, self.gaps):
+            return {"closed": True, "http_status": 409, "error": "task_closed", "gap_status": "cut_inactive"}
         pool = self.reward_pool(conn, gap)
         cutoff = pool["closes_at"] if pool else None
         if cutoff is not None:
