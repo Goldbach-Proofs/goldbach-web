@@ -59,6 +59,13 @@ def ensure_schema(conn):
         conn.execute(statement)
 
 
+def tables_ready(conn):
+    """Read-only table check; never run DDL on a scoped PostgreSQL connection."""
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='impact_rewards'"
+    ).fetchone() is not None
+
+
 def module_from_path(path):
     p = str(path).replace("\\", "/")
     if p.startswith("lean/"):
@@ -146,7 +153,6 @@ def _load(conn, settlement_id):
 def settle(conn, *, desk, task_id, statement_sha256, proof_submission_id,
            proof_module, proof_sha256, base_points, sources, now):
     """Idempotently settle one accepted task version inside the caller's transaction."""
-    ensure_schema(conn)
     sid = "impact_" + hashlib.sha256(
         f"{desk}\n{task_id}\n{statement_sha256}".encode("utf-8")
     ).hexdigest()[:32]
@@ -231,6 +237,8 @@ def settle(conn, *, desk, task_id, statement_sha256, proof_submission_id,
 
 
 def task_impact(conn, task_id, desk=None):
+    if not tables_ready(conn):
+        return None
     sql = "SELECT * FROM impact_settlements WHERE task_id=?"
     args = [task_id]
     if desk is not None:
@@ -242,6 +250,8 @@ def task_impact(conn, task_id, desk=None):
 
 def site_totals(conn, now):
     """Aggregate in SQL: leaderboard refreshes must not materialize every reward row."""
+    if not tables_ready(conn):
+        return {}
     rows = conn.execute(
         """SELECT github_uid, MAX(handle) AS handle,
                   SUM(numerator * 1.0 / denominator) AS total,
@@ -264,6 +274,8 @@ def site_totals(conn, now):
 
 def handle_totals(conn, now):
     """Totals by legacy desk handle, for the per-desk public_status view."""
+    if not tables_ready(conn):
+        return {}
     rows = conn.execute(
         """SELECT lower(handle) AS key, MAX(handle) AS handle,
                   SUM(numerator * 1.0 / denominator) AS total,

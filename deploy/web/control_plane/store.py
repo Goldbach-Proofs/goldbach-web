@@ -586,7 +586,8 @@ class PlatformStore:
             self._conn = connect_store(self.three_db_lifecycle)
             try:
                 with self._lock:
-                    impact_score.ensure_schema(self._conn)
+                    if isinstance(self._conn, sqlite3.Connection):
+                        impact_score.ensure_schema(self._conn)
                     self._ensure_submission_priority_column_locked()
                     if isinstance(self._conn, sqlite3.Connection):
                         with self._tx():
@@ -4247,6 +4248,8 @@ class PlatformStore:
 
     def _record_impact_locked(self, task, submission_id, module, entry_sha, base_points, now):
         """Add impact credit without making proof acceptance depend on this calculation."""
+        if not impact_score.tables_ready(self._conn):
+            return {"status": "unavailable"}
         savepoint = "impact_settlement"
         self._conn.execute(f"SAVEPOINT {savepoint}")
         try:

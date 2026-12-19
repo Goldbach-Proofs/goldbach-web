@@ -83,6 +83,14 @@ class ImpactScoreTests(unittest.TestCase):
         self.assertAlmostEqual(totals[1]["hour"], 100 / 3)
         self.assertEqual(totals[1]["count"], 1)
 
+    def test_unmigrated_database_reads_as_no_impact(self):
+        empty = sqlite3.connect(":memory:")
+        self.addCleanup(empty.close)
+        self.assertFalse(impact.tables_ready(empty))
+        self.assertEqual(impact.site_totals(empty, 100), {})
+        self.assertEqual(impact.handle_totals(empty, 100), {})
+        self.assertIsNone(impact.task_impact(empty, "T"))
+
     def test_desk_public_status_adds_impact_to_points_but_not_available_wallet(self):
         from deploy.desk import Desk
         now = 1_800_000_000
