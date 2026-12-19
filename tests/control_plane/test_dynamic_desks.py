@@ -28,26 +28,7 @@ from deploy.web.control_plane.store import PlatformStore
 from ops import migrate_sqlite_3db as migrate_cli, phase1_reverse, serve_sqlite_3db
 from ops.prepare_sqlite_3db import prepare as prepare_three_db
 from ops.sqlite_3db import convert, schema
-
-
-class _FakeHandler:
-    def __init__(self, method: str, path: str, body: dict | None = None, token: str = ""):
-        self.command = method
-        self.path = path
-        raw = json.dumps(body).encode("utf-8") if body is not None else b""
-        self.rfile = io.BytesIO(raw)
-        self.headers = {"Content-Length": str(len(raw)), "Content-Type": "application/json"}
-        if token:
-            self.headers["Authorization"] = f"Bearer {token}"
-        self.status = 0
-        self.resp_body = b""
-
-    def reply(self, status, body, content_type="application/json", **kwargs):
-        self.status = status
-        self.resp_body = body if isinstance(body, bytes) else str(body).encode("utf-8")
-
-    def json(self):
-        return json.loads(self.resp_body.decode("utf-8"))
+from tests.support.handler import FakeHandler
 
 
 def _sample_desk(**overrides):
@@ -94,7 +75,7 @@ class DynamicDeskGovernanceTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _call(self, method: str, path: str, body: dict | None = None, token: str = "") -> tuple[int, dict]:
-        h = _FakeHandler(method, path, body=body, token=token)
+        h = FakeHandler(method, path, body=body, token=token)
         self.router.handle_request(h, method)
         return h.status, h.json()
 
@@ -723,7 +704,7 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
             bundle = gzip.compress(b'GBDL\x01' + struct.pack('<I', len(source)) + source)
 
             def upload(uid=41, *, buy_priority=priority, buy_extension=extension, priority_value='1'):
-                h = _FakeHandler('PUT', '/api/v1/desk-upload')
+                h = FakeHandler('PUT', '/api/v1/desk-upload')
                 h.rfile = io.BytesIO(bundle)
                 h.headers.update({'Content-Length': str(len(bundle)), 'X-Goldbach-Upload-Ticket': ticket})
                 if uid is not None:

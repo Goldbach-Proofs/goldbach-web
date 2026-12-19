@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import io
-import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -13,42 +11,7 @@ import unittest
 from deploy.web.control_plane import policy, scoring_tiers
 from deploy.web.control_plane.router import ControlPlane
 from deploy.web.control_plane.store import PlatformStore
-
-
-class _FakeHandler:
-    def __init__(
-        self,
-        method: str,
-        path: str,
-        body: dict | bytes | None = None,
-        *,
-        token: str = "",
-        headers: dict[str, str] | None = None,
-    ):
-        self.command = method
-        self.path = path
-        if isinstance(body, bytes):
-            raw = body
-        elif body is not None:
-            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        else:
-            raw = b""
-        self.rfile = io.BytesIO(raw)
-        self.headers: dict[str, str] = {"Content-Length": str(len(raw)), "Content-Type": "application/json"}
-        if token:
-            self.headers["Authorization"] = f"Bearer {token}"
-        if headers:
-            self.headers.update(headers)
-        self.status = 0
-        self.resp_body = b""
-        self.close_connection = False
-
-    def reply(self, status, body, content_type="application/json", **kwargs):
-        self.status = status
-        self.resp_body = body if isinstance(body, bytes) else str(body).encode("utf-8")
-
-    def json(self):
-        return json.loads(self.resp_body.decode("utf-8"))
+from tests.support.handler import FakeHandler
 
 
 class ScoringTiersEvaluationTest(unittest.TestCase):
@@ -186,7 +149,7 @@ class ScoringTiersIntegrationTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def _call(self, method: str, path: str, body=None, token: str = ""):
-        h = _FakeHandler(method, path, body, token=token)
+        h = FakeHandler(method, path, body, token=token)
         self.cp.handle_request(h, method)
         return h.status, h.json()
 

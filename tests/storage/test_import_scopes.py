@@ -35,3 +35,10 @@ class SiteImportsTests(unittest.TestCase):
                     self.assertIs(auth.sponsors, load("web.storage").sponsors)
                     self.assertIs(oauth.sponsors, auth.sponsors)
                     self.assertIs(load("web.community").qr, load("web.share").qr)
+
+                    control = load("web.control_plane")
+                    store = load("web.control_plane.store")
+                    self.assertIs(control.PlatformStore, store.PlatformStore)
+                    for name in ("store", "router", "errors", "routes.request", "persistence.tasks"):
+                        self.assertIs(load("web.control_plane." + name).StoreError, control.StoreError)
+                    self.assertIs(store.atomic_write_bytes, load("web.control_plane.persistence.vault").atomic_write_bytes)

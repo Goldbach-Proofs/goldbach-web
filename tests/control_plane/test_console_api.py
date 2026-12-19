@@ -18,14 +18,14 @@ from deploy.web.desk.workbench import online_counts
 
 from tests.support import postgres as pg
 from tests.support.http_site import ThreeDatabaseHTTPFixture
-from tests.control_plane.test_control_plane_governance import _FakeHandler
+from tests.support.handler import FakeHandler
 from tests.support.sqlite import bootstrap, raw_copy
 
 
 def request(router, path, token="", status=200):
     if not path.startswith("/"):
         path = "/api/v1/console/" + path
-    handler = _FakeHandler("GET", path, token=token)
+    handler = FakeHandler("GET", path, token=token)
     router.handle_request(handler, "GET")
     if handler.status != status:
         raise AssertionError((handler.status, handler.json()))
@@ -65,7 +65,7 @@ class ConsoleTests(unittest.TestCase):
     def test_session_tracks_token_management_policy(self):
         with patch.dict(os.environ, WEB_ENV="staging"):
             # Staging uses Authorization for the outer HTTP Basic gate.
-            handler = _FakeHandler("GET", "/api/v1/console/session")
+            handler = FakeHandler("GET", "/api/v1/console/session")
             handler.headers.update({"Authorization": "Basic test", "X-Goldbach-Token": self.admin})
             self.router.handle_request(handler, "GET")
             self.assertEqual(handler.status, 200)

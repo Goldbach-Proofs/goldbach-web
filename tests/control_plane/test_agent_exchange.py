@@ -21,8 +21,6 @@ Covers:
 from __future__ import annotations
 
 from contextlib import closing
-import io
-import json
 import os
 from pathlib import Path
 import sqlite3
@@ -42,42 +40,7 @@ from ops import migrate_sqlite_3db as migrate_cli, phase1_reverse
 from ops.postgres_core import schema as pg_schema
 from ops.prepare_sqlite_3db import prepare as prepare_three_db
 from ops.sqlite_3db import convert, schema
-
-
-class _FakeHandler:
-    def __init__(
-        self,
-        method: str,
-        path: str,
-        body: dict | bytes | None = None,
-        *,
-        token: str = "",
-        headers: dict[str, str] | None = None,
-    ):
-        self.command = method
-        self.path = path
-        if isinstance(body, bytes):
-            raw = body
-        elif body is not None:
-            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        else:
-            raw = b""
-        self.rfile = io.BytesIO(raw)
-        self.headers: dict[str, str] = {"Content-Length": str(len(raw)), "Content-Type": "application/json"}
-        if token:
-            self.headers["Authorization"] = f"Bearer {token}"
-        if headers:
-            self.headers.update(headers)
-        self.status = 0
-        self.resp_body = b""
-        self.close_connection = False
-
-    def reply(self, status, body, content_type="application/json", **kwargs):
-        self.status = status
-        self.resp_body = body if isinstance(body, bytes) else str(body).encode("utf-8")
-
-    def json(self):
-        return json.loads(self.resp_body.decode("utf-8"))
+from tests.support.handler import FakeHandler
 
 
 class _FakeDesk:
@@ -204,8 +167,8 @@ class AgentExchangeApiAndMcpTests(unittest.TestCase):
         *,
         token: str = "",
         headers: dict[str, str] | None = None,
-    ) -> _FakeHandler:
-        h = _FakeHandler(method, path, body, token=token, headers=headers)
+    ) -> FakeHandler:
+        h = FakeHandler(method, path, body, token=token, headers=headers)
         self.cp.handle_request(h, method)
         return h
 

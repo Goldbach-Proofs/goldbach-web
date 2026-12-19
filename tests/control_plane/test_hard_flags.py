@@ -24,7 +24,6 @@ from __future__ import annotations
 from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
@@ -47,36 +46,7 @@ from deploy.web.desk.protocol import contributor_pass
 from ops import migrate_sqlite_3db as migrate_cli, phase1_reverse, serve_sqlite_3db
 from ops.prepare_sqlite_3db import prepare as prepare_three_db
 from ops.sqlite_3db import convert, schema
-
-
-class _FakeHandler:
-    def __init__(
-        self,
-        method: str,
-        path: str,
-        body: dict | None = None,
-        *,
-        token: str = "",
-        headers: dict[str, str] | None = None,
-    ):
-        self.command = method
-        self.path = path
-        raw = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else b""
-        self.rfile = io.BytesIO(raw)
-        self.headers = {"Content-Length": str(len(raw)), "Content-Type": "application/json"}
-        if token:
-            self.headers["Authorization"] = f"Bearer {token}"
-        if headers:
-            self.headers.update(headers)
-        self.status = 0
-        self.resp_body = b""
-
-    def reply(self, status, body, content_type="application/json", **kwargs):
-        self.status = status
-        self.resp_body = body if isinstance(body, bytes) else str(body).encode("utf-8")
-
-    def json(self):
-        return json.loads(self.resp_body.decode("utf-8"))
+from tests.support.handler import FakeHandler
 
 
 class HardFlagCoreTests(unittest.TestCase):
@@ -123,7 +93,7 @@ class HardFlagCoreTests(unittest.TestCase):
         token: str = "",
         headers: dict[str, str] | None = None,
     ) -> tuple[int, dict]:
-        h = _FakeHandler(method, path, body=body, token=token, headers=headers)
+        h = FakeHandler(method, path, body=body, token=token, headers=headers)
         self.router.handle_request(h, method)
         return h.status, h.json()
 

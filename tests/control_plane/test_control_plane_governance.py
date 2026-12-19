@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import tempfile
@@ -22,26 +21,7 @@ from deploy.web.board import BoardCache, desk_routes
 from deploy.web.control_plane import bridge, ci_v4
 from deploy.web.control_plane.router import ControlPlane
 from deploy.web.control_plane.store import PlatformStore
-
-
-class _FakeHandler:
-    def __init__(self, method: str, path: str, body: dict | None = None, token: str = ""):
-        self.command = method
-        self.path = path
-        raw = json.dumps(body).encode("utf-8") if body is not None else b""
-        self.rfile = io.BytesIO(raw)
-        self.headers = {"Content-Length": str(len(raw)), "Content-Type": "application/json"}
-        if token:
-            self.headers["Authorization"] = f"Bearer {token}"
-        self.status = 0
-        self.resp_body = b""
-
-    def reply(self, status, body, content_type="application/json", **kwargs):
-        self.status = status
-        self.resp_body = body if isinstance(body, bytes) else str(body).encode("utf-8")
-
-    def json(self):
-        return json.loads(self.resp_body.decode("utf-8"))
+from tests.support.handler import FakeHandler
 
 
 class _FakeDesk:
@@ -98,7 +78,7 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _call(self, method: str, path: str, body: dict | None = None, token: str = "") -> tuple[int, dict]:
-        h = _FakeHandler(method, path, body=body, token=token)
+        h = FakeHandler(method, path, body=body, token=token)
         self.router.handle_request(h, method)
         return h.status, h.json()
 
@@ -521,7 +501,7 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
                                cli_path=Path(self.tmp.name) / "gb.py", app_view=app2, start_ci_v4_dispatcher=False)
 
         def call2(method, path, body, tok):
-            h = _FakeHandler(method, path, body=body, token=tok)
+            h = FakeHandler(method, path, body=body, token=tok)
             router2.handle_request(h, method)
             return h.status, h.json()
 
@@ -920,9 +900,7 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
             }
             raw_wh = json.dumps(wh_body).encode("utf-8")
             ts_hdr, sig_hdr = ci_v4.sign_ci_v4_webhook(wh_secret, raw_wh)
-            h = _FakeHandler("POST", "/api/v1/ci-v4/events", body=wh_body)
-            h.rfile = io.BytesIO(raw_wh)
-            h.headers["Content-Length"] = str(len(raw_wh))
+            h = FakeHandler("POST", "/api/v1/ci-v4/events", body=raw_wh)
             h.headers["X-Goldbach-CI-Timestamp"] = ts_hdr
             h.headers["X-Goldbach-CI-Signature"] = sig_hdr
             self.router.handle_request(h, "POST")
@@ -1060,9 +1038,7 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
             }
             raw_wh = json.dumps(wh_body).encode("utf-8")
             ts_hdr, sig_hdr = ci_v4.sign_ci_v4_webhook(wh_secret, raw_wh)
-            h = _FakeHandler("POST", "/api/v1/ci-v4/events", body=wh_body)
-            h.rfile = io.BytesIO(raw_wh)
-            h.headers["Content-Length"] = str(len(raw_wh))
+            h = FakeHandler("POST", "/api/v1/ci-v4/events", body=raw_wh)
             h.headers["X-Goldbach-CI-Timestamp"] = ts_hdr
             h.headers["X-Goldbach-CI-Signature"] = sig_hdr
             self.router.handle_request(h, "POST")
