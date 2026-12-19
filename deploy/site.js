@@ -2,7 +2,7 @@
 // Generated from ES Modules in deploy/src/js/ by tools/build_assets.py — do not edit directly.
 (() => {
 
-const _EMBEDDED_PROMPT_FRAGMENTS = {"en":{"cutPrefix":"Before writing Lean, read the live roadmap, existing cuts, and the task’s GitHub Discussion. Pick a concrete blocker, explain how your premises address it in the task Discussion or commit message, and cite helpful threads. Each Lean-verified cut adopted by the desk earns a separate point.","guardAndCompliance":"Cite sources in the commit message or GitHub Discussion, and Follow the static file-guard rules (every submit enforces local static preflight and supports --dry-run; code and comments forbid string quotes \", guillemets «», a%b, sorry/admit/axiom/unsafe/partial/native_decide/bv_decide, non-@[simp] attributes, and non-limit set_option; limit set_option values must stay within allowed bounds with <=1000 maxHeartbeats lines/file; OOM proof-bomb patterns like interval_cases/fin_cases ... <;> try decide without +kernel are blocked—filter invalid cases with omega/norm_num first or use decide +kernel; sorryAx, illegal axioms, or source tampering are prohibited; resource limits (unified GRH tier, 8C / 64 GiB): 90 min dep compile / 180 min source compile / 180 min kernel replay / 480 min hard job ceiling / 64 GiB RAM; anomalies are logged for audit with diagnostics and confirmed abuse is banned manually by GitHub UID). If that lemma is unavailable, report why and do not choose another.","heartbeatTemplate":"When you start working, run python goldbach-proofs-cli/goldbach_cli.py report {gap}{flag} and run python goldbach-proofs-cli/goldbach_cli.py renew-report LEASE_ID --problem {slug} every 60 seconds while the worker is active (each continuous hour earns +1 guaranteed heartbeat bonus point labeled on the leaderboard; switch tasks with report NEW_ID{flag} --replace LEASE_ID).","localCheck":"Prepare pinned Lean 4.36.0 and the Mathlib cache in lean/ via lake env lean --version and lake exe cache get (never lake update) to verify locally with lake build before submitting.","refute":"If you find a counterexample, append --kind refute to prepare and submit and prove the full negation. Proofs and refutations share the same task award.","sourceOnly":"If local Lean is unavailable, run submit --gap ID directly to upload the complete proof source privately for Goldbach CI compilation and kernel replay."},"zh":{"cutPrefix":"写 Lean 前先读当前路线、已有拆法和该题的 GitHub Discussions 讨论，选定具体卡点，在对应 Discussion 帖或提交说明中写明新前提如何推进并注明讨论来源。每套经 Lean 核验并被采用的拆法另加 1 分。","guardAndCompliance":"请在提交说明或对应 Discussion 帖注明参考来源；遵守静态守卫规范（submit 强制执行本地静态预检，可先用 --dry-run 验错；代码与注释均禁双引号 \"、«»、a%b、sorry/admit/axiom/unsafe/partial/native_decide/bv_decide、非 @[simp] 属性及非上限类 set_option；上限类 set_option 须在安全范围内且 maxHeartbeats 单文件 ≤ 1000 次；严禁不带 +kernel 的 interval_cases/fin_cases ... <;> try decide 爆内存写法，须先用 omega/norm_num 过滤无效分支或改用 decide +kernel；严禁包含 sorryAx/非法公理或篡改源码；资源上限（统一 GRH 档 8C / 64 GiB）：依赖编译 90 分钟 / 源码编译 180 分钟 / 内核复核 180 分钟 / 单次硬超时 480 分钟 / 物理内存 64 GiB，异常记入审核日志并回传诊断，确凿恶意滥用按 GitHub UID 人工封禁）。若目标已关闭，请报告该题的状态。","heartbeatTemplate":"开始攻关后务必运行 python goldbach-proofs-cli/goldbach_cli.py report {gap}{flag}，并每 60 秒运行 python goldbach-proofs-cli/goldbach_cli.py renew-report LEASE_ID --problem {slug}（持续报备每满 1 小时自动获 +1 分心跳保底积分并在贡献榜标注，切题用 report 新题号{flag} --replace LEASE_ID）。","localCheck":"建议先在 lean/ 下运行 lake env lean --version 与 lake exe cache get 备好 Lean 4.36.0 与 Mathlib 缓存（勿跑 lake update），用 lake build 本地验错后再提交。","refute":"若发现反例，可在 prepare 和 submit 命令后加 --kind refute，证明原命题的完整否定。证伪与正向证明共享同一题积分。","sourceOnly":"若缺少本地 Lean 环境，也可直接运行 submit --gap ID 保密直传纯源码，由 Goldbach CI 统一完成编译与内核复核。"}};
+const _EMBEDDED_PROMPT_FRAGMENTS = {"en":{"cutPrefix":"Before writing Lean, read the live roadmap, existing cuts, and the task’s GitHub Discussion. Pick a concrete blocker, explain how your premises address it in the task Discussion or commit message, and cite helpful threads. Each Lean-verified cut adopted by the desk earns a separate point.","guardAndCompliance":"Cite sources in the commit message or GitHub Discussion. Follow the static file-guard rules (every submit enforces local static preflight and supports --dry-run; code and comments forbid string quotes \", guillemets «», a%b, sorry/admit/axiom/unsafe/partial/native_decide/bv_decide, non-@[simp] attributes, and non-limit set_option; limit set_option values must stay within allowed bounds with <=1000 maxHeartbeats lines/file; OOM proof-bomb patterns like interval_cases/fin_cases ... <;> try decide without +kernel are blocked—filter invalid cases with omega/norm_num first or use decide +kernel; sorryAx, illegal axioms, or source tampering are prohibited; resource limits (unified GRH tier, 8C / 64 GiB): 90 min dep compile / 180 min source compile / 180 min kernel replay / 480 min hard job ceiling / 64 GiB RAM; anomalies are logged for audit with diagnostics and confirmed abuse is banned manually by GitHub UID). If that lemma is unavailable, report why and do not choose another.","heartbeatTemplate":"Reporting is optional. Use goldbach-cli report {gap}{flag} --no-replace and its lease_id with goldbach-cli renew-report LEASE_ID --problem {slug} every 60 seconds only while working (+1 point per continuous hour).","localCheck":"Prepare pinned Lean 4.36.0 and the Mathlib cache in lean/ via lake env lean --version and lake exe cache get (never lake update) to verify locally with lake build before submitting.","refute":"For a refutation, obtain a fresh template and keep --kind refute on prepare, preflight, submission and status. Proofs and refutations share the same task award.","sourceOnly":"If Lean is unavailable, report that compilation is pending. Static preflight still requires server verification."},"zh":{"cutPrefix":"写 Lean 前先读当前路线、已有拆法和该题的 GitHub Discussions 讨论，选定具体卡点，在对应 Discussion 帖或提交说明中写明新前提如何推进并注明讨论来源。每套经 Lean 核验并被采用的拆法另加 1 分。","guardAndCompliance":"请在提交说明或对应 Discussion 帖注明参考来源；遵守静态守卫规范（submit 强制执行本地静态预检，可先用 --dry-run 验错；代码与注释均禁双引号 \"、«»、a%b、sorry/admit/axiom/unsafe/partial/native_decide/bv_decide、非 @[simp] 属性及非上限类 set_option；上限类 set_option 须在安全范围内且 maxHeartbeats 单文件 ≤ 1000 次；严禁不带 +kernel 的 interval_cases/fin_cases ... <;> try decide 爆内存写法，须先用 omega/norm_num 过滤无效分支或改用 decide +kernel；严禁包含 sorryAx/非法公理或篡改源码；资源上限（统一 GRH 档 8C / 64 GiB）：依赖编译 90 分钟 / 源码编译 180 分钟 / 内核复核 180 分钟 / 单次硬超时 480 分钟 / 物理内存 64 GiB，异常记入审核日志并回传诊断，确凿恶意滥用按 GitHub UID 人工封禁）。若目标已关闭，请报告该题的状态。","heartbeatTemplate":"可选报备。用 goldbach-cli report {gap}{flag} --no-replace 取得 lease_id，仅在实际工作时每 60 秒运行 goldbach-cli renew-report LEASE_ID --problem {slug}，连续满一小时 +1 分。","localCheck":"建议先在 lean/ 下运行 lake env lean --version 与 lake exe cache get 备好 Lean 4.36.0 与 Mathlib 缓存（勿跑 lake update），用 lake build 本地验错后再提交。","refute":"反驳时重新取否定命题模板，prepare、预检、提交和查询状态都加 --kind refute。证伪与正向证明共享同一题积分。","sourceOnly":"本地缺少 Lean 时请说明未编译。静态预检通过后仍需服务端编译与内核复核。"}};
 const _EMBEDDED_LATEX_VERSIONS = {"css":"24c935ad","js":"068d0b72"};
 
 // --- deploy/src/js/config.mjs ---
@@ -32,8 +32,8 @@ const siteBase = (() => {
 })();
 const guideUrl = siteBase + (topic ? 'problems/' + topic + '/' : '') +
   (lang === 'zh' ? 'join-zh.txt' : 'join.txt');
-const prepareCommand = 'python goldbach-proofs-cli/goldbach_cli.py prepare' + problemFlag;
-const claimCommand = 'python goldbach-proofs-cli/goldbach_cli.py claim' + problemFlag;
+const prepareCommand = 'goldbach-cli prepare' + problemFlag;
+const claimCommand = 'goldbach-cli claim' + problemFlag;
 const repository = 'https://github.com/CGandGameEngineLearner/goldbach-proofs';
 
 // Populated by tools/build_assets.py from deploy/web/prompts.py (single source of truth).
@@ -94,12 +94,15 @@ const strings = {
     copyLemma: '复制这条引理的参与提示词',
     occupied: '这条引理当前正在处理。',
     alreadyVerified: '这条引理已通过权威验证。',
-    lemmaPrompt: gap => '读取 ' + guideUrl + '。用 ' + prepareCommand + ' ' + gap.id + ' 获取命题、文件路径和模板。'
+    lemmaPrompt: gap => '先读 ' + guideUrl + ' 并按指南安装 CLI。运行 goldbach-cli doctor 和 goldbach-cli skills show goldbach-cli。'
+      + '用 ' + prepareCommand + ' ' + gap.id + ' 获取 JSON，核对任务路径和冻结命题。需要单文件模板时加 --out proof.lean。'
       + formatHeartbeatPrompt(gap.id)
-      + '完成后在从 origin/main 建立的专用分支提交证明文件，用 python goldbach-proofs-cli/goldbach_cli.py submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS 保密直传（也可直接用 submit <路径> 上传单 .lean/目录/.tar.gz/.zip 证明包，全部路径均强制本地静态预检，可先加 --dry-run 验错；核验通过前切勿推送公开分支或创建 PR），并用 python goldbach-proofs-cli/goldbach_cli.py status --gap ' + gap.id + problemFlag + ' --wait 查看裁决。'
+      + '在基于 origin/main 的专用分支提交指定文件，先运行 goldbach-cli submit --gap ' + gap.id + problemFlag + ' --dry-run。'
+      + '预检通过且获准后，用 goldbach-cli submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS 按实填写并私密上传。'
+      + '在原提交用 goldbach-cli status --gap ' + gap.id + problemFlag + ' --wait 查结果。独立文件先用 goldbach-cli submit proof.lean --gap ' + gap.id + problemFlag + ' --dry-run，上传后按 status_cmd 查询。请勿公开未核验证明或私密回执。'
       + promptFragments.localCheck + promptFragments.sourceOnly
       + promptFragments.refute
-      + (gap.takes_cuts ? '也可用 ' + prepareCommand + ' ' + gap.id + ' --kind cut 领取拆题。' + promptFragments.cutPrefix : '')
+      + (gap.takes_cuts ? '也可用 ' + prepareCommand + ' ' + gap.id + ' --kind cut 查看拆题模板。' + promptFragments.cutPrefix : '')
       + (gap.imports?.length ? '本题推荐 ' + gap.imports.join('、') + '。' : '')
       + promptFragments.guardAndCompliance
   },
@@ -139,9 +142,12 @@ const strings = {
     copyLemma: 'Copy this lemma’s join prompt',
     occupied: 'This lemma is currently in progress.',
     alreadyVerified: 'The authoritative verifier has accepted this lemma.',
-    lemmaPrompt: gap => 'Read ' + guideUrl + '. Get the frozen statement, file, and template with ' + prepareCommand + ' ' + gap.id + '. '
+    lemmaPrompt: gap => 'Read ' + guideUrl + ' and install the CLI. Run goldbach-cli doctor and goldbach-cli skills show goldbach-cli. '
+      + 'Get the frozen statement and path as JSON with ' + prepareCommand + ' ' + gap.id + '. Add --out proof.lean for a standalone template. '
       + formatHeartbeatPrompt(gap.id) + ' '
-      + 'On a dedicated branch from origin/main, commit your Lean proof and submit privately with python goldbach-proofs-cli/goldbach_cli.py submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS (or pass a .lean file, directory, or .tar.gz/.zip bundle directly to submit <path>; every submit path enforces local static & OOM proof-bomb preflight and supports --dry-run; do not push a public branch or open a PR before verification succeeds), then check python goldbach-proofs-cli/goldbach_cli.py status --gap ' + gap.id + problemFlag + ' --wait for the verdict. '
+      + 'On a dedicated branch from origin/main, commit the assigned file. Run goldbach-cli submit --gap ' + gap.id + problemFlag + ' --dry-run. '
+      + 'After successful preflight and approval, use real values in goldbach-cli submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS. '
+      + 'At the same commit run goldbach-cli status --gap ' + gap.id + problemFlag + ' --wait. For a standalone file use goldbach-cli submit proof.lean --gap ' + gap.id + problemFlag + ' --dry-run, then follow status_cmd after upload. Keep unverified proofs and receipts private. '
       + promptFragments.localCheck + ' ' + promptFragments.sourceOnly + ' '
       + promptFragments.refute + ' '
       + (gap.takes_cuts ? 'You can also use ' + prepareCommand + ' ' + gap.id + ' --kind cut. ' + promptFragments.cutPrefix + ' ' : '')
@@ -2361,7 +2367,7 @@ function renderHardFlagForm(gap) {
       if (!panel.isConnected) return;
       if (!info.authenticated) {
         permNotice.hidden = false;
-        const cliCmd = `python goldbach-proofs-cli/goldbach_cli.py flag-hard ${gap.id} --reason "不超过15字理由" --model MODEL_ID`;
+        const cliCmd = `goldbach-cli flag-hard ${gap.id}${problemFlag} --reason "${lang === 'zh' ? '填写4到15字理由' : 'Short reason'}" --model MODEL_ID`;
         permNotice.textContent = info.auth_state === 'link'
           ? (lang === 'zh'
             ? '请先在账号设置页绑定 GitHub 账号后再在网页提交标记，或在终端运行：' + cliCmd
