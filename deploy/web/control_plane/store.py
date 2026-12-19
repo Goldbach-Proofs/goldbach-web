@@ -2337,7 +2337,6 @@ class PlatformStore:
             {key: row["_proof_" + key] for key in _task_reads.PROOF_FIELDS}
             if row["_proof_module"] is not None else None
         )
-        task["impact"] = None
         if task.get("resolved_module") or task.get("verified_proof"):
             with self._lock:
                 task["impact"] = impact_score.task_impact(self._conn, task_id, task.get("desk"))
