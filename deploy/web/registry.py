@@ -9,10 +9,11 @@ CLI_RELEASES_URL = f"{CLI_REPO_URL}/releases/latest"
 CLI_VERSION = "2.12.0"
 CLI_PACKAGE_URL = f"{CLI_REPO_URL}/releases/tag/v{CLI_VERSION}"
 CLI_WHEEL = f"goldbach_proofs_cli-{CLI_VERSION}-py3-none-any.whl"
+CLI_SKILLS_ZIP = f"goldbach-skills-{CLI_VERSION}.zip"
 CLI_INSTALL = f"python -m pip install --no-index --no-deps --upgrade ./{CLI_WHEEL}"
 
 
-DEFAULT_SKILLS = (
+BUNDLED_SKILLS = (
     {
         "id": "goldbach-cli",
         "name": "Goldbach Official CLI",
@@ -40,24 +41,73 @@ DEFAULT_SKILLS = (
         "repo": "Goldbach-Proofs/goldbach-proofs-cli",
         "path": ".agents/skills/goldbach-research-loop",
     },
-    {
-        "id": "goldbach-lean-tools",
-        "name": "Lean 4 Proof & Checking Tools",
-        "category": "lean",
-        "summary_zh": "本地 Lean 4 证明检查、非空性校验与依赖排查工具集",
-        "summary_en": "Local Lean 4 proof checking, non-vacuity audit, and dependency diagnostics",
-        "repo": "CGandGameEngineLearner/goldbach-proofs",
-        "path": ".agents/skills/goldbach-lean-tools",
-    },
+)
+
+PROOF_SKILLS = (
     {
         "id": "goldbach-proof-teams",
         "name": "Multi-Agent Proof Teams",
         "category": "workflow",
-        "summary_zh": "多 Agent 分工协作攻关与子题拆解工作流",
-        "summary_en": "Multi-agent collaborative proof and lemma decomposition workflow",
+        "summary_zh": "按证明依赖分配多人或多 Agent 任务，检查哪些结果能合并。",
+        "summary_en": "Coordinate agents around proof dependencies and check which results combine.",
         "repo": "CGandGameEngineLearner/goldbach-proofs",
         "path": ".agents/skills/goldbach-proof-teams",
     },
+    {
+        "id": "goldbach-lean-tools",
+        "name": "Reusable Lean Modules",
+        "category": "lean",
+        "summary_zh": "把已核验引理整理为可导入的 Lean 模块，检查依赖和公理。",
+        "summary_en": "Turn verified lemmas into reusable Lean modules and audit imports and axioms.",
+        "repo": "CGandGameEngineLearner/goldbach-proofs",
+        "path": ".agents/skills/goldbach-lean-tools",
+    },
+    {
+        "id": "goldbach-result-cards",
+        "name": "Verified Result Cards",
+        "category": "workflow",
+        "summary_zh": "核对公开裁决，区分证明、反驳和拆题，再生成成果卡。",
+        "summary_en": "Verify public verdicts and make a result card distinguishing proofs, refutations and reductions.",
+        "repo": "CGandGameEngineLearner/goldbach-proofs",
+        "path": ".agents/skills/goldbach-result-cards",
+    },
+)
+
+TOOLKIT_SKILLS = (
+    {
+        "id": "goldbach-toolkit",
+        "name": "Community Toolkit Guide",
+        "category": "community-toolkit",
+        "summary_zh": "查找可复用工具，核对适用前提和交付方式。",
+        "summary_en": "Find reusable tools, check assumptions and prepare contributions.",
+        "repo": "goldbach-proofs-resources/goldbach-grh-circle-toolkit",
+        "path": "skills/goldbach-toolkit",
+    },
+    {
+        "id": "lean-ci-memory-precommit",
+        "name": "Lean Memory and Stack Checks",
+        "category": "lean",
+        "summary_zh": "排查本地可编译、干净环境却内存不足或栈溢出的问题。",
+        "summary_en": "Diagnose memory and stack failures in clean builds.",
+        "repo": "goldbach-proofs-resources/goldbach-grh-circle-toolkit",
+        "path": "skills/lean-ci-memory-precommit",
+    },
+    {
+        "id": "twisted-prime-sums",
+        "name": "Twisted Prime Sums",
+        "category": "community-toolkit",
+        "summary_zh": "查找含狄利克雷特征和加性相位的素数和估计，核对 GRH 等假设。",
+        "summary_en": "Find bounds for prime sums with characters and additive phases, and check GRH assumptions.",
+        "repo": "goldbach-proofs-resources/goldbach-grh-circle-toolkit",
+        "path": "skills/twisted-prime-sums",
+    },
+)
+
+DEFAULT_SKILLS = (
+    *BUNDLED_SKILLS,
+    *PROOF_SKILLS,
+    *TOOLKIT_SKILLS,
+    # Keep the collection link for existing clients. It is not an installable CLI skill.
     {
         "id": "goldbach-grh-circle-toolkit",
         "name": "GRH & Circle Method Community Toolkit",

@@ -4,7 +4,7 @@ import re
 import unittest
 from unittest.mock import patch
 
-from deploy.web import community, prompts
+from deploy.web import community, prompts, registry
 
 from tests import ROOT
 
@@ -108,6 +108,56 @@ class PromptsParityTestCase(unittest.TestCase):
                     "kproof",
                 ):
                     self.assertNotIn(forbidden, guide, f"{forbidden!r} leaked into {slug}/{lang}")
+
+    def test_join_guide_routes_readers_to_the_right_skill_before_auth(self):
+        bundled = {"goldbach-cli", "goldbach-research-loop", "goldbach-desk-launch"}
+        self.assertEqual({s["id"] for s in registry.BUNDLED_SKILLS}, bundled)
+        for slug in ("goldbach", "legendre"):
+            for lang in ("zh", "en"):
+                with self.subTest(slug=slug, lang=lang):
+                    guide = prompts.render_join_guide("https://staging.goldbach.tech", slug, lang)
+                    opening = guide.split(prompts.CLI_INSTALL, 1)[0]
+                    self.assertCountEqual(
+                        re.findall(r"^  goldbach-cli skills show (\S+)$", opening, re.M), bundled
+                    )
+                    self.assertNotIn("goldbach-cli auth", opening)
+                    self.assertCountEqual(
+                        re.findall(r"^  goldbach-cli skills install (\S+) --dest \.agents/skills$", guide, re.M),
+                        bundled,
+                    )
+                    self.assertIn("goldbach-cli skills list --json", guide)
+                    self.assertIn("python scripts/check_texts.py --tasks examples/sample-batch.json", guide)
+                    self.assertIn("goldbach-cli v3 desk launch --file desk.json --local-only", guide)
+                    self.assertIn("goldbach-cli mcp --list-tools", guide)
+                    self.assertIn("goldbach-cli mcp --tool goldbach_launch_desk_bundle", guide)
+                    self.assertIn("https://staging.goldbach.tech/api/skills", guide)
+                    self.assertIn(prompts.LEAN_INSTALL_URL, guide)
+                    self.assertRegex(guide, r"(?m)^  goldbach-cli review TASK_ID .* --dry-run$")
+                    self.assertIn("state=completed", guide)
+                    self.assertIn("result.verdict=accepted", guide)
+                    if slug == "legendre":
+                        self.assertIn(slug, opening)
+                        self.assertNotIn("fixed-input", guide.lower())
+                        self.assertNotIn("固定偶数", guide)
+
+    def test_join_guide_distinguishes_repository_skills_from_cli_exports(self):
+        external = {
+            "goldbach-lean-tools", "goldbach-proof-teams", "goldbach-result-cards",
+            "goldbach-toolkit", "lean-ci-memory-precommit", "twisted-prime-sums",
+        }
+        entries = [s for s in registry.DEFAULT_SKILLS if s["id"] in external]
+        self.assertCountEqual([s["id"] for s in entries], external)
+        for lang in ("zh", "en"):
+            guide = prompts.render_join_guide(None, "goldbach", lang)
+            for item in entries:
+                with self.subTest(lang=lang, skill=item["id"]):
+                    folder, name = item["path"].rsplit("/", 1)
+                    self.assertEqual(name, item["id"])
+                    self.assertIn(f"https://github.com/{item['repo']}/tree/main/{folder}", guide)
+                    self.assertIn(item[f"summary_{lang}"], guide)
+                    self.assertIn(name, guide)
+                    self.assertNotIn(f"skills install {name}", guide)
+                    self.assertNotIn(f"skills show {name}", guide)
 
     def test_contributing_uses_the_standalone_cli(self):
         guide = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
