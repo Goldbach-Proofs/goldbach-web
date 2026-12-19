@@ -27,7 +27,7 @@ Switch tasks with `python tools/goldbach.py report NEW_ID --replace LEASE_ID` an
 
 启用共享积分的题目以 CI 完整收件时间决定资格。首个正式通过的提交按其报价开池，60 分钟内（不含截止时刻）交卷并最终通过的不同 GitHub UID 均分总额。每个账号的精确份额可通过 `status --gap ID --json` 的 `account_share` 查询。首解源码在截止后发布，其他通过记录保留署名和积分。
 
-维护者应先更新 CI 收件、轮询、worker 和发布器，再在研究台服务设置 `GOLDBACH_SHARED_REWARDS=1`。默认关闭新奖池分配。已开始参与的旧题版本继续使用原规则，已建立的奖池在关闭开关后仍可完成结算。试算可在隔离数据库上运行 `python -B -m unittest deploy.test_confidential_submit`。
+维护者应先更新 CI 收件、轮询、worker 和发布器，再在研究台服务设置 `GOLDBACH_SHARED_REWARDS=1`。默认关闭新奖池分配。已开始参与的旧题版本继续使用原规则，已建立的奖池在关闭开关后仍可完成结算。试算可在隔离数据库上运行 `python -B -m unittest tests.legacy.test_confidential_submit`。
 
 ## 数学研究管理员 / Research maintainers
 

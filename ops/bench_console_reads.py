@@ -23,11 +23,10 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tests"))
 from deploy.desk import Desk, WORKBENCH_WINDOW
 from deploy.web.control_plane import console
 from deploy.web.control_plane.store import PlatformStore
-from test_sqlite_3db_lifecycle import bootstrap, raw_copy
+from tests.storage.test_sqlite_3db_lifecycle import bootstrap, raw_copy
 
 DESKS = ["goldbach", "erdos"] + [f"desk{i}" for i in range(14)]
 

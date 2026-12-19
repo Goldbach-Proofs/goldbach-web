@@ -101,4 +101,4 @@ PY
 
 ## 开发验证
 
-在仓库根目录执行 `python3 -m unittest discover -s tests -p 'test_sqlite_3db*.py' -v`。测试只用内存或自动清理的合成库，涵盖非空奖励视图、跨桌同号、约束、历史积分、异常结构、输出抢占、真实 WAL 和失败清理。仓库全量检查按项目环境安装 `requirements.txt` 后执行 `bash ops/check.sh`。
+在仓库根目录执行 `python3 -m unittest discover -s tests -t . -p 'test_sqlite_3db*.py' -v`。测试只用内存或自动清理的合成库，涵盖非空奖励视图、跨桌同号、约束、历史积分、异常结构、输出抢占、真实 WAL 和失败清理。仓库全量检查按项目环境安装 `requirements.txt` 后执行 `bash ops/check.sh`。

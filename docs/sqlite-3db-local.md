@@ -25,7 +25,7 @@ PY=python3
 "$PY" -B ops/prepare_sqlite_3db.py --merged-dir "$FROZEN" --output "$BATCH/本地工作副本"
 "$PY" -B ops/benchmark_sqlite_3db.py --backup-root "$SRC" --merged-dir "$FROZEN" \
   --rounds 6 --report "$BATCH/性能.json"
-"$PY" -B -m unittest discover -s tests -p 'test_sqlite_3db*.py' -v
+"$PY" -B -m unittest discover -s tests -t . -p 'test_sqlite_3db*.py' -v
 bash ops/check.sh
 printf '%s\n' "$BATCH"
 ~~~

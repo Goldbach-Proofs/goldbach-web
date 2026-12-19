@@ -1,0 +1,280 @@
+"""Catalogue projections must retain the previous Python ranking and permission rules."""
+
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from deploy.web.control_plane import _task_reads
+from deploy.web.control_plane.store import PlatformStore, StoreError
+from ops.bench_task_reads import NOW, seed, tid
+
+from tests.storage import test_postgres_core as pg
+from tests.storage.test_sqlite_3db_lifecycle import bootstrap, raw_copy
+
+
+class CatalogueChecks:
+    def external_write(self, sql, *params):
+        if not isinstance(self.other, sqlite3.Connection):
+            sql = sql.replace("?", "%s")
+        self.other.execute(sql, params)
+
+    def assert_page(self, *, desk=None, status="open", ready_only=False, query=None, visibility="public",
+                    can_view_reserve=False, can_view_deleted=False, limit=50, offset=0):
+        """Independent Python reference for the pre-SQL ranking algorithm."""
+        args = dict(desk=desk, status=status, ready_only=ready_only, query=query, visibility=visibility,
+                    can_view_reserve=can_view_reserve, can_view_deleted=can_view_deleted, limit=limit, offset=offset)
+        rows = [dict(row) for row in self.store._conn.execute(
+            "SELECT t.*, d.visibility AS desk_visibility FROM tasks t JOIN desks d ON d.slug=t.desk"
+        )]
+        statuses = {r["id"]: r["status"] for r in rows}
+        vis = visibility if can_view_reserve else "public"
+        ranked = []
+        for row in rows:
+            if desk and row["desk"] != desk:
+                continue
+            if status and status != "all" and row["status"] != status:
+                continue
+            if vis == "public" and (row["visibility"] != "public" or row["desk_visibility"] != "public"):
+                continue
+            if vis == "reserve" and "reserve" not in (row["visibility"], row["desk_visibility"]):
+                continue
+            if (vis != "all" or not can_view_deleted) and row["desk_visibility"] == "deleted":
+                continue
+            if query and not any(query.strip().lower() in row[k].lower() for k in ("id", "statement", "metadata_json")):
+                continue
+            deps = json.loads(row["depends_on_json"] or "[]")
+            rank = (2 if any(statuses.get(d) == "refuted" for d in deps)
+                    else 1 if any(statuses.get(d) != "proved" for d in deps) else 0)
+            if ready_only and rank:
+                continue
+            points = self.store._calc_task_points(
+                row["points_base"], row["opened_at"], row["status"], row["updated_at"], self.clock.return_value
+            )
+            ranked.append((rank, -points, row["id"]))
+        ranked.sort()
+        start, size = max(0, offset), max(1, min(200, limit))
+        expected = [(name, -neg, ("ready", "deps_incomplete", "blocked_refuted")[rank])
+                    for rank, neg, name in ranked[start:start + size]]
+        full = self.store.list_tasks(**args)
+        self.assertEqual((full["total"], full["limit"], full["offset"]), (len(ranked), size, start))
+        self.assertEqual([(t["id"], t["points"], t["readiness"]) for t in full["tasks"]], expected)
+        fields = ("id", "desk", "status", "statement_sha256", "updated_at", "points", "readiness")
+        summary = self.store.list_tasks(summary=True, **args)
+        self.assertEqual(summary, {**full, "tasks": [{k: t[k] for k in fields} for t in full["tasks"]]})
+
+    def test_rank_bounds_ties_and_visibility_match_python(self):
+        with self.store._tx():
+            db = self.store._conn
+            db.execute("UPDATE desks SET visibility='reserve' WHERE slug='erdos'")
+            db.execute("UPDATE tasks SET visibility='reserve' WHERE id=?", (tid(4),))
+            db.execute("UPDATE tasks SET opened_at=0, updated_at=0, points_base=0 WHERE id=?", (tid(6),))
+            db.execute("UPDATE tasks SET depends_on_json='', points_base=-5 WHERE id=?", (tid(16),))
+            db.execute("UPDATE tasks SET opened_at=?, updated_at=? WHERE id=?", (NOW + 60, NOW - 10, tid(32)))
+            db.execute("UPDATE tasks SET depends_on_json=?, opened_at=? WHERE id=?",
+                       (json.dumps(["missing", tid(1)]), NOW - 179, tid(12)))
+            db.execute("UPDATE tasks SET depends_on_json='[]', opened_at=?, points_base=7 WHERE id IN (?,?)",
+                       (NOW - 179, tid(8), tid(24)))
+        for args in (
+            {}, dict(limit=4, offset=2), dict(ready_only=True, desk="goldbach"),
+            dict(status=None, visibility="reserve", can_view_reserve=True),
+            dict(status="all", visibility="all", can_view_reserve=True, limit=500),
+            dict(status="proved", query="saMple 1", limit=10), dict(desk="erdos", visibility="all"),
+            dict(limit=0, offset=-1), dict(status="all", offset=10**40), dict(status="closed"),
+        ):
+            with self.subTest(**args):
+                self.assert_page(**args)
+        self.assertEqual(self.store.get_task(tid(12))["readiness"], "blocked_refuted")
+        self.assertEqual(self.store.get_task(tid(8))["points"], 7)
+        self.clock.return_value += 1
+        self.assertEqual(self.store.get_task(tid(8))["points"], 8)
+        self.assert_page()
+        with self.store._tx():
+            self.store._conn.execute("UPDATE desks SET visibility='deleted' WHERE slug='erdos'")
+        for can_delete in (True, False):
+            self.assert_page(status="all", visibility="all", can_view_reserve=True, can_view_deleted=can_delete)
+        for reserve, deleted in ((False, True), (True, False), (False, False)):
+            with self.assertRaises(StoreError) as denied:
+                self.store.get_task(tid(0), can_view_reserve=reserve, can_view_deleted=deleted)
+            self.assertEqual(denied.exception.code, "task_not_found")
+        self.assertEqual(self.store.get_task(tid(0))["id"], tid(0))
+
+    def test_external_commit_after_ranking_rechecks_page_and_dependencies(self):
+        self.external_write("UPDATE tasks SET depends_on_json=? WHERE id=?", json.dumps([tid(6)]), tid(8))
+        self.assertEqual(self.store.get_task(tid(8))["readiness"], "ready")
+        self.external_write("UPDATE tasks SET status='refuted' WHERE id=?", tid(6))
+        self.assertEqual(self.store.get_task(tid(8))["readiness"], "blocked_refuted")
+        self.assert_page(ready_only=True)
+        ranked = _task_reads.ranked_ids
+        hidden = []
+
+        def hide_first(*args, **kwargs):
+            count, ids = ranked(*args, **kwargs)
+            hidden.append(ids[0])
+            self.external_write("UPDATE tasks SET visibility='reserve' WHERE id=?", ids[0])
+            return count, ids
+
+        with patch.object(_task_reads, "ranked_ids", hide_first):
+            page = self.store.list_tasks(desk="goldbach", limit=3)
+        self.assertEqual(len(page["tasks"]), 2)
+        self.assertNotIn(hidden[0], {row["id"] for row in page["tasks"]})
+        with self.assertRaises(StoreError):
+            self.store.get_task(hidden[0], can_view_reserve=False)
+        self.assert_page()
+
+    def test_scattered_dependencies_and_full_page_visibility_recheck(self):
+        def candidate(i):
+            ids = [tid(2 + 4 * ((i + 7 * k) % 20)) for k in range(16)]
+            if i % 4 == 1:
+                ids[-1] = "missing"
+            if i % 4 == 3:
+                ids[-2:] = ["missing", tid(1)]
+            return (tid(i), "erdos" if i % 5 == 0 else "goldbach", f"Task{i}", f"Task{i}.lean",
+                    NOW - 180 * i, json.dumps(ids))
+
+        with self.store._tx():
+            self.store._conn.executemany("""
+                INSERT INTO tasks(id,desk,module,file,statement,statement_sha256,opened_at,
+                                  depends_on_json,created_at,updated_at)
+                VALUES(?,?,?,?,'sample','test',?,?,1,1)
+            """, (candidate(i) for i in range(100, 360)))
+        self.assert_page(limit=12)
+        self.assert_page(limit=200, offset=5)
+        self.assert_page(limit=200, offset=180)
+        self.assert_page(limit=200, ready_only=True)
+        ranked = _task_reads.ranked_ids
+        desks = dict(self.store._conn.execute("SELECT id, desk FROM tasks"))
+        visible = []
+
+        def hide_desk_and_task(*args, **kwargs):
+            count, ids = ranked(*args, **kwargs)
+            self.assertEqual(len(ids), 200)
+            remaining = [i for i in ids if desks[i] != "erdos"]
+            self.assertLess(len(remaining), len(ids))
+            self.external_write("UPDATE desks SET visibility='reserve' WHERE slug='erdos'")
+            self.external_write("UPDATE tasks SET visibility='reserve' WHERE id=?", remaining[0])
+            visible.extend(remaining[1:])
+            return count, ids
+
+        with patch.object(_task_reads, "ranked_ids", hide_desk_and_task):
+            page = self.store.list_tasks(limit=200)
+        self.assertEqual([row["id"] for row in page["tasks"]], visible)
+
+    def test_flags_proof_and_reduction_projection(self):
+        task = self.store.get_task(tid(6))
+        proof = task["verified_proof"]
+        self.assertEqual(proof["module"], "Conjectures.Bench.T6")
+        self.assertEqual(set(proof), {"module", "entry_file", "entry_sha256", "decl_name", "verified_at", "submission_id"})
+        self.assertEqual(task["hard_flag"], self.store.active_hard_flag_for_task(tid(6)))
+        self.assertNotIn("evidence", task["hard_flag"])
+        self.assertNotIn("flagger_identity", task["hard_flag"])
+        self.assertNotIn("review_note", task["hard_flag"])
+        self.assertIn("Solved", self.store.get_task(tid(7))["hard_flag"]["label_en"])
+        reductions = self.store.get_task(tid(4))["reductions"]
+        self.assertEqual(len(reductions), 24)
+        self.assertEqual([row["id"] for row in reductions], [f"r{i}" for i in reversed(range(24))])
+        self.assertEqual(reductions[0]["premises"], [tid(i) for i in range(23, 27)])
+        self.assertFalse(any(key.startswith("_") for key in task))
+        self.external_write("UPDATE task_hard_flags SET status='revoked' WHERE task_id=?", tid(6))
+        self.assertIsNone(self.store.get_task(tid(6))["hard_flag"])
+        self.assertNotIn(tid(6), self.store.active_hard_flags_for_desk("goldbach"))
+
+    def test_nested_reader_respects_rollback(self):
+        before = self.store.list_tasks(summary=True)
+        with self.assertRaisesRegex(RuntimeError, "rollback"):
+            with self.store._tx():
+                self.store._conn.execute("UPDATE tasks SET status='proved' WHERE id=?", (tid(8),))
+                self.assertEqual(self.store.get_task(tid(8))["status"], "proved")
+                self.assertEqual(self.store.list_tasks()["total"], before["total"] - 1)
+                raise RuntimeError("rollback")
+        self.assertEqual(self.store.list_tasks(summary=True), before)
+
+class SQLiteCatalogueTests(CatalogueChecks, unittest.TestCase):
+    def setUp(self):
+        self.clock = self.enterContext(patch("time.time", return_value=NOW))
+        root = self.enterContext(TemporaryDirectory())
+        self.store = self.enterContext(closing(PlatformStore(root)))
+        with closing(sqlite3.connect(self.store.db_path)) as db, db:
+            seed(db, tasks=80, flags=32, cuts=24, deps=3)
+        self.other = self.enterContext(closing(sqlite3.connect(self.store.db_path, isolation_level=None)))
+
+    def test_bounds_queries_and_never_fetches_private_flag_fields(self):
+        reads = []
+        self.store._conn.set_trace_callback(reads.append)
+        try:
+            self.store.get_task(tid(4))
+            self.assertLessEqual(len(reads), 4)
+            self.assertEqual(sum("reduction_premises" in sql for sql in reads), 1)
+            self.assertFalse(any("evidence" in sql or "flagger_identity" in sql or "f.*" in sql for sql in reads))
+            reads.clear()
+            self.assertEqual(self.store.get_task(tid(8))["reductions"], [])
+            self.assertEqual(len(reads), 2)
+            reads.clear()
+            self.store.list_tasks(limit=4, status="all")
+            self.assertLessEqual(len(reads), 3)
+            self.assertFalse(any("evidence" in sql or "flagger_identity" in sql or "f.*" in sql for sql in reads))
+            reads.clear()
+            self.store.list_tasks(limit=4, summary=True)
+            self.assertEqual(len(reads), 2)
+            self.assertFalse(any("task_hard_flags" in sql or "metadata_json" in sql for sql in reads))
+        finally:
+            self.store._conn.set_trace_callback(None)
+
+    def test_cross_desk_flags_retain_existing_page_filter(self):
+        self.other.execute("UPDATE task_hard_flags SET desk='erdos' WHERE task_id=?", (tid(4),))
+        page = self.store.list_tasks(desk="goldbach")
+        self.assertIsNone(next(t["hard_flag"] for t in page["tasks"] if t["id"] == tid(4)))
+        self.assertEqual(self.store.get_task(tid(4))["hard_flag"]["desk"], "erdos")
+
+
+class SQLiteReaderTests(unittest.TestCase):
+    def test_fresh_snapshot_between_rank_and_page_without_flag_tables(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        work = root / "work"
+        work.mkdir()
+        raw_copy(work)
+        bootstrap(work)
+        store = self.enterContext(closing(PlatformStore(root / "vault", three_db_dir=work)))
+        other = self.enterContext(closing(sqlite3.connect(store.db_path, isolation_level=None)))
+        ranked = _task_reads.ranked_ids
+
+        def hide_desk(*args, **kwargs):
+            result = ranked(*args, **kwargs)
+            other.execute("UPDATE desks SET visibility='reserve' WHERE slug='goldbach'")
+            return result
+
+        self.assertIsNone(store.get_task("g")["hard_flag"])
+        with patch.object(_task_reads, "ranked_ids", hide_desk):
+            page = store.list_tasks(desk="goldbach")
+        self.assertEqual(page["total"], 1)
+        self.assertEqual(page["tasks"], [])
+
+
+@unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL database")
+class PostgresCatalogueTests(CatalogueChecks, unittest.TestCase):
+    def setUp(self):
+        import psycopg
+        from deploy.web import core_postgres
+        self.parent = Path(self.enterContext(TemporaryDirectory()))
+        self.work, creds = self.parent / "work", self.parent / "creds"
+        self.work.mkdir()
+        creds.mkdir()
+        raw_copy(self.work)
+        with closing(sqlite3.connect(self.work / "goldbach.sqlite3")) as db, db:
+            seed(db, tasks=80, flags=32, cuts=24, deps=3)
+        (self.work / "workspace.json").write_text(json.dumps(bootstrap(self.work)), encoding="utf-8")
+        self.enterContext(patch.dict(os.environ, CREDENTIALS_DIRECTORY=str(creds), GOLDBACH_DONATIONS="0"))
+        pg.PostgresFixture.configure_core(self, creds)
+        self.addCleanup(core_postgres.close_pools)
+        self.store = self.enterContext(closing(PlatformStore(self.parent / "vault", three_db_dir=self.work)))
+        self.other = self.enterContext(closing(psycopg.connect(pg.TEST_DSN, autocommit=True)))
+        self.other.execute(f"SET search_path TO {pg.ident(self.schema)}")
+        self.clock = self.enterContext(patch("time.time", return_value=NOW))
+
+
+if __name__ == "__main__":
+    unittest.main()

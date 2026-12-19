@@ -10,7 +10,7 @@
 export MERGED_DIR='/path/to/已验收三库'
 export WORK_DIR='/path/to/新的本地工作副本'
 python3 -B ops/prepare_sqlite_3db.py --merged-dir "$MERGED_DIR" --output "$WORK_DIR"
-python3 -B -m unittest discover -s tests -p 'test_sqlite_3db_lifecycle.py' -v
+python3 -B -m unittest discover -s tests -t . -p 'test_sqlite_3db_lifecycle.py' -v
 ```
 
 准备工具核对成品与报告摘要，复制到独立暂存目录，再显式调用 `initialize_working_copy(directory, confirm_working_copy=True)`。初始化只接受停写、无旁文件、DELETE 日志模式的独立副本。它在一次离线 ATTACH 事务内为两库写入同一批次号并建立协议对象。准备工具接着对比迁移前已存在的所有列、序列和只读图谱，切换两库到 WAL 后发布工作目录。初始化会拒绝成品标记、链接库或重复初始化。不要手工去除保护标记、复制单个库覆盖另一个批次或把旧服务指到工作副本。

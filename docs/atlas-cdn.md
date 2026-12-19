@@ -72,5 +72,5 @@
 本地测试使用模拟存储，无需云端权限。
 
 ```sh
-python3 -B -m unittest tests.test_atlas_cdn tests.test_atlas_oss tests.test_atlas_origin tests.test_board_read_perf
+python3 -B -m unittest tests.site.test_atlas_cdn tests.site.test_atlas_oss tests.site.test_atlas_origin tests.research.test_board_read_perf
 ```

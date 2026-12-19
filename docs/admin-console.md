@@ -67,7 +67,7 @@ npm run build
 npm run check
 npm test
 cd ..
-python3 -B -m unittest discover -s tests -p 'test_console_api.py'
+python3 -B -m unittest discover -s tests -t . -p 'test_console_api.py'
 bash ops/check.sh
 ```
 
