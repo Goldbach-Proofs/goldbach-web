@@ -408,6 +408,45 @@ class ControlPlane:
             return auth[7:].strip()
         return (handler.headers.get("X-Goldbach-Token") or "").strip()
 
+    def _authenticate_task_reader(self, handler: Any) -> dict[str, Any]:
+        """Authenticate GET/HEAD /api/v1/tasks via Bearer/X-Goldbach-Token or X-Goldbach-Auth contributor pass."""
+        bearer = self._bearer_token(handler)
+        if bearer:
+            return self.store.authenticate_token(bearer)
+
+        contrib_header = (handler.headers.get("X-Goldbach-Auth") or "").strip()
+        if contrib_header:
+            if self.app_view is None:
+                raise StoreError("invalid_contributor_pass", "invalid or expired contributor pass", status=401)
+            now = int(time.time())
+            try:
+                from ..desk.protocol import verify_contributor_pass
+            except ImportError:
+                from web.desk.protocol import verify_contributor_pass  # type: ignore[no-redef]
+            secret = getattr(self.app_view, "SECRET", None)
+            verified = verify_contributor_pass(secret, contrib_header, now) if secret else None
+            if not verified:
+                raise StoreError("invalid_contributor_pass", "invalid or expired contributor pass", status=401)
+            github_uid, handle = int(verified[0]), str(verified[1])
+            desk_obj = getattr(self.app_view, "DESK", None)
+            if desk_obj is not None and hasattr(desk_obj, "ban_status"):
+                ban = desk_obj.ban_status(github_uid, handle, now)
+                if ban is not None:
+                    raise StoreError("actor_banned", str(ban.get("reason") or "account banned"), status=403)
+            return {
+                "actor_id": None,
+                "handle": handle,
+                "github_uid": github_uid,
+                "scopes": ["submit"],
+                "auth_method": "contributor_pass",
+            }
+
+        raise StoreError(
+            "auth_required",
+            "missing bearer token or X-Goldbach-Auth contributor pass",
+            status=401,
+        )
+
     def _authenticate_hard_flag_user(self, handler: Any, *, require_csrf: bool = False) -> dict[str, Any]:
         """Authenticate any non-banned contributor via Bearer token, CLI X-Goldbach-Auth pass, or Web Zhihu+GitHub cookie."""
         bearer = self._bearer_token(handler)
@@ -796,7 +835,7 @@ class ControlPlane:
         payload: Any,
         *,
         cache: str = "private, no-cache",
-        vary: str = "Accept-Encoding, Authorization",
+        vary: str = "Accept-Encoding, Authorization, X-Goldbach-Auth",
     ) -> None:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
@@ -932,7 +971,7 @@ class ControlPlane:
                     return
                 if path == "/api/v1/tasks":
                     for_console = q1("view") == "console"
-                    viewer = require_auth("publish") if for_console else require_auth()
+                    viewer = require_auth("publish") if for_console else self._authenticate_task_reader(handler)
                     scopes = set(viewer.get("scopes", ()))
                     access = {
                         "can_view_reserve": bool(scopes & {"admin", "publish"}),

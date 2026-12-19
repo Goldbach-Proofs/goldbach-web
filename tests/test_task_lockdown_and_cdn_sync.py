@@ -9,6 +9,7 @@ import hashlib
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ if str(ROOT / "deploy") not in sys.path:
 from ops import sync_verified_imports_cdn as vi_sync
 from web.control_plane.router import ControlPlane, MAX_FULL_TASK_LIST_LIMIT
 from web.control_plane.store import PlatformStore
+from web.desk.protocol import contributor_pass
 
 
 class _FakeHandler:
@@ -144,6 +146,82 @@ class V1TasksLockdownTests(unittest.TestCase):
         )
         self.assertEqual(h4.status, 200)
         self.assertGreater(len(h4.body), 0)
+
+    def test_v1_tasks_accepts_valid_contributor_pass_and_enforces_scope_expiry_and_bans(self) -> None:
+        # Without app_view, any X-Goldbach-Auth header is rejected cleanly with 401
+        h_no_app = self._call("/api/v1/tasks?limit=10", extra_headers={"X-Goldbach-Auth": "u1.1.alice.9999999999." + "a" * 64})
+        self.assertEqual(h_no_app.status, 401)
+        self.assertEqual(json.loads(h_no_app.body)["error"], "invalid_contributor_pass")
+
+        secret = b"test-contributor-pass-secret-key"
+        banned_uids: set[int] = set()
+
+        class _FakeDesk:
+            def ban_status(self, github_uid: int, handle: str, now: int) -> dict | None:
+                if github_uid in banned_uids:
+                    return {"reason": "spam"}
+                return None
+
+        app_view = SimpleNamespace(SECRET=secret, DESK=_FakeDesk())
+        router = ControlPlane(
+            self.store,
+            app_view=app_view,
+            public_origin="https://www.goldbach.tech",
+            cli_path=Path(self.tmp.name) / "gb.py",
+        )
+        self.addCleanup(router.close)
+
+        def call_with_pass(path: str, contrib_pass: str, extra: dict[str, str] | None = None) -> _FakeHandler:
+            hdrs = dict(extra or {})
+            if contrib_pass:
+                hdrs["X-Goldbach-Auth"] = contrib_pass
+            h = _FakeHandler(path, hdrs)
+            router.handle_request(h, "GET")
+            return h
+
+        now = int(time.time())
+        valid_pass = contributor_pass(secret, 4242, "alice-dev", now + 3600)
+        expired_pass = contributor_pass(secret, 4242, "alice-dev", now - 60)
+        tampered_pass = valid_pass[:-1] + ("0" if valid_pass[-1] != "0" else "1")
+
+        # Valid contributor pass -> 200 (summary and normal limit<=50), ETag/304, Vary includes X-Goldbach-Auth
+        h_ok = call_with_pass("/api/v1/tasks?limit=20&summary=1", valid_pass)
+        self.assertEqual(h_ok.status, 200)
+        data = json.loads(h_ok.body)
+        self.assertEqual(len(data["tasks"]), 1)
+        self.assertNotIn("statement", data["tasks"][0])
+        self.assertIn("X-Goldbach-Auth", h_ok.kwargs.get("vary", ""))
+
+        h_304 = call_with_pass(
+            "/api/v1/tasks?limit=20&summary=1",
+            valid_pass,
+            extra={"If-None-Match": h_ok.kwargs["etag"]},
+        )
+        self.assertEqual(h_304.status, 304)
+
+        # Contributor pass still subject to 426 when limit > 50 without summary=1
+        h_426 = call_with_pass(f"/api/v1/tasks?limit={MAX_FULL_TASK_LIST_LIMIT + 1}", valid_pass)
+        self.assertEqual(h_426.status, 426)
+
+        # Contributor pass has submit-only scope: reserve pool forbidden (403) and view=console rejected (401)
+        h_res = call_with_pass("/api/v1/tasks?visibility=reserve", valid_pass)
+        self.assertEqual(h_res.status, 403)
+        h_con = call_with_pass("/api/v1/tasks?view=console", valid_pass)
+        self.assertEqual(h_con.status, 401)
+
+        # Expired or tampered contributor pass -> 401
+        h_exp = call_with_pass("/api/v1/tasks?limit=10", expired_pass)
+        self.assertEqual(h_exp.status, 401)
+        self.assertEqual(json.loads(h_exp.body)["error"], "invalid_contributor_pass")
+        h_bad = call_with_pass("/api/v1/tasks?limit=10", tampered_pass)
+        self.assertEqual(h_bad.status, 401)
+        self.assertEqual(json.loads(h_bad.body)["error"], "invalid_contributor_pass")
+
+        # Banned contributor -> 403
+        banned_uids.add(4242)
+        h_ban = call_with_pass("/api/v1/tasks?limit=10", valid_pass)
+        self.assertEqual(h_ban.status, 403)
+        self.assertEqual(json.loads(h_ban.body)["error"], "actor_banned")
 
 
 class VerifiedImportsCdnSyncTests(unittest.TestCase):

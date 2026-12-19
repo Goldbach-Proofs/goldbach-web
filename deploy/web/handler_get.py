@@ -54,7 +54,8 @@ LEGACY_API_TASKS_RETIRED_BODY = json.dumps(
         "hint": (
             "Legacy /api/tasks has been retired. Please upgrade goldbach-proofs-cli "
             "(https://github.com/Goldbach-Proofs/goldbach-proofs-cli) and use authenticated "
-            "GET /api/v1/tasks?summary=1 (with Accept-Encoding: gzip and Authorization: Bearer <token>); "
+            "GET /api/v1/tasks?summary=1 (with Accept-Encoding: gzip and either "
+            "Authorization: Bearer <token> or X-Goldbach-Auth contributor pass); "
             "fetch individual task details via GET /api/v1/tasks/{task_id}."
         ),
     },
