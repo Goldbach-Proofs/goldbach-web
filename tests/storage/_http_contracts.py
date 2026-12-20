@@ -359,6 +359,40 @@ class VisibilityContract:
         self.assertEqual(scores("/api/rankings?scope=site"), [("alice", 80, 80), ("bob", 40, 40)])
         self.assertEqual(scores("/api/rankings?scope=site&mode=hour"), [("alice", 60, 60), ("bob", 40, 40)])
 
+        with self.connection("goldbach.sqlite3", write=True) as db, db:
+            for desk_slug, seq, gap_id, run_id, handle, uid, pts, model, harness in (
+                ("goldbach", 501, "G-site-1", 9501, "alice", 11, 30, "gpt-5.2", "codex"),
+                ("erdos", 501, "G-site-1", 9502, "bob", 12, 45, "gpt-5.2", "codex"),
+                ("erdos", 502, "G-site-2", 9503, "carol", 13, 25, "claude-opus-4-6", "claude-code"),
+            ):
+                db.execute("""
+                    INSERT INTO main.lifecycle_cut_tasks(desk, id, statement_sha256, status, task_rev)
+                    VALUES (?, ?, 'sha', 'open', 1)
+                """, (desk_slug, gap_id))
+                db.execute(
+                    "INSERT INTO main.goldbach_task_openings(desk, gap, opened_at) VALUES (?, ?, 1)",
+                    (desk_slug, gap_id),
+                )
+                db.execute("""
+                    INSERT INTO main.goldbach_leases
+                    (desk, lease_seq, token_hash, gap, task_rev, statement_sha256, handle, github_uid,
+                     ip_key, claimed_at, expires_at, absolute_expires_at,
+                     run_id, finished_at, verdict, points, model, harness, kind)
+                    VALUES (?, ?, ?, ?, 1, 'sha', ?, ?, 'net', 1, 2, 3, ?, ?, 'ACCEPTED', ?, ?, ?, 'prove')
+                """, (desk_slug, seq, f"tok-{desk_slug}-{seq}", gap_id, handle, uid, run_id, now - 10, pts, model, harness))
+        self.app.BOARD_CACHE.rankings_snapshots.clear()
+        self.app.BOARD_CACHE.rankings_snapshots_stale.clear()
+
+        def agent_scores(mode):
+            rows = json.loads(self.call(f"/api/rankings?scope=site&mode={mode}"))["items"]
+            return [(row["name"], row["points"], row["accepted"]) for row in rows]
+
+        self.assertEqual(agent_scores("providers"), [("OpenAI", 75, 2), ("Anthropic", 25, 1)])
+        self.assertEqual(agent_scores("models"), [("gpt-5.2", 75, 2), ("claude-opus-4-6", 25, 1)])
+        self.assertEqual(agent_scores("harnesses"), [("codex", 75, 2), ("claude-code", 25, 1)])
+        top = self.app.share_top_lemmas(self.app.DESK, "alice", "zh", limit=3)
+        self.assertEqual([(item["id"], item["points"]) for item in top], [("G-site-1", 30)])
+
     def test_models_and_rankings_revalidate_encoded_bytes_and_hidden_desks(self):
         visibility = "/api/v1/desks/erdos/visibility"
         self.call(visibility, method="POST", scope="admin", visibility="public")

@@ -106,7 +106,7 @@ print(json.dumps({"gap": gap, "zh": share_card_payload(DESK, identity, "zh"),
                   "none": share_card_payload(DESK, stranger, "zh")}, ensure_ascii=False))
 """
 
-    def test_public_desk_totals_and_recent_proofs(self):
+    def test_public_desk_totals_and_top_proofs(self):
         from deploy.web import share
 
         def rankings(cache, desk):
@@ -116,18 +116,56 @@ print(json.dumps({"gap": gap, "zh": share_card_payload(DESK, identity, "zh"),
                 rows.append({"handle": "bob", "accepted": 1, "points": 8, "latest_accepted_at": 4})
             return {"all_time": rows}, {}
 
-        def recent(desk, handle, lang):
-            return [{"finished_at": desk + offset} for offset in (0, 2)]
+        def top(desk, handle, lang):
+            if desk == 1:
+                return [
+                    {"id": "A-big", "points": 120, "finished_at": 10},
+                    {"id": "A-tie", "points": 40, "finished_at": 50},
+                ]
+            return [
+                {"id": "B-tie", "points": 40, "finished_at": 90},
+                {"id": "B-new-small", "points": 5, "finished_at": 999},
+            ]
 
         identity = {"handle": "ALICE", "name": "Alice", "avatar_url": "", "github_id": 77}
-        with patch.object(share, "rankings_snapshot", rankings), patch.object(share, "share_recent_lemmas", recent):
+        with patch.object(share, "rankings_snapshot", rankings), patch.object(share, "share_top_lemmas", top):
             card = share.share_card_payload(None, [(1, "A"), (2, "B")],
                                             lambda d: {"counts": {"published": d + 2, "accepted": d}},
                                             identity, "en")
         self.assertEqual([cell["value"] for cell in card["stats"]], ["1", "9", "4"])
         self.assertEqual(card["desk_count"], 2)
         self.assertEqual(card["overview"], {"desks": 2, "published": 7, "accepted": 3})
-        self.assertEqual([item["desk"] for item in card["lemmas"]], ["B", "A", "B"])
+        self.assertEqual(
+            [(item["desk"], item["id"], item["points"]) for item in card["lemmas"]],
+            [("A", "A-big", 120), ("B", "B-tie", 40), ("A", "A-tie", 40)],
+        )
+
+    def test_share_top_lemmas_orders_by_points_then_finished_at(self):
+        from deploy.desk import Desk
+        from deploy.web.share import share_top_lemmas
+
+        now = int(time.time())
+        gaps = [
+            {"id": f"G-{i}", "brief": {"zh": f"引理 {i}", "en": f"Lemma {i}"},
+             "statement": f"theorem t{i} : True := by trivial"}
+            for i in range(1, 5)
+        ]
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        desk = Desk(folder / "verdicts.sqlite3", gaps, b"test-secret")
+        with desk.transaction(write=True) as conn:
+            for idx, (gid, points, finished) in enumerate([
+                ("G-1", 10, now - 10),    # newest but lowest points -> excluded from top 3
+                ("G-2", 250, now - 500),  # oldest but highest points -> #1
+                ("G-3", 80, now - 300),   # tied #2/#3 older -> #3
+                ("G-4", 80, now - 100),   # tied #2/#3 newer -> #2
+            ], start=1):
+                conn.execute("""
+                    INSERT INTO goldbach_leases (token_hash, gap, statement_sha256, handle, ip_key,
+                        claimed_at, expires_at, absolute_expires_at, run_id, finished_at, verdict, points)
+                    VALUES (?, ?, 'hash', 'alice', 'net', 0, 0, 0, ?, ?, 'ACCEPTED', ?)
+                """, (f"t{idx}", gid, idx, finished, points))
+        lemmas = share_top_lemmas(desk, "alice", "zh", limit=3)
+        self.assertEqual([(item["id"], item["points"]) for item in lemmas], [("G-2", 250), ("G-4", 80), ("G-3", 80)])
 
     def payload(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))

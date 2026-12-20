@@ -118,16 +118,30 @@ test('proofs and both progress articles expand the image without overflowing', a
   const data = basePayload([]);
   await card.render(canvas, data);
   const h = canvas.height;
-  data.lemmas = [{desk: '孪生素数', brief: 'Lemma'.repeat(90), points: 13}];
+  data.lemmas = [
+    {desk: '孪生素数', brief: 'Lemma'.repeat(90), points: 12345.5},
+    {desk: '强哥德巴赫猜想', brief: 'Short', points: 13},
+  ];
   data.achievements = ['2026-12-14', '2026-12-08'].map(date =>
     ({date, title: 'T'.repeat(80), detail: '新进展'.repeat(40)}));
   await card.render(canvas, data);
   assert.ok(canvas.height > h + 500);
-  for (const value of ['孪生素数', '+13', '12.14', '12.08', '12,000', '9,000', '到百万人一起做数学']) {
+  for (const value of ['我的最佳战绩', '孪生素数', '+12,345.5 分', '+13 分', '12.14', '12.08', '12,000', '9,000', '到百万人一起做数学']) {
     assert.ok(canvas.draws.some(d => d.text === value), value);
   }
+  const bigScore = canvas.draws.find(d => d.text === '+12,345.5 分');
+  assert.ok(bigScore.width <= 148);
   for (const d of canvas.draws) {
     assert.ok(d.y < canvas.height / 2);
     if (d.text === 'T') assert.ok(d.x + d.width <= 846);
   }
+
+  const enCanvas = makeCanvas();
+  await card.render(enCanvas, {
+    ...basePayload([]),
+    lang: 'en',
+    lemmas: [{desk: 'Goldbach', brief: 'Top proof', points: 1250}],
+  });
+  assert.ok(enCanvas.draws.some(d => d.text === 'My top proofs'));
+  assert.ok(enCanvas.draws.some(d => d.text === '+1,250 pts'));
 });
