@@ -268,8 +268,9 @@ def verify(root, merged, report):
     expected = {name: set() for name in AUX}
     global_tables = {name: set(names.split()) for name, (_, names) in GLOBAL.items()}
     with readonly(inputs["page-views"]) as views:
-        if "account_views_daily" in objects(views, "table"):
-            global_tables["page-views"].add("account_views_daily")
+        for table in ("account_views_daily", "client_views_daily"):
+            if table in objects(views, "table"):
+                global_tables["page-views"].add(table)
     with readonly(inputs["link-clicks"]) as clicks:
         if objects(clicks, "table") & CLICK_TARGETS:
             global_tables["link-clicks"].update(CLICK_TARGETS)

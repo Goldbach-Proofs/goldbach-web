@@ -791,7 +791,10 @@ class Handler(
             except sqlite3.Error:
                 subject = None
             try:
-                _storage.record_page_view(PAGE_VIEWS_DB, IP_KEY, self.client_ip(), subject=subject)
+                _storage.record_page_view(
+                    PAGE_VIEWS_DB, IP_KEY, self.client_ip(), subject=subject,
+                    client_kind=_logging_util.classify_client(self.headers.get("User-Agent", "")),
+                )
             except sqlite3.Error:
                 METRICS.record_sqlite_error()
                 _logging_util.emit_event("sqlite_error", level="ERROR", detail="page_view_counter_unavailable")

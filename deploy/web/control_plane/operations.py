@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from contextlib import closing
+import json
 import sqlite3
 import time
 
 from .. import storage
+from ..desk.protocol import WORKBENCH_WINDOW
+from ..desk.workbench import online_counts
 from ..three_db_guard import connect_service
 from . import console
 from .errors import StoreError
@@ -49,7 +52,17 @@ def _audience(app, dates, handle):
             UNION ALL SELECT '',COUNT(DISTINCT digest) FROM visitor_ips_daily WHERE day BETWEEN ? AND ?
         """, bounds * 2))
         accounts = {}
+        clients = {}
         selected = {}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='client_views_daily'").fetchone():
+            for day, observed, browsers, bots, browser_ips, only_bot_ips in db.execute("""
+                SELECT day,SUM(browser+bot+other),SUM(browser),SUM(bot),
+                       COUNT(*) FILTER (WHERE length(visitor)>0 AND browser>0),
+                       COUNT(*) FILTER (WHERE length(visitor)>0 AND bot>0 AND browser=0 AND other=0)
+                FROM client_views_daily WHERE day BETWEEN ? AND ? GROUP BY day
+            """, bounds):
+                clients[day] = dict(observed=observed, browser_pv=browsers, bot_pv=bots,
+                                    browser_ips=browser_ips, only_bot_ips=only_bot_ips)
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='account_views_daily'").fetchone():
             for day, observed, users, pv, peak, once in db.execute("""
                 SELECT day,SUM(views),COUNT(*) FILTER (WHERE length(account)>0),
@@ -71,7 +84,7 @@ def _audience(app, dates, handle):
         "pv": sum(views.values()) if views else None, "uv": visitors[""] if views else None,
         "linked": linked,
         "days": [dict(day=d, pv=views.get(d), uv=visitors.get(d, 0) if d in views else None,
-                      accounts=accounts.get(d), selected=selected.get(d)) for d in dates],
+                      accounts=accounts.get(d), clients=clients.get(d), selected=selected.get(d)) for d in dates],
     }
 
 
@@ -81,6 +94,7 @@ def _agents(store, start, now, dates, handle, limit, offset):
     # An unreported pair contributes to the user/submission counts only.
     where = " AND lower(handle)=lower(?)" if handle else ""
     params = (start, start, now, *((handle,) if handle else ()), limit, offset)
+    full_hour = _billing_cutoff(store, now)
     with store._read_core() as db:
         rows = db.execute(f"""
             WITH events AS (
@@ -102,26 +116,102 @@ def _agents(store, start, now, dates, handle, limit, offset):
                 SELECT * FROM agents ORDER BY attempts DESC,latest DESC,handle,model,harness LIMIT ? OFFSET ?
             )
             SELECT slot, COUNT(DISTINCT actor_id), COUNT(*) FILTER (WHERE model<>'unknown' OR harness<>'unknown'),
-                   SUM(attempts),SUM(accepted),SUM(points),NULL,NULL,NULL,CAST(NULL AS BIGINT)
+                   SUM(attempts),SUM(accepted),SUM(points),NULL,NULL,NULL,CAST(NULL AS BIGINT),
+                   SUM(attempts) FILTER (WHERE model='unknown' AND harness='unknown')
             FROM pairs GROUP BY slot
             UNION ALL
             SELECT -1,COUNT(DISTINCT actor_id),(SELECT COUNT(*) FROM agents),SUM(attempts),SUM(accepted),
-                   SUM(points),NULL,NULL,NULL,NULL FROM pairs
+                   SUM(points),NULL,NULL,NULL,NULL,
+                   SUM(attempts) FILTER (WHERE model='unknown' AND harness='unknown') FROM pairs
             UNION ALL
-            SELECT -2,days,NULL,attempts,accepted,points,handle,model,harness,latest FROM page
+            SELECT -2,days,NULL,attempts,accepted,points,handle,model,harness,latest,NULL FROM page
             ORDER BY 1,4 DESC,10 DESC,7,8,9
         """, params).fetchall()
-    trend = [dict(day=day, users=0, agents=0, attempts=0, accepted=0, points=0) for day in dates]
+        # A legal single report can approach 2**63. Avoid overflowing
+        # SQLite SUM, and preserve exact integers for browser clients.
+        tokens = [0] * len(dates)
+        reports = [0] * len(dates)
+        for created, count in db.execute(f"""
+            SELECT created_at,token_usage FROM submissions
+            WHERE created_at BETWEEN ? AND ? AND token_usage IS NOT NULL {where}
+        """, (start, now, *((handle,) if handle else ()))):
+            slot = (created - start) // DAY
+            tokens[slot] += count
+            reports[slot] += 1
+        comparison = _submission_comparison(db, now, handle, full_hour)
+    reports.append(sum(reports))
+    tokens.append(sum(tokens))
+    trend = [dict(day=day, users=0, agents=0, attempts=0, accepted=0, points=0,
+                  token_reports=0, reported_tokens=None, unidentified=0) for day in dates]
     items = []
-    for slot, users, agents, attempts, accepted, points, name, model, harness, latest in rows:
+    for slot, users, agents, attempts, accepted, points, name, model, harness, latest, unknown in rows:
         counts = dict(attempts=int(attempts or 0), accepted=int(accepted or 0), points=int(points or 0))
         if slot == -2:
             items.append(dict(handle=name, model=model, harness=harness, days=users, latest=latest, **counts))
-        elif slot == -1:
+            continue
+        amount = tokens[slot] if tokens[slot] < 2**53 else str(tokens[slot])
+        usage = dict(token_reports=reports[slot], reported_tokens=amount if reports[slot] else None,
+                     unidentified=int(unknown or 0))
+        if slot == -1:
             summary = dict(users=users, agents=agents, **counts)
+            telemetry = usage
         else:
-            trend[slot].update(users=users, agents=agents, **counts)
-    return dict(summary=summary, days=trend, items=items, limit=limit, offset=offset)
+            trend[slot].update(users=users, agents=agents, **counts, **usage)
+    return dict(summary=summary, telemetry=telemetry, comparison=comparison,
+                days=trend, items=items, limit=limit, offset=offset)
+
+
+def _billing_cutoff(store, now):
+    """Use the same completed-hour boundary as the traffic page across a tick."""
+    try:
+        path = console._resolve_traffic_snapshot_path(store)
+        if path:
+            stamp = int(json.loads(path.read_bytes())["collected_at"])
+            if 0 < stamp <= now and (stamp + 28800) // DAY == (now + 28800) // DAY:
+                return stamp // 3600 * 3600
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return now // 3600 * 3600
+
+
+def _submission_comparison(db, now, handle, full_hour):
+    """Deduplicate inside each window. Never subtract or sum daily unique counts."""
+    utc = now // DAY * DAY
+    beijing = (now + 28800) // DAY * DAY - 28800
+    result = {}
+    # Today's UTC cards include events in the current second. The billing
+    # comparison only includes completed Beijing hours, matching traffic().
+    for name, start, end in (("utc", utc, now + 1), ("cst", beijing, full_hour)):
+        window = result[name] = {"start": start, "end": end}
+        for key in ("today", "yesterday"):
+            window[key] = dict(agents=0, users=0, attempts=0, accepted=0, points=0,
+                               unidentified=0, frequent_agents=0, frequent_attempts=0)
+        if start == end:
+            continue
+        where = " AND lower(handle)=lower(?)" if handle else ""
+        rows = db.execute(f"""
+            WITH events AS (
+                SELECT CASE WHEN created_at>=? THEN 1 ELSE 0 END AS current_day,
+                       actor_id,{_MODEL} AS model,{_HARNESS} AS harness,state,points_awarded
+                FROM submissions WHERE ((created_at>=? AND created_at<?) OR
+                                        (created_at>=? AND created_at<?)) {where}
+            ), pairs AS (
+                SELECT current_day,actor_id,(model<>'unknown' OR harness<>'unknown') AS known,
+                       COUNT(*) AS attempts,COUNT(*) FILTER (WHERE state='accepted') AS accepted,
+                       SUM(CASE WHEN state='accepted' THEN points_awarded ELSE 0 END) AS points
+                FROM events GROUP BY current_day,actor_id,model,harness
+            )
+            SELECT current_day,COUNT(DISTINCT actor_id),COUNT(*) FILTER (WHERE known),
+                   SUM(attempts),SUM(accepted),SUM(points),SUM(attempts) FILTER (WHERE NOT known),
+                   COUNT(*) FILTER (WHERE known AND attempts>=10),SUM(attempts) FILTER (WHERE known AND attempts>=10)
+            FROM pairs GROUP BY current_day
+        """, (start, start, end, start-DAY, end-DAY, *((handle,) if handle else ()))).fetchall()
+        for today, users, agents, attempts, accepted, points, unknown, frequent, volume in rows:
+            window["today" if today else "yesterday"].update(
+                users=users, agents=agents, attempts=int(attempts), accepted=int(accepted), points=int(points),
+                unidentified=int(unknown or 0), frequent_agents=frequent, frequent_attempts=int(volume or 0),
+            )
+    return result
 
 
 def activity(store, app, query):
@@ -133,7 +223,14 @@ def activity(store, app, query):
     except (sqlite3.Error, OSError, ValueError):
         # Do not make submission activity depend on an optional telemetry store.
         audience = None
-    return dict(generated_at=now, audience=audience, handle=handle,
+    online = None
+    if not handle and getattr(app, "DESKS", None):
+        try:
+            instances, users = online_counts(app.DESKS, now)
+            online = dict(instances=instances, users=users, seconds=WORKBENCH_WINDOW)
+        except (sqlite3.Error, OSError, ValueError):
+            pass
+    return dict(generated_at=now, audience=audience, handle=handle, online=online,
                 activity=_agents(store, start, now, dates, handle, limit, offset))
 
 
