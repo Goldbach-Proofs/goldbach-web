@@ -13,7 +13,9 @@ Zero third-party dependencies (Python 3.10+ stdlib only).
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 import gzip
+import hashlib
 try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows local tests
@@ -28,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, BinaryIO
 
 GIB = 1024 ** 3
 
@@ -37,7 +39,7 @@ DEFAULT_LOG_GLOB = "goldbach-bandwidth.log*"
 DEFAULT_STATE_FILE = pathlib.Path("/var/lib/goldbach-traffic/collector-state.json")
 DEFAULT_LOCK_FILE = pathlib.Path("/var/lib/goldbach-traffic/collector.lock")
 DEFAULT_OUTPUT_FILE = pathlib.Path("/var/lib/private/goldbach-web/traffic-billing-hourly.json")
-DEFAULT_VI_STATE_FILE = pathlib.Path("/var/lib/goldbach-verified-imports/state.json")
+DEFAULT_VI_STATE_FILE = pathlib.Path("/var/lib/goldbach-verified-imports-sync/state.json")
 DEFAULT_PROC_NET_DEV = pathlib.Path("/proc/net/dev")
 
 DEFAULT_ECS_RATE_CNY = 0.80
@@ -45,7 +47,6 @@ DEFAULT_CDN_RATE_CNY = 0.24
 DEFAULT_TLS_OVERHEAD = 1.08
 DEFAULT_DAILY_BUDGET_CNY = 20.0
 DEFAULT_REFERENCE_BALANCE_CNY = 1000.0
-DEFAULT_VI_GZ_BYTES = 491520
 
 MAX_ENDPOINTS_PER_HOUR = 40
 EXPORT_ENDPOINTS_PER_HOUR = 25
@@ -60,6 +61,7 @@ _RE_JOB_DETAIL = re.compile(r"^(/api/v1/jobs/)[^/]+(?:/.*)?$")
 _RE_DESK_DETAIL = re.compile(r"^(/api/v1/desks/)[^/]+$")
 _RE_HARD_FLAG = re.compile(r"^(/api/v1/hard-flags/)[^/]+(?:/.*)?$")
 _RE_ASSET = re.compile(r"^/(?:assets|static)/.*$")
+_RE_LEGACY_TASKS = re.compile(r"^(?:/problems/[^/]+)?/api/tasks/?$")
 
 
 def normalize_uri(uri: str, *, known: Any = None) -> str:
@@ -150,21 +152,28 @@ def read_public_tx_bytes(iface: str) -> int | None:
     if not iface:
         return None
     total = 0
-    ok_any = False
+    try:
+        ipv6_disabled = pathlib.Path("/proc/sys/net/ipv6/conf", iface, "disable_ipv6").read_text().strip() == "1"
+    except OSError:
+        ipv6_disabled = not pathlib.Path("/proc/net/if_inet6").exists()
     for binary, cidrs, tag in (
         ("iptables", _PRIVATE_V4_CIDRS, "gb_public_tx_v4"),
         ("ip6tables", _PRIVATE_V6_CIDRS, "gb_public_tx_v6"),
     ):
-        if not _ensure_chain(binary, iface, cidrs, tag):
+        if binary == "ip6tables" and ipv6_disabled:
             continue
+        # A partial sum would replace the baseline and turn recovery into
+        # an apparent burst equal to an entire address family's counter.
+        if not _ensure_chain(binary, iface, cidrs, tag):
+            return None
         r = subprocess.run([binary, "-t", "mangle", "-L", _IPTABLES_CHAIN, "-x", "-n", "-v"], capture_output=True, text=True)
         if r.returncode != 0:
-            continue
+            return None
         val = _parse_iptables_counter(r.stdout, tag)
-        if val is not None:
-            total += val
-            ok_any = True
-    return total if ok_any else None
+        if val is None:
+            return None
+        total += val
+    return total
 
 
 def read_nic_bytes(iface: str, proc_net_dev: pathlib.Path = DEFAULT_PROC_NET_DEV) -> tuple[int, int] | None:
@@ -189,16 +198,28 @@ def read_nic_bytes(iface: str, proc_net_dev: pathlib.Path = DEFAULT_PROC_NET_DEV
     return None
 
 
-def read_verified_imports_gz_bytes(path: pathlib.Path = DEFAULT_VI_STATE_FILE) -> int:
+def _vi_sizes(
+    state: dict[str, Any], path: pathlib.Path, min_ts: int, history: pathlib.Path | None,
+) -> list[tuple[int, int]]:
+    """Keep the version in effect at the retention boundary plus later versions."""
+    sizes = dict(state.get("vi_sizes", []))
+    if history is not None:
+        for stamp, size in json.loads(history.read_text(encoding="utf-8")):
+            if int(stamp) < 0 or int(size) <= 0:
+                raise ValueError("Invalid CDN size history")
+            sizes[int(stamp)] = int(size)
     try:
-        if path.is_file():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            val = int(data.get("gz_bytes") or 0)
-            if val > 0:
-                return val
-    except (OSError, ValueError, TypeError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        stamp = int(data.get("updated_at") or 0)
+        size = int(data.get("cdn_wire_bytes") or data.get("gz_bytes") or 0)
+        if stamp >= 0 and size > 0:
+            sizes[stamp] = size
+    except (OSError, ValueError, TypeError, AttributeError):
         pass
-    return DEFAULT_VI_GZ_BYTES
+    keys = sorted(sizes)
+    versions = [(k, sizes[k]) for k in keys[max(0, bisect_right(keys, min_ts) - 1):]]
+    state["vi_sizes"] = versions
+    return versions
 
 
 def _empty_hour(hour_ts: int) -> dict[str, Any]:
@@ -219,6 +240,10 @@ def _empty_hour(hour_ts: int) -> dict[str, Any]:
         "code_426": 0,
         "code_429": 0,
         "vi_302": 0,
+        "vi_get_302": 0,
+        "vi_unpriced": 0,
+        "cdn_est_bytes": 0,
+        "legacy_task_410": 0,
         "vi_304": 0,
         "gzip_bytes": 0,
         "gzip_reqs": 0,
@@ -238,7 +263,10 @@ def _get_hour(hours: dict[str, dict[str, Any]], hour_ts: int) -> dict[str, Any]:
     return bucket
 
 
-def _ingest_line(raw_line: str, hours: dict[str, dict[str, Any]], min_hour_ts: int) -> bool:
+def _ingest_line(
+    raw_line: str, hours: dict[str, dict[str, Any]], min_hour_ts: int,
+    vi_sizes: list[tuple[int, int]] | None = None,
+) -> bool:
     line = raw_line.strip()
     if not line or line[0] != "{":
         return False
@@ -299,9 +327,19 @@ def _ingest_line(raw_line: str, hours: dict[str, dict[str, Any]], min_hour_ts: i
 
     uri = str(rec.get("uri") or "/")
     norm_path = normalize_uri(uri, known=rec.get("known"))
+    if status == 410 and _RE_LEGACY_TASKS.fullmatch(norm_path):
+        b["legacy_task_410"] = b.get("legacy_task_410", 0) + 1
     if norm_path == "/verified-imports.json":
         if status == 302:
             b["vi_302"] += 1
+            if str(rec.get("method") or "GET").upper() == "GET":
+                b["vi_get_302"] = b.get("vi_get_302", 0) + 1
+                # Price once at request time. A redirect does not prove a download.
+                idx = bisect_right(vi_sizes or [], ts_val, key=lambda pair: pair[0])
+                if vi_sizes and idx:
+                    b["cdn_est_bytes"] = b.get("cdn_est_bytes", 0) + vi_sizes[idx - 1][1]
+                else:
+                    b["vi_unpriced"] = b.get("vi_unpriced", 0) + 1
         elif status == 304:
             b["vi_304"] += 1
 
@@ -345,6 +383,30 @@ def _prune_hour(b: dict[str, Any]) -> None:
         b["clients"] = dict(top)
 
 
+def _fingerprint(fh: BinaryIO, offset: int) -> str:
+    # A renamed/compressed file has a new path or inode. Check both ends of
+    # the consumed prefix before resuming, including when inodes are reused.
+    n = min(offset, 4096)
+    fh.seek(0)
+    head = fh.read(n)
+    fh.seek(offset - n)
+    tail = fh.read(n)
+    if len(tail) != n:
+        return ""
+    return hashlib.sha256(head + tail).hexdigest()
+
+
+def _resume(fh: BinaryIO, cursor: dict[str, Any], *, same_inode: bool = False) -> int:
+    offset = int(cursor.get("offset", 0))
+    if offset <= 0:
+        return 0
+    fingerprint = cursor.get("fingerprint")
+    # A v1 cursor can be upgraded in place while its original inode exists.
+    if not fingerprint:
+        return offset if same_inode else 0
+    return offset if _fingerprint(fh, offset) == fingerprint else 0
+
+
 def _ingest_files(
     log_dir: pathlib.Path,
     log_glob: str,
@@ -352,88 +414,90 @@ def _ingest_files(
     min_hour_ts: int,
     *,
     include_archives: bool = True,
+    vi_sizes: list[tuple[int, int]] | None = None,
 ) -> int:
     if not log_dir.is_dir():
-        return 0
+        raise FileNotFoundError(log_dir)
     hours = state.setdefault("hours", {})
-    cursors: dict[str, dict[str, Any]] = state.setdefault("cursors", {})
-    completed: set[str] = set(state.get("completed_archives") or [])
+    old = state.get("cursors", {})
+    pending = list(state.get("rotated", []))
+    cursors = {}
+    completed = set(state.get("completed_archives", []))
+    seen = set()
     lines_read = 0
 
-    candidates = sorted(
-        (p for p in log_dir.glob(log_glob) if p.is_file()),
-        key=lambda p: (p.stat().st_mtime, p.name),
-    )
+    def ingest(fh: BinaryIO) -> None:
+        nonlocal lines_read
+        while raw := fh.readline():
+            if not raw.endswith(b"\n"):
+                fh.seek(-len(raw), os.SEEK_CUR)
+                break
+            if _ingest_line(raw.decode("utf-8", "replace"), hours, min_hour_ts, vi_sizes):
+                lines_read += 1
 
-    active_inodes: set[str] = set()
-    for path in candidates:
-        try:
-            st = path.stat()
-        except OSError:
+    # Always checkpoint uncompressed files first. A rotation racing this
+    # pass or a corrupt gzip must abort the tick before either atomic write.
+    paths = sorted(p for p in log_dir.glob(log_glob) if p.is_file())
+    if not paths and (old or completed):
+        raise FileNotFoundError("Traffic logs unavailable, preserving all cursors")
+    plain = {p for p in paths if p.suffix != ".gz"}
+    resumed = set()
+    for path in paths:
+        if path.suffix == ".gz":
             continue
-        is_gz = path.name.endswith(".gz")
-        if is_gz:
-            if not include_archives:
+        with path.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            key = f"{st.st_dev}:{st.st_ino}"
+            if key in cursors:
                 continue
-            sig = f"{path.name}:{st.st_size}:{int(st.st_mtime)}"
-            if sig in completed:
-                continue
-            # Skip archives older than retention window
-            if st.st_mtime < min_hour_ts - 86400:
-                completed.add(sig)
-                continue
-            try:
-                with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
-                    for line in fh:
-                        if _ingest_line(line, hours, min_hour_ts):
-                            lines_read += 1
-                completed.add(sig)
-            except OSError:
-                continue
-            continue
-
-        inode_key = f"{st.st_dev}:{st.st_ino}"
-        active_inodes.add(inode_key)
-        cur = cursors.get(inode_key)
-        offset = int(cur.get("offset", 0)) if isinstance(cur, dict) else 0
-        if st.st_size < offset:
-            offset = 0  # File truncated in place
-        if st.st_size == offset:
-            if cur is not None:
-                cur["path"] = path.name
-                cur["mtime"] = int(st.st_mtime)
-            continue
-        if st.st_mtime < min_hour_ts - 86400 and offset == 0:
-            cursors[inode_key] = {"path": path.name, "offset": st.st_size, "size": st.st_size, "mtime": int(st.st_mtime)}
-            continue
-        try:
-            with path.open("rb") as fh:
-                fh.seek(offset)
-                while True:
-                    raw = fh.readline()
-                    if not raw:
-                        break
-                    if not raw.endswith(b"\n"):
-                        # Partial trailing line still being written; rewind and read next tick
-                        fh.seek(-len(raw), os.SEEK_CUR)
-                        break
-                    if _ingest_line(raw.decode("utf-8", "replace"), hours, min_hour_ts):
-                        lines_read += 1
-                new_offset = fh.tell()
-            cursors[inode_key] = {
-                "path": path.name,
-                "offset": new_offset,
-                "size": st.st_size,
-                "mtime": int(st.st_mtime),
+            cur = old.get(key, {})
+            offset = 0
+            if st.st_size >= cur.get("offset", 0):
+                offset = _resume(fh, cur, same_inode=True)
+            if offset:
+                resumed.add(key)
+            fh.seek(offset)
+            ingest(fh)
+            end = fh.tell()
+            cursors[key] = {
+                "path": path.name, "offset": end, "mtime": int(st.st_mtime),
+                "fingerprint": _fingerprint(fh, end),
             }
-        except OSError:
-            continue
 
-    # Prune stale cursor entries whose files were deleted
-    for k in list(cursors):
-        if k not in active_inodes:
-            del cursors[k]
-    state["completed_archives"] = sorted(completed)[-200:]
+    pending.extend(c for k, c in old.items() if k not in resumed and c.get("offset"))
+    pending = [c for c in pending if c["mtime"] >= min_hour_ts - 86400]
+    for path in paths:
+        if path.suffix != ".gz":
+            continue
+        st = path.stat()
+        sig = f"gz:{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+        legacy = f"{path.name}:{st.st_size}:{int(st.st_mtime)}"
+        if sig in completed or sig in seen or legacy in completed or st.st_mtime < min_hour_ts:
+            seen.add(sig)
+            continue
+        if not include_archives or path.with_suffix("") in plain or path.with_suffix("").exists():
+            continue  # delaycompress may still be writing the gzip
+        with gzip.open(path, "rb") as fh:
+            offset = 0
+            # Prefer last known name, but allow rename+compression in one tick.
+            for cur in sorted(pending, key=lambda c: c["path"] != path.stem):
+                offset = _resume(fh, cur)
+                if (not cur.get("fingerprint") and cur.get("path") == path.stem
+                        and cur.get("mtime") == int(st.st_mtime)):
+                    # v1 recorded only the name, offset and mtime. logrotate
+                    # preserves the mtime of the closed file on compression.
+                    offset = cur["offset"]
+                if offset:
+                    pending.remove(cur)
+                    break
+            if fh.seek(offset) != offset:
+                raise ValueError(f"Archive shorter than the previous cursor: {path.name}")
+            ingest(fh)
+            if fh.read(1):
+                raise ValueError(f"Incomplete archived log: {path.name}")
+        seen.add(sig)
+
+    state.update(cursors=cursors, completed_archives=sorted(seen), rotated=pending[-64:])
     return lines_read
 
 
@@ -451,7 +515,7 @@ def _update_nic(
         counter_mode = "public_iptables"
         tx_now = pub_tx
         rx_now = nic_sample[0] if nic_sample is not None else 0
-    elif nic_sample is not None:
+    elif nic_sample is not None and not public_accounting:
         counter_mode = "proc_net_dev"
         rx_now, tx_now = nic_sample
     else:
@@ -459,39 +523,31 @@ def _update_nic(
 
     prev = state.get("nic")
     hours = state.setdefault("hours", {})
-    hour_ts = (now // 3600) * 3600
     if isinstance(prev, dict) and prev.get("iface") == iface and prev.get("mode", "proc_net_dev") == counter_mode:
         prev_tx = int(prev.get("tx_bytes", tx_now))
         prev_rx = int(prev.get("rx_bytes", rx_now))
         prev_ts = int(prev.get("ts", now))
-        delta_tx = tx_now - prev_tx if tx_now >= prev_tx else 0
-        delta_rx = rx_now - prev_rx if rx_now >= prev_rx else 0
-        elapsed = max(0, now - prev_ts)
-        # Split cleanly across hour boundary if the tick crossed an hour mark
-        if elapsed > 0 and elapsed <= 7200 and (prev_ts // 3600) != (now // 3600):
-            boundary = hour_ts
-            prev_frac = max(0.0, min(1.0, (boundary - prev_ts) / elapsed))
-            tx_prev_h = int(round(delta_tx * prev_frac))
-            rx_prev_h = int(round(delta_rx * prev_frac))
-            tx_cur_h = delta_tx - tx_prev_h
-            rx_cur_h = delta_rx - rx_prev_h
-            b_prev = _get_hour(hours, (prev_ts // 3600) * 3600)
-            b_prev["ecs_tx_bytes"] = int(b_prev.get("ecs_tx_bytes") or 0) + tx_prev_h
-            b_prev["ecs_rx_bytes"] = int(b_prev.get("ecs_rx_bytes") or 0) + rx_prev_h
-            b_prev["ecs_samples"] = int(b_prev.get("ecs_samples") or 0) + 1
-        else:
-            tx_cur_h, rx_cur_h = delta_tx, delta_rx
-        b_cur = _get_hour(hours, hour_ts)
-        b_cur["ecs_tx_bytes"] = int(b_cur.get("ecs_tx_bytes") or 0) + tx_cur_h
-        b_cur["ecs_rx_bytes"] = int(b_cur.get("ecs_rx_bytes") or 0) + rx_cur_h
-        b_cur["ecs_samples"] = int(b_cur.get("ecs_samples") or 0) + 1
-    else:
-        # First observation (or counter mode transition) establishes baseline without a bogus spike
-        b_cur = _get_hour(hours, hour_ts)
-        if b_cur.get("ecs_tx_bytes") is None:
-            b_cur["ecs_tx_bytes"] = 0
-            b_cur["ecs_rx_bytes"] = 0
-        b_cur["ecs_samples"] = int(b_cur.get("ecs_samples") or 0) + 1
+        delta_tx = tx_now - prev_tx
+        delta_rx = max(0, rx_now - prev_rx)
+        elapsed = now - prev_ts
+        # A reset or a long outage establishes a new baseline. Never charge
+        # the entire outage to the hour in which collection resumed.
+        if 0 < elapsed <= 7200 and delta_tx >= 0:
+            start = prev_ts
+            while start < now:
+                hour_ts = start // 3600 * 3600
+                end = min(hour_ts + 3600, now)
+                b = _get_hour(hours, hour_ts)
+                if b.get("ecs_samples", 0) == 0:
+                    b["ecs_mode"] = counter_mode
+                elif b.get("ecs_mode") != counter_mode:
+                    b["ecs_mode"] = "mixed"
+                for key, amount in (("ecs_tx_bytes", delta_tx), ("ecs_rx_bytes", delta_rx)):
+                    part = round(amount * (end - prev_ts) / elapsed) - round(amount * (start - prev_ts) / elapsed)
+                    b[key] = int(b.get(key) or 0) + part
+                b["ecs_samples"] += 1
+                b["ecs_seconds"] = b.get("ecs_seconds", 0) + end - start
+                start = end
     state["nic"] = {"iface": iface, "mode": counter_mode, "tx_bytes": tx_now, "rx_bytes": rx_now, "ts": now}
 
 
@@ -525,9 +581,16 @@ def build_snapshot(
 
         if ecs_tx is not None and ecs_samples > 0:
             ecs_tx_int = int(ecs_tx)
-            # If the collector started mid-hour, ecs_tx may only cover a fraction
-            # of the hour and be smaller than nginx_bytes. Guard against undercounting.
-            if ecs_samples < 45 and ecs_tx_int < nginx_b:
+            seconds = b.get("ecs_seconds")
+            if b.get("ecs_mode") == "mixed" or (seconds is not None and seconds < min(3600, now - h_ts)):
+                # A short, busy sample can exceed the entire hour's response
+                # bodies. It still does not represent a full hour of coverage.
+                billable_b = max(ecs_tx_int, est_from_nginx)
+                source = "mixed_partial_nic"
+            elif b.get("ecs_mode") == "public_iptables":
+                billable_b = ecs_tx_int
+                source = "ecs_nic"
+            elif ecs_samples < 45 and ecs_tx_int < nginx_b:
                 billable_b = est_from_nginx
                 source = "mixed_partial_nic"
             else:
@@ -540,7 +603,7 @@ def build_snapshot(
 
         ecs_cost = round((billable_b / GIB) * ecs_rate_cny, 4)
         vi_302 = int(b.get("vi_302") or 0)
-        cdn_est_bytes = vi_302 * vi_gz_bytes
+        cdn_est_bytes = int(b.get("cdn_est_bytes") or 0)
         cdn_est_cost = round((cdn_est_bytes / GIB) * cdn_rate_cny, 4)
         cdn_saved = round((cdn_est_bytes / GIB) * max(0.0, ecs_rate_cny - cdn_rate_cny), 4)
 
@@ -584,6 +647,8 @@ def build_snapshot(
             "ecs_tx_bytes": ecs_tx_int,
             "ecs_rx_bytes": int(ecs_rx) if ecs_rx is not None else None,
             "ecs_samples": ecs_samples,
+            "ecs_mode": b.get("ecs_mode"),
+            "ecs_seconds": b.get("ecs_seconds"),
             "billable_bytes": billable_b,
             "billable_source": source,
             "ecs_cost_cny": ecs_cost,
@@ -605,6 +670,9 @@ def build_snapshot(
                 "429": int(b.get("code_429") or 0),
             },
             "vi_302": vi_302,
+            "vi_get_302": b.get("vi_get_302"),
+            "vi_unpriced": b.get("vi_unpriced", vi_302),
+            "legacy_task_410": b.get("legacy_task_410"),
             "vi_304": int(b.get("vi_304") or 0),
             "gzip_bytes": int(b.get("gzip_bytes") or 0),
             "raw_bytes": int(b.get("raw_bytes") or 0),
@@ -626,7 +694,7 @@ def build_snapshot(
             "daily_budget_cny": daily_budget_cny,
             "reference_balance_cny": reference_balance_cny,
         },
-        "verified_imports_gz_bytes": vi_gz_bytes,
+        "verified_imports_gz_bytes": vi_gz_bytes or None,
         "hours": exported_hours,
     }
 
@@ -663,6 +731,8 @@ def collect_once(
     state_file: pathlib.Path = DEFAULT_STATE_FILE,
     output_file: pathlib.Path = DEFAULT_OUTPUT_FILE,
     vi_state_file: pathlib.Path = DEFAULT_VI_STATE_FILE,
+    vi_history: pathlib.Path | None = None,
+    rebuild_since: int | None = None,
     proc_net_dev: pathlib.Path = DEFAULT_PROC_NET_DEV,
     iface: str = "eth0",
     owner: str = "",
@@ -681,15 +751,34 @@ def collect_once(
 
     state: dict[str, Any] = {"version": 1, "hours": {}, "cursors": {}, "completed_archives": []}
     if state_file.is_file():
-        try:
-            loaded = json.loads(state_file.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and loaded.get("version") == 1:
-                state = loaded
-        except (OSError, ValueError):
-            pass
+        loaded = json.loads(state_file.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict) or loaded.get("version") != 1 or not isinstance(loaded.get("hours"), dict):
+            raise ValueError("Invalid collector state, refusing to discard counters")
+        state = loaded
 
-    lines_read = _ingest_files(log_dir, log_glob, state, min_hour_ts, include_archives=include_archives)
-    _update_nic(state, iface, ts_now, proc_net_dev, public_accounting=public_accounting)
+    versions = _vi_sizes(state, vi_state_file, min_hour_ts, vi_history)
+    if rebuild_since is None:
+        lines_read = _ingest_files(
+            log_dir, log_glob, state, min_hour_ts, include_archives=include_archives, vi_sizes=versions,
+        )
+        _update_nic(state, iface, ts_now, proc_net_dev, public_accounting=public_accounting)
+    else:
+        if not include_archives or rebuild_since % 3600 or not min_hour_ts <= rebuild_since <= ts_now:
+            raise ValueError("Replay needs all archives and a retained UTC epoch hour boundary")
+        replay: dict[str, Any] = {"hours": {}}
+        lines_read = _ingest_files(log_dir, log_glob, replay, rebuild_since, vi_sizes=versions)
+        if not lines_read:
+            raise ValueError("No source log records in replay interval")
+        for k, original in state["hours"].items():
+            if int(k) < rebuild_since:
+                replay["hours"][k] = original
+                continue
+            bucket = _get_hour(replay["hours"], int(k))
+            if original.get("requests") and not bucket["requests"]:
+                raise ValueError(f"Missing log records for hour {k}")
+            bucket.update({key: value for key, value in original.items() if key.startswith("ecs_")})
+        # Keep the live counter baseline intact. The next normal tick takes the delta.
+        state.update(replay)
 
     # Prune expired hours and trim high-cardinality maps
     hours = state.setdefault("hours", {})
@@ -699,7 +788,6 @@ def collect_once(
         else:
             _prune_hour(hours[k])
 
-    vi_gz_bytes = read_verified_imports_gz_bytes(vi_state_file)
     snapshot = build_snapshot(
         state,
         now=ts_now,
@@ -709,7 +797,7 @@ def collect_once(
         tls_overhead=tls_overhead,
         daily_budget_cny=daily_budget_cny,
         reference_balance_cny=reference_balance_cny,
-        vi_gz_bytes=vi_gz_bytes,
+        vi_gz_bytes=versions[-1][1] if versions else 0,
         retention_days=retention_days,
     )
     _atomic_write_json(state_file, state, mode=0o600)
@@ -725,6 +813,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lock-file", type=pathlib.Path, default=DEFAULT_LOCK_FILE)
     parser.add_argument("--output", type=pathlib.Path, default=DEFAULT_OUTPUT_FILE)
     parser.add_argument("--vi-state-file", type=pathlib.Path, default=DEFAULT_VI_STATE_FILE)
+    parser.add_argument("--vi-history", type=pathlib.Path, help="JSON pairs of version epoch seconds and CDN wire bytes")
+    parser.add_argument("--rebuild-since", type=int, help="Replay logs from an epoch hour on a backed-up state copy")
     parser.add_argument("--iface", default=os.environ.get("GOLDBACH_TRAFFIC_IFACE", "eth0"))
     parser.add_argument("--owner", default=os.environ.get("GOLDBACH_TRAFFIC_OUTPUT_OWNER", ""))
     parser.add_argument("--retention-days", type=int, default=14)
@@ -751,6 +841,8 @@ def main(argv: list[str] | None = None) -> int:
             state_file=args.state_file,
             output_file=args.output,
             vi_state_file=args.vi_state_file,
+            vi_history=args.vi_history,
+            rebuild_since=args.rebuild_since,
             iface=args.iface,
             owner=args.owner,
             retention_days=max(1, min(30, args.retention_days)),
