@@ -108,6 +108,8 @@ class TaskMixin:
         desk: str | None = None,
         status: str | None = "open",
         ready_only: bool = False,
+        exclude_challenges: bool = False,
+        sort: str = "points_desc",
         summary: bool = False,
         query: str | None = None,
         visibility: str = "public",
@@ -118,6 +120,12 @@ class TaskMixin:
     ) -> dict[str, Any]:
         limit = max(1, min(200, int(limit)))
         offset = max(0, int(offset))
+        sort_key = (sort or "points_desc").strip().lower()
+        if sort_key not in _task_reads.VALID_SORTS:
+            raise StoreError(
+                "invalid_sort",
+                f"sort must be one of: {', '.join(_task_reads.VALID_SORTS)}",
+            )
         vis = visibility if can_view_reserve else "public"
         if vis not in ("public", "reserve", "all"):
             raise StoreError("invalid_visibility", "visibility must be public, reserve, or all")
@@ -143,7 +151,15 @@ class TaskMixin:
             params.extend([q, q, q])
         now = int(time.time())
         total, page_ids = _task_reads.ranked_ids(
-            self, clauses, params, ready_only=ready_only, now=now, offset=offset, limit=limit,
+            self,
+            clauses,
+            params,
+            ready_only=ready_only,
+            now=now,
+            offset=offset,
+            limit=limit,
+            exclude_challenges=exclude_challenges,
+            sort=sort_key,
         )
         result = {"total": total, "limit": limit, "offset": offset, "tasks": []}
         if not page_ids:
@@ -155,6 +171,7 @@ class TaskMixin:
             rows = _task_reads.task_rows(
                 db, clauses, params, page_ids=page_ids,
                 flags=not summary and _conn_has_hard_flag_tables(db), summary=summary, desk=desk,
+                exclude_challenges=exclude_challenges,
             )
         page = {row["id"]: dict(row) for row in rows}
         for task_id in page_ids:
@@ -167,6 +184,7 @@ class TaskMixin:
                     "statement_sha256": row["statement_sha256"], "updated_at": row["updated_at"],
                     "points": self._task_points(row, now),
                     "readiness": self._task_readiness(row["_readiness"]),
+                    "challenge_only": bool(row.get("_challenge_only")),
                 })
             else:
                 result["tasks"].append(self._hydrate_task(row, now=now))
@@ -259,6 +277,7 @@ class TaskMixin:
 
         batch_ids: set[str] = set()
         batch_mods: set[str] = set()
+        batch_files: set[str] = set()
         batch_stmts: set[str] = set()
         prepared: list[dict[str, Any]] = []
 
@@ -272,7 +291,12 @@ class TaskMixin:
             if candidate.location_error:
                 raise StoreError("invalid_task_id", candidate.location_error)
             module, file_path = candidate.module, candidate.path
-            if module.casefold() in existing_mods or module.casefold() in batch_mods or file_path.casefold() in existing_files:
+            if (
+                module.casefold() in existing_mods
+                or module.casefold() in batch_mods
+                or file_path.casefold() in existing_files
+                or file_path.casefold() in batch_files
+            ):
                 raise StoreError("duplicate_module", f"module/file collision for {tid!r} ({module})", status=409)
 
             stmt = candidate.statement
@@ -332,6 +356,7 @@ class TaskMixin:
             points_base = self._validate_task_points_base(raw.get("points_base"), is_admin=is_admin)
             batch_ids.add(tid)
             batch_mods.add(module.casefold())
+            batch_files.add(file_path.casefold())
             batch_stmts.add(stmt_sha)
             item_meta: dict[str, Any] = {
                 "plain_statement": plain_stmt,

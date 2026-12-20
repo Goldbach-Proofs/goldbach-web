@@ -237,7 +237,7 @@ def sync_prompt_artifacts(check: bool) -> list[str]:
                 drifted.append(rel_html)
         else:
             if current_text != updated_text:
-                html_path.write_text(updated_text, encoding="utf-8")
+                html_path.write_text(updated_text, encoding="utf-8", newline="\n")
             print(f"Synced #agent-prompt in {rel_html} from deploy/web/prompts.py")
 
     return drifted

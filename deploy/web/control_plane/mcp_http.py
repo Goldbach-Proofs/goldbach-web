@@ -48,6 +48,17 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         "default": "open",
                     },
                     "ready_only": {"type": "boolean", "default": False},
+                    "exclude_challenges": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "When true, omit challenge_only=true tasks from results and total.",
+                    },
+                    "sort": {
+                        "type": "string",
+                        "enum": ["points_desc", "points_asc", "newest", "updated_desc"],
+                        "default": "points_desc",
+                        "description": "Ordering within each readiness tier.",
+                    },
                     "query": {"type": "string", "description": "Keyword search across task_id, statement, and metadata."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
                     "offset": {"type": "integer", "minimum": 0, "default": 0},
@@ -281,12 +292,18 @@ def _call_tool(
             if status not in ("open", "proved", "refuted", "closed", "all"):
                 raise StoreError("invalid_arguments", f"invalid status: {status!r}")
             ready_only = bool(arguments.get("ready_only", False))
+            exclude_challenges = bool(arguments.get("exclude_challenges", False))
+            sort = str(arguments.get("sort") or "points_desc").strip().lower()
+            if sort not in ("points_desc", "points_asc", "newest", "updated_desc"):
+                raise StoreError("invalid_arguments", f"invalid sort: {sort!r}")
             desk = str(arguments.get("desk") or "").strip() or None
             query = str(arguments.get("query") or "").strip() or None
             res = store.list_tasks(
                 desk=desk,
                 status=None if status == "all" else status,
                 ready_only=ready_only,
+                exclude_challenges=exclude_challenges,
+                sort=sort,
                 query=query,
                 limit=limit,
                 offset=offset,

@@ -184,7 +184,7 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         finally:
             self.store._conn.set_trace_callback(None)
         self.assertEqual(status, 200)
-        fields = ("id", "desk", "status", "statement_sha256", "updated_at", "points", "readiness")
+        fields = ("id", "desk", "status", "statement_sha256", "updated_at", "points", "readiness", "challenge_only")
         self.assertIn("statement", full["tasks"][0])
         self.assertEqual(small, {**full, "tasks": [{k: t[k] for k in fields} for t in full["tasks"]]})
         pages = [s for s in statements if "t.id=ids.value" in s]
@@ -195,6 +195,18 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertIn("d.visibility = 'public'", pages[0])
         self.assertIn("t.visibility = 'public'", pages[0])
         self.assertEqual(self._call("GET", path + "&summary=1&visibility=reserve", token=self.submit_tok)[0], 403)
+        st_bad_sort, bad_sort_body = self._call("GET", "/api/v1/tasks?desk=goldbach&sort=invalid", token=self.submit_tok)
+        self.assertEqual(st_bad_sort, 400)
+        self.assertEqual(bad_sort_body["error"], "invalid_sort")
+        st_asc, asc_body = self._call(
+            "GET", "/api/v1/tasks?desk=goldbach&q=small-&summary=1&exclude_challenges=1&sort=points_asc",
+            token=self.submit_tok,
+        )
+        self.assertEqual(st_asc, 200)
+        self.assertEqual(
+            [t["points"] for t in asc_body["tasks"]],
+            sorted(t["points"] for t in asc_body["tasks"]),
+        )
 
     def test_member_can_publish_edit_copy_close_and_delete_but_cannot_move(self):
         # Member can publish (enqueues check_statement; cannot skip_lean_check)

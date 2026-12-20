@@ -150,6 +150,14 @@ class WebModulesTests(unittest.TestCase):
             self.assertEqual(payload["cli"]["repo_url"], "https://github.com/Goldbach-Proofs/goldbach-proofs-cli")
             self.assertEqual(payload["cli"]["download_url"], "https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest")
             self.assertEqual(payload["cli"]["legacy_shim_url"], "https://staging.goldbach.tech/downloads/goldbach-cli/goldbach.py")
+            self.assertEqual(payload["mcp"]["http_endpoint"], "https://staging.goldbach.tech/api/v1/mcp")
+            self.assertEqual(payload["mcp"]["local_stdio_cmd"], "goldbach-cli mcp")
+            self.assertEqual(
+                payload["mcp"]["task_ratings_board_url"],
+                "https://staging.goldbach.tech/api/v1/task-ratings/board",
+            )
+            self.assertIn("task_ratings", payload["mcp"]["capabilities"])
+            self.assertIn("agent_exchange", payload["mcp"]["capabilities"])
             self.assertGreaterEqual(len(payload["skills"]), 4)
             bundled = {
                 row["id"]: row["path"] for row in payload["skills"]

@@ -48,6 +48,8 @@ def list_tasks(req: Request) -> None:
         desk=req.param("desk") or None,
         status=req.param("status", "open"),
         ready_only=req.param("ready_only") in ("1", "true", "yes"),
+        exclude_challenges=req.param("exclude_challenges") in ("1", "true", "yes"),
+        sort=(req.param("sort", "points_desc") or "points_desc").strip().lower(),
         summary=summary,
         query=req.param("q") or None,
         visibility=req_vis if can_view_reserve else "public",

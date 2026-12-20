@@ -482,6 +482,34 @@ class AgentExchangeApiAndMcpTests(unittest.TestCase):
         self.assertEqual(sc_tasks["next_offset"], 2)
         self.assertIn("offset=2", sc_tasks["pagination_hint"])
 
+        r_tasks_sorted = self._req(
+            "POST",
+            "/api/v1/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "goldbach_list_tasks",
+                    "arguments": {
+                        "desk": "goldbach",
+                        "exclude_challenges": True,
+                        "sort": "points_asc",
+                        "limit": 4,
+                        "offset": 0,
+                    },
+                },
+            },
+            headers={"X-Goldbach-Auth": self.contrib_pass},
+        )
+        sc_sorted = r_tasks_sorted.json()["result"]["structuredContent"]
+        self.assertFalse(r_tasks_sorted.json()["result"]["isError"])
+        self.assertEqual(
+            [t["points"] for t in sc_sorted["tasks"]],
+            sorted(t["points"] for t in sc_sorted["tasks"]),
+        )
+        self.assertFalse(any(t.get("challenge_only") for t in sc_sorted["tasks"]))
+
         # tools/call: submit + get_task + list_task_exchange
         r_sub = self._req(
             "POST",
