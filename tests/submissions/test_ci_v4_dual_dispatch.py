@@ -504,6 +504,8 @@ class TestCiV4DualDispatch(unittest.TestCase):
         prepare = self.store.prepare_task_target(task_id)
         self.assertEqual(prepare["task"]["proof_flags"], frozen["flags"])
         self.assertEqual(prepare["task"]["baseline_id"], identity)
+        self.assertIn(task_id, prepare["discussion"]["search_url"])
+        self.assertIn(task_id, prepare["discussion"]["new_url"])
         self.assertTrue(prepare["template"].startswith(f"import {term_module}\n\n"))
         proof = (
             f"import {term_module}\nimport {tactic_module}\n"

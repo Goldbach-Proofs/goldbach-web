@@ -48,7 +48,7 @@ def save_operations_settings(req: Request) -> None:
 
 
 def rankings(req: Request) -> None:
-    req.send_json(200, {"rankings": req.store.rankings(limit=int(req.param("limit", "50")))})
+    req.send_json(200, {"rankings": req.store.rankings(limit=req.int_param("limit", 50))})
 
 
 def workers(req: Request) -> None:

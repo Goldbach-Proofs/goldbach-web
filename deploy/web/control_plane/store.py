@@ -22,6 +22,7 @@ from typing import Any, Callable, Iterator
 
 from ..core_pool import NoSpareSession
 from ..desk.models import submission_telemetry
+from ..desk.protocol import task_discussion_links
 from ..desk.schema import ensure_submission_telemetry_columns
 from .. import impact as impact_score
 from . import _queue_reads, ci_v4, policy
@@ -561,6 +562,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         return {
             "task": task,
             "hard_flag": task.get("hard_flag"),
+            "discussion": task_discussion_links(task["id"]),
             "kind": kind,
             "target_module": target_module,
             "target_file": target_file,

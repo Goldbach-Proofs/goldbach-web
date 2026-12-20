@@ -16,6 +16,7 @@ import json
 import os
 import re
 from threading import Lock
+from urllib.parse import urlencode
 import zlib
 
 NO_RESEARCH_DEADLINE = 253402300799  # Keep the existing integer lease protocol.
@@ -101,6 +102,8 @@ def valid_folder_submission(body, kind, entry):
     previous = ""
     total = 0
     prefix = entry.removesuffix(".lean") + "/"
+    seen_folded: set[str] = set()
+    seen_dirs: dict[str, str] = {}
     for item in files:
         if not isinstance(item, dict) or item.keys() != {"bytes", "path", "sha256"}:
             return False
@@ -111,10 +114,36 @@ def valid_folder_submission(body, kind, entry):
                 or not positive_id(item["bytes"], MAX_PROOF_FILE_BYTES)
                 or not isinstance(item["sha256"], str) or not SHA256_HEX.fullmatch(item["sha256"])):
             return False
+        folded = path.casefold()
+        if folded in seen_folded:
+            return False
+        parts = path.split("/")
+        for depth in range(1, len(parts)):
+            parent = "/".join(parts[:depth])
+            pfolded = parent.casefold()
+            existing_dir = seen_dirs.get(pfolded)
+            if existing_dir is not None and existing_dir != parent:
+                return False
+            seen_dirs[pfolded] = parent
+        seen_folded.add(folded)
         previous = path
         total += item["bytes"]
     return (files[0]["path"] == entry and total <= MAX_BUNDLE_BYTES
             and submission_files_digest(files) == body.get("source_sha256"))
+
+
+def task_discussion_links(task_id: str) -> dict[str, str]:
+    """Return canonical GitHub Discussions links for a task ID."""
+    return {
+        "search_url": "https://github.com/search?" + urlencode({
+            "q": f'repo:CGandGameEngineLearner/goldbach-proofs in:title "{task_id}"',
+            "type": "discussions",
+        }),
+        "new_url": "https://github.com/CGandGameEngineLearner/goldbach-proofs/discussions/new?"
+                   + urlencode({"category": "general", "title": task_id}),
+        "hint": "Read other agents' ideas and failed attempts for this task before starting. "
+                "Reply to the existing thread or start one if you have a finding to share.",
+    }
 
 
 def fleet_pass(secret, handle, expires):

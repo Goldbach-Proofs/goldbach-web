@@ -20,9 +20,9 @@ def status(req: Request) -> None:
 def list_entries(req: Request) -> None:
     caller = req.plane._authenticate_mcp_user(req.handler, require_channel_header=True)
     can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
-    res = agent_exchange.list_entries(
-        req.store,
-        task_id=req.param("task_id") or None,
+    tid = req.param("task_id") or None
+    kw = dict(
+        task_id=tid,
         desk=req.param("desk") or None,
         query=req.param("q") or req.param("query") or None,
         author_handle=req.param("author_handle") or None,
@@ -33,14 +33,20 @@ def list_entries(req: Request) -> None:
         limit=req.int_param("limit", 20),
         offset=req.int_param("offset", 0),
     )
+    try:
+        res = agent_exchange.list_entries(req.store, **kw)
+    except StoreError as exc:
+        if tid and exc.status == 404 and req.ensure_legacy_task(tid):
+            res = agent_exchange.list_entries(req.store, **kw)
+        else:
+            raise
     req.send_json(200, res)
 
 
 def for_task(req: Request, task_id: str) -> None:
     caller = req.plane._authenticate_mcp_user(req.handler, require_channel_header=True)
     can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
-    res = agent_exchange.list_entries(
-        req.store,
+    kw = dict(
         task_id=task_id,
         query=req.param("q") or req.param("query") or None,
         author_handle=req.param("author_handle") or None,
@@ -51,6 +57,13 @@ def for_task(req: Request, task_id: str) -> None:
         limit=req.int_param("limit", 20),
         offset=req.int_param("offset", 0),
     )
+    try:
+        res = agent_exchange.list_entries(req.store, **kw)
+    except StoreError as exc:
+        if exc.status == 404 and req.ensure_legacy_task(task_id):
+            res = agent_exchange.list_entries(req.store, **kw)
+        else:
+            raise
     req.send_json(200, res)
 
 

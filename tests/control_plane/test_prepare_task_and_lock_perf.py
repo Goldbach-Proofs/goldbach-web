@@ -209,13 +209,16 @@ class DirectTaskAndShareFastPathTests(unittest.TestCase):
                     st, res = desk.direct_task(conn, {"gap": active_cut})
                     self.assertEqual(st, 200)
                     self.assertEqual(res["gap"]["id"], active_cut)
-                    # Open static task (prove + refute) -> 200
+                    # Open static task (prove + refute) -> 200 + discussion links
                     st, res = desk.direct_task(conn, {"gap": "L-open"})
                     self.assertEqual(st, 200)
                     self.assertEqual(res["gap"]["id"], "L-open")
+                    self.assertIn("L-open", res["discussion"]["search_url"])
+                    self.assertIn("L-open", res["discussion"]["new_url"])
                     st_ref, res_ref = desk.direct_task(conn, {"gap": "L-open", "kind": "refute"})
                     self.assertEqual(st_ref, 200)
                     self.assertTrue(res_ref["gap"]["module"].startswith("Conjectures.Cuts.Refute"))
+                    self.assertIn("L-open", res_ref["discussion"]["search_url"])
 
                 # share_recent_lemmas also skips research_gaps
                 lemmas = share_recent_lemmas(desk, "alice", "en", limit=3)

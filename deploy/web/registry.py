@@ -208,6 +208,14 @@ def build_registry_payload(*, origin: str, cli_path: Path | None = None, snapsho
                 "zh": f"{origin}/join-zh.txt",
             },
         },
+        "mcp": {
+            "http_endpoint": f"{origin}/api/v1/mcp",
+            "transport": "streamable-http-jsonrpc",
+            "local_stdio_cmd": "goldbach-cli mcp",
+            "auth_headers": ["X-Goldbach-Auth", "Authorization"],
+            "capabilities": ["tasks", "agent_exchange", "task_ratings", "desk_launch"],
+            "task_ratings_board_url": f"{origin}/api/v1/task-ratings/board",
+        },
         "skills": skills,
         "lean_toolkits": {
             **summarize_lean_toolkits(verified_imports),

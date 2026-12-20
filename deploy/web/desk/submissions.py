@@ -40,6 +40,7 @@ from .protocol import (
     fleet_pass,
     positive_id,
     sign_upload_ticket,
+    task_discussion_links,
     valid_folder_submission,
     verify_contributor_pass,
 )
@@ -555,7 +556,7 @@ class SubmissionsMixin:
             gap = reductions.target(gap, "Conjectures.Cuts.Cut" + nonce)
         elif kind == "refute":
             gap = reductions.target(gap, "Conjectures.Cuts.Refute" + reductions.digest(gap_id)[:24])
-        return 200, {"gap": gap, "kind": kind}
+        return 200, {"gap": gap, "kind": kind, "discussion": task_discussion_links(gap["id"])}
 
     def _prefetch_external_for_gap(self, gap_id):
         static_gap = self.gaps.get(gap_id) if isinstance(gap_id, str) else None

@@ -40,8 +40,8 @@ def list_flags(req: Request) -> None:
         desk=req.param("desk") or None,
         task_id=req.param("task_id") or None,
         flagger_handle=req.param("flagger_handle") or None,
-        limit=int(req.param("limit", "50")),
-        offset=int(req.param("offset", "0")),
+        limit=req.int_param("limit", 50),
+        offset=req.int_param("offset", 0),
         include_review_details=can_review,
     )
     req.send_json(200, res)
@@ -57,7 +57,7 @@ def list_permissions(req: Request) -> None:
     inc = req.param("include_restored") in ("1", "true", "yes")
     perms = req.store.list_hard_flag_permissions(
         include_restored=inc,
-        limit=int(req.param("limit", "100")),
+        limit=req.int_param("limit", 100),
     )
     req.send_json(200, {"permissions": perms})
 
