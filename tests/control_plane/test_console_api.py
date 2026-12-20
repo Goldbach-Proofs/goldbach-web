@@ -568,6 +568,7 @@ class PostgresConsoleTests(pg.PostgresFixture, ThreeDatabaseHTTPFixture):
         report = json.loads(raw)["audience"]
         self.assertTrue(report["linked"])
         self.assertEqual(report["pv"], 2)
+        self.assertEqual(sum(day["clients"]["observed"] for day in report["days"] if day["clients"]), 2)
         self.assertEqual(sum(day["selected"] or 0 for day in report["days"]), 1)
         self.assertNotIn(b"pv-fixture", raw)
 

@@ -132,9 +132,29 @@ class OperationsTests(unittest.TestCase):
         with closing(sqlite3.connect(path)) as db:
             self.assertFalse(db.execute("PRAGMA table_info(account_views_daily)").fetchall())
         with self.assertRaises(sqlite3.OperationalError):
-            storage.record_page_view(path, key, ip_address("192.0.2.1"), start + 1, subject="account")
+            storage.record_page_view(path, key, ip_address("192.0.2.1"), start + 1, subject="account", client_kind="bot")
         fallback = self.get("activity")["audience"]
         self.assertEqual((fallback["pv"], fallback["uv"]), (3, 1))
+        self.assertEqual(fallback["days"][-1]["clients"]["bot_pv"], 1)
+
+    def test_daily_client_coverage_mixed_ips_and_legacy_database(self):
+        path, _, key, _ = storage.init_telemetry_stores(self.root / "db")
+        self.router.app_view = SimpleNamespace(PAGE_VIEWS_DB=path)
+        one, two = ip_address("192.0.2.1"), ip_address("192.0.2.2")
+        for ago, ip, kind in ((30, one, "bot"), (1, one, "browser"), (0, one, None),
+                              (0, one, "bot"), (0, one, "browser"), (0, two, "bot"), (0, None, "browser")):
+            storage.record_page_view(path, key, ip, self.now-ago*86400, client_kind=kind)
+        day = self.get("activity")["audience"]["days"][-1]
+        self.assertEqual((day["pv"], day["uv"]), (5, 2))
+        self.assertEqual(day["clients"], dict(observed=4, browser_pv=2, bot_pv=2, browser_ips=1, only_bot_ips=1))
+        with closing(sqlite3.connect(path)) as db, db:
+            keys = [v for v, in db.execute("SELECT visitor FROM client_views_daily WHERE length(visitor)>0")]
+            self.assertEqual(len(keys), 3)
+            self.assertEqual(len(set(keys)), 3)
+            self.assertFalse(set(keys).intersection(v for v, in db.execute("SELECT digest FROM visitor_ips_daily")))
+            db.execute("DROP TABLE client_views_daily")
+        self.assertIsNone(self.get("activity")["audience"]["days"][-1]["clients"])
+        self.assertNotIn("192.0.2.", json.dumps(day))
 
     def seed(self):
         now = self.now
@@ -163,6 +183,55 @@ class OperationsTests(unittest.TestCase):
                     model,created_at,points_awarded,points_awarded_at)
                 VALUES ('t','goldbach','approved','private notes','id:123','writer','m',?,6,?)
             """, (now-2, now))
+
+    def test_same_cutoff_comparison_token_coverage_and_online_instances(self):
+        self.seed()
+        self.router.app_view = SimpleNamespace(DESKS={
+            "first": SimpleNamespace(online_workers=lambda _: [("test", "a"), ("test", "b")]),
+            "second": SimpleNamespace(online_workers=lambda _: [("test", "a")]),
+        })
+        resp = self.get("activity")
+        self.assertEqual(resp["online"], dict(users=1, instances=2, seconds=180))
+        act = resp["activity"]
+        self.assertEqual(act["telemetry"], dict(token_reports=0, reported_tokens=None, unidentified=1))
+        comp = act["comparison"]["utc"]
+        self.assertEqual(comp["today"]["attempts"], 4)
+        self.assertEqual(comp["today"]["unidentified"], 1)
+        self.assertEqual(comp["yesterday"]["attempts"], 1)
+        self.assertEqual(comp["today"]["agents"], 2)
+        self.assertEqual(comp["end"], self.now + 1)
+        cst = act["comparison"]["cst"]
+        self.assertEqual((cst["start"] + 28800) % 86400, 0)
+        self.assertEqual(cst["end"], self.now // 3600 * 3600)
+        self.assertEqual(cst["today"]["attempts"], 0)
+        with self.store._tx():
+            db = self.store._conn
+            db.execute("UPDATE submissions SET token_usage=0 WHERE id='1'")
+            db.execute("UPDATE submissions SET token_usage=125 WHERE id='4'")
+            db.execute("UPDATE submissions SET created_at=? WHERE id='5'", (self.now-86400+1,))
+        filtered = self.get("activity?handle=operator")
+        self.assertIsNone(filtered["online"])
+        scoped = filtered["activity"]
+        self.assertEqual(scoped["telemetry"]["reported_tokens"], 0)
+        self.assertEqual(scoped["comparison"]["utc"]["yesterday"]["attempts"], 0)
+        self.assertEqual(scoped["comparison"]["utc"]["today"]["agents"], 1)
+        act = self.get("activity")["activity"]
+        self.assertEqual(act["telemetry"], dict(token_reports=2, reported_tokens=125, unidentified=1))
+        self.assertIsNone(act["days"][-2]["reported_tokens"])
+        self.assertEqual(act["days"][-1]["reported_tokens"], 125)
+
+    def test_exact_large_token_counts_and_billing_snapshot_cutoff(self):
+        self.seed()
+        with self.store._tx():
+            self.store._conn.execute("UPDATE submissions SET token_usage=? WHERE id IN ('1','2')", (2**62+1,))
+        stamp = self.now//3600*3600-1
+        snapshot = self.root / "report.json"
+        snapshot.write_text(json.dumps({"collected_at":stamp}))
+        with patch.dict("os.environ", {"GOLDBACH_TRAFFIC_REPORT_FILE":str(snapshot)}):
+            data = self.get("activity")["activity"]
+        self.assertEqual(data["telemetry"]["reported_tokens"], str(2**63+2))
+        self.assertEqual(data["days"][-1]["reported_tokens"], str(2**63+2))
+        self.assertEqual(data["comparison"]["cst"]["end"], stamp//3600*3600)
 
     def test_agent_deduplication_scope_and_pagination(self):
         self.seed()

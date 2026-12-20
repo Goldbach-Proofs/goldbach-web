@@ -611,6 +611,7 @@ class RetiredStatusTest(DeskServerTestCase):
             for suffix in ("", "?view=board-gzip", "?view=web-gzip", "?view=board-index-gzip"):
                 error = self.request(prefix + "/api/status" + suffix, expected=410)
                 self.assertEqual(error["overview"], "api/overview")
+                self.assertEqual(error["tasks"], "api/task-page")
             overview = self.request(prefix + "/api/overview")
             self.assertNotIn("gaps", overview)
             catalogue = self.request(prefix + "/api/catalogue-status")

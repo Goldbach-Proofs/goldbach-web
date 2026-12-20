@@ -510,11 +510,14 @@ def traffic(store: PlatformStore, query: Query) -> dict[str, Any]:
 
     collected_at = int(raw.get("collected_at") or now)
     pricing = raw.get("pricing") if isinstance(raw.get("pricing"), dict) else {}
-    ecs_rate = float(pricing.get("ecs_cny_per_gib") or 0.80)
-    cdn_rate = float(pricing.get("cdn_cny_per_gib") or 0.24)
-    tls_overhead = float(pricing.get("tls_overhead_factor") or 1.08)
-    daily_budget = float(pricing.get("daily_budget_cny") or 20.0)
-    ref_balance = float(pricing.get("reference_balance_cny") or 1000.0)
+    def price(key, default):
+        return float(pricing[key]) if pricing.get(key) is not None else default
+
+    ecs_rate = price("ecs_cny_per_gib", 0.80)
+    cdn_rate = price("cdn_cny_per_gib", 0.24)
+    tls_overhead = price("tls_overhead_factor", 1.08)
+    daily_budget = price("daily_budget_cny", 20.0)
+    ref_balance = price("reference_balance_cny", 1000.0)
     pricing_out = {
         "currency": str(pricing.get("currency") or "CNY"),
         "ecs_cny_per_gib": ecs_rate,
@@ -542,13 +545,15 @@ def traffic(store: PlatformStore, query: Query) -> dict[str, Any]:
     sum_status = {"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0}
     sum_codes = {"304": 0, "406": 0, "410": 0, "426": 0, "429": 0}
     sum_vi_302 = sum_vi_304 = 0
+    vi_get_302 = vi_unpriced = legacy_task_410 = observed_seconds = observed_hours = 0
+    redirects_known = tasks_known = True
     sum_ecs_cost = sum_cdn_cost = sum_cdn_saved = 0.0
     peak_hour: dict[str, Any] | None = None
 
     for i in range(hour_count):
         h_ts = start_hour + i * 3600
         src = by_ts.get(h_ts)
-        if src is None:
+        if src is None or src.get("billable_source") == "no_data":
             dense_hours.append(_zero_traffic_hour(h_ts))
             continue
 
@@ -567,6 +572,15 @@ def traffic(store: PlatformStore, query: Query) -> dict[str, Any]:
         reqs = int(src.get("requests") or 0)
         vi_302 = int(src.get("vi_302") or 0)
         vi_304 = int(src.get("vi_304") or 0)
+        observed_hours += 1
+        observed_seconds += min(3600, collected_at - h_ts)
+        vi_get_302 += int(src.get("vi_get_302") or 0)
+        vi_unpriced += int(src.get("vi_unpriced") or 0)
+        legacy_task_410 += int(src.get("legacy_task_410") or 0)
+        if vi_302 and src.get("vi_get_302") is None:
+            redirects_known = False
+        if cd_map.get("410") and src.get("legacy_task_410") is None:
+            tasks_known = False
 
         row_status = {k: int(st_map.get(k) or 0) for k in ("2xx", "3xx", "4xx", "5xx")}
         row_codes = {k: int(cd_map.get(k) or 0) for k in ("304", "406", "410", "426", "429")}
@@ -578,6 +592,8 @@ def traffic(store: PlatformStore, query: Query) -> dict[str, Any]:
             "ecs_tx_bytes": ecs_tx,
             "ecs_rx_bytes": ecs_rx,
             "ecs_samples": ecs_samples,
+            "ecs_mode": src.get("ecs_mode"),
+            "ecs_seconds": src.get("ecs_seconds"),
             "billable_bytes": billable_b,
             "billable_source": source,
             "ecs_cost_cny": round(ecs_cost, 4),
@@ -589,6 +605,7 @@ def traffic(store: PlatformStore, query: Query) -> dict[str, Any]:
             "codes": row_codes,
             "vi_302": vi_302,
             "vi_304": vi_304,
+            "legacy_task_410": src.get("legacy_task_410"),
             "top_endpoint": {"path": str(top_ep.get("path") or ""), "bytes": int(top_ep.get("bytes") or 0)} if top_ep else None,
         })
 
@@ -610,8 +627,11 @@ def traffic(store: PlatformStore, query: Query) -> dict[str, Any]:
             sum_status[k] += v
         for k, v in row_codes.items():
             sum_codes[k] += v
-        if peak_hour is None or billable_b > peak_hour["billable_bytes"]:
-            peak_hour = {"ts": h_ts, "billable_bytes": billable_b, "ecs_cost_cny": round(ecs_cost, 4)}
+        if peak_hour is None or round(ecs_cost + cdn_cost, 4) > peak_hour["total_cost_cny"]:
+            peak_hour = {
+                "ts": h_ts, "billable_bytes": billable_b, "ecs_cost_cny": round(ecs_cost, 4),
+                "total_cost_cny": round(ecs_cost + cdn_cost, 4),
+            }
 
         for ep in src.get("endpoints") or ():
             if not isinstance(ep, dict):
@@ -664,7 +684,7 @@ def traffic(store: PlatformStore, query: Query) -> dict[str, Any]:
         ec = cc = cs = 0.0
         hrs = 0
         for h_ts, item in by_ts.items():
-            if not pred(h_ts):
+            if h_ts > end_hour or item.get("billable_source") == "no_data" or not pred(h_ts):
                 continue
             hrs += 1
             b_i = int(item.get("billable_bytes") or 0)
@@ -689,24 +709,30 @@ def traffic(store: PlatformStore, query: Query) -> dict[str, Any]:
     today_cal = {"date": today_date, **_agg_cal(lambda t: _cst_date(t) == today_date)}
     yesterday_cal = {"date": yesterday_date, **_agg_cal(lambda t: _cst_date(t) == yesterday_date)}
     last_7d_cal = _agg_cal(lambda t: t >= cutoff_7d)
+    # Compare like-for-like completed hours only. Yesterday's partial hour
+    # cannot be recovered from hourly aggregates.
+    midnight = (end_hour + 28800) // 86400 * 86400 - 28800
+    complete_today = _agg_cal(lambda t: midnight <= t < end_hour)
+    complete_yesterday = _agg_cal(lambda t: midnight - 86400 <= t < end_hour - 86400)
 
     # Current (partial) hour run-rate & last complete hour
     cur_h = dense_hours[-1] if dense_hours else _zero_traffic_hour(end_hour)
     last_full = dense_hours[-2] if len(dense_hours) >= 2 else _zero_traffic_hour(end_hour - 3600)
-    elapsed_in_cur = max(60, min(3600, collected_at - end_hour))
-    cur_hourly_rate_b = int(round(cur_h["billable_bytes"] * (3600.0 / elapsed_in_cur)))
+    elapsed_in_cur = collected_at - end_hour
+    cur_hourly_rate_b = int(round(cur_h["billable_bytes"] * (3600.0 / max(60, elapsed_in_cur))))
     cur_daily_rate_b = cur_hourly_rate_b * 24
-    cur_daily_rate_cny = round((cur_daily_rate_b / _TRAFFIC_GIB) * ecs_rate, 2)
+    cur_total = cur_h["ecs_cost_cny"] + cur_h["cdn_est_cost_cny"]
+    cur_daily_rate_cny = (round(cur_total * 86400 / elapsed_in_cur, 2)
+                          if elapsed_in_cur >= 60 and cur_h["billable_source"] != "no_data" else None)
 
-    # Effective elapsed hours in selected range (avoid under-averaging the partial current hour)
-    active_hours = max(1.0, (hour_count - 1) + (elapsed_in_cur / 3600.0))
-    avg_hourly_b = int(round(sum_billable / active_hours))
-    avg_hourly_cny = round(sum_ecs_cost / active_hours, 4)
-    # Daily projection uses recent last_full_hour when range is long, or range avg for 24h; expose both!
+    # Do not dilute spend with missing hours, or omit CDN from the forecast.
+    active_hours = observed_seconds / 3600
+    avg_hourly_b = round(sum_billable / active_hours) if active_hours else 0
+    avg_hourly_cny = (sum_ecs_cost + sum_cdn_cost) / active_hours if observed_seconds >= 60 else None
     proj_daily_b = avg_hourly_b * 24
-    proj_daily_cny = round((proj_daily_b / _TRAFFIC_GIB) * ecs_rate, 2)
-    proj_monthly_cny = round(proj_daily_cny * 30.0, 2)
-    runway_days = round(ref_balance / proj_daily_cny, 1) if proj_daily_cny > 0 else None
+    proj_daily_cny = round(avg_hourly_cny * 24, 2) if avg_hourly_cny is not None else None
+    proj_monthly_cny = round(avg_hourly_cny * 720, 2) if avg_hourly_cny is not None else None
+    runway_days = round(ref_balance / (avg_hourly_cny * 24), 1) if avg_hourly_cny else None
 
     endpoints_out = []
     for path, vals in sorted(ep_agg.items(), key=lambda kv: (kv[1][0], kv[1][1]), reverse=True)[:25]:
@@ -747,6 +773,9 @@ def traffic(store: PlatformStore, query: Query) -> dict[str, Any]:
         "iface": str(raw.get("iface") or "eth0"),
         "pricing": pricing_out,
         "summary": {
+            "start_ts": start_hour,
+            "observed_seconds": observed_seconds,
+            "observed_hours": observed_hours,
             "billable_bytes": sum_billable,
             "nginx_bytes": sum_nginx,
             "ecs_tx_bytes": sum_ecs_tx,
@@ -762,8 +791,11 @@ def traffic(store: PlatformStore, query: Query) -> dict[str, Any]:
             "codes": sum_codes,
             "vi_302": sum_vi_302,
             "vi_304": sum_vi_304,
+            "vi_get_302": vi_get_302 if redirects_known else None,
+            "vi_unpriced": vi_unpriced,
+            "legacy_task_410": legacy_task_410 if tasks_known else None,
             "avg_hourly_bytes": avg_hourly_b,
-            "avg_hourly_cost_cny": avg_hourly_cny,
+            "avg_hourly_cost_cny": round(avg_hourly_cny, 4) if avg_hourly_cny is not None else None,
             "projected_daily_bytes": proj_daily_b,
             "projected_daily_cost_cny": proj_daily_cny,
             "projected_monthly_cost_cny": proj_monthly_cny,
@@ -774,6 +806,8 @@ def traffic(store: PlatformStore, query: Query) -> dict[str, Any]:
                 "billable_bytes": last_full["billable_bytes"],
                 "nginx_bytes": last_full["nginx_bytes"],
                 "ecs_cost_cny": last_full["ecs_cost_cny"],
+                "total_cost_cny": round(last_full["ecs_cost_cny"] + last_full["cdn_est_cost_cny"], 4)
+                if last_full["billable_source"] != "no_data" else None,
                 "requests": last_full["requests"],
                 "billable_source": last_full["billable_source"],
             },
@@ -783,6 +817,7 @@ def traffic(store: PlatformStore, query: Query) -> dict[str, Any]:
                 "billable_bytes": cur_h["billable_bytes"],
                 "nginx_bytes": cur_h["nginx_bytes"],
                 "ecs_cost_cny": cur_h["ecs_cost_cny"],
+                "total_cost_cny": round(cur_total, 4) if cur_h["billable_source"] != "no_data" else None,
                 "requests": cur_h["requests"],
                 "billable_source": cur_h["billable_source"],
                 "run_rate_hourly_bytes": cur_hourly_rate_b,
@@ -794,6 +829,9 @@ def traffic(store: PlatformStore, query: Query) -> dict[str, Any]:
             "today_cst": today_cal,
             "yesterday_cst": yesterday_cal,
             "last_7d": last_7d_cal,
+            "comparison_cst": {
+                "hours": (end_hour - midnight) // 3600, "today": complete_today, "yesterday": complete_yesterday,
+            },
         },
         "hours": dense_hours,
         "endpoints": endpoints_out,
