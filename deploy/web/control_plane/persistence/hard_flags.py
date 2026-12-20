@@ -456,9 +456,20 @@ class HardFlagMixin:
             if flagger_handle:
                 clauses.append("LOWER(f.flagger_handle) = LOWER(?)")
                 params.append(flagger_handle.strip())
+            if include_review_details:
+                count_join = ""
+                select_join = "LEFT JOIN tasks t ON t.id = f.task_id"
+            else:
+                count_join = "JOIN tasks t ON t.id = f.task_id JOIN desks d ON d.slug = t.desk"
+                select_join = count_join
+                clauses.append("t.visibility = 'public'")
+                clauses.append("d.visibility = 'public'")
             where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
             total = int(
-                self._conn.execute(f"SELECT COUNT(*) FROM task_hard_flags f {where}", params).fetchone()[0]
+                self._conn.execute(
+                    f"SELECT COUNT(*) FROM task_hard_flags f {count_join} {where}",
+                    params,
+                ).fetchone()[0]
             )
             order = "f.created_at ASC, f.id ASC" if req_status == "pending_review" else "f.created_at DESC, f.id DESC"
             rows = self._conn.execute(
@@ -466,7 +477,7 @@ class HardFlagMixin:
                 SELECT f.*, t.status AS task_status, t.metadata_json AS task_meta_json,
                        t.statement AS task_statement, t.points_base AS task_points_base
                 FROM task_hard_flags f
-                LEFT JOIN tasks t ON t.id = f.task_id
+                {select_join}
                 {where}
                 ORDER BY {order}
                 LIMIT ? OFFSET ?

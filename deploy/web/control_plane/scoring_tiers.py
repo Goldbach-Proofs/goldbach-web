@@ -165,7 +165,7 @@ def validate_config(raw: Any) -> dict[str, Any]:
             item.get("zero_below_task_points", 0),
             field=f"tiers[{idx}].zero_below_task_points",
         )
-        if zero_below > min_full and min_full > 0:
+        if zero_below > min_full:
             raise ValueError(
                 f"tiers[{idx}].zero_below_task_points ({zero_below}) cannot exceed min_full_task_points ({min_full})"
             )

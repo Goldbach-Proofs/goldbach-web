@@ -73,11 +73,14 @@ def get_task(req: Request, task_id: str) -> None:
             task_res = req.store.get_task(task_id, **access)
         else:
             raise
-    preview_handle = req.optional_contributor_handle() or req.param("handle")
+    auth_handle, auth_uid = req.optional_contributor_identity()
+    preview_handle = auth_handle or req.param("handle")
+    preview_uid = auth_uid if auth_handle else None
     if preview_handle and isinstance(task_res.get("points"), int):
         sp = scoring_tiers.evaluate_for_store(
             req.store,
             handle=preview_handle,
+            github_uid=preview_uid,
             task_raw_points=task_res["points"],
             kind=req.param("kind", "prove") or "prove",
         )
@@ -109,12 +112,15 @@ def prepare(req: Request) -> None:
             )
         else:
             raise
-    preview_handle = req.optional_contributor_handle() or str(body.get("handle") or "").strip()
+    auth_handle, auth_uid = req.optional_contributor_identity()
+    preview_handle = auth_handle or str(body.get("handle") or "").strip()
+    preview_uid = auth_uid if auth_handle else None
     raw_pts = (prep.get("task") or {}).get("points")
     if preview_handle and isinstance(raw_pts, int):
         sp = scoring_tiers.evaluate_for_store(
             req.store,
             handle=preview_handle,
+            github_uid=preview_uid,
             task_raw_points=raw_pts,
             kind=kind,
         )

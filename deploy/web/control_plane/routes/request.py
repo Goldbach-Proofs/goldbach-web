@@ -74,17 +74,21 @@ class Request:
     def optional_auth(self) -> dict[str, Any] | None:
         return self.store.try_authenticate_token(self.plane._bearer_token(self.handler))
 
-    def optional_contributor_handle(self) -> str:
+    def optional_contributor_identity(self) -> tuple[str, int | None]:
         viewer = self.optional_auth()
         if viewer and viewer.get("handle"):
-            return str(viewer["handle"])
+            return str(viewer["handle"]), None
         if not (self.handler.headers.get("X-Goldbach-Auth") or "").strip():
-            return ""
+            return "", None
         try:
             reader = self.plane._authenticate_task_reader(self.handler)
         except StoreError:
-            return ""
-        return str(reader.get("handle") or "")
+            return "", None
+        uid = reader.get("github_uid")
+        return str(reader.get("handle") or ""), (int(uid) if uid is not None else None)
+
+    def optional_contributor_handle(self) -> str:
+        return self.optional_contributor_identity()[0]
 
     def task_access(self, *, for_console: bool = False) -> dict[str, bool]:
         viewer = self.require_auth("publish") if for_console else self.optional_auth()

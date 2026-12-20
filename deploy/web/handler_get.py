@@ -444,7 +444,7 @@ class GetRoutesMixin:
                 total_pages = max(1, (total + limit - 1) // limit)
                 payload.update({"page": min(page_num, total_pages), "limit": limit, "pages": total_pages})
             body = json.dumps(payload, ensure_ascii=False).encode()
-            if "gzip" in (t.strip() for t in self.headers.get("Accept-Encoding", "").lower().split(",")):
+            if accepts_gzip(self.headers.get("Accept-Encoding", "")):
                 return self.reply(200, gzip.compress(body, compresslevel=3), encoding="gzip")
             return self.reply(200, body)
         except sqlite3.Error:

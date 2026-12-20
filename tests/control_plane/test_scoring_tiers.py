@@ -113,6 +113,13 @@ class ScoringTiersEvaluationTest(unittest.TestCase):
                     {"name": "L1", "min_user_points": 0, "min_full_task_points": 100, "multiplier": 0.5, "zero_below_task_points": 200},
                 ],
             })
+        with self.assertRaises(ValueError):
+            scoring_tiers.validate_config({
+                "enabled": True,
+                "tiers": [
+                    {"name": "L1", "min_user_points": 0, "min_full_task_points": 0, "multiplier": 1.0, "zero_below_task_points": 500},
+                ],
+            })
 
 
 class ScoringTiersIntegrationTest(unittest.TestCase):
@@ -208,6 +215,17 @@ class ScoringTiersIntegrationTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(prev["expected_points"], 50)
         self.assertTrue(prev["reduced"])
+
+        # Preview rejects bools, floats, and negative values cleanly with HTTP 400
+        for bad_preview in (
+            {"user_points": True, "task_raw_points": 200},
+            {"user_points": 2500, "task_raw_points": False},
+            {"user_points": 2500.5, "task_raw_points": 200},
+            {"user_points": -1, "task_raw_points": 200},
+        ):
+            st_bad, err_bad = self._call("POST", "/api/v1/admin/scoring-tiers/preview", bad_preview, token=self.admin_tok)
+            self.assertEqual(st_bad, 400, err_bad)
+            self.assertEqual(err_bad["error"], "invalid_preview_input")
 
     def _complete_accepted(self, job_id: str, entry_mod: str, entry_file: str) -> dict:
         import time
@@ -577,6 +595,24 @@ class ScoringTiersModeBindingTest(unittest.TestCase):
             ev_late = late_desk.scoring_tier_evaluator("top-solver", 9001, 200, "prove")
             self.assertEqual(ev_late["expected_points"], 0)
             self.assertTrue(ev_late["reduced"])
+
+            # 6. GET /api/v1/tasks/{id} and POST /api/v1/prepare pass github_uid from X-Goldbach-Auth
+            # so a renamed GitHub handle still receives its tier preview based on uid 9001 (21,000 pts).
+            cp.app_view = SimpleNamespace(DESKS=desks, DESK=desk_g, SECRET=secret, BOARD_CACHE=None)
+            renamed_auth = contributor_pass(secret, 9001, "renamed-alias", now + 3600)
+            h_get = FakeHandler("GET", "/api/v1/tasks/g")
+            h_get.headers["X-Goldbach-Auth"] = renamed_auth
+            cp.handle_request(h_get, "GET")
+            self.assertEqual(h_get.status, 200, h_get.json())
+            self.assertEqual(h_get.json()["scoring_preview"]["user_points"], 21000)
+            self.assertEqual(h_get.json()["scoring_preview"]["expected_points"], 0)
+
+            h_prep = FakeHandler("POST", "/api/v1/prepare", {"task_id": "g", "kind": "prove"})
+            h_prep.headers["X-Goldbach-Auth"] = renamed_auth
+            cp.handle_request(h_prep, "POST")
+            self.assertEqual(h_prep.status, 200, h_prep.json())
+            self.assertEqual(h_prep.json()["scoring_preview"]["user_points"], 21000)
+            self.assertEqual(h_prep.json()["scoring_preview"]["expected_points"], 0)
 
     def test_legacy_init_binds_scoring_tiers_without_name_error(self):
         import time

@@ -109,7 +109,7 @@ def valid_folder_submission(body, kind, entry):
             return False
         path = item["path"]
         if (not isinstance(path, str) or path <= previous
-                or not re.fullmatch(r"lean/(?:[A-Z][A-Za-z0-9]*/)*[A-Z][A-Za-z0-9]*\.lean", path)
+                or not re.fullmatch(r"lean/(?:[A-Z][A-Za-z0-9_]*/)*[A-Z][A-Za-z0-9_]*\.lean", path)
                 or (path != entry and (not path.startswith(prefix) or path[len(prefix):].count("/") > MAX_SUBDIR_DEPTH))
                 or not positive_id(item["bytes"], MAX_PROOF_FILE_BYTES)
                 or not isinstance(item["sha256"], str) or not SHA256_HEX.fullmatch(item["sha256"])):
