@@ -83,9 +83,12 @@ class ImpactScoreTests(unittest.TestCase):
     def test_totals_include_recent_hour_and_exact_share(self):
         self.settle({"lean/Research/T.lean": b"import Research.A\nimport Research.B\nimport Research.C\n"}, points=100)
         totals = impact.site_totals(self.db, 100)
-        self.assertAlmostEqual(totals[1]["total"], 100 / 3)
-        self.assertAlmostEqual(totals[1]["hour"], 100 / 3)
+        self.assertEqual(totals[1]["total"], Fraction(100, 3))
+        self.assertEqual(totals[1]["hour"], Fraction(100, 3))
         self.assertEqual(totals[1]["count"], 1)
+        self.assertEqual(impact.user_total(self.db, 1, 100), Fraction(100, 3))
+        self.assertEqual(impact.user_total(self.db, 1, 100, desk="goldbach"), Fraction(100, 3))
+        self.assertEqual(impact.user_total(self.db, 1, 100, desk="other"), Fraction(0))
 
     def test_desk_filter_matches_the_whole_slug_literally(self):
         for desk, points in (("lab_a", 10), ("lab_ab", 20), ("labxa", 40)):
@@ -110,7 +113,7 @@ class ImpactScoreTests(unittest.TestCase):
         self.assertEqual(impact.handle_totals(empty, 100), {})
         self.assertIsNone(impact.task_impact(empty, "goldbach", "T", "sha"))
 
-    def test_desk_public_status_adds_impact_to_points_but_not_available_wallet(self):
+    def test_desk_public_status_adds_impact_to_points_and_available_wallet(self):
         from deploy.desk import Desk
         now = 1_800_000_000
         with TemporaryDirectory() as directory:
@@ -120,15 +123,22 @@ class ImpactScoreTests(unittest.TestCase):
                     key TEXT PRIMARY KEY, value_json TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
                     updated_by TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL)""")
                 impact._put_setting(
-                    conn, impact.REWARD_PREFIX + "s:11",
-                    {"github_uid": 11, "handle": "alice", "numerator": 1000,
-                     "denominator": 1, "credited_at": now - 90}, now - 90, "test")
+                    conn, impact.REWARD_PREFIX + "s1:11",
+                    {"github_uid": 11, "handle": "alice", "numerator": 100,
+                     "denominator": 3, "credited_at": now - 90}, now - 90, "goldbach:T1")
+                impact._put_setting(
+                    conn, impact.REWARD_PREFIX + "s2:11",
+                    {"github_uid": 11, "handle": "alice", "numerator": 200,
+                     "denominator": 3, "credited_at": now - 80}, now - 80, "goldbach:T2")
             with patch("deploy.web.desk.scoring.time.time", return_value=now):
                 board = desk.public_status()["rankings"]["all_time"]
-            self.assertEqual(board[0]["points"], 1000)
-            self.assertEqual(board[0]["impact_points"], 1000)
+            self.assertEqual(board[0]["points"], 100.0)
+            self.assertEqual(board[0]["impact_points"], 100.0)
             with desk.transaction() as conn:
-                self.assertEqual(desk.wallet_earnings(conn, 11, now), 0)
+                self.assertEqual(desk.wallet_earnings(conn, 11, now), Fraction(100, 1))
+                wallet = desk.points_wallet(conn, 11, now)
+                self.assertEqual(wallet["historical_points"], {"numerator": 100, "denominator": 1})
+                self.assertEqual(wallet["available_points"], 100)
 
     def test_self_citation_is_excluded_and_does_not_dilute_other_authors(self):
         self.db.execute("INSERT INTO submissions VALUES ('sub_self_only', 'alice')")
@@ -517,6 +527,116 @@ class ControlPlaneImpactAdminTests(unittest.TestCase):
             self.assertEqual(len(audit_rows), 1)
             self.assertEqual(audit_rows[0]["actor_handle"], "admin_u")
 
+            # Control-plane rankings and contributor total points include impact rewards.
+            cp_ranks = store.rankings(limit=20)
+            bob_rank = next(r for r in cp_ranks if r["handle"] == "bob")
+            self.assertEqual(bob_rank["points"], 200)
+            self.assertEqual(bob_rank["impact_points"], 200.0)
+            self.assertEqual(store.get_contributor_total_points(handle="bob"), 200)
+
+    def test_multifile_helper_imports_and_settlement_error_recovery(self):
+        from deploy.web.control_plane.store import PlatformStore
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = PlatformStore(root / "state")
+            self.addCleanup(store.close)
+            with store._tx():
+                store._conn.execute("""
+                    CREATE TABLE IF NOT EXISTS actor_identities(
+                        github_uid INTEGER PRIMARY KEY, handle TEXT NOT NULL, updated_at INTEGER NOT NULL
+                    )
+                """)
+                store._conn.execute("INSERT INTO actor_identities VALUES (101, 'alice', 10)")
+                store._conn.execute("INSERT INTO actor_identities VALUES (202, 'bob', 10)")
+                store._conn.execute("INSERT INTO actors(handle, display_name, created_at) VALUES ('alice', 'alice', 10)")
+                store._conn.execute("INSERT INTO actors(handle, display_name, created_at) VALUES ('bob', 'bob', 10)")
+                alice_id = store._conn.execute("SELECT id FROM actors WHERE handle='alice'").fetchone()[0]
+                bob_id = store._conn.execute("SELECT id FROM actors WHERE handle='bob'").fetchone()[0]
+                store._conn.execute(
+                    "INSERT OR IGNORE INTO desks(slug, title_zh, title_en, created_at) VALUES ('goldbach', 'G', 'G', 10)"
+                )
+                for tid, mod, fp in (
+                    ("T_bob", "Conjectures.Goldbach.UpstreamB", "lean/Conjectures/Goldbach/UpstreamB.lean"),
+                    ("T_multi", "Conjectures.Goldbach.Multi", "lean/Conjectures/Goldbach/Multi.lean"),
+                    ("T_err", "Conjectures.Goldbach.ErrTask", "lean/Conjectures/Goldbach/ErrTask.lean"),
+                ):
+                    store._conn.execute(
+                        """INSERT INTO tasks(id, desk, module, file, statement, statement_sha256,
+                           points_base, opened_at, created_at, updated_at)
+                           VALUES (?, 'goldbach', ?, ?, 'theorem t : True', ?, 100, 10, 10, 10)""",
+                        (tid, mod, fp, "sha_" + tid),
+                    )
+                store._conn.execute(
+                    """INSERT INTO submissions(id, desk, task_id, kind, module, entry_file, actor_id, handle,
+                       bundle_sha256, file_count, total_bytes, files_json, state, created_at)
+                       VALUES ('sub_b', 'goldbach', 'T_bob', 'prove', 'Conjectures.Goldbach.UpstreamB',
+                               'lean/Conjectures/Goldbach/UpstreamB.lean', ?, 'bob', 'bsha', 1, 10, '[]', 'accepted', 10)""",
+                    (bob_id,),
+                )
+                store._conn.execute(
+                    """INSERT INTO verified_proofs(module, desk, task_id, submission_id,
+                       entry_file, entry_sha256, files_json, verified_at)
+                       VALUES ('Conjectures.Goldbach.UpstreamB', 'goldbach', 'T_bob', 'sub_b',
+                               'lean/Conjectures/Goldbach/UpstreamB.lean', 'esha', '[]', 10)"""
+                )
+                store._conn.execute(
+                    """INSERT INTO submissions(id, desk, task_id, kind, module, entry_file, actor_id, handle,
+                       bundle_sha256, file_count, total_bytes, files_json, state, created_at)
+                       VALUES ('sub_multi', 'goldbach', 'T_multi', 'prove', 'Conjectures.Goldbach.Multi',
+                               'lean/Conjectures/Goldbach/Multi.lean', ?, 'alice', 'bsha', 2, 20, '[]', 'accepted', 10)""",
+                    (alice_id,),
+                )
+                store._conn.execute(
+                    """INSERT INTO submissions(id, desk, task_id, kind, module, entry_file, actor_id, handle,
+                       bundle_sha256, file_count, total_bytes, files_json, state, created_at)
+                       VALUES ('sub_err', 'goldbach', 'T_err', 'prove', 'Conjectures.Goldbach.ErrTask',
+                               'lean/Conjectures/Goldbach/ErrTask.lean', ?, 'alice', 'bsha', 2, 20, '[]', 'accepted', 10)""",
+                    (alice_id,),
+                )
+
+            # Multi-file bundle: entry imports own helper, helper imports bob's verified module.
+            sub_dir = store.submissions_dir / "sub_multi" / "lean/Conjectures/Goldbach"
+            (sub_dir / "Multi").mkdir(parents=True, exist_ok=True)
+            (sub_dir / "Multi.lean").write_text("import Conjectures.Goldbach.Multi.Helper\n", encoding="utf-8")
+            (sub_dir / "Multi" / "Helper.lean").write_text("import Conjectures.Goldbach.UpstreamB\n", encoding="utf-8")
+            multi_res = store._settle_impact_after_commit((
+                "goldbach", "T_multi", "sha_T_multi", "sub_multi",
+                "Conjectures.Goldbach.Multi", "lean/Conjectures/Goldbach/Multi.lean",
+                "esha_m", 300, 100, "alice",
+                ["lean/Conjectures/Goldbach/Multi.lean", "lean/Conjectures/Goldbach/Multi/Helper.lean"],
+            ))
+            self.assertEqual(multi_res["status"], "settled")
+            self.assertEqual(
+                [(r["handle"], r["numerator"], r["denominator"]) for r in multi_res["rewards"]],
+                [("bob", 300, 1)],
+            )
+
+            # Transient settlement error is persisted and recoverable via resettle_impact.
+            err_dir = store.submissions_dir / "sub_err" / "lean/Conjectures/Goldbach"
+            (err_dir / "ErrTask").mkdir(parents=True, exist_ok=True)
+            (err_dir / "ErrTask.lean").write_text("import Conjectures.Goldbach.ErrTask.Part\n", encoding="utf-8")
+            (err_dir / "ErrTask" / "Part.lean").write_text("import Conjectures.Goldbach.UpstreamB\n", encoding="utf-8")
+            with patch.object(impact, "settle", side_effect=RuntimeError("transient pg timeout")):
+                with self.assertLogs("deploy.web.control_plane.store", level="ERROR"):
+                    err_res = store._settle_impact_after_commit((
+                        "goldbach", "T_err", "sha_T_err", "sub_err",
+                        "Conjectures.Goldbach.ErrTask", "lean/Conjectures/Goldbach/ErrTask.lean",
+                        "esha_e", 150, 100, "alice",
+                        ["lean/Conjectures/Goldbach/ErrTask.lean", "lean/Conjectures/Goldbach/ErrTask/Part.lean"],
+                    ))
+            self.assertEqual(err_res["status"], "error")
+            errored = store.list_impact_settlements(status="settlement_error")
+            self.assertEqual(len(errored), 1)
+            self.assertEqual(errored[0]["task_id"], "T_err")
+
+            recovered = store.resettle_impact(actor_handle="admin_u", status="settlement_error")
+            self.assertEqual(recovered["changed"], 1)
+            self.assertEqual(recovered["newly_settled"], 1)
+            self.assertEqual(recovered["still_errored"], 0)
+            self.assertEqual(store.list_impact_settlements(status="settlement_error"), [])
+            self.assertEqual(impact.user_total(store._conn, 202, 10**10), Fraction(450, 1))
+
 
 class ThreeDatabaseImpactTests(unittest.TestCase):
     def test_public_status_reads_impact_with_shared_settings_present(self):
@@ -526,10 +646,14 @@ class ThreeDatabaseImpactTests(unittest.TestCase):
         from tests.support.sqlite import bootstrap, database, raw_copy
 
         with TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory) / "three_db"
+            root.mkdir()
             raw_copy(root)
             with database(root / CORE) as db:
                 schema.create_agent_exchange(db)
+                from deploy.web.desk.wallet import POINTS_DDL
+                for ddl in POINTS_DDL:
+                    db.execute(ddl)
             bootstrap(root)
             desk = Desk.from_three_db(root, [dict(id="g", statement="g")], b"local")
 
@@ -544,6 +668,64 @@ class ThreeDatabaseImpactTests(unittest.TestCase):
             board = desk.public_status()["rankings"]["all_time"]
             credited = {row["handle"]: row["impact_points"] for row in board if "impact_points" in row}
             self.assertEqual(credited, {"alice": 50})
+
+            # Three-db wallet and scoring tiers include impact points; get_task reads impact lock-free.
+            from concurrent.futures import ThreadPoolExecutor
+            from deploy.web.control_plane import bridge, scoring_tiers
+            from deploy.web.control_plane.store import PlatformStore
+
+            with desk.transaction() as conn:
+                self.assertEqual(desk.site_wallet_earnings(conn._db, 11, 200), Fraction(50, 1))
+                wallet = desk.points_wallet(conn, 11, 200)
+                self.assertEqual(wallet["available_points"], 50)
+
+            store = PlatformStore(Path(directory) / "cp_state", three_db_dir=root)
+            self.addCleanup(store.close)
+            bridge.bind_scoring_tiers(store, {"goldbach": desk})
+            with store._tx():
+                impact._put_setting(
+                    store._conn, impact.REWARD_PREFIX + "tier:11",
+                    {"github_uid": 11, "handle": "alice", "numerator": 3000,
+                     "denominator": 1, "credited_at": 110}, 110, "goldbach:T_tier")
+                store._conn.execute(
+                    """INSERT OR IGNORE INTO tasks(id, desk, module, file, statement, statement_sha256,
+                       status, resolved_module, points_base, opened_at, created_at, updated_at)
+                       VALUES ('T_solved', 'goldbach', 'Conjectures.Goldbach.Solved',
+                               'lean/Conjectures/Goldbach/Solved.lean', 'theorem s : True',
+                               'sha_solved', 'proved', 'Conjectures.Goldbach.Solved', 10, 10, 10, 10)"""
+                )
+                sid_solved = impact._sid("goldbach", "T_solved", "sha_solved")
+                impact._put_setting(
+                    store._conn, impact.SETTLEMENT_PREFIX + sid_solved,
+                    {"id": "impact_" + sid_solved, "status": "settled", "desk": "goldbach",
+                     "task_id": "T_solved", "statement_sha256": "sha_solved", "rewards": [],
+                     "imports": [], "base_points": 10, "contributor_count": 0, "created_at": 10, "settled_at": 10},
+                    10, "goldbach:T_solved",
+                )
+            eval_res = scoring_tiers.evaluate_for_store(
+                store, handle="alice", github_uid=11, task_raw_points=100, kind="prove"
+            )
+            self.assertEqual(eval_res["user_points"], 3050)
+            self.assertEqual(eval_res["expected_points"], 30)  # L2 30% tier triggered via impact points
+
+            # Solved get_task must read impact via _read_core without acquiring store._lock directly
+            # (simulating a contended PostgreSQL spare-pool checkout while the writer holds store._lock).
+            from contextlib import contextmanager
+            core = store.three_db_lifecycle
+
+            @contextmanager
+            def spare_reader(*, short=False):
+                with core._db(core.core_path) as ro_db:
+                    yield ro_db
+
+            with patch.object(store, "_read_core", side_effect=spare_reader):
+                pool = ThreadPoolExecutor(max_workers=1)
+                try:
+                    with store._lock:
+                        task_obj = pool.submit(store.get_task, "T_solved").result(timeout=5)
+                finally:
+                    pool.shutdown(wait=False)
+            self.assertEqual(task_obj["impact"]["id"], "impact_" + sid_solved)
 
 
 if __name__ == "__main__":

@@ -60,8 +60,17 @@ _HEARTBEAT = """
     FROM display_heartbeat_credits
 """
 _IMPACT = f"""
-    SELECT 'impact',substr(note,1,instr(note,':')-1),json_extract(value_json,'$.handle'),
-           substr(note,instr(note,':')+1),CAST(json_extract(value_json,'$.credited_at') AS BIGINT),
+    SELECT 'impact',
+           COALESCE(
+               json_extract(value_json,'$.desk'),
+               CASE WHEN instr(note,':')>0 THEN substr(note,1,instr(note,':')-1) ELSE '' END
+           ),
+           json_extract(value_json,'$.handle'),
+           COALESCE(
+               json_extract(value_json,'$.task_id'),
+               CASE WHEN instr(note,':')>0 THEN substr(note,instr(note,':')+1) ELSE note END
+           ),
+           CAST(json_extract(value_json,'$.credited_at') AS BIGINT),
            CAST(json_extract(value_json,'$.numerator') AS BIGINT),
            CAST(json_extract(value_json,'$.denominator') AS BIGINT),key
     FROM control_plane_settings WHERE {impact._REWARD_FILTER}

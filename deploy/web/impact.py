@@ -6,6 +6,7 @@ The JSON records live in ``control_plane_settings`` so PostgreSQL production
 cores do not need a schema migration before using the feature.
 """
 
+from fractions import Fraction
 from pathlib import Path
 import hashlib
 import json
@@ -342,6 +343,8 @@ def _settle_modules(conn, *, desk, task_id, statement_sha256, proof_submission_i
         "created_at": old["created_at"] if (old is not None and old.get("created_at") is not None) else now,
         "settled_at": None, "imports": imports, "rewards": [],
     }
+    if solver_handle:
+        record["proof_handle"] = solver_handle
 
     if unresolved:
         record["status"] = "pending_author"
@@ -375,11 +378,42 @@ def _settle_modules(conn, *, desk, task_id, statement_sha256, proof_submission_i
             _put_setting(
                 conn,
                 REWARD_PREFIX + sid + ":" + str(reward["github_uid"]),
-                {**reward, "credited_at": effective_at},
+                {**reward, "desk": desk, "task_id": task_id, "credited_at": effective_at},
                 now,
                 f"{desk}:{task_id}",
             )
         _put_setting(conn, key, record, now, f"{desk}:{task_id}")
+    return record
+
+
+def record_settlement_error(conn, *, desk, task_id, statement_sha256, proof_submission_id,
+                            proof_module, proof_sha256, base_points, reason, now,
+                            proof_handle=None, entry_file="", lean_files=None):
+    """Persist a recoverable settlement_error marker when post-commit settlement fails."""
+    if not tables_ready(conn):
+        return None
+    sid = _sid(desk, task_id, statement_sha256)
+    key = SETTLEMENT_PREFIX + sid
+    old = _get_setting(conn, key)
+    if old is not None and old.get("status") == "settled":
+        return old
+    files = [str(f).strip() for f in (lean_files or ()) if str(f).strip()]
+    if entry_file and entry_file not in files:
+        files.insert(0, str(entry_file))
+    record = {
+        "id": "impact_" + sid, "status": "settlement_error",
+        "reason": str(reason or "settlement_failed")[:500],
+        "desk": desk, "task_id": task_id, "statement_sha256": statement_sha256,
+        "proof_submission_id": proof_submission_id, "proof_module": proof_module,
+        "proof_sha256": proof_sha256, "base_points": max(0, int(base_points)),
+        "contributor_count": 0,
+        "created_at": old["created_at"] if (old is not None and old.get("created_at") is not None) else now,
+        "settled_at": None, "imports": [], "rewards": [],
+        "entry_file": str(entry_file or ""), "lean_files": files,
+    }
+    if proof_handle:
+        record["proof_handle"] = str(proof_handle).strip()
+    _put_setting(conn, key, record, now, f"{desk}:{task_id}")
     return record
 
 
@@ -432,13 +466,14 @@ def list_settlements(conn, *, status=None, desk=None, task_id=None, limit=200):
 
 
 def resettle(conn, *, now, desk=None, task_id=None, status="pending_author",
-             force=False, dry_run=False, limit=500):
+             force=False, dry_run=False, limit=500, source_loader=None):
     """Re-evaluate stored impact settlements using their recorded direct imports.
 
     By default only ``pending_author`` settlements are re-evaluated. Pass
-    ``force=True`` (with ``status=None`` or ``status="settled"``) to also
-    re-evaluate already-settled records while preserving their original
-    ``settled_at`` timestamp.
+    ``status="settlement_error"`` (or ``status=None``) with a ``source_loader``
+    callback to recover failed settlements from stored submission files, or
+    pass ``force=True`` to also re-evaluate already-settled records while
+    preserving their original ``settled_at`` timestamp.
     """
     if not tables_ready(conn):
         return {"status": "unavailable", "examined": 0, "changed": 0, "items": []}
@@ -447,6 +482,7 @@ def resettle(conn, *, now, desk=None, task_id=None, status="pending_author",
     changed = 0
     newly_settled = 0
     still_pending = 0
+    still_errored = 0
     cleared = 0
     affected_desks = set()
     items = []
@@ -454,11 +490,29 @@ def resettle(conn, *, now, desk=None, task_id=None, status="pending_author",
         if old.get("status") == "settled" and not force:
             continue
         examined += 1
-        modules = [
-            item["module"]
-            for item in (old.get("imports") or [])
-            if isinstance(item, dict) and item.get("module")
-        ]
+        if old.get("status") == "settlement_error":
+            sources = source_loader(old) if source_loader is not None else None
+            if not sources:
+                still_errored += 1
+                items.append({
+                    "id": old.get("id"),
+                    "desk": old.get("desk"),
+                    "task_id": old.get("task_id"),
+                    "changed": False,
+                    "before_status": old.get("status"),
+                    "after_status": old.get("status"),
+                    "before_rewards": old.get("rewards") or [],
+                    "after_rewards": old.get("rewards") or [],
+                    "reason": "missing submission source files for settlement_error recovery",
+                })
+                continue
+            modules = list(direct_imports(sources).keys())
+        else:
+            modules = [
+                item["module"]
+                for item in (old.get("imports") or [])
+                if isinstance(item, dict) and item.get("module")
+            ]
         updated = _settle_modules(
             conn,
             desk=old["desk"],
@@ -470,6 +524,7 @@ def resettle(conn, *, now, desk=None, task_id=None, status="pending_author",
             base_points=int(old.get("base_points") or 0),
             direct_modules=modules,
             now=now,
+            proof_handle=old.get("proof_handle"),
             force=force,
             dry_run=dry_run,
             preserve_settled_at=(old.get("status") == "settled"),
@@ -505,6 +560,7 @@ def resettle(conn, *, now, desk=None, task_id=None, status="pending_author",
         "newly_settled": newly_settled,
         "cleared": cleared,
         "still_pending": still_pending,
+        "still_errored": still_errored,
         "affected_desks": sorted(affected_desks),
         "items": items,
     }
@@ -516,64 +572,137 @@ def task_impact(conn, desk, task_id, statement_sha256):
     return _get_setting(conn, SETTLEMENT_PREFIX + _sid(desk, task_id, statement_sha256))
 
 
-def _reward_records(conn, *, desk=None):
-    sql = "SELECT value_json FROM main.control_plane_settings WHERE " + _REWARD_FILTER
-    params = _REWARD_PARAMS
-    if desk is not None:
-        # All v1 rewards were written with a "<desk>:<task>" note. Match
-        # the exact prefix, including the separator and any literal underscores.
-        prefix = desk + ":"
-        sql += " AND substr(note, 1, ?) = ?"
-        params += (len(prefix), prefix)
-    for row in conn.execute(sql, params):
-        yield json.loads(row[0])
+def _desk_where_clause(desk):
+    if desk is None:
+        return "", ()
+    # All v1 rewards were written with a "<desk>:<task>" note. Match
+    # the exact prefix, including the separator and any literal underscores.
+    prefix = str(desk) + ":"
+    return " AND substr(note, 1, ?) = ?", (len(prefix), prefix)
+
+
+def user_total(conn, github_uid, now, *, desk=None):
+    """Return exact Fraction impact earnings for one GitHub UID up to ``now``."""
+    if not github_uid or int(github_uid) <= 0 or not _has_any_rewards(conn):
+        return Fraction(0)
+    desk_sql, desk_params = _desk_where_clause(desk)
+    rows = conn.execute(
+        f"""SELECT CAST(json_extract(value_json, '$.denominator') AS BIGINT) AS den,
+                   SUM(CAST(json_extract(value_json, '$.numerator') AS BIGINT)) AS num
+            FROM main.control_plane_settings
+            WHERE {_REWARD_FILTER}{desk_sql}
+              AND CAST(json_extract(value_json, '$.github_uid') AS BIGINT) = ?
+              AND CAST(json_extract(value_json, '$.credited_at') AS BIGINT) <= ?
+            GROUP BY 1""",
+        (*_REWARD_PARAMS, *desk_params, int(github_uid), int(now)),
+    ).fetchall()
+    total = Fraction(0)
+    for den, num in rows:
+        if den and int(den) > 0 and num:
+            total += Fraction(int(num), int(den))
+    return total
 
 
 def site_totals(conn, now):
-    """Aggregate small per-recipient records without loading settlement evidence."""
+    """Aggregate exact Fraction per-UID impact credits in SQL."""
     if not _has_any_rewards(conn):
         return {}
+    hour_cutoff = int(now) - 3600
+    rows = conn.execute(
+        f"""SELECT CAST(json_extract(value_json, '$.github_uid') AS BIGINT) AS uid,
+                   COALESCE(json_extract(value_json, '$.handle'), '') AS handle,
+                   CAST(json_extract(value_json, '$.denominator') AS BIGINT) AS den,
+                   SUM(CAST(json_extract(value_json, '$.numerator') AS BIGINT)) AS num,
+                   SUM(CASE WHEN CAST(json_extract(value_json, '$.credited_at') AS BIGINT) >= ?
+                            THEN CAST(json_extract(value_json, '$.numerator') AS BIGINT) ELSE 0 END) AS hour_num,
+                   COUNT(*) AS cnt,
+                   SUM(CASE WHEN CAST(json_extract(value_json, '$.credited_at') AS BIGINT) >= ?
+                            THEN 1 ELSE 0 END) AS hour_cnt,
+                   MAX(CAST(json_extract(value_json, '$.credited_at') AS BIGINT)) AS latest
+            FROM main.control_plane_settings
+            WHERE {_REWARD_FILTER}
+              AND CAST(json_extract(value_json, '$.credited_at') AS BIGINT) <= ?
+            GROUP BY 1, 2, 3""",
+        (hour_cutoff, hour_cutoff, *_REWARD_PARAMS, int(now)),
+    ).fetchall()
     out = {}
-    for reward in _reward_records(conn):
-        if reward["credited_at"] > now:
+    handle_marks = {}
+    for uid, handle, den, num, hour_num, cnt, hour_cnt, latest in rows:
+        if uid is None or not den or int(den) <= 0:
             continue
-        uid = int(reward["github_uid"])
-        value = reward["numerator"] / reward["denominator"]
+        uid = int(uid)
+        den = int(den)
+        latest = int(latest or 0)
+        handle = str(handle or "")
         item = out.setdefault(uid, {
-            "handle": reward["handle"], "total": 0.0, "hour": 0.0,
-            "count": 0, "hour_count": 0, "latest": reward["credited_at"],
+            "handle": handle, "total": Fraction(0), "hour": Fraction(0),
+            "count": 0, "hour_count": 0, "latest": latest,
         })
-        item["total"] += value
-        item["count"] += 1
-        item["handle"] = reward["handle"] or item["handle"]
-        item["latest"] = max(item["latest"], reward["credited_at"])
-        if reward["credited_at"] >= now - 3600:
-            item["hour"] += value
-            item["hour_count"] += 1
+        item["total"] += Fraction(int(num or 0), den)
+        item["hour"] += Fraction(int(hour_num or 0), den)
+        item["count"] += int(cnt or 0)
+        item["hour_count"] += int(hour_cnt or 0)
+        item["latest"] = max(item["latest"], latest)
+        if handle:
+            prev = handle_marks.get(uid)
+            mark = (latest, handle)
+            if prev is None or mark > prev:
+                handle_marks[uid] = mark
+                item["handle"] = handle
     return out
 
 
 def handle_totals(conn, now, *, desk=None):
-    """Group credits by handle. Standalone legacy databases already hold one desk."""
+    """Group exact Fraction credits by handle in SQL."""
     if not _has_any_rewards(conn):
         return {}
+    hour_cutoff = int(now) - 3600
+    desk_sql, desk_params = _desk_where_clause(desk)
+    rows = conn.execute(
+        f"""SELECT lower(COALESCE(json_extract(value_json, '$.handle'), '')) AS handle_key,
+                   COALESCE(json_extract(value_json, '$.handle'), '') AS handle,
+                   CAST(json_extract(value_json, '$.denominator') AS BIGINT) AS den,
+                   SUM(CAST(json_extract(value_json, '$.numerator') AS BIGINT)) AS num,
+                   SUM(CASE WHEN CAST(json_extract(value_json, '$.credited_at') AS BIGINT) >= ?
+                            THEN CAST(json_extract(value_json, '$.numerator') AS BIGINT) ELSE 0 END) AS hour_num,
+                   COUNT(*) AS cnt,
+                   SUM(CASE WHEN CAST(json_extract(value_json, '$.credited_at') AS BIGINT) >= ?
+                            THEN 1 ELSE 0 END) AS hour_cnt,
+                   MAX(CAST(json_extract(value_json, '$.credited_at') AS BIGINT)) AS latest,
+                   COALESCE(MAX(CASE WHEN CAST(json_extract(value_json, '$.credited_at') AS BIGINT) >= ?
+                                     THEN CAST(json_extract(value_json, '$.credited_at') AS BIGINT) END), 0) AS hour_latest
+            FROM main.control_plane_settings
+            WHERE {_REWARD_FILTER}{desk_sql}
+              AND CAST(json_extract(value_json, '$.credited_at') AS BIGINT) <= ?
+            GROUP BY 1, 2, 3""",
+        (hour_cutoff, hour_cutoff, hour_cutoff, *_REWARD_PARAMS, *desk_params, int(now)),
+    ).fetchall()
     out = {}
-    for reward in _reward_records(conn, desk=desk):
-        if reward["credited_at"] > now:
+    handle_marks = {}
+    for key, handle, den, num, hour_num, cnt, hour_cnt, latest, hour_latest in rows:
+        if not den or int(den) <= 0:
             continue
-        key = reward["handle"].lower()
-        value = reward["numerator"] / reward["denominator"]
+        key = str(key or "")
+        handle = str(handle or "")
+        den = int(den)
+        latest = int(latest or 0)
+        hour_latest = int(hour_latest or 0)
         item = out.setdefault(key, {
-            "handle": reward["handle"], "total": 0.0, "hour": 0.0,
+            "handle": handle, "total": Fraction(0), "hour": Fraction(0),
             "count": 0, "hour_count": 0, "latest": 0, "hour_latest": 0,
         })
-        item["total"] += value
-        item["count"] += 1
-        item["latest"] = max(item["latest"], reward["credited_at"])
-        if reward["credited_at"] >= now - 3600:
-            item["hour"] += value
-            item["hour_count"] += 1
-            item["hour_latest"] = max(item["hour_latest"], reward["credited_at"])
+        item["total"] += Fraction(int(num or 0), den)
+        item["hour"] += Fraction(int(hour_num or 0), den)
+        item["count"] += int(cnt or 0)
+        item["hour_count"] += int(hour_cnt or 0)
+        item["latest"] = max(item["latest"], latest)
+        item["hour_latest"] = max(item["hour_latest"], hour_latest)
+        if handle:
+            prev = handle_marks.get(key)
+            mark = (latest, handle)
+            if prev is None or mark > prev:
+                handle_marks[key] = mark
+                item["handle"] = handle
     return out
 
 
