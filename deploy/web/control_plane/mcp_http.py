@@ -257,11 +257,15 @@ _TOOL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
 }
 
 
-def _ensure_legacy_task(store: Any, app_view: Any, task_id: str) -> None:
-    if task_id and not store.task_exists(task_id) and app_view is not None and hasattr(app_view, "gap_desk"):
-        desk_obj = app_view.gap_desk(task_id)
-        if desk_obj is not None:
-            bridge.ensure_legacy_cut_task_seeded(store, desk_obj.slug, desk_obj, task_id)
+def _ensure_legacy_task(store: Any, app_view: Any, task_id: str) -> bool:
+    if not task_id or app_view is None or not hasattr(app_view, "gap_desk"):
+        return False
+    if store.task_exists(task_id):
+        return False
+    desk_obj = app_view.gap_desk(task_id)
+    if desk_obj is not None:
+        return bool(bridge.ensure_legacy_cut_task_seeded(store, desk_obj.slug, desk_obj, task_id))
+    return False
 
 
 def _parse_bool_arg(args: dict[str, Any], key: str, default: bool = False) -> bool:
@@ -388,8 +392,13 @@ def _call_tool(
             tid = _parse_optional_str_arg(arguments, "task_id") or ""
             if not tid:
                 raise StoreError("invalid_arguments", "task_id is required")
-            _ensure_legacy_task(store, app_view, tid)
-            task = store.get_task(tid, can_view_reserve=can_view_reserve)
+            try:
+                task = store.get_task(tid, can_view_reserve=can_view_reserve)
+            except StoreError as exc:
+                if exc.status == 404 and _ensure_legacy_task(store, app_view, tid):
+                    task = store.get_task(tid, can_view_reserve=can_view_reserve)
+                else:
+                    raise
             out = dict(task)
             settings = agent_exchange.get_settings(store, include_stats=False)
             if settings["enabled"]:
@@ -424,10 +433,7 @@ def _call_tool(
             limit = _parse_int_arg(arguments, "limit", 20, minimum=1, maximum=50)
             offset = _parse_int_arg(arguments, "offset", 0, minimum=0, maximum=1_000_000)
             tid = _parse_optional_str_arg(arguments, "task_id")
-            if tid:
-                _ensure_legacy_task(store, app_view, tid)
-            res = agent_exchange.list_entries(
-                store,
+            kw = dict(
                 task_id=tid,
                 desk=_parse_optional_str_arg(arguments, "desk"),
                 query=_parse_optional_str_arg(arguments, "query"),
@@ -439,6 +445,13 @@ def _call_tool(
                 limit=limit,
                 offset=offset,
             )
+            try:
+                res = agent_exchange.list_entries(store, **kw)
+            except StoreError as exc:
+                if tid and exc.status == 404 and _ensure_legacy_task(store, app_view, tid):
+                    res = agent_exchange.list_entries(store, **kw)
+                else:
+                    raise
             return res, False
 
         if name == "goldbach_submit_task_exchange":

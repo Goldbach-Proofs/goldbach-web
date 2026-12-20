@@ -65,8 +65,14 @@ def list_tasks(req: Request) -> None:
 
 
 def get_task(req: Request, task_id: str) -> None:
-    req.ensure_legacy_task(task_id)
-    task_res = req.store.get_task(task_id, **req.task_access())
+    access = req.task_access()
+    try:
+        task_res = req.store.get_task(task_id, **access)
+    except StoreError as exc:
+        if exc.status == 404 and req.ensure_legacy_task(task_id):
+            task_res = req.store.get_task(task_id, **access)
+        else:
+            raise
     preview_handle = req.optional_contributor_handle() or req.param("handle")
     if preview_handle and isinstance(task_res.get("points"), int):
         sp = scoring_tiers.evaluate_for_store(
@@ -87,12 +93,22 @@ def prepare(req: Request) -> None:
     kind = str(body.get("kind", "prove")).strip().lower()
     if not task_id:
         raise StoreError("missing_task_id", "task_id is required")
-    req.ensure_legacy_task(task_id)
-    prep = req.store.prepare_task_target(
-        task_id,
-        kind=kind,
-        **req.task_access(),
-    )
+    access = req.task_access()
+    try:
+        prep = req.store.prepare_task_target(
+            task_id,
+            kind=kind,
+            **access,
+        )
+    except StoreError as exc:
+        if exc.status == 404 and req.ensure_legacy_task(task_id):
+            prep = req.store.prepare_task_target(
+                task_id,
+                kind=kind,
+                **access,
+            )
+        else:
+            raise
     preview_handle = req.optional_contributor_handle() or str(body.get("handle") or "").strip()
     raw_pts = (prep.get("task") or {}).get("points")
     if preview_handle and isinstance(raw_pts, int):

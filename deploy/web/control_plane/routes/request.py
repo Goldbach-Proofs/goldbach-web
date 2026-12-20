@@ -41,12 +41,15 @@ class Request:
         except ValueError as exc:
             raise StoreError("invalid_query", f"{field} must be an integer") from exc
 
-    def ensure_legacy_task(self, task_id: str) -> None:
-        if not task_id or self.store.task_exists(task_id) or not hasattr(self.app_view, "gap_desk"):
-            return
+    def ensure_legacy_task(self, task_id: str) -> bool:
+        if not task_id or self.app_view is None or not hasattr(self.app_view, "gap_desk"):
+            return False
+        if self.store.task_exists(task_id):
+            return False
         desk = self.app_view.gap_desk(task_id)
         if desk is not None:
-            bridge.ensure_legacy_cut_task_seeded(self.store, desk.slug, desk, task_id)
+            return bool(bridge.ensure_legacy_cut_task_seeded(self.store, desk.slug, desk, task_id))
+        return False
 
     def deletion_reason(self, body: dict[str, Any]) -> str:
         # Only DELETE accepts a query fallback. Older POST aliases use JSON alone.
@@ -75,6 +78,8 @@ class Request:
         viewer = self.optional_auth()
         if viewer and viewer.get("handle"):
             return str(viewer["handle"])
+        if not (self.handler.headers.get("X-Goldbach-Auth") or "").strip():
+            return ""
         try:
             reader = self.plane._authenticate_task_reader(self.handler)
         except StoreError:
