@@ -124,7 +124,11 @@ class ScoringMixin:
                 SELECT COALESCE(SUM(points), 0) FROM display_heartbeat_credits
                 WHERE desk = ? AND github_uid = ? AND credited_at <= ?
             """, (self.slug, github_uid, now)).fetchone()
-        return earned + heartbeat
+        from .. import impact as impact_score
+        impact_earned = impact_score.user_total(
+            raw_core(conn), github_uid, now, desk=getattr(conn, "desk_slug", None)
+        )
+        return earned + impact_earned + heartbeat
 
     def _site_credits(self, core, now, github_uid=None):
         # Rank before filtering so anonymous first solvers still count.
@@ -157,7 +161,9 @@ class ScoringMixin:
                 SELECT COALESCE(SUM(points), 0) FROM display_heartbeat_credits
                 WHERE github_uid = ? AND credited_at <= ?
             """, (github_uid, now)).fetchone()
-        return earned + heartbeat
+        from .. import impact as impact_score
+        impact_earned = impact_score.user_total(core, github_uid, now)
+        return earned + impact_earned + heartbeat
 
     def _site_rankings_from_core(self, core, now):
         boards = {"all_time": {}, "hour": {}}

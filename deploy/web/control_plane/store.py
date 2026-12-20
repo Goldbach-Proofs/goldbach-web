@@ -1524,7 +1524,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     outcome["_impact_pending"] = (
                         task["desk"], task["id"], task["statement_sha256"],
                         sub_id, sub["module"], sub["entry_file"], entry_sha, raw_points, now,
-                        str(sub["handle"] or ""),
+                        str(sub["handle"] or ""), self._bundle_lean_files(sub),
                     )
                     self._check_ready_assemblies_locked(task["id"], now)
                 elif sub["kind"] == "refute":
@@ -1587,7 +1587,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     outcome["_impact_pending"] = (
                         task["desk"], task["id"], task["statement_sha256"],
                         sub_id, sub["module"], sub["entry_file"], entry_sha, raw_points, now,
-                        str(sub["handle"] or ""),
+                        str(sub["handle"] or ""), self._bundle_lean_files(sub),
                     )
 
             final_body = {**body, "verdict": final_verdict, "diagnostic": final_diag}
@@ -1756,13 +1756,70 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 raise StoreError("module_already_verified", f"verified proof for {mod!r} already exists", status=409)
         return 1
 
+    @staticmethod
+    def _bundle_lean_files(sub: sqlite3.Row | dict[str, Any]) -> list[str]:
+        entry_file = str(sub["entry_file"] or "").strip()
+        lean_files: list[str] = []
+        if entry_file.endswith(".lean"):
+            lean_files.append(entry_file)
+        try:
+            records = json.loads(sub["files_json"] or "[]")
+        except (TypeError, ValueError):
+            records = []
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            path = str(rec.get("path") or "").strip()
+            if path.endswith(".lean") and path not in lean_files:
+                lean_files.append(path)
+        return lean_files
+
+    def _resolve_impact_sources(self, db: Any, record: dict[str, Any]) -> dict[str, Path]:
+        sub_id = str(record.get("proof_submission_id") or "").strip()
+        lean_files = [str(f).strip() for f in (record.get("lean_files") or ()) if str(f).strip().endswith(".lean")]
+        if not lean_files and sub_id:
+            row = db.execute("SELECT entry_file, files_json FROM submissions WHERE id = ?", (sub_id,)).fetchone()
+            if row is not None:
+                lean_files = self._bundle_lean_files(row)
+        entry_file = str(record.get("entry_file") or "").strip()
+        if entry_file.endswith(".lean") and entry_file not in lean_files:
+            lean_files.insert(0, entry_file)
+        sources: dict[str, Path] = {}
+        for rel in lean_files:
+            candidate = None
+            if sub_id:
+                try:
+                    sub_path = policy.safe_join(self.submissions_dir / sub_id, rel)
+                    if sub_path.is_file():
+                        candidate = sub_path
+                except ValueError:
+                    pass
+            if candidate is None:
+                try:
+                    proof_path = policy.safe_join(self.proofs_dir, rel)
+                    if proof_path.is_file():
+                        candidate = proof_path
+                except ValueError:
+                    pass
+            if candidate is not None:
+                sources[rel] = candidate
+        return sources
+
     def _settle_impact_after_commit(self, pending):
         """Run the optional impact calculation after proof acceptance has committed."""
-        desk, task_id, statement_sha256, submission_id, module, entry_file, entry_sha, base_points, now, proof_handle = pending
+        if len(pending) == 10:
+            desk, task_id, statement_sha256, submission_id, module, entry_file, entry_sha, base_points, now, proof_handle = pending
+            lean_files = [entry_file] if str(entry_file or "").endswith(".lean") else []
+        else:
+            desk, task_id, statement_sha256, submission_id, module, entry_file, entry_sha, base_points, now, proof_handle, lean_files = pending
+        files = [rel for rel in (lean_files or ()) if str(rel).endswith(".lean")]
+        if entry_file and str(entry_file).endswith(".lean") and entry_file not in files:
+            files.insert(0, entry_file)
         try:
-            # Only the adopted proof entry is direct-import evidence. Helper files
-            # inside a bundle are intermediate nodes, not additional scan roots.
-            sources = {entry_file: policy.safe_join(self.submissions_dir / submission_id, entry_file)}
+            # Scan all .lean headers in the adopted submission bundle (helper modules
+            # in the same bundle are excluded as own_modules by direct_imports()).
+            sub_dir = self.submissions_dir / submission_id
+            sources = {rel: policy.safe_join(sub_dir, rel) for rel in files}
             with self._tx():
                 return impact_score.settle(
                     self._conn, desk=desk, task_id=task_id,
@@ -1773,6 +1830,17 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 )
         except Exception as exc:
             LOG.exception("Impact credit failed for task %s submission %s", task_id, submission_id)
+            try:
+                with self._tx():
+                    impact_score.record_settlement_error(
+                        self._conn, desk=desk, task_id=task_id,
+                        statement_sha256=statement_sha256, proof_submission_id=submission_id,
+                        proof_module=module, proof_sha256=entry_sha,
+                        base_points=int(base_points), reason=str(exc), now=now,
+                        proof_handle=proof_handle, entry_file=entry_file, lean_files=files,
+                    )
+            except Exception:
+                LOG.warning("Failed to record settlement_error for task %s submission %s", task_id, submission_id, exc_info=True)
             return {"status": "error", "reason": str(exc)}
 
     def list_impact_settlements(
@@ -1786,8 +1854,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         clean_status = str(status or "").strip() or None
         if clean_status == "all":
             clean_status = None
-        if clean_status is not None and clean_status not in ("pending_author", "settled"):
-            raise StoreError("invalid_status", "status must be pending_author, settled, or all")
+        if clean_status is not None and clean_status not in ("pending_author", "settlement_error", "settled"):
+            raise StoreError("invalid_status", "status must be pending_author, settlement_error, settled, or all")
         lim = max(1, min(500, int(limit)))
         with self._read_core(short=True) as db:
             return impact_score.list_settlements(
@@ -1812,8 +1880,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         clean_status = None if status is None else (str(status).strip() or None)
         if clean_status == "all":
             clean_status = None
-        if clean_status is not None and clean_status not in ("pending_author", "settled"):
-            raise StoreError("invalid_status", "status must be pending_author, settled, or all")
+        if clean_status is not None and clean_status not in ("pending_author", "settlement_error", "settled"):
+            raise StoreError("invalid_status", "status must be pending_author, settlement_error, settled, or all")
         if not isinstance(force, bool) or not isinstance(dry_run, bool):
             raise StoreError("invalid_parameter", "force and dry_run must be booleans")
         if clean_status == "settled" and not force:
@@ -1827,6 +1895,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 res = impact_score.resettle(
                     db, now=now, desk=clean_desk, task_id=clean_task,
                     status=clean_status, force=force, dry_run=True, limit=lim,
+                    source_loader=lambda rec: self._resolve_impact_sources(db, rec),
                 )
             if res.get("status") == "unavailable":
                 raise StoreError("impact_unavailable", "impact score storage is not available", status=503)
@@ -1835,6 +1904,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             res = impact_score.resettle(
                 self._conn, now=now, desk=clean_desk, task_id=clean_task,
                 status=clean_status, force=force, dry_run=False, limit=lim,
+                source_loader=lambda rec: self._resolve_impact_sources(self._conn, rec),
             )
             if res.get("status") == "unavailable":
                 raise StoreError("impact_unavailable", "impact score storage is not available", status=503)
@@ -1850,6 +1920,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     "newly_settled": res.get("newly_settled", 0),
                     "cleared": res.get("cleared", 0),
                     "still_pending": res.get("still_pending", 0),
+                    "still_errored": res.get("still_errored", 0),
                 },
             )
             return res
@@ -2537,11 +2608,16 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         return out
 
     def rankings(self, limit: int = 50) -> list[dict[str, Any]]:
+        from fractions import Fraction
+
         with self._lock:
             lim = max(1, min(200, int(limit)))
+            impact_totals = impact_score.handle_totals(self._conn, int(time.time()))
+            limit_sql = "" if impact_totals else "\n                    LIMIT ?"
+            params: tuple[Any, ...] = () if impact_totals else (lim,)
             if _conn_has_hard_flag_tables(self._conn):
                 rows = self._conn.execute(
-                    """
+                    f"""
                     WITH entries AS (
                         SELECT handle, points_awarded AS points, 1 AS accepted_count
                         FROM submissions
@@ -2557,28 +2633,80 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     FROM entries
                     GROUP BY handle
                     HAVING SUM(points) > 0 OR SUM(accepted_count) > 0
-                    ORDER BY points DESC, accepted_count DESC, handle ASC
-                    LIMIT ?
+                    ORDER BY points DESC, accepted_count DESC, handle ASC{limit_sql}
                     """,
-                    (lim,),
+                    params,
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    """
+                    f"""
                     SELECT handle,
                            SUM(points_awarded) AS points,
                            COUNT(*) AS accepted_count
                     FROM submissions
                     WHERE state = 'accepted'
                     GROUP BY handle
-                    ORDER BY points DESC, accepted_count DESC, handle ASC
-                    LIMIT ?
+                    ORDER BY points DESC, accepted_count DESC, handle ASC{limit_sql}
                     """,
-                    (lim,),
+                    params,
                 ).fetchall()
-            return [dict(r) for r in rows]
+            if not impact_totals:
+                return [dict(r) for r in rows]
+
+            merged: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                handle = str(r["handle"] or "")
+                key = handle.lower()
+                entry = merged.get(key)
+                if entry is None:
+                    merged[key] = {
+                        "handle": handle,
+                        "points": Fraction(int(r["points"] or 0)),
+                        "accepted_count": int(r["accepted_count"] or 0),
+                        "impact_points": Fraction(0),
+                    }
+                else:
+                    entry["points"] += Fraction(int(r["points"] or 0))
+                    entry["accepted_count"] += int(r["accepted_count"] or 0)
+            for key, item in impact_totals.items():
+                amt = Fraction(item["total"])
+                if amt <= 0:
+                    continue
+                entry = merged.get(key)
+                if entry is None:
+                    merged[key] = {
+                        "handle": item["handle"] or key,
+                        "points": amt,
+                        "accepted_count": 0,
+                        "impact_points": amt,
+                    }
+                else:
+                    entry["points"] += amt
+                    entry["impact_points"] += amt
+
+            ranked = sorted(
+                (
+                    entry for entry in merged.values()
+                    if entry["points"] > 0 or entry["accepted_count"] > 0
+                ),
+                key=lambda e: (-e["points"], -e["accepted_count"], e["handle"]),
+            )[:lim]
+            out: list[dict[str, Any]] = []
+            for entry in ranked:
+                pts = entry["points"]
+                row_out: dict[str, Any] = {
+                    "handle": entry["handle"],
+                    "points": int(pts) if pts.denominator == 1 else float(pts),
+                    "accepted_count": entry["accepted_count"],
+                }
+                if entry["impact_points"] > 0:
+                    row_out["impact_points"] = float(entry["impact_points"])
+                out.append(row_out)
+            return out
 
     def _cp_contributor_points_on_conn(self, db: Any, handle: str) -> int:
+        from fractions import Fraction
+
         norm = str(handle or "").strip().lower()
         if not norm:
             return 0
@@ -2590,7 +2718,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             """,
             (norm,),
         ).fetchone()
-        pts = int(row["pts"] or 0) if row else 0
+        pts = Fraction(int(row["pts"] or 0) if row else 0)
         if _conn_has_hard_flag_tables(db):
             hf_row = db.execute(
                 """
@@ -2600,8 +2728,11 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 """,
                 (norm,),
             ).fetchone()
-            pts += int(hf_row["pts"] or 0) if hf_row else 0
-        return max(0, pts)
+            pts += Fraction(int(hf_row["pts"] or 0) if hf_row else 0)
+        imp = impact_score.handle_totals(db, int(time.time())).get(norm)
+        if imp is not None:
+            pts += Fraction(imp["total"])
+        return max(0, int(pts))
 
     def _get_contributor_total_points_locked(self, *, handle: str = "", github_uid: int | None = None) -> int:
         cp_pts = self._cp_contributor_points_on_conn(self._conn, handle)
