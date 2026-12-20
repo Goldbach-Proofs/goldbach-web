@@ -288,7 +288,7 @@ def make_handler(app, *, published=False):
                 else:
                     text = text.replace('<title>', '<title>本地只读 · ', 1)
                 body = text.encode()
-            self.send_response(status)
+            self._send_reply_status(status, kw.get('reason_phrase'))
             self.send_header('Content-Type', content_type + ('; charset=utf-8' if content_type.startswith('text/') else ''))
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
