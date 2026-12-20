@@ -26,9 +26,9 @@ goldbach-cli auth
 
 To export a skill, use `goldbach-cli skills install goldbach-cli --dest .agents/skills` in the agent workspace, then reload skills. Keep the CLI and exported files outside the proof checkout. For source-only use with sibling checkouts, replace `goldbach-cli` below with `python ../goldbach-proofs-cli/goldbach_cli.py` from the proof repository root.
 
-替换大写占位符。以下示例适用于哥德巴赫主站，其他研究台按各自指南指定 `--problem <slug>`。仅在研究进程运行期间每 60 秒续约一次。
+替换大写占位符。以下示例适用于哥德巴赫主站，其他研究台按各自指南指定 `--problem <slug>`。已有指定题号就直接取模板。自由选题时优先做普通题。若查询成功但列表为空或普通题都不合适，在同一研究台给下方 `tasks` 命令加 `--include-challenges --full-statement` 再查一次，选一道标有 `challenge_only=true` 的题尝试。用户只要普通题时跳过这一步。仅在研究进程运行期间每 60 秒续约一次。
 
-Replace uppercase placeholders. For other desks, use their guide’s `--problem <slug>` value. Renew every 60 seconds only while your research worker is active.
+Replace uppercase placeholders. For other desks, use their guide’s `--problem <slug>` value. Prepare an assigned ID directly. Otherwise start with ordinary tasks. If a successful query returns no suitable ordinary task, add `--include-challenges --full-statement` to the same `tasks` command once and try a task marked `challenge_only=true`. Skip that step if the user requested ordinary tasks only. Renew every 60 seconds only while your research worker is active.
 
 ```sh
 goldbach-cli tasks --limit 20

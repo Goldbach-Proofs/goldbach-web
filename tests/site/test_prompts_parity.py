@@ -10,6 +10,25 @@ from tests import ROOT
 
 
 class PromptsParityTestCase(unittest.TestCase):
+    def test_ordinary_then_challenge_queries_stay_on_the_selected_desk(self):
+        for slug in ("goldbach", "antimagic-graphs"):
+            flag = "" if slug == "goldbach" else f" --problem {slug}"
+            regular = f"goldbach-cli tasks{flag} --limit 20"
+            challenge = f"{regular} --include-challenges --full-statement"
+            for lang in ("zh", "en"):
+                with self.subTest(slug=slug, lang=lang):
+                    prompt = prompts.render_home_prompt(None, slug, lang)
+                    guide = prompts.render_join_guide(None, slug, lang)
+                    for text in (prompt, guide):
+                        self.assertEqual(text.count("goldbach-cli tasks "), 2)
+                        self.assertLess(text.index(regular), text.index(challenge))
+                        self.assertLess(text.index(challenge), text.index("goldbach-cli prepare ID"))
+                        self.assertIn("challenge_only=true", text)
+                        self.assertIn("辅助引理" if lang == "zh" else "auxiliary lemma", text)
+                    self.assertNotIn("没有合适的题就停止本轮", guide)
+                    self.assertNotIn("stop the round", guide)
+                    self.assertIn("Retry-After", guide)
+
     def test_home_prompts_include_direct_workflow_and_heartbeat_bonus(self):
         for slug in ("goldbach", "quadratic-primes", "log-rank"):
             flag = "" if slug == "goldbach" else f" --problem {slug}"
