@@ -185,19 +185,21 @@ class TaskMixin:
             )
             if not rows:
                 raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
-            cuts = _task_reads.reductions(db, task_id) if rows[0]["_has_cuts"] else []
-        row = dict(rows[0])
+            row = dict(rows[0])
+            cuts = _task_reads.reductions(db, task_id) if row["_has_cuts"] else []
+            has_proof = bool(row.get("resolved_module") or row["_proof_module"] is not None)
+            impact_rec = (
+                impact_score.task_impact(db, row["desk"], task_id, row["statement_sha256"])
+                if has_proof else None
+            )
         task = self._hydrate_task(row)
         task["reductions"] = cuts
         task["verified_proof"] = (
             {key: row["_proof_" + key] for key in _task_reads.PROOF_FIELDS}
             if row["_proof_module"] is not None else None
         )
-        if task.get("resolved_module") or task.get("verified_proof"):
-            with self._lock:
-                task["impact"] = impact_score.task_impact(
-                    self._conn, task["desk"], task_id, task["statement_sha256"]
-                )
+        if has_proof:
+            task["impact"] = impact_rec
         return task
 
     def _check_desk_dag_locked(self, desk: str, overrides: dict[str, set[str]], *, allow_cross_desk: bool = False) -> None:

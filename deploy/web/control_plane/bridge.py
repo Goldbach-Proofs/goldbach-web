@@ -491,8 +491,10 @@ def _query_three_db_desk_points_maps(store: PlatformStore) -> tuple[dict[str, fl
     """
     by_handle: dict[str, float] = {}
     by_uid: dict[int, float] = {}
+    from .. import impact as impact_score
     with store._read_core(short=False) as db:
         rows = db.execute(sql, (now, now, now, now)).fetchall()
+        impact_totals = impact_score.site_totals(db, now)
     for row in rows:
         norm = str(row[0] or "").strip().lower()
         uid = int(row[1] or 0)
@@ -501,6 +503,13 @@ def _query_three_db_desk_points_maps(store: PlatformStore) -> tuple[dict[str, fl
             by_handle[norm] = by_handle.get(norm, 0.0) + pts
         if uid > 0:
             by_uid[uid] = by_uid.get(uid, 0.0) + pts
+    for uid, item in impact_totals.items():
+        pts = float(item["total"])
+        if uid > 0:
+            by_uid[uid] = by_uid.get(uid, 0.0) + pts
+        norm = str(item.get("handle") or "").strip().lower()
+        if norm:
+            by_handle[norm] = by_handle.get(norm, 0.0) + pts
 
     lifecycle = getattr(store, "three_db_lifecycle", None)
     if lifecycle is not None:
