@@ -55,7 +55,7 @@ const labels:Record<string,string> = {
   '<=10':'≤ 10 ms', '<=50':'10–50 ms', '<=200':'50–200 ms', '<=1000':'200–1,000 ms', '>1000':'> 1,000 ms',
   '1xx':'1xx 信息', '2xx':'2xx 成功', '3xx':'3xx 重定向', '4xx':'4xx 客户端', '5xx':'5xx 服务端', other:'其他',
 }
-const routeLabels:Record<string,string> = {
+export const routeLabels:Record<string,string> = {
   overview:'研究概览', tasks:'任务列表与搜索', task_detail:'任务详情', desk_write:'研究桌操作',
   console:'管理控制台', control_plane:'控制平面', ci_callback:'CI 回调', html:'网页', static:'静态文件',
   platform:'站点服务', graph:'依赖图', verdict:'裁决', ops:'运维', internal:'内部请求', other:'其他', unparsed:'解析中',

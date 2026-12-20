@@ -241,18 +241,26 @@ class MigrationTests(SnapshotFixture):
             self.assertEqual(db.execute("SELECT sum(points) FROM display_heartbeat_credits").fetchone(), (1,))
 
     def test_target_clicks_in_current_dev_round_trip_and_prepare(self):
+        from collections import Counter
         from deploy.web import storage
+        from ops import phase1_reverse
         from ops import compare_sqlite_3db_results as results, prepare_sqlite_3db as working
         from ops import verify_sqlite_3db as independent
 
         # Exercise the actual dev DDL on generated tables rather than solely our copy of it.
-        _, _, _, clicks = storage.init_telemetry_stores(self.state / "verdicts.sqlite3")
+        views, _, key, clicks = storage.init_telemetry_stores(self.state / "verdicts.sqlite3")
+        for subject in ("", "first", "first", "second"):
+            storage.record_page_view(views, key, None, now=1735689600, subject=subject)
         for target in ("example.org/a", "example.org/b", "example.org/a"):
             storage.record_link_click(clicks, "zhihu-outbound", target, now=1735689600)
         storage.record_link_click(clicks, "zhihu-outbound", "example.org/a", now=1735776000)
         before = self.snapshot()
         report = self.migrate()
-        self.assertEqual(report["outputs"][convert.ACTIVITY]["business_tables"], 10)
+        self.assertEqual(report["outputs"][convert.ACTIVITY]["business_tables"], 11)
+        accounts = report["sources"]["page-views"]["checks"]["account_views_daily"]
+        self.assertEqual(accounts["rows"], 3)
+        self.assertEqual(accounts["source_sha256"], accounts["target_sha256"])
+        self.assertEqual(accounts["source_sha256"], accounts["split_sha256"])
         for table, n in (("link_click_targets", 2), ("link_click_targets_daily", 3)):
             check = report["sources"]["link-clicks"]["checks"][table]
             self.assertEqual(check["rows"], n)
@@ -261,7 +269,15 @@ class MigrationTests(SnapshotFixture):
 
         verified = dict(sources={}, targets={}, integrity={})
         independent.verify(self.root, self.out, verified)
-        self.assertEqual(verified["targets"][convert.ACTIVITY]["business_tables"], 10)
+        self.assertEqual(verified["targets"][convert.ACTIVITY]["business_tables"], 11)
+        self.assertEqual(results.shared_results("page-views", views, 1735776000),
+                         results.shared_results("page-views", self.out / convert.ACTIVITY, 1735776000))
+        restored, totals = self.parent / "restored-views.sqlite3", Counter()
+        with convert.reader(self.out / convert.ACTIVITY) as active:
+            phase1_reverse.split_database(active, self.out / convert.ACTIVITY, restored, "page-views", None, totals)
+        self.assertEqual(totals["account_views_daily"], 3)
+        self.assertEqual(results.shared_results("page-views", views, 1735776000),
+                         results.shared_results("page-views", restored, 1735776000))
         original = results.shared_results("link-clicks", clicks, 1735776000)
         self.assertEqual(len(original), 4)
         self.assertEqual(original, results.shared_results("link-clicks", self.out / convert.ACTIVITY, 1735776000))

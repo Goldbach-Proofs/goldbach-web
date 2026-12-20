@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .. import policy
+from .. import operations_settings, policy
 from .request import Request
 
 
@@ -29,6 +29,11 @@ def whoami(req: Request) -> None:
 
 def console_view(req: Request) -> None:
     req.send_json(200, req.plane._console_view(req.path, req.require_auth, req.param))
+
+
+def save_operations_settings(req: Request) -> None:
+    actor = req.require_auth("admin")
+    req.send_json(200, operations_settings.save_settings(req.store, actor["handle"], req.read_json()))
 
 
 def rankings(req: Request) -> None:

@@ -141,6 +141,10 @@ def init_telemetry_stores(db_path, *, activity=None, key_path=None):
         conn.execute(
             "CREATE TABLE IF NOT EXISTS visitor_ips_daily (day TEXT NOT NULL, digest BLOB NOT NULL, PRIMARY KEY (day, digest)) WITHOUT ROWID"
         )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS account_views_daily (day TEXT NOT NULL, account BLOB NOT NULL, "
+            "views INTEGER NOT NULL, PRIMARY KEY (day, account)) WITHOUT ROWID"
+        )
 
     link_clicks_db = activity or db_path.with_name("link-clicks.sqlite3")
     with closing(connect_service(link_clicks_db, timeout=10)) as conn, conn:
@@ -159,19 +163,45 @@ def init_telemetry_stores(db_path, *, activity=None, key_path=None):
     return page_views_db, ip_key_path, ip_key, link_clicks_db
 
 
-def record_page_view(page_views_db, ip_key, ip_obj, now=None):
+def account_day_key(ip_key, day, subject):
+    # Separate the account namespace from IP statistics. Neither the OAuth
+    # subject, cookie, link, address nor a cross-day account key is persisted.
+    return hmac.digest(ip_key, f"account-pv/{day}/{subject}".encode(), "sha256")
+
+
+def record_page_view(page_views_db, ip_key, ip_obj, now=None, *, subject=None):
+    now = datetime.now(timezone.utc).timestamp() if now is None else now
     day = utc_day(now)
+    account_error = None
     mapped = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
     digest = None if (mapped is None or mapped.is_loopback) else hmac.digest(ip_key, mapped.packed, "sha256")
     with closing(connect_service(page_views_db, timeout=10)) as conn, conn:
         conn.execute("UPDATE page_views SET total = total + 1 WHERE source = 'live'")
-        conn.execute(
-            "INSERT INTO page_views_daily (day, total) VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET total = total + 1",
+        daily_total, = conn.execute(
+            "INSERT INTO page_views_daily (day, total) VALUES (?, 1) "
+            "ON CONFLICT(day) DO UPDATE SET total = total + 1 RETURNING total",
             (day,),
-        )
+        ).fetchone()
         if digest is not None:
             conn.execute("INSERT OR IGNORE INTO visitor_ips VALUES (?)", (digest,))
             conn.execute("INSERT OR IGNORE INTO visitor_ips_daily VALUES (?, ?)", (day, digest))
+        try:
+            if subject is not None:
+                # A shared guest bucket distinguishes zero logins from unobserved days.
+                account = account_day_key(ip_key, day, subject) if subject else b""
+                conn.execute(
+                    "INSERT INTO account_views_daily(day,account,views) VALUES(?,?,1) "
+                    "ON CONFLICT(day,account) DO UPDATE SET views=views+1", (day, account)
+                )
+            if daily_total == 1:
+                # Prune once on UTC rollover, never scan the retention range per hit.
+                cutoff = utc_day(max(0, now - 29 * 86400))
+                conn.execute("DELETE FROM account_views_daily WHERE day < ?", (cutoff,))
+        except sqlite3.Error as exc:
+            # Preserve existing PV/UV counters if the optional extension is unavailable.
+            account_error = exc
+    if account_error:
+        raise account_error
 
 
 def record_link_click(link_clicks_db, key, target=None, now=None):
