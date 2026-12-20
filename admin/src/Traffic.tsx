@@ -27,6 +27,9 @@ type HourRow = {
   ecs_tx_bytes: number | null
   ecs_rx_bytes: number | null
   ecs_samples: number
+  ecs_mode?: string | null
+  ecs_seconds?: number | null
+  legacy_task_410?: number | null
   billable_bytes: number
   billable_source: 'ecs_nic' | 'nginx_estimated' | 'mixed_partial_nic' | 'no_data' | string
   ecs_cost_cny: number
@@ -88,6 +91,12 @@ type TrafficPayload = {
   iface?: string
   pricing?: Pricing
   summary?: {
+    start_ts?: number
+    observed_seconds?: number
+    observed_hours?: number
+    vi_get_302?: number | null
+    vi_unpriced?: number
+    legacy_task_410?: number | null
     billable_bytes: number
     nginx_bytes: number
     ecs_tx_bytes: number
@@ -104,24 +113,26 @@ type TrafficPayload = {
     vi_302: number
     vi_304: number
     avg_hourly_bytes: number
-    avg_hourly_cost_cny: number
+    avg_hourly_cost_cny: number | null
     projected_daily_bytes: number
-    projected_daily_cost_cny: number
-    projected_monthly_cost_cny: number
+    projected_daily_cost_cny: number | null
+    projected_monthly_cost_cny: number | null
     prepaid_runway_days: number | null
-    peak_hour: {ts: number; billable_bytes: number; ecs_cost_cny: number} | null
+    peak_hour: {ts: number; billable_bytes: number; ecs_cost_cny: number; total_cost_cny?: number} | null
     last_full_hour: {
+      total_cost_cny?: number | null
       ts: number; billable_bytes: number; nginx_bytes: number; ecs_cost_cny: number; requests: number; billable_source: string
     }
     current_hour: {
       ts: number; elapsed_seconds: number; billable_bytes: number; nginx_bytes: number; ecs_cost_cny: number
-      requests: number; billable_source: string; run_rate_hourly_bytes: number; run_rate_daily_bytes: number; run_rate_daily_cost_cny: number
+      requests: number; billable_source: string; run_rate_hourly_bytes: number; run_rate_daily_bytes: number; run_rate_daily_cost_cny: number | null
     }
   }
   calendar?: {
     today_cst: CalendarBucket
     yesterday_cst: CalendarBucket
     last_7d: CalendarBucket
+    comparison_cst?: {hours:number; today:CalendarBucket; yesterday:CalendarBucket}
   }
   hours: HourRow[]
   endpoints: EndpointRow[]
@@ -132,10 +143,23 @@ const GIB = 1024 ** 3
 const MIB = 1024 ** 2
 const rangeLabels: Record<RangeKey, string> = {'24h': '24 小时', '72h': '72 小时', '7d': '7 天'}
 const sourceLabels: Record<string, {label: string; tone: 'green' | 'blue' | 'amber' | 'gray'}> = {
-  ecs_nic: {label: '网卡实测', tone: 'green'},
+  ecs_nic: {label: '网卡采样', tone: 'blue'},
   mixed_partial_nic: {label: '部分网卡', tone: 'blue'},
   nginx_estimated: {label: 'Nginx 估算', tone: 'amber'},
   no_data: {label: '无记录', tone: 'gray'},
+}
+
+function sourceOf(row: HourRow) {
+  if (row.billable_source === 'ecs_nic' && row.ecs_mode === 'public_iptables') {
+    return {label:'整机公网', tone:'green' as const}
+  }
+  return sourceLabels[row.billable_source] || sourceLabels.no_data
+}
+
+function change(current: number, previous: number) {
+  if (!previous) return '—'
+  const pct = (current / previous - 1) * 100
+  return (pct > 0 ? '+' : '') + pct.toFixed(1) + '%'
 }
 
 function fmtBytes(n?: number | null): string {
@@ -186,12 +210,19 @@ function HourlyChart({rows, range, metric}: {rows: HourRow[]; range: RangeKey; m
     ? (step < 0.1 ? v.toFixed(2) : v.toFixed(1))
     : ('¥' + (step < 0.1 ? v.toFixed(2) : v.toFixed(1)))
 
-  function buildPath(values: number[]): string {
-    return values.map((v, i) => {
-      if (i === 0) return 'M0,' + y(v).toFixed(2)
-      const mid = (x(i - 1) + x(i)) / 2
-      return ` C${mid.toFixed(1)},${y(values[i - 1]).toFixed(2)} ${mid.toFixed(1)},${y(v).toFixed(2)} ${x(i).toFixed(1)},${y(v).toFixed(2)}`
-    }).join('')
+  function buildPath(values: number[], area = false): string {
+    let path = ''
+    let start = 0
+    rows.forEach((row,i)=>{
+      if (row.billable_source==='no_data') return
+      const first = !i || rows[i-1].billable_source==='no_data'
+      if (first) start=i
+      path += (first?'M':'L') + x(i).toFixed(2) + ',' + y(values[i]).toFixed(2)
+      if (area && (i===count-1 || rows[i+1].billable_source==='no_data')) {
+        path += 'V192H' + x(start).toFixed(2) + 'Z'
+      }
+    })
+    return path
   }
 
   const idx = focus == null ? null : Math.min(count - 1, Math.max(0, focus))
@@ -201,8 +232,8 @@ function HourlyChart({rows, range, metric}: {rows: HourRow[]; range: RangeKey; m
 
   return <div className="chart-area">
     <div className="legend">
-      <span><i/>{metric === 'gib' ? '计费出网 (GiB/h)' : '总预估费用 (¥/h，含 CDN)'}</span>
-      <span><i/>{metric === 'gib' ? 'Nginx 应用出网 (GiB/h)' : 'ECS 公网费用 (¥/h)'}</span>
+      <span><i/>{metric === 'gib' ? 'ECS 计费出网 (GiB)' : '预估总费用 (¥，含 CDN)'}</span>
+      <span><i/>{metric === 'gib' ? '主站响应正文 (GiB)' : 'ECS 预估费用 (¥)'}</span>
     </div>
     <div
       className="plot"
@@ -231,19 +262,23 @@ function HourlyChart({rows, range, metric}: {rows: HourRow[]; range: RangeKey; m
             <stop offset="1" stopColor="#6156ed" stopOpacity=".015"/>
           </linearGradient>
         </defs>
-        <path d={buildPath(primary) + ' L600 192 H0 Z'} fill="url(#trafficArea)"/>
+        <path d={buildPath(primary,true)} fill="url(#trafficArea)"/>
         <path d={buildPath(primary)} stroke="#6156ed" strokeWidth="2.3" fill="none" vectorEffect="non-scaling-stroke"/>
         <path d={buildPath(secondary)} stroke="#12b497" strokeWidth="2.1" fill="none" vectorEffect="non-scaling-stroke"/>
       </svg>
       {active && idx !== null && <div className="guide" style={{left: (x(idx) / 6) + '%'}}>
         <div role="status" className={'tooltip' + (idx > count / 2 ? ' flip' : '')}>
-          <div><b>{fmtHourRange(active.ts)}</b> · {(sourceLabels[active.billable_source] || sourceLabels.no_data).label}</div>
-          <div>计费出网 {fmtBytes(active.billable_bytes)}　Nginx {fmtBytes(active.nginx_bytes)}</div>
+          <div><b>{fmtHourRange(active.ts)}</b> · {sourceOf(active).label}</div>
+          {active.billable_source!=='no_data' && <>
+          <div>ECS {fmtBytes(active.billable_bytes)}　主站正文 {fmtBytes(active.nginx_bytes)}</div>
           <div>ECS 费用 {fmtCny(active.ecs_cost_cny, 3)}{active.cdn_est_cost_cny > 0 ? ` · CDN ${fmtCny(active.cdn_est_cost_cny, 3)}` : ''}</div>
           <div>请求 {num(active.requests)} · 拦截 {num(activeBlocked)} · 5xx {num(active.status['5xx'])}</div>
+          </>}
         </div>
-        <b style={{top: (y(primary[idx]) / 1.92) + '%', background: '#6156ed'}}/>
-        <b style={{top: (y(secondary[idx]) / 1.92) + '%', background: '#12b497'}}/>
+        {active.billable_source!=='no_data' && <>
+          <b style={{top: (y(primary[idx]) / 1.92) + '%', background: '#6156ed'}}/>
+          <b style={{top: (y(secondary[idx]) / 1.92) + '%', background: '#12b497'}}/>
+        </>}
       </div>}
     </div>
   </div>
@@ -275,8 +310,15 @@ export default function Traffic() {
   const p = data.pricing
   const cal = data.calendar
   const blockedTotal = s.codes['406'] + s.codes['410'] + s.codes['426'] + s.codes['429']
-  const overBudget = s.projected_daily_cost_cny > p.daily_budget_cny
-  const curOverBudget = s.current_hour.run_rate_daily_cost_cny > p.daily_budget_cny
+  const comp = cal.comparison_cst
+  const comparable = comp && comp.hours > 0 && comp.today.hours===comp.hours && comp.yesterday.hours===comp.hours
+  const observed = s.observed_hours ?? data.hours.filter(h=>h.billable_source!=='no_data').length
+  const mixed = data.hours.filter(h=>h.billable_source==='mixed_partial_nic').length
+  const partial = observed < data.hours.length || !!s.vi_unpriced
+  const hasCdnEstimate = observed && (!s.vi_unpriced || s.cdn_est_bytes>0)
+  const overBudget = s.projected_daily_cost_cny != null && s.projected_daily_cost_cny > p.daily_budget_cny
+  const start = s.start_ts ?? data.hours[0]?.ts
+  const prevCost = s.last_full_hour.total_cost_cny === undefined ? s.last_full_hour.ecs_cost_cny : s.last_full_hour.total_cost_cny
   const staleMin = Math.floor((data.stale_seconds || 0) / 60)
   const reverseHours = [...data.hours].reverse()
 
@@ -286,35 +328,27 @@ export default function Traffic() {
       <span>采集快照已超过 {staleMin} 分钟未更新（最近采集：{time(data.collected_at)}），请检查宿主机 <code>goldbach-traffic-billing.timer</code>。</span>
     </div>}
 
+    <div className="traffic-scope">
+      <b>北京时间 {time(start).slice(5,16)} 至 {time(data.collected_at).slice(5)}</b>
+      <span>{observed} / {data.hours.length} 个小时段有记录
+        {s.observed_seconds!=null && ' · 覆盖 '+(s.observed_seconds/3600).toFixed(2)+' 小时'} · 末段未结束</span>
+    </div>
+    {partial && <div className="panel traffic-banner" role="status"><AlertTriangle/><span>
+      {observed<data.hours.length && '缺少 '+num(data.hours.length-observed)+' 个时段，日耗仅按有记录的时长折算。'}
+      {!!s.vi_unpriced && '有 '+num(s.vi_unpriced)+' 次跳转缺少对应版本大小，未计入 CDN 估算。'}
+    </span></div>}
     <div className="stats">
-      <Stat
-        icon={Coins}
-        label={rangeLabels[range] + '预估总费用'}
-        value={fmtCny(s.total_cost_cny)}
-        foot={<>ECS {fmtCny(s.ecs_cost_cny)} · CDN {fmtCny(s.cdn_est_cost_cny)} · 均 {fmtCny(s.projected_daily_cost_cny)}/天</>}
-        color={overBudget ? 3 : 0}
-      />
-      <Stat
-        icon={HardDriveDownload}
-        label={rangeLabels[range] + '计费出网'}
-        value={fmtBytes(s.billable_bytes)}
-        foot={<>Nginx {fmtBytes(s.nginx_bytes)} · 网卡实测 {s.ecs_nic_hours}/{data.hours.length} 小时</>}
-        color={2}
-      />
-      <Stat
-        icon={Gauge}
-        label="当前小时折算日耗"
-        value={fmtCny(s.current_hour.run_rate_daily_cost_cny) + '/天'}
-        foot={<>{fmtBytes(s.current_hour.run_rate_daily_bytes)}/天 · 上一完整小时 {fmtCny(s.last_full_hour.ecs_cost_cny)}</>}
-        color={curOverBudget ? 3 : 1}
-      />
-      <Stat
-        icon={ShieldCheck}
-        label="CDN 节省与拦截"
-        value={'省 ' + fmtCny(s.cdn_saved_cny)}
-        foot={<>304 {num(s.codes['304'])} 次 · 拦截 {num(blockedTotal)} 次（410:{num(s.codes['410'])} 429:{num(s.codes['429'])}）</>}
-        color={1}
-      />
+      <Stat icon={Coins} label="区间预估总费用" value={fmtCny(observed?s.total_cost_cny:null)}
+        foot={<>ECS {fmtCny(observed?s.ecs_cost_cny:null)} · CDN {fmtCny(hasCdnEstimate?s.cdn_est_cost_cny:null)}</>}
+        color={overBudget ? 3 : 0}/>
+      <Stat icon={HardDriveDownload} label="ECS 计费出网" value={fmtBytes(observed?s.billable_bytes:null)}
+        foot={<>主站正文 {fmtBytes(observed?s.nginx_bytes:null)} · 网卡采样 {s.ecs_nic_hours} 段</>} color={2}/>
+      <Stat icon={Gauge} label="区间折算日耗" value={fmtCny(s.projected_daily_cost_cny)}
+        foot={<>含 CDN · 当前小时折算 {fmtCny(s.current_hour.run_rate_daily_cost_cny)}/天</>}
+        color={overBudget ? 3 : 1}/>
+      <Stat icon={ShieldCheck} label="主站请求数" value={observed?num(s.requests):'—'}
+        foot={<>旧任务列表 410 {observed && s.legacy_task_410!=null?num(s.legacy_task_410):'—'} · 429 {observed?num(s.codes['429']):'—'}</>}
+        color={1}/>
     </div>
 
     <div className="overview-row">
@@ -334,34 +368,47 @@ export default function Traffic() {
           </div>
         </div>
         <HourlyChart rows={data.hours} range={range} metric={metric}/>
+        <div className="traffic-compare">
+          <b>主站同期对比{comp && comp.hours>0 && ' · 北京 00:00–'+String(comp.hours).padStart(2,'0')+':00'}</b>
+          {comparable ? <div className="traffic-compare-grid">
+            <div>响应正文 <b>{change(comp.today.nginx_bytes,comp.yesterday.nginx_bytes)}</b>
+              <small>昨日 {fmtBytes(comp.yesterday.nginx_bytes)} → 今日 {fmtBytes(comp.today.nginx_bytes)}</small></div>
+            <div>请求数 <b>{change(comp.today.requests,comp.yesterday.requests)}</b>
+              <small>昨日 {num(comp.yesterday.requests)} → 今日 {num(comp.today.requests)}</small></div>
+          </div> : <small>等待今天和昨天的完整小时样本。</small>}
+          <small>整机出网包含同机服务及中转，与主站正文有重叠。网卡采样 {s.ecs_nic_hours} 段、部分采样 {mixed} 段、正文估算 {observed-s.ecs_nic_hours-mixed} 段。</small>
+          <small>区间 CDN 估算 {fmtBytes(hasCdnEstimate?s.cdn_est_bytes:null)} · {s.vi_get_302==null?'旧快照缺少请求方法':num(s.vi_get_302)+' 次 GET 跳转'}。按当时文件大小估算完整下载，实际下载量以 CDN 账单为准。</small>
+          <small>区间 406、410、426、429 合计 {observed?num(blockedTotal):'—'} 次，其中全部 410 共 {observed?num(s.codes['410']):'—'} 次。</small>
+        </div>
       </section>
 
       <section className="panel">
         <div className="panel-head">
-          <h2>计费账本（北京时间）</h2>
-          <Badge tone={overBudget ? 'amber' : 'green'}>{overBudget ? '超出日警戒线' : '预算内'}</Badge>
+          <h2>费用估算（北京时间）</h2>
+          <Badge tone={overBudget || partial ? 'amber' : 'green'}>{s.projected_daily_cost_cny==null?'暂无预测':overBudget?'超出日警戒线':partial?'部分数据':'预算内'}</Badge>
         </div>
         <div className="traffic-ledger">
           <div className="traffic-cal">
             <div className="traffic-cal-row">
-              <div><div>今日累计</div><small>{cal.today_cst.date} · 已过 {cal.today_cst.hours} 个时段 · {num(cal.today_cst.requests)} 次请求</small></div>
-              <div><b>{fmtCny(cal.today_cst.total_cost_cny)}</b><div className="traffic-cal-sub">{fmtBytes(cal.today_cst.billable_bytes)}</div></div>
+              <div><div>今日累计</div><small>{cal.today_cst.date} · 记录 {cal.today_cst.hours} 段 · {num(cal.today_cst.requests)} 次请求</small></div>
+              <div><b>{fmtCny(cal.today_cst.hours?cal.today_cst.total_cost_cny:null)}</b><div className="traffic-cal-sub">{fmtBytes(cal.today_cst.hours?cal.today_cst.billable_bytes:null)}</div></div>
             </div>
             <div className="traffic-cal-row">
-              <div><div>昨日全天</div><small>{cal.yesterday_cst.date} · {num(cal.yesterday_cst.requests)} 次请求</small></div>
-              <div><b>{fmtCny(cal.yesterday_cst.total_cost_cny)}</b><div className="traffic-cal-sub">{fmtBytes(cal.yesterday_cst.billable_bytes)}</div></div>
+              <div><div>昨日累计</div><small>{cal.yesterday_cst.date} · {cal.yesterday_cst.hours}/24 段 · {num(cal.yesterday_cst.requests)} 次请求</small></div>
+              <div><b>{fmtCny(cal.yesterday_cst.hours?cal.yesterday_cst.total_cost_cny:null)}</b><div className="traffic-cal-sub">{fmtBytes(cal.yesterday_cst.hours?cal.yesterday_cst.billable_bytes:null)}</div></div>
             </div>
             <div className="traffic-cal-row">
-              <div><div>近 7 天累计</div><small>CDN 预计节省 {fmtCny(cal.last_7d.cdn_saved_cny)} · {num(cal.last_7d.requests)} 次请求</small></div>
-              <div><b>{fmtCny(cal.last_7d.total_cost_cny)}</b><div className="traffic-cal-sub">{fmtBytes(cal.last_7d.billable_bytes)}</div></div>
+              <div><div>近 7 天累计</div><small>{cal.last_7d.hours}/168 段 · {num(cal.last_7d.requests)} 次请求</small></div>
+              <div><b>{fmtCny(cal.last_7d.hours?cal.last_7d.total_cost_cny:null)}</b><div className="traffic-cal-sub">{fmtBytes(cal.last_7d.hours?cal.last_7d.billable_bytes:null)}</div></div>
             </div>
           </div>
           <div className="traffic-meta">
             <Fields items={[
               ['ECS / CDN 单价', `${fmtCny(p.ecs_cny_per_gib)} / ${fmtCny(p.cdn_cny_per_gib)} 每 GiB`],
-              ['月预估 / 预算线', `${fmtCny(s.projected_monthly_cost_cny)}/月 · 日警戒 ${fmtCny(p.daily_budget_cny)}`],
+              ['30 天预估 / 预算线', `${fmtCny(s.projected_monthly_cost_cny)}/月 · 日警戒 ${fmtCny(p.daily_budget_cny)}`],
               ['参考余额续航', s.prepaid_runway_days != null ? `${fmtCny(p.reference_balance_cny, 0)} 约可撑 ${s.prepaid_runway_days} 天` : '—'],
-              ['区间峰值小时', s.peak_hour ? `${fmtHourRange(s.peak_hour.ts)} (${fmtBytes(s.peak_hour.billable_bytes)} · ${fmtCny(s.peak_hour.ecs_cost_cny)})` : '—'],
+              ['上个整点小时',fmtCny(prevCost,3)],
+              ['费用峰值小时', s.peak_hour ? `${fmtHourRange(s.peak_hour.ts)} (${fmtBytes(s.peak_hour.billable_bytes)} · ${fmtCny(s.peak_hour.total_cost_cny ?? s.peak_hour.ecs_cost_cny)})` : '—'],
               ['采集主机与网卡', `${data.host || '—'} · ${data.iface || 'eth0'}`],
               ['最近采集时间', time(data.collected_at)],
             ]}/>
@@ -380,14 +427,17 @@ export default function Traffic() {
         </div>
       </div>
 
+      {tab !== 'hours' && <div className="traffic-note">按每小时高流量样本汇总，可能漏掉未入榜记录。占比以主站响应正文为分母，参考费用按正文 × {p.tls_overhead_factor} × ECS 单价估算，无法据此分摊整机账单。</div>}
       {tab === 'hours' && <div className="table-wrap"><table aria-label="小时级流量与计费明细">
         <thead><tr>
-          <th>北京时间时段</th><th>计费口径</th><th>计费出网</th><th>Nginx 出网</th><th>预估费用</th>
-          <th>请求数</th><th>304</th><th>拦截 (406/410/426/429)</th><th>5xx</th><th>该小时 Top 接口</th>
+          <th>北京时间时段</th><th>计费口径</th><th>计费出网</th><th>主站正文</th><th>预估费用</th>
+          <th>请求数</th><th>304</th><th>旧列表 410</th><th>406 / 410 / 426 / 429</th><th>5xx</th><th>该小时 Top 接口</th>
         </tr></thead>
         <tbody>{reverseHours.map(h => {
-          const meta = sourceLabels[h.billable_source] || sourceLabels.no_data
-          const blk = h.codes['406'] + h.codes['410'] + h.codes['426'] + h.codes['429']
+          const meta = sourceOf(h)
+          if (h.billable_source==='no_data') return <tr key={h.ts}>
+            <td className="mono traffic-num">{fmtHourRange(h.ts)}</td><td colSpan={10}>无记录</td>
+          </tr>
           return <tr key={h.ts}>
             <td className="mono traffic-num">{fmtHourRange(h.ts)}</td>
             <td><Badge tone={meta.tone}>{meta.label}</Badge></td>
@@ -396,7 +446,8 @@ export default function Traffic() {
             <td className="traffic-num"><b>{fmtCny(h.ecs_cost_cny + h.cdn_est_cost_cny, 3)}</b></td>
             <td className="traffic-num">{num(h.requests)}</td>
             <td className="traffic-num">{num(h.codes['304'])}</td>
-            <td className="traffic-num">{num(blk)}</td>
+            <td className="traffic-num">{h.legacy_task_410==null?'—':num(h.legacy_task_410)}</td>
+            <td className="traffic-num">{[h.codes['406'],h.codes['410'],h.codes['426'],h.codes['429']].map(num).join(' / ')}</td>
             <td className="traffic-num">{h.status['5xx'] ? <Badge tone="red">{num(h.status['5xx'])}</Badge> : '0'}</td>
             <td className="mono traffic-path" title={h.top_endpoint?.path || ''}>{h.top_endpoint ? `${h.top_endpoint.path} (${fmtBytes(h.top_endpoint.bytes)})` : '—'}</td>
           </tr>
@@ -405,7 +456,7 @@ export default function Traffic() {
 
       {tab === 'endpoints' && <div className="table-wrap"><table aria-label="Top 耗流接口">
         <thead><tr>
-          <th>接口路径</th><th>Nginx 出网</th><th>占比</th><th>估算费用</th><th>请求数</th><th>均包大小</th><th>2xx / 3xx / 4xx / 5xx</th>
+          <th>接口路径</th><th>主站正文</th><th>占比</th><th>正文参考费用</th><th>请求数</th><th>均包大小</th><th>2xx / 3xx / 4xx / 5xx</th>
         </tr></thead>
         <tbody>{data.endpoints.map(ep => <tr key={ep.path}>
           <td className="mono traffic-path" title={ep.path}>{ep.path}</td>
@@ -420,7 +471,7 @@ export default function Traffic() {
 
       {tab === 'clients' && <div className="table-wrap"><table aria-label="Top 耗流来源 IP">
         <thead><tr>
-          <th>来源 IP</th><th>Nginx 出网</th><th>占比</th><th>估算费用</th><th>请求数</th><th>拦截数</th><th>主要 User-Agent</th>
+          <th>来源 IP</th><th>主站正文</th><th>占比</th><th>正文参考费用</th><th>请求数</th><th>拦截数</th><th>主要 User-Agent</th>
         </tr></thead>
         <tbody>{data.clients.map(cl => <tr key={cl.ip}>
           <td className="mono traffic-num">{cl.ip}</td>
@@ -435,7 +486,7 @@ export default function Traffic() {
     </section>
 
     <small className="muted">
-      仅管理员可见 · 计费口径优先使用宿主机 {data.iface || 'eth0'} 网卡实测公网出网，历史无网卡采样时段按 Nginx 出网 × {p.tls_overhead_factor} 折算 · 费用为按量估算值，最终以阿里云账单为准。
+      仅管理员可见 · 优先采用整机公网计数，历史网卡样本可能包含内网流量。无网卡采样时按主站正文 × {p.tls_overhead_factor} 折算 · 费用为按量估算值，最终以阿里云账单为准。
     </small>
   </div>
 }

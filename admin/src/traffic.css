@@ -1,4 +1,17 @@
 .traffic.stack {gap:19px}
+.traffic .stat-name {padding-right:30px}
+.traffic .stat-value {font-size:clamp(23px,2.1vw,34px);overflow-wrap:anywhere}
+.traffic-scope {display:flex;justify-content:space-between;gap:6px 12px;flex-wrap:wrap;font-size:13px}
+.traffic-scope span,.traffic-note,.traffic-compare small {color:var(--muted);font-size:12.5px;line-height:1.65}
+.traffic-note,.traffic-compare {padding:14px 20px;border-block:1px solid var(--line)}
+.traffic-compare {display:grid;gap:9px;border-bottom:none;font-size:13px}
+.traffic-compare-grid {display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(215px,100%),1fr))}
+.traffic-compare-grid>div {padding:12px;background:var(--soft);border-radius:9px;font-variant-numeric:tabular-nums}
+.traffic-compare-grid b {font-size:18px;margin-left:4px}
+.traffic-compare-grid small {display:block;margin-top:5px}
+.traffic .legend {flex-wrap:wrap;height:auto}
+.traffic table[aria-label="小时级流量与计费明细"] :is(th,td) {padding-inline:10px}
+.traffic table[aria-label="小时级流量与计费明细"] .traffic-path {max-width:195px}
 .traffic-banner {display:flex;align-items:center;gap:10px;padding:12px 18px;font-size:13px;border-left:3px solid #e18a1c;background:#fffbf3;color:#7a4a06}
 .traffic-banner svg.lucide {width:17px;height:17px;flex:none;color:#e18a1c}
 .traffic-controls {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -25,6 +38,10 @@
   .traffic-ledger {padding:4px 14px 14px}
 }
 @media (max-width:520px) {
+  .traffic .stat-name .stat-icon {display:none}
+  .traffic .stat-name {padding-right:0}
+  .traffic .stat-value {font-size:21px}
+  .traffic-note,.traffic-compare {padding-inline:14px}
   .traffic.stack {gap:10px}
   .traffic-path {max-width:150px}
   .traffic-ua {max-width:120px}
