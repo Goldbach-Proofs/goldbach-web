@@ -41,6 +41,7 @@ _EXACT: dict[str, dict[str, Callable[[Request], None]]] = {
         "/api/v1/admin/task-ratings": ratings.list_ratings,
         "/api/v1/admin/task-ratings/settings": ratings.settings,
         "/api/v1/admin/tokens": tokens.list_tokens,
+        "/api/v1/admin/impact/settlements": general.admin_impact_settlements,
     },
     "POST": {
         "/api/v1/admin/bootstrap": tokens.bootstrap,
@@ -61,6 +62,7 @@ _EXACT: dict[str, dict[str, Callable[[Request], None]]] = {
         "/api/v1/ci-v4/events": submissions.ci_event,
         "/api/v1/ci-v4/archived": submissions.ci_archived,
         "/api/v1/admin/tokens": tokens.issue_token,
+        "/api/v1/admin/impact/resettle": general.admin_impact_resettle,
     },
     "PUT": {
         "/api/v1/desk-upload": submissions.desk_upload,
