@@ -121,6 +121,11 @@ class ComposeProdLimitTests(unittest.TestCase):
         self.assertRegex(staging, r"(?m)^      GOLDBACH_RATE_LIMIT: \$\{GOLDBACH_RATE_LIMIT:-enforce\}$")
         self.assertRegex(staging, r"(?m)^      GOLDBACH_MAX_QUEUED: \$\{GOLDBACH_MAX_QUEUED:-128\}$")
 
+    def test_github_direct_fallback_env_passthrough_in_prod(self):
+        web = self.text.split("\n  web:\n", 1)[1]
+        self.assertRegex(web, r"(?m)^      GOLDBACH_GITHUB_DIRECT_FALLBACK: \$\{GOLDBACH_GITHUB_DIRECT_FALLBACK:-1\}$")
+        self.assertRegex(web, r"(?m)^      GOLDBACH_GITHUB_PROXY_COOLDOWN_S: \$\{GOLDBACH_GITHUB_PROXY_COOLDOWN_S:-60\}$")
+
     def test_no_alternative_resource_limit_syntax(self):
         for key in ("deploy", "resources", "limits", "cpus"):
             self.assertEqual(

@@ -97,6 +97,8 @@ services:
       https_proxy: ${HTTPS_PROXY:-}
       http_proxy: ${HTTP_PROXY:-}
       no_proxy: ${NO_PROXY:-}
+      GOLDBACH_GITHUB_DIRECT_FALLBACK: ${GOLDBACH_GITHUB_DIRECT_FALLBACK:-1}
+      GOLDBACH_GITHUB_PROXY_COOLDOWN_S: ${GOLDBACH_GITHUB_PROXY_COOLDOWN_S:-60}
       MALLOC_ARENA_MAX: "2"
       GIT_CONFIG_COUNT: "1"
       GIT_CONFIG_KEY_0: safe.directory
