@@ -1524,6 +1524,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     outcome["_impact_pending"] = (
                         task["desk"], task["id"], task["statement_sha256"],
                         sub_id, sub["module"], sub["entry_file"], entry_sha, raw_points, now,
+                        str(sub["handle"] or ""),
                     )
                     self._check_ready_assemblies_locked(task["id"], now)
                 elif sub["kind"] == "refute":
@@ -1586,6 +1587,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     outcome["_impact_pending"] = (
                         task["desk"], task["id"], task["statement_sha256"],
                         sub_id, sub["module"], sub["entry_file"], entry_sha, raw_points, now,
+                        str(sub["handle"] or ""),
                     )
 
             final_body = {**body, "verdict": final_verdict, "diagnostic": final_diag}
@@ -1756,7 +1758,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
 
     def _settle_impact_after_commit(self, pending):
         """Run the optional impact calculation after proof acceptance has committed."""
-        desk, task_id, statement_sha256, submission_id, module, entry_file, entry_sha, base_points, now = pending
+        desk, task_id, statement_sha256, submission_id, module, entry_file, entry_sha, base_points, now, proof_handle = pending
         try:
             # Only the adopted proof entry is direct-import evidence. Helper files
             # inside a bundle are intermediate nodes, not additional scan roots.
@@ -1767,10 +1769,90 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     statement_sha256=statement_sha256, proof_submission_id=submission_id,
                     proof_module=module, proof_sha256=entry_sha,
                     base_points=int(base_points), sources=sources, now=now,
+                    proof_handle=proof_handle,
                 )
         except Exception as exc:
             LOG.exception("Impact credit failed for task %s submission %s", task_id, submission_id)
             return {"status": "error", "reason": str(exc)}
+
+    def list_impact_settlements(
+        self,
+        *,
+        status: str | None = None,
+        desk: str | None = None,
+        task_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clean_status = str(status or "").strip() or None
+        if clean_status == "all":
+            clean_status = None
+        if clean_status is not None and clean_status not in ("pending_author", "settled"):
+            raise StoreError("invalid_status", "status must be pending_author, settled, or all")
+        lim = max(1, min(500, int(limit)))
+        with self._read_core(short=True) as db:
+            return impact_score.list_settlements(
+                db,
+                status=clean_status,
+                desk=str(desk or "").strip() or None,
+                task_id=str(task_id or "").strip() or None,
+                limit=lim,
+            )
+
+    def resettle_impact(
+        self,
+        *,
+        actor_handle: str,
+        status: str | None = "pending_author",
+        desk: str | None = None,
+        task_id: str | None = None,
+        force: bool = False,
+        dry_run: bool = False,
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        clean_status = None if status is None else (str(status).strip() or None)
+        if clean_status == "all":
+            clean_status = None
+        if clean_status is not None and clean_status not in ("pending_author", "settled"):
+            raise StoreError("invalid_status", "status must be pending_author, settled, or all")
+        if not isinstance(force, bool) or not isinstance(dry_run, bool):
+            raise StoreError("invalid_parameter", "force and dry_run must be booleans")
+        if clean_status == "settled" and not force:
+            raise StoreError("force_required", "force=true is required to resettle settled records")
+        clean_desk = str(desk or "").strip() or None
+        clean_task = str(task_id or "").strip() or None
+        lim = max(1, min(1000, int(limit)))
+        now = int(time.time())
+        if dry_run:
+            with self._read_core(short=True) as db:
+                res = impact_score.resettle(
+                    db, now=now, desk=clean_desk, task_id=clean_task,
+                    status=clean_status, force=force, dry_run=True, limit=lim,
+                )
+            if res.get("status") == "unavailable":
+                raise StoreError("impact_unavailable", "impact score storage is not available", status=503)
+            return res
+        with self._tx():
+            res = impact_score.resettle(
+                self._conn, now=now, desk=clean_desk, task_id=clean_task,
+                status=clean_status, force=force, dry_run=False, limit=lim,
+            )
+            if res.get("status") == "unavailable":
+                raise StoreError("impact_unavailable", "impact score storage is not available", status=503)
+            self._audit_locked(
+                "impact.resettle",
+                actor_handle,
+                clean_task or clean_desk or "all",
+                {
+                    "status_filter": clean_status or "all",
+                    "force": force,
+                    "examined": res.get("examined", 0),
+                    "changed": res.get("changed", 0),
+                    "newly_settled": res.get("newly_settled", 0),
+                    "cleared": res.get("cleared", 0),
+                    "still_pending": res.get("still_pending", 0),
+                },
+            )
+            return res
 
     def _prepare_and_record_proof_locked(
         self, sub: sqlite3.Row, manifest: dict[str, Any], now: int, *, ci_backend: str = "v3"
