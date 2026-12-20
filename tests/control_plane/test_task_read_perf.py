@@ -24,11 +24,14 @@ class CatalogueChecks:
             sql = sql.replace("?", "%s")
         self.other.execute(sql, params)
 
-    def assert_page(self, *, desk=None, status="open", ready_only=False, query=None, visibility="public",
+    def assert_page(self, *, desk=None, status="open", ready_only=False, exclude_challenges=False,
+                    sort="points_desc", query=None, visibility="public",
                     can_view_reserve=False, can_view_deleted=False, limit=50, offset=0):
         """Independent Python reference for the pre-SQL ranking algorithm."""
-        args = dict(desk=desk, status=status, ready_only=ready_only, query=query, visibility=visibility,
-                    can_view_reserve=can_view_reserve, can_view_deleted=can_view_deleted, limit=limit, offset=offset)
+        args = dict(desk=desk, status=status, ready_only=ready_only,
+                    exclude_challenges=exclude_challenges, sort=sort, query=query,
+                    visibility=visibility, can_view_reserve=can_view_reserve,
+                    can_view_deleted=can_view_deleted, limit=limit, offset=offset)
         rows = [dict(row) for row in self.store._conn.execute(
             "SELECT t.*, d.visibility AS desk_visibility FROM tasks t JOIN desks d ON d.slug=t.desk"
         )]
@@ -46,6 +49,9 @@ class CatalogueChecks:
                 continue
             if (vis != "all" or not can_view_deleted) and row["desk_visibility"] == "deleted":
                 continue
+            meta = json.loads(row["metadata_json"] or "{}")
+            if exclude_challenges and bool(meta.get("challenge_only", False)):
+                continue
             if query and not any(query.strip().lower() in row[k].lower() for k in ("id", "statement", "metadata_json")):
                 continue
             deps = json.loads(row["depends_on_json"] or "[]")
@@ -56,15 +62,25 @@ class CatalogueChecks:
             points = self.store._calc_task_points(
                 row["points_base"], row["opened_at"], row["status"], row["updated_at"], self.clock.return_value
             )
-            ranked.append((rank, -points, row["id"]))
+            if sort == "points_desc":
+                key = -points
+            elif sort == "points_asc":
+                key = points
+            elif sort == "newest":
+                key = -(row["opened_at"] or row["created_at"] or 0)
+            elif sort == "updated_desc":
+                key = -(row["updated_at"] or 0)
+            else:
+                raise AssertionError(f"unexpected sort {sort!r}")
+            ranked.append((rank, key, row["id"], points))
         ranked.sort()
         start, size = max(0, offset), max(1, min(200, limit))
-        expected = [(name, -neg, ("ready", "deps_incomplete", "blocked_refuted")[rank])
-                    for rank, neg, name in ranked[start:start + size]]
+        expected = [(name, pts, ("ready", "deps_incomplete", "blocked_refuted")[rank])
+                    for rank, _key, name, pts in ranked[start:start + size]]
         full = self.store.list_tasks(**args)
         self.assertEqual((full["total"], full["limit"], full["offset"]), (len(ranked), size, start))
         self.assertEqual([(t["id"], t["points"], t["readiness"]) for t in full["tasks"]], expected)
-        fields = ("id", "desk", "status", "statement_sha256", "updated_at", "points", "readiness")
+        fields = ("id", "desk", "status", "statement_sha256", "updated_at", "points", "readiness", "challenge_only")
         summary = self.store.list_tasks(summary=True, **args)
         self.assertEqual(summary, {**full, "tasks": [{k: t[k] for k in fields} for t in full["tasks"]]})
 
@@ -194,6 +210,40 @@ class CatalogueChecks:
                 raise RuntimeError("rollback")
         self.assertEqual(self.store.list_tasks(summary=True), before)
 
+    def test_exclude_challenges_and_sort_modes_match_python(self):
+        with self.store._tx():
+            db = self.store._conn
+            db.execute(
+                "UPDATE tasks SET metadata_json=? WHERE id IN (?,?)",
+                (json.dumps({"challenge_only": True, "brief": {"en": "hard challenge"}}), tid(4), tid(8)),
+            )
+            db.execute(
+                "UPDATE tasks SET metadata_json=? WHERE id=?",
+                (json.dumps({"challenge_only": False}), tid(12)),
+            )
+        for args in (
+            dict(exclude_challenges=True),
+            dict(exclude_challenges=True, ready_only=True, desk="goldbach"),
+            dict(sort="points_asc", limit=10),
+            dict(sort="newest", limit=10),
+            dict(sort="updated_desc", limit=10),
+            dict(exclude_challenges=True, sort="points_asc", limit=5, offset=2),
+            dict(exclude_challenges=True, sort="newest", desk="goldbach", limit=5),
+        ):
+            with self.subTest(**args):
+                self.assert_page(**args)
+        summary_all = self.store.list_tasks(summary=True, limit=200)
+        by_id = {row["id"]: row for row in summary_all["tasks"]}
+        self.assertTrue(by_id[tid(4)]["challenge_only"])
+        self.assertTrue(by_id[tid(8)]["challenge_only"])
+        self.assertFalse(by_id[tid(12)]["challenge_only"])
+        summary_regular = self.store.list_tasks(summary=True, exclude_challenges=True, limit=200)
+        self.assertEqual(summary_regular["total"], summary_all["total"] - 2)
+        self.assertFalse(any(row["challenge_only"] for row in summary_regular["tasks"]))
+        with self.assertRaises(StoreError) as bad_sort:
+            self.store.list_tasks(sort="bogus")
+        self.assertEqual(bad_sort.exception.code, "invalid_sort")
+
 class SQLiteCatalogueTests(CatalogueChecks, unittest.TestCase):
     def setUp(self):
         self.clock = self.enterContext(patch("time.time", return_value=NOW))
@@ -221,7 +271,7 @@ class SQLiteCatalogueTests(CatalogueChecks, unittest.TestCase):
             reads.clear()
             self.store.list_tasks(limit=4, summary=True)
             self.assertEqual(len(reads), 2)
-            self.assertFalse(any("task_hard_flags" in sql or "metadata_json" in sql for sql in reads))
+            self.assertFalse(any("task_hard_flags" in sql or "t.*" in sql or ", t.metadata_json" in sql for sql in reads))
         finally:
             self.store._conn.set_trace_callback(None)
 

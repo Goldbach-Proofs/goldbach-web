@@ -19,7 +19,7 @@ def list_submissions(req: Request) -> None:
         public_only="admin" not in (req.optional_auth() or {}).get("scopes", ()),
         handle=req.param("handle") or None,
         task_id=req.param("task_id") or None,
-        limit=int(req.param("limit", "30")),
+        limit=req.int_param("limit", 30),
     )
     req.send_json(200, {"submissions": subs})
 
@@ -57,6 +57,7 @@ def submit(req: Request) -> None:
                 temp_dir=Path(upload_dir),
             )
         sub_task_id = str(meta.get("task_id", "")).strip()
+        req.ensure_legacy_task(sub_task_id)
         sub_desk = req.store.get_task_desk(sub_task_id, allow_reserved=True)
         if not sub_desk:
             raise StoreError("task_not_found", f"task {sub_task_id!r} not found", status=404)

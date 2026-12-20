@@ -184,11 +184,22 @@ def preview_scoring(req: Request) -> None:
             raise StoreError("invalid_scoring_tiers", str(exc)) from exc
     else:
         cfg = scoring_tiers.get_settings(req.store, include_admin_meta=False)
+    raw_u_pts = body.get("user_points", 0)
+    raw_t_pts = body.get("task_raw_points", 0)
+    if (
+        isinstance(raw_u_pts, bool)
+        or isinstance(raw_t_pts, bool)
+        or isinstance(raw_u_pts, float)
+        or isinstance(raw_t_pts, float)
+    ):
+        raise StoreError("invalid_preview_input", "user_points and task_raw_points must be non-negative integers")
     try:
-        u_pts = int(body.get("user_points", 0))
-        t_pts = int(body.get("task_raw_points", 0))
+        u_pts = int(raw_u_pts)
+        t_pts = int(raw_t_pts)
     except (TypeError, ValueError) as exc:
-        raise StoreError("invalid_preview_input", "user_points and task_raw_points must be integers") from exc
+        raise StoreError("invalid_preview_input", "user_points and task_raw_points must be non-negative integers") from exc
+    if u_pts < 0 or t_pts < 0:
+        raise StoreError("invalid_preview_input", "user_points and task_raw_points must be non-negative integers")
     kind = str(body.get("kind", "prove") or "prove").strip().lower()
     req.send_json(
         200,

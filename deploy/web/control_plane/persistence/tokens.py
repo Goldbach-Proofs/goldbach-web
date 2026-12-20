@@ -124,9 +124,13 @@ class TokenMixin:
         issued_by: str = "admin",
         auto_grant_priority: bool = True,
     ) -> dict[str, Any]:
+        if not isinstance(scopes, (list, tuple)) or not all(isinstance(s, str) for s in scopes):
+            raise StoreError("invalid_scopes", "scopes must be a non-empty list of strings")
         scope_set = {s.strip().lower() for s in scopes if s.strip()}
         if not scope_set or not scope_set <= VALID_TOKEN_SCOPES:
             raise StoreError("invalid_scopes", f"scopes must be subset of {sorted(VALID_TOKEN_SCOPES)}")
+        if ttl_seconds is not None and (isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int)):
+            raise StoreError("invalid_ttl", "ttl_seconds must be an integer or null")
         if "super_admin" in scope_set:
             scope_set.update({"admin", "publish", "submit", "priority_queue"})
         elif auto_grant_priority and (scope_set & {"publish", "admin"}):
@@ -137,7 +141,7 @@ class TokenMixin:
         token_hash = policy.sha256_text(raw_token)
         token_id = "tok_" + secrets.token_hex(8)
         now = int(time.time())
-        expires_at = (now + int(ttl_seconds)) if ttl_seconds else None
+        expires_at = (now + ttl_seconds) if ttl_seconds else None
         with self._tx():
             self._conn.execute(
                 "INSERT INTO api_tokens(id, actor_id, token_hash, scopes, label, created_at, expires_at) VALUES(?,?,?,?,?,?,?)",
@@ -161,6 +165,8 @@ class TokenMixin:
         *,
         updated_by: str = "admin",
     ) -> dict[str, Any]:
+        if not isinstance(scopes, (list, tuple)) or not all(isinstance(s, str) for s in scopes):
+            raise StoreError("invalid_scopes", "scopes must be a non-empty list of strings")
         scope_set = {s.strip().lower() for s in scopes if s.strip()}
         if not scope_set or not scope_set <= VALID_TOKEN_SCOPES:
             raise StoreError("invalid_scopes", f"scopes must be subset of {sorted(VALID_TOKEN_SCOPES)}")
