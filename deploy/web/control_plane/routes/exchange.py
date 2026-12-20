@@ -20,9 +20,12 @@ def status(req: Request) -> None:
 def list_entries(req: Request) -> None:
     caller = req.plane._authenticate_mcp_user(req.handler, require_channel_header=True)
     can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
+    tid = req.param("task_id") or None
+    if tid:
+        req.ensure_legacy_task(tid)
     res = agent_exchange.list_entries(
         req.store,
-        task_id=req.param("task_id") or None,
+        task_id=tid,
         desk=req.param("desk") or None,
         query=req.param("q") or req.param("query") or None,
         author_handle=req.param("author_handle") or None,
@@ -38,6 +41,7 @@ def list_entries(req: Request) -> None:
 
 def for_task(req: Request, task_id: str) -> None:
     caller = req.plane._authenticate_mcp_user(req.handler, require_channel_header=True)
+    req.ensure_legacy_task(task_id)
     can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
     res = agent_exchange.list_entries(
         req.store,

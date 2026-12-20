@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from ... import impact as impact_score
-from .. import _task_batch, _task_reads, policy, verification
+from .. import _task_batch, _task_reads, policy, task_ratings, verification
 from ..errors import StoreError
 from .schema import _conn_has_hard_flag_tables
 from .tokens import DEFAULT_PRIORITY_QUEUE_LEVEL
@@ -672,6 +672,10 @@ class TaskMixin:
                 if self._has_agent_exchange_tables_locked():
                     self._conn.execute(
                         "UPDATE agent_exchange_entries SET desk = ? WHERE task_id = ?", (new_desk, task_id)
+                    )
+                if task_ratings.conn_has_table(self._conn):
+                    self._conn.execute(
+                        "UPDATE task_ratings SET desk = ? WHERE task_id = ?", (new_desk, task_id)
                     )
                 detail["old_desk"] = old_desk
                 detail["new_desk"] = new_desk

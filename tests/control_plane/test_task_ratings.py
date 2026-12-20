@@ -479,6 +479,53 @@ class TaskRatingsTest(unittest.TestCase):
         self.assertEqual(del_res["rating_summary"]["avg_stars"], 5.0)
         self.assertEqual(del_res["rating_summary"]["label_zh"], "好评如潮")
 
+    def test_rating_board_dynamic_points_exact_avg_and_desk_move_sync(self):
+        # Set L-goldbach-r1 opened_at far enough in the past that dynamic points exceed points_base
+        old_open = int(time.time()) - 36000  # +200 accrued points
+        with self.store._tx():
+            self.store._conn.execute(
+                "UPDATE tasks SET opened_at = ?, points_base = 1 WHERE id = 'L-goldbach-r1'",
+                (old_open,),
+            )
+
+        # Create ratings whose per-task average rounds (5, 5, 4 -> 14/3 = 4.67) to verify exact overall average
+        for idx, stars in enumerate((5, 5, 4), start=1):
+            task_ratings.upsert_rating(
+                self.store,
+                task_id="L-goldbach-r1",
+                stars=stars,
+                rater_type="ai",
+                identity_key=f"actor:{idx}",
+                author_handle=f"bot{idx}",
+                model=f"model-{idx}",
+                source_channel="cli",
+            )
+        task_ratings.upsert_rating(
+            self.store,
+            task_id="L-goldbach-r2",
+            stars=4,
+            rater_type="ai",
+            identity_key="actor:1",
+            author_handle="bot1",
+            model="model-1",
+            source_channel="cli",
+        )
+
+        st, board = self._req("GET", "/api/v1/task-ratings/board?desk=goldbach")
+        self.assertEqual(st, 200)
+        by_id = {item["task_id"]: item for item in board["items"]}
+        self.assertGreaterEqual(by_id["L-goldbach-r1"]["points"], 200)
+        # Exact total = (5+5+4+4) / 4 = 18 / 4 = 4.50 (rounded-avg sum would give 18.01 / 4 = 4.5025)
+        self.assertEqual(board["stats"]["overall_avg_stars"], 4.5)
+
+        # Moving L-goldbach-r1 to desk 'erdos' must also update task_ratings.desk
+        self.store.move_task("L-goldbach-r1", target_desk="erdos", actor_handle="admin-op")
+        st_erdos, board_erdos = self._req("GET", "/api/v1/task-ratings/board?desk=erdos")
+        self.assertEqual(st_erdos, 200)
+        erdos_by_id = {item["task_id"]: item for item in board_erdos["items"]}
+        self.assertIn("L-goldbach-r1", erdos_by_id)
+        self.assertEqual(erdos_by_id["L-goldbach-r1"]["rating_summary"]["rating_count"], 3)
+
     def test_sqlite_3db_and_pg_schema_layout(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)

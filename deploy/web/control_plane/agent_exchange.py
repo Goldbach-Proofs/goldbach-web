@@ -7,6 +7,7 @@ only through authenticated MCP channels and admin console management APIs.
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import sqlite3
@@ -1000,6 +1001,8 @@ def mute_user(
     now = int(time.time())
     exp: int | None = None
     if expires_at is not None and str(expires_at).strip() != "":
+        if isinstance(expires_at, bool):
+            raise StoreError("invalid_expires_at", "expires_at must be an integer Unix timestamp")
         try:
             exp = int(expires_at)
         except (TypeError, ValueError) as exc:
@@ -1007,16 +1010,18 @@ def mute_user(
         if exp <= now:
             raise StoreError("invalid_expires_at", "expires_at must be in the future")
     elif duration_hours is not None and str(duration_hours).strip() != "":
+        if isinstance(duration_hours, bool):
+            raise StoreError("invalid_duration", "duration_hours must be a positive number")
         try:
             hours = float(duration_hours)
         except (TypeError, ValueError) as exc:
             raise StoreError("invalid_duration", "duration_hours must be a positive number") from exc
-        if hours <= 0 or hours > 24 * 365 * 10:
+        if not math.isfinite(hours) or hours <= 0 or hours > 24 * 365 * 10:
             raise StoreError("invalid_duration", "duration_hours must be between 0 and 87600")
         exp = now + max(60, int(hours * 3600))
 
-    parsed_actor_id = int(actor_id) if isinstance(actor_id, int) and actor_id > 0 else None
-    parsed_github_uid = int(github_uid) if isinstance(github_uid, int) and github_uid > 0 else None
+    parsed_actor_id = int(actor_id) if type(actor_id) is int and actor_id > 0 else None
+    parsed_github_uid = int(github_uid) if type(github_uid) is int and github_uid > 0 else None
 
     with store._tx():
         store._ensure_agent_exchange_tables_locked()

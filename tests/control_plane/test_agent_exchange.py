@@ -419,7 +419,16 @@ class AgentExchangeApiAndMcpTests(unittest.TestCase):
         r_get = self._req("GET", "/api/v1/mcp", token=self.submit_tok)
         self.assertEqual(r_get.status, 405)
 
-        # initialize
+        # initialize negotiates modern 2025-11-25 and older 2025-03-26
+        r_init_latest = self._req(
+            "POST",
+            "/api/v1/mcp",
+            {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+            headers={"X-Goldbach-Auth": self.contrib_pass},
+        )
+        self.assertEqual(r_init_latest.status, 200)
+        self.assertEqual(r_init_latest.json()["result"]["protocolVersion"], "2025-11-25")
+
         r_init = self._req(
             "POST",
             "/api/v1/mcp",
@@ -429,6 +438,22 @@ class AgentExchangeApiAndMcpTests(unittest.TestCase):
         self.assertEqual(r_init.status, 200)
         self.assertEqual(r_init.json()["result"]["protocolVersion"], "2025-03-26")
         self.assertEqual(r_init.json()["result"]["serverInfo"]["name"], "goldbach-agent-exchange-mcp")
+
+        # Invalid JSON-RPC version or boolean id rejected with -32600
+        r_bad_ver = self._req(
+            "POST",
+            "/api/v1/mcp",
+            {"jsonrpc": "1.0", "id": 1, "method": "ping"},
+            headers={"X-Goldbach-Auth": self.contrib_pass},
+        )
+        self.assertEqual(r_bad_ver.json()["error"]["code"], -32600)
+        r_bad_id = self._req(
+            "POST",
+            "/api/v1/mcp",
+            {"jsonrpc": "2.0", "id": True, "method": "ping"},
+            headers={"X-Goldbach-Auth": self.contrib_pass},
+        )
+        self.assertEqual(r_bad_id.json()["error"]["code"], -32600)
 
         # notification -> 202 empty body
         r_notif = self._req(
@@ -447,7 +472,8 @@ class AgentExchangeApiAndMcpTests(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
             headers={"X-Goldbach-Auth": self.contrib_pass},
         )
-        names = {t["name"] for t in r_tools.json()["result"]["tools"]}
+        tools_by_name = {t["name"]: t for t in r_tools.json()["result"]["tools"]}
+        names = set(tools_by_name.keys())
         self.assertEqual(
             names,
             {
@@ -461,6 +487,39 @@ class AgentExchangeApiAndMcpTests(unittest.TestCase):
                 "goldbach_list_task_ratings",
             },
         )
+        self.assertTrue(tools_by_name["goldbach_list_tasks"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools_by_name["goldbach_list_task_ratings"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools_by_name["goldbach_submit_task_exchange"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools_by_name["goldbach_rate_task"]["annotations"]["readOnlyHint"])
+
+        # Unknown argument names & string booleans are rejected cleanly
+        r_unknown_arg = self._req(
+            "POST",
+            "/api/v1/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {"name": "goldbach_list_tasks", "arguments": {"q": "ex"}},
+            },
+            headers={"X-Goldbach-Auth": self.contrib_pass},
+        )
+        self.assertTrue(r_unknown_arg.json()["result"]["isError"])
+        self.assertEqual(r_unknown_arg.json()["result"]["structuredContent"]["error"], "invalid_arguments")
+
+        r_str_bool = self._req(
+            "POST",
+            "/api/v1/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {"name": "goldbach_list_tasks", "arguments": {"exclude_challenges": "false"}},
+            },
+            headers={"X-Goldbach-Auth": self.contrib_pass},
+        )
+        self.assertTrue(r_str_bool.json()["result"]["isError"])
+        self.assertEqual(r_str_bool.json()["result"]["structuredContent"]["error"], "invalid_arguments")
 
         # tools/call: goldbach_list_tasks with pagination hint
         r_tasks = self._req(
@@ -733,6 +792,35 @@ class AgentExchangeApiAndMcpTests(unittest.TestCase):
             )
             self.assertEqual(r_env_off.status, 503)
             self.assertEqual(r_env_off.json()["error"], "agent_exchange_disabled")
+
+        # Invalid query parameters and NaN/bool mute inputs return 400 (never 500)
+        for bad_path in (
+            "/api/v1/rankings?limit=abc",
+            "/api/v1/submissions?limit=abc",
+            "/api/v1/hard-flags?limit=abc",
+            "/api/v1/hard-flags?offset=abc",
+            "/api/v1/admin/hard-flag-permissions?limit=abc",
+        ):
+            r_bad_q = self._req("GET", bad_path, token=self.admin_tok)
+            self.assertEqual(r_bad_q.status, 400, f"expected 400 for {bad_path}, got {r_bad_q.status}")
+
+        for bad_mute in (
+            {"handle": "alice", "reason": "bad", "duration_hours": "nan"},
+            {"handle": "alice", "reason": "bad", "duration_hours": True},
+            {"handle": "alice", "reason": "bad", "expires_at": True},
+        ):
+            r_bad_m = self._req(
+                "POST",
+                "/api/v1/admin/agent-exchange/mutes",
+                bad_mute,
+                token=self.admin_tok,
+            )
+            self.assertEqual(r_bad_m.status, 400, f"expected 400 for {bad_mute}, got {r_bad_m.status}")
+
+        # GET /api/v1/tasks supports ?query= alias matching ratings & exchange endpoints
+        r_q_alias = self._req("GET", "/api/v1/tasks?desk=goldbach&query=L-goldbach-ex-1", token=self.submit_tok)
+        self.assertEqual(r_q_alias.status, 200)
+        self.assertEqual([t["id"] for t in r_q_alias.json()["tasks"]], ["L-goldbach-ex-1"])
 
         # Verify audit trail recorded all actions
         with self.store._lock:

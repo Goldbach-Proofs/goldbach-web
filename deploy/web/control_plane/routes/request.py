@@ -71,6 +71,16 @@ class Request:
     def optional_auth(self) -> dict[str, Any] | None:
         return self.store.try_authenticate_token(self.plane._bearer_token(self.handler))
 
+    def optional_contributor_handle(self) -> str:
+        viewer = self.optional_auth()
+        if viewer and viewer.get("handle"):
+            return str(viewer["handle"])
+        try:
+            reader = self.plane._authenticate_task_reader(self.handler)
+        except StoreError:
+            return ""
+        return str(reader.get("handle") or "")
+
     def task_access(self, *, for_console: bool = False) -> dict[str, bool]:
         viewer = self.require_auth("publish") if for_console else self.optional_auth()
         scopes = set((viewer or {}).get("scopes", ()))

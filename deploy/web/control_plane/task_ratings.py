@@ -20,7 +20,7 @@ import secrets
 import time
 from typing import Any
 
-from . import policy
+from . import _task_reads, policy
 from .errors import StoreError
 
 
@@ -811,7 +811,7 @@ def list_rating_board(
             f"""
             SELECT
                 t.id, t.desk, t.route_id, t.status, t.origin,
-                t.points_base, t.metadata_json,
+                t.points_base, t.opened_at, t.updated_at, t.metadata_json,
                 t.author_handle, t.created_at,
                 d.title_zh AS desk_title_zh, d.title_en AS desk_title_en
             FROM tasks t
@@ -848,12 +848,13 @@ def list_rating_board(
                 if tid not in my_by_task:
                     my_by_task[tid] = _format_self_rating(r)
 
+    now = int(time.time())
     label_counts = {k: 0 for k in LABEL_DEFINITIONS}
     total_ratings = 0
     human_ratings = 0
     ai_ratings = 0
     rated_tasks = 0
-    weighted_sum = 0.0
+    star_sum_total = 0
 
     items: list[dict[str, Any]] = []
     for seq_index, row in enumerate(task_rows, start=1):
@@ -877,10 +878,16 @@ def list_rating_board(
             total_ratings += rc
             human_ratings += int(summary["human_count"])
             ai_ratings += int(summary["ai_count"])
-            weighted_sum += float(summary["avg_stars"] or 0.0) * rc
+            dist = summary.get("distribution") or {}
+            star_sum_total += sum(s * int(dist.get(str(s), 0)) for s in range(1, 6))
 
         if clean_label and clean_label != "all" and summary["label_key"] != clean_label:
             continue
+
+        row_status = str(row["status"] or "open")
+        opened_at = int(row["opened_at"] or now)
+        effective_now = now if row_status == "open" else int(row["updated_at"] or opened_at)
+        dynamic_points = max(1, int(row["points_base"] or 1)) + max(0, effective_now - opened_at) // _task_reads.POINT_STEP_SECONDS
 
         items.append(
             {
@@ -891,11 +898,11 @@ def list_rating_board(
                 "desk_title_en": str(row["desk_title_en"] or row["desk_title_zh"] or row["desk"]),
                 "route_id": route_id,
                 "role": _extract_task_role(meta),
-                "status": str(row["status"] or "open"),
+                "status": row_status,
                 "origin": str(row["origin"] or "seed"),
                 "plain_zh": plain_zh,
                 "plain_en": plain_en,
-                "points": int(row["points_base"] or 1),
+                "points": dynamic_points,
                 "challenge_only": _extract_task_challenge_only(meta),
                 "source": source,
                 "rating_summary": summary,
@@ -952,7 +959,7 @@ def list_rating_board(
             "total_ratings": total_ratings,
             "human_ratings": human_ratings,
             "ai_ratings": ai_ratings,
-            "overall_avg_stars": round(weighted_sum / total_ratings, 2) if total_ratings > 0 else None,
+            "overall_avg_stars": round(star_sum_total / total_ratings, 2) if total_ratings > 0 else None,
             "label_counts": label_counts,
         },
         "label_config": cfg,

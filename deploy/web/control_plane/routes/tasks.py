@@ -51,7 +51,7 @@ def list_tasks(req: Request) -> None:
         exclude_challenges=req.param("exclude_challenges") in ("1", "true", "yes"),
         sort=(req.param("sort", "points_desc") or "points_desc").strip().lower(),
         summary=summary,
-        query=req.param("q") or None,
+        query=req.param("q") or req.param("query") or None,
         visibility=req_vis if can_view_reserve else "public",
         **access,
         limit=limit,
@@ -65,9 +65,9 @@ def list_tasks(req: Request) -> None:
 
 
 def get_task(req: Request, task_id: str) -> None:
+    req.ensure_legacy_task(task_id)
     task_res = req.store.get_task(task_id, **req.task_access())
-    viewer = req.optional_auth()
-    preview_handle = (viewer.get("handle") if viewer else "") or req.param("handle")
+    preview_handle = req.optional_contributor_handle() or req.param("handle")
     if preview_handle and isinstance(task_res.get("points"), int):
         sp = scoring_tiers.evaluate_for_store(
             req.store,
@@ -87,13 +87,13 @@ def prepare(req: Request) -> None:
     kind = str(body.get("kind", "prove")).strip().lower()
     if not task_id:
         raise StoreError("missing_task_id", "task_id is required")
+    req.ensure_legacy_task(task_id)
     prep = req.store.prepare_task_target(
         task_id,
         kind=kind,
         **req.task_access(),
     )
-    viewer = req.optional_auth()
-    preview_handle = (viewer.get("handle") if viewer else "") or str(body.get("handle") or "").strip()
+    preview_handle = req.optional_contributor_handle() or str(body.get("handle") or "").strip()
     raw_pts = (prep.get("task") or {}).get("points")
     if preview_handle and isinstance(raw_pts, int):
         sp = scoring_tiers.evaluate_for_store(
