@@ -8,6 +8,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests import enable_deploy_imports
@@ -32,6 +33,172 @@ class _FakeHandler:
 
 
 class TrafficCollectorTests(unittest.TestCase):
+    hour = 1797670800
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.log = self.root / "goldbach-bandwidth.log"
+        self.state = self.root / "state.json"
+        self.out = self.root / "out.json"
+        self.vi = self.root / "vi.json"
+
+    def tick(self, **kwargs):
+        return collector.collect_once(
+            log_dir=self.root, state_file=self.state, output_file=self.out,
+            vi_state_file=self.vi, iface="", now=self.hour + 3500, **kwargs,
+        )["lines_read"]
+
+    def row(self, sec=0, **kwargs):
+        return (json.dumps({"ts": self.hour + sec, "status": 200, "bytes": 100, **kwargs}) + "\n").encode()
+
+    def test_delaycompress_resumes_complete_lines_after_rename_and_archive_renumber(self):
+        first = self.row() * 100
+        last = self.row(5, bytes=777)
+        self.log.write_bytes(first + last[:12])
+        self.assertEqual(self.tick(), 100)
+        rotated = self.log.rename(self.root / "goldbach-bandwidth.log.1")
+        self.log.write_bytes(self.row(10))
+        self.assertEqual(self.tick(), 1)
+        gz = self.root / "goldbach-bandwidth.log.1.gz"
+        gz.write_bytes(gzip.compress(first + last))
+        self.assertEqual(self.tick(), 0)  # compression in progress, original still present
+        rotated.unlink()
+        self.assertEqual(self.tick(), 1)
+        gz.rename(self.root / "goldbach-bandwidth.log.2.gz")
+        self.assertEqual(self.tick(), 0)
+        snap = json.loads(self.out.read_text(encoding="utf8"))["hours"][0]
+        self.assertEqual((snap["requests"], snap["nginx_bytes"]), (102, 10877))
+
+    def test_rotation_and_compression_between_ticks_and_truncate_regrow(self):
+        self.log.write_bytes(self.row())
+        self.assertEqual(self.tick(), 1)
+        archive = self.root / "goldbach-bandwidth.log-20260102.gz"
+        archive.write_bytes(gzip.compress(self.row() + self.row(15)))
+        self.log.write_bytes(self.row(20) * 2)
+        self.assertEqual(self.tick(), 3)
+        self.assertEqual(self.tick(), 0)
+
+    def test_plain_removed_during_scan_defers_twin_until_next_tick(self):
+        plain = self.root / "goldbach-bandwidth.log.1"
+        archive = self.root / "goldbach-bandwidth.log.1.gz"
+        plain.write_bytes(self.row() * 10)
+        archive.write_bytes(gzip.compress(plain.read_bytes()))
+        original = Path.stat
+        checks = 0
+
+        def stat(path, **kwargs):
+            nonlocal checks
+            if path == archive:
+                checks += 1
+                if checks == 2:
+                    plain.unlink()
+            return original(path, **kwargs)
+
+        with patch.object(Path, "stat", stat):
+            self.assertEqual(self.tick(), 10)
+        self.assertFalse(plain.exists())
+        self.assertEqual(self.tick(), 0)
+
+    def test_partial_dual_stack_sample_cannot_reset_public_baseline(self):
+        def read(tag, value):
+            return SimpleNamespace(returncode=0, stdout=f"1 {value} RETURN /* gb_public_tx_{tag} */")
+        results = [read("v4", 10**10), read("v6", 1000), SimpleNamespace(returncode=1),
+                   read("v4", 10**10+1200), read("v6", 1500)]
+        state = {}
+        with patch.object(collector, "_ensure_chain", return_value=True), \
+                patch.object(collector, "read_nic_bytes", return_value=(1000, 10**12)), \
+                patch.object(Path, "read_text", return_value="0"), \
+                patch.object(collector.subprocess, "run", side_effect=results):
+            for sec in (0, 60, 120):
+                collector._update_nic(state, "eth0", self.hour+sec, public_accounting=True)
+        self.assertEqual(state["hours"][str(self.hour)]["ecs_tx_bytes"], 1700)
+        self.assertEqual(state["hours"][str(self.hour)]["ecs_seconds"], 120)
+
+    def test_partial_network_hour_never_marked_as_fully_sampled(self):
+        self.log.write_bytes(self.row())
+        self.tick()
+        state = json.loads(self.state.read_bytes())
+        state["hours"][str(self.hour)].update(ecs_tx_bytes=1000, ecs_samples=1, ecs_seconds=60,
+                                              ecs_mode="public_iptables")
+        self.state.write_text(json.dumps(state))
+        self.tick()
+        hour = json.loads(self.out.read_bytes())["hours"][0]
+        self.assertEqual((hour["billable_bytes"], hour["billable_source"]), (1000, "mixed_partial_nic"))
+
+    def test_incomplete_archive_does_not_commit_partial_counts(self):
+        self.log.write_bytes(self.row())
+        self.tick()
+        original = self.state.read_bytes()
+        archive = self.root / "goldbach-bandwidth.log.2.gz"
+        data = gzip.compress(self.row(-3600) * 300)
+        archive.write_bytes(data[:-4])
+        with self.assertRaises((OSError, EOFError)):
+            self.tick()
+        self.assertEqual(self.state.read_bytes(), original)
+        archive.write_bytes(data)
+        self.assertEqual(self.tick(), 300)
+
+    def test_upgrade_v1_rotated_cursor_and_missing_mount(self):
+        rotated = self.root / "goldbach-bandwidth.log-20260102"
+        rotated.write_bytes(self.row() * 5)
+        self.assertEqual(self.tick(), 5)
+        state = json.loads(self.state.read_bytes())
+        cursor = next(iter(state["cursors"].values()))
+        cursor.pop("fingerprint")
+        self.state.write_text(json.dumps(state))
+        data = rotated.read_bytes()
+        rotated.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.tick()
+        archive = self.root / (rotated.name + ".gz")
+        archive.write_bytes(gzip.compress(data))
+        os.utime(archive, (cursor["mtime"], cursor["mtime"]))
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(json.loads(self.out.read_bytes())["hours"][0]["requests"], 5)
+
+    def test_versioned_get_estimate_missing_size_and_legacy_tasks(self):
+        self.assertEqual(collector.DEFAULT_VI_STATE_FILE.parent.name, "goldbach-verified-imports-sync")
+        vi = {"uri": "/verified-imports.json", "status": 302}
+        self.vi.write_text('{"updated_at":%d,"gz_bytes":10000}' % (self.hour + 10))
+        self.log.write_bytes(self.row(5, **vi) + self.row(12, **vi) + self.row(13, method="HEAD", **vi))
+        self.tick()
+        self.vi.write_text('{"updated_at":%d,"gz_bytes":20000,"cdn_wire_bytes":22000}' % (self.hour + 30))
+        with self.log.open("ab") as fh:
+            fh.write(self.row(15, **vi) + self.row(31, **vi))
+            for uri in ("/api/tasks?old=1", "/problems/example/api/tasks", "/api/other"):
+                fh.write(self.row(35, uri=uri, status=410))
+        self.tick()
+        self.tick()
+        hour = json.loads(self.out.read_text(encoding="utf8"))["hours"][0]
+        self.assertEqual((hour["vi_302"], hour["vi_get_302"], hour["vi_unpriced"]), (5, 4, 1))
+        self.assertEqual(hour["cdn_est_bytes"], 42000)
+        self.assertEqual((hour["legacy_task_410"], hour["codes"]["410"]), (2, 3))
+
+    def test_log_replay_preserves_network_and_older_hours_and_refuses_missing_source(self):
+        self.log.write_bytes(self.row(-3600) + self.row() + self.row(10))
+        self.tick()
+        state = json.loads(self.state.read_text(encoding="utf8"))
+        bucket = state["hours"][str(self.hour)]
+        bucket.update(requests=4, nginx_bytes=400, ecs_tx_bytes=123, ecs_samples=20, ecs_rx_bytes=345)
+        state["nic"] = {"ts": self.hour + 123, "mode": "public_iptables", "iface": "eth0", "tx_bytes": 678}
+        self.state.write_text(json.dumps(state))
+        for _ in range(2):
+            self.assertEqual(self.tick(rebuild_since=self.hour), 2)
+            fixed = json.loads(self.state.read_text(encoding="utf8"))
+            self.assertEqual(fixed["nic"], state["nic"])
+            self.assertEqual(fixed["hours"][str(self.hour-3600)], state["hours"][str(self.hour-3600)])
+            b = fixed["hours"][str(self.hour)]
+            self.assertEqual((b["requests"], b["nginx_bytes"]), (2, 200))
+            self.assertEqual((b["ecs_tx_bytes"], b["ecs_rx_bytes"], b["ecs_samples"]), (123, 345, 20))
+        self.assertEqual(self.tick(), 0)
+        self.log.write_bytes(self.row(-3600))
+        original = self.state.read_bytes()
+        with self.assertRaises(ValueError):
+            self.tick(rebuild_since=self.hour)
+        self.assertEqual(self.state.read_bytes(), original)
+
     def test_normalize_uri_distinguishes_catalogue_bare_and_collapses_ids(self) -> None:
         self.assertEqual(collector.normalize_uri("/api/catalogue-status?view=compact", known=0), "/api/catalogue-status (bare)")
         self.assertEqual(
@@ -254,6 +421,16 @@ class ConsoleTrafficApiTests(unittest.TestCase):
             self.assertEqual(len(d24["hours"]), 24)
             self.assertEqual(d24["summary"]["ecs_nic_hours"], 1)
             self.assertEqual(d24["summary"]["requests"], 500)
+            s = d24["summary"]
+            self.assertEqual((s["observed_hours"], s["observed_seconds"]), (1, 1800))
+            cost = snap["hours"][-1]["ecs_cost_cny"] + snap["hours"][-1]["cdn_est_cost_cny"]
+            self.assertEqual(s["projected_daily_cost_cny"], round(cost * 48, 2))
+            self.assertEqual(s["projected_monthly_cost_cny"], round(cost * 48 * 30, 2))
+            self.assertEqual(s["current_hour"]["run_rate_daily_cost_cny"], round(cost * 48, 2))
+            self.assertEqual(s["prepaid_runway_days"], round(1000 / (cost * 48), 1))
+            self.assertIsNone(s["last_full_hour"]["total_cost_cny"])
+            self.assertIsNone(s["vi_get_302"])
+            self.assertIsNone(s["legacy_task_410"])
             self.assertGreater(d24["calendar"]["today_cst"]["billable_bytes"], 0)
             self.assertGreater(d24["calendar"]["yesterday_cst"]["billable_bytes"], 0)
             # Secret token in UA must be redacted
@@ -265,6 +442,51 @@ class ConsoleTrafficApiTests(unittest.TestCase):
             d72 = json.loads(h72.body)
             self.assertEqual(len(d72["hours"]), 72)
             self.assertEqual(d72["summary"]["requests"], 1500)
+
+    def test_same_elapsed_cst_hours_and_cdn_peak_exclude_missing_and_future(self):
+        start = 1800000000
+        start = (start + 28800) // 86400 * 86400 - 28800
+        path = Path(self.tmp.name) / "snap.json"
+        rows = [
+            dict(ts=start - 86400, requests=2),
+            dict(ts=start - 82800, requests=500),
+            dict(ts=start, requests=3, ecs_cost_cny=1, cdn_est_cost_cny=2, vi_get_302=3, vi_302=4),
+            dict(ts=start + 3600, requests=100, ecs_cost_cny=2, legacy_task_410=5, codes={"410": 8}),
+            dict(ts=start + 7200, requests=999),
+        ]
+        with patch.dict(os.environ, {"GOLDBACH_TRAFFIC_REPORT_FILE": str(path)}):
+            path.write_text(json.dumps(dict(collected_at=start+3610, hours=rows)))
+            result = json.loads(self._get("/api/v1/console/traffic", self.admin_tok).body)
+            comp = result["calendar"]["comparison_cst"]
+            self.assertEqual((comp["hours"], comp["today"]["requests"], comp["yesterday"]["requests"]), (1, 3, 2))
+            self.assertEqual(result["calendar"]["today_cst"]["requests"], 103)
+            s = result["summary"]
+            self.assertEqual(s["peak_hour"]["ts"], start)
+            self.assertEqual(s["peak_hour"]["total_cost_cny"], 3)
+            self.assertEqual(s["last_full_hour"]["total_cost_cny"], 3)
+            self.assertEqual((s["vi_get_302"], s["legacy_task_410"]), (3, 5))
+            self.assertIsNone(s["current_hour"]["run_rate_daily_cost_cny"])
+            path.write_text(json.dumps(dict(collected_at=start, hours=[])))
+            s = json.loads(self._get("/api/v1/console/traffic", self.admin_tok).body)["summary"]
+            self.assertIsNone(s["projected_daily_cost_cny"])
+            self.assertIsNone(s["projected_monthly_cost_cny"])
+            self.assertIsNone(s["prepaid_runway_days"])
+
+    def test_zero_prices_and_explicit_no_data(self):
+        path = Path(self.tmp.name) / "snap.json"
+        end = 1800000000 // 3600 * 3600
+        path.write_text(json.dumps(dict(
+            collected_at=end+1800,
+            hours=[dict(ts=end-3600, billable_source="no_data", requests=10, ecs_cost_cny=100),
+                   dict(ts=end, requests=1, billable_bytes=2**30, cdn_est_bytes=2**30)],
+            pricing=dict(ecs_cny_per_gib=0, cdn_cny_per_gib=0, reference_balance_cny=0),
+        )))
+        with patch.dict(os.environ, {"GOLDBACH_TRAFFIC_REPORT_FILE": str(path)}):
+            result = json.loads(self._get("/api/v1/console/traffic", self.admin_tok).body)
+        self.assertEqual(result["pricing"]["reference_balance_cny"], 0)
+        self.assertEqual(result["summary"]["requests"], 1)
+        self.assertEqual(result["summary"]["total_cost_cny"], 0)
+        self.assertEqual(result["summary"]["observed_seconds"], 1800)
 
 
 if __name__ == "__main__":

@@ -851,7 +851,7 @@ class GetRoutesMixin:
         if path == "/api/status":
             return self.reply(
                 410,
-                b'{"error":"Status export retired","overview":"api/overview","tasks":"api/tasks","task":"api/task?lemma=ID","catalogue":"api/catalogue-status"}',
+                b'{"error":"Status export retired","overview":"api/overview","tasks":"api/task-page","task":"api/task?lemma=ID","catalogue":"api/catalogue-status"}',
                 cache="public, max-age=300",
             )
         if path in {"/api/overview", "/api/task-page", "/api/catalogue-status"}:

@@ -129,8 +129,9 @@ def expected_counts(records, *, points):
         counts[CORE] += len(schema.TASK_RATING_TABLES)
     if schema.has_click_targets(records["link-clicks"]["tables"]):
         counts[ACTIVITY] += len(schema.CLICK_TARGETS)
-    if "account_views_daily" in records["page-views"]["tables"]:
-        counts[ACTIVITY] += 1
+    for table in ("account_views_daily", "client_views_daily"):
+        if table in records["page-views"]["tables"]:
+            counts[ACTIVITY] += 1
     return counts
 
 
@@ -170,6 +171,7 @@ def import_one(target, path, name, info):
             targets = name == "link-clicks" and schema.has_click_targets(tables(source))
             schema.create_empty(target, name, include_click_targets=targets,
                                 include_account_views="account_views_daily" in info["tables"],
+                                include_client_views="client_views_daily" in info["tables"],
                                 include_mirrored_logos="mirrored_cdn_logos" in info["tables"])
         target.execute("ATTACH DATABASE ? AS old", (uri(path),))
         with target:

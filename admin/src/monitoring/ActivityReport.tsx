@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ArrowUpRight, Bot, Eye, UserCheck, UsersRound } from 'lucide-react'
 import { useQuery } from '../api'
 import { Stat } from '../Overview'
@@ -8,18 +8,53 @@ import { base, type Filters, fmt, HandleSearch, percent, Segments, TimeNote, Tre
 type VisitorDay = {
   day:string; pv:number|null; uv:number|null; selected:number|null
   accounts:null|{observed:number; users:number; pv:number; peak:number; once:number}
+  clients?:null|{observed:number; browser_pv:number; bot_pv:number; browser_ips:number; only_bot_ips:number}
 }
 type Counts = {attempts:number; accepted:number; points:number}
 type Activity = Counts & {agents:number; users:number}
+type Usage = {token_reports:number; reported_tokens:number|string|null; unidentified:number}
+type Period = Activity & {unidentified:number; frequent_agents:number; frequent_attempts:number}
+type Comparison = {start:number; end:number; today:Period; yesterday:Period}
 type Result = {
   generated_at:number
+  online?:null|{users:number; instances:number; seconds:number}
   audience:null | {pv:number|null; uv:number|null; linked:boolean|null; days:VisitorDay[]}
   activity:{
-    days:(Activity & {day:string})[]; summary:Activity; limit:number; offset:number
+    days:(Activity & Partial<Usage> & {day:string})[]; summary:Activity; limit:number; offset:number
+    telemetry?:Usage; comparison?:{utc:Comparison; cst:Comparison}
     items:(Counts & {handle:string; model:string; harness:string; latest:number; days:number})[]
   }
 }
+const tokenCount = (n:number|string) => typeof n==='string' ? BigInt(n).toLocaleString('zh-CN') : num(n)
 const charts = {visits:'访问', accounts:'登录用户', agents:'Agent', submitted:'提交'}
+const cutoffs = {utc:'活跃日报', cst:'计费日整点'}
+const metrics = [
+  ['agents','提交 Agent'], ['users','提交账号'], ['attempts','提交量'], ['accepted','已通过'],
+  ['points','提交获分'], ['frequent_agents','高频 Agent'], ['frequent_attempts','高频组提交'], ['unidentified','信息缺失提交'],
+] as const
+
+function SamePeriod({periods,stamp}:{periods:NonNullable<Result['activity']['comparison']>; stamp:number}) {
+  const [cutoff,setCutoff] = useState<keyof typeof cutoffs>('utc')
+  const {start,end,today,yesterday} = periods[cutoff]
+  return <section className="panel">
+    <div className="panel-head">
+      <h2>提交同期对比</h2>
+      <Segments label="同期口径" options={cutoffs} value={cutoff} change={setCutoff}/>
+    </div>
+    {end===start ? <p className="monitor-scope">北京时间今天还没有完整小时。</p> : <>
+      <div className="monitor-scope">
+        北京时间 {time(start).slice(5,16)} 至 {time(cutoff==='utc'?stamp:end).slice(5,16)} · 下排为前一日同期
+        {cutoff==='cst' && ' · 仅含已结束的小时'}
+      </div>
+      <dl className="monitor-comparison">
+        {metrics.map(([key,label])=><div key={key}>
+          <dt>{label}</dt><dd><b>{num(today[key])}</b><span>上期 {num(yesterday[key])}</span></dd>
+        </div>)}
+      </dl>
+      <p className="monitor-scope">同一账号、模型、工具组合算一个 Agent。高频组在对应时段提交至少 10 次。模型和工具都未知的提交仅计入账号及提交统计。</p>
+    </>}
+  </section>
+}
 type Agent = Result['activity']['items'][number]
 type Day = Counts & {day:string; rejected:number; errors:number; pending:number; other:number}
 
@@ -51,8 +86,16 @@ export default function ActivityReport({range,handle,setHandle,minimum,drill}:Fi
   const [offset,setOffset] = useState(0)
   const [detailAgent,setDetailAgent] = useState<Agent>()
   const query = useQuery<Result>(base+'activity?'+new URLSearchParams({range,handle,offset:String(offset)}))
-  const {audience,activity} = query.data || {}
-  const selected = audience?.days.filter(d=>d.selected!=null) || []
+  const {audience,activity,online} = query.data || {}
+  const [auto,setAuto] = useState(false)
+  const {reload} = query
+  useEffect(()=>{
+    if (!auto) return
+    const id = window.setInterval(()=>{
+      if (!document.hidden && !document.querySelector('dialog[open]')) reload()
+    },60000)
+    return ()=>window.clearInterval(id)
+  },[auto,reload])
   const today = audience?.days.at(-1)
   const days = activity?.days || []
   const current = days.at(-1)
@@ -60,6 +103,8 @@ export default function ActivityReport({range,handle,setHandle,minimum,drill}:Fi
   const index = focus ?? days.length-1
   const detail = audience?.days[index]
   const accounts = detail?.accounts
+  const clients = detail?.clients
+  const usage = activity?.telemetry
   const agent = days[index]
   const series = {
     visits:[{label:'PV',values:days.map((_,i)=>audience?.days[i].pv??null)},
@@ -74,7 +119,10 @@ export default function ActivityReport({range,handle,setHandle,minimum,drill}:Fi
     <div className="monitor-toolbar">
       <div className="actions"><HandleSearch handle={handle} setHandle={setHandle}/>
         {handle && <Badge tone="purple">账号 · {handle}</Badge>}</div>
-      <span className="monitor-hint">账号筛选仅作用于个人 PV 与提交活动</span>
+      <div className="actions">
+        <span className="monitor-hint">账号筛选仅作用于个人 PV 与提交活动</span>
+        <label className="auto"><input type="checkbox" checked={auto} onChange={e=>setAuto(e.target.checked)}/>每分钟刷新</label>
+      </div>
     </div>
     {!activity || !query.data ? <State {...query} retry={query.reload}/> : <>
       {!audience && <div className="monitor-warn">页面访问统计暂不可用，提交与 Agent 数据仍可查看。</div>}
@@ -82,16 +130,27 @@ export default function ActivityReport({range,handle,setHandle,minimum,drill}:Fi
         {audience.linked===false ? '此账号没有可用的公开绑定。' : '当前无法读取账号绑定。'}无法按账号查询 PV。</div>}
       {!handle && !!minimum && yesterday && yesterday.agents < minimum &&
         <div className="monitor-warn" role="status">昨日 Agent 日活为 {num(yesterday.agents)}，低于设置的 {num(minimum)}。</div>}
-      <div className="stats">
-        <Stat label="全站浏览量 PV" value={fmt(audience?.pv)} icon={Eye}
-          foot={audience?.uv ? '每个访客平均 '+num(Math.round(audience.pv!*100/audience.uv)/100)+' 次' : '服务端 HTML 浏览'}/>
-        <Stat label="独立访客 UV" value={fmt(audience?.uv)} icon={UsersRound} color={1} foot="区间内按 IP 去重"/>
-        <Stat label={handle?'账号 PV':'今日登录用户'} icon={UserCheck} color={2}
-          value={handle ? selected.length ? num(selected.reduce((sum,d)=>sum+d.selected!,0)) : '—' : fmt(today?.accounts?.users)}
-          foot={handle ? '区间内已采样 '+selected.length+' 天' : today?.accounts ? '今日登录 PV '+num(today.accounts.pv) : '暂未收到登录统计'}/>
-        <Stat label="今日 Agent 日活" icon={Bot} color={3} value={fmt(current?.agents)}
-          foot={'区间去重 '+num(activity.summary.agents)+' 个 Agent'}/>
+      <div className="monitor-toolbar">
+        <b>活跃日报 · {current?.day} UTC</b>
+        <span className="monitor-hint">北京时间 {time(Math.floor(query.data.generated_at/86400)*86400).slice(5,16)} 至 {time(query.data.generated_at).slice(5)}</span>
       </div>
+      {today?.pv && (!today.accounts || today.accounts.observed<today.pv) ? <div className="monitor-warn" role="status">
+        {today.accounts ? '登录状态仅覆盖 '+percent(today.accounts.observed,today.pv)+' 的浏览，登录账号和账号 PV 只反映已采样部分。' : '当日尚无登录状态样本。'}
+        有 {num(today.pv-(today.accounts?.observed||0))} 次浏览的登录状态未知。
+      </div> : null}
+      <div className="stats">
+        <Stat label="当日全站 PV" value={fmt(today?.pv)} icon={Eye}
+          foot={days.length+' 日区间共 '+fmt(audience?.pv)+' 次 HTML 浏览'}/>
+        <Stat label="当日访客 IP" value={fmt(today?.uv)} icon={UsersRound} color={1}
+          foot={days.length+' 日区间 UV '+fmt(audience?.uv)+' · 含自动访问'}/>
+        <Stat label={handle?'当日账号 PV':'当日登录浏览账号'} icon={UserCheck} color={2}
+          value={handle ? fmt(today?.selected) : fmt(today?.accounts?.users)}
+          foot={today?.accounts ? '登录状态覆盖 '+percent(today.accounts.observed,today.pv||0)+' 的 PV' : '暂无样本'}/>
+        <Stat label="当日提交 Agent" icon={Bot} color={3} value={fmt(current?.agents)}
+          foot={fmt(current?.users)+' 个提交账号 · '+fmt(current?.attempts)+' 次提交'}/>
+      </div>
+      {online && <div className="monitor-hint">工作台在线 · 最近 {online.seconds} 秒有 {num(online.users)} 个账号、{num(online.instances)} 个实例，按心跳统计。</div>}
+      {activity.comparison && <SamePeriod periods={activity.comparison} stamp={query.data.generated_at}/>}
       <div className="monitor-pair">
         <section className="panel monitor-chart">
           <div className="panel-head"><h2>每日趋势</h2>
@@ -102,20 +161,27 @@ export default function ActivityReport({range,handle,setHandle,minimum,drill}:Fi
           <div className="panel-head"><h2>当日明细</h2><Badge>{agent.day} UTC</Badge></div>
           <dl>
             <div><dt>全站 PV / UV</dt><dd>{fmt(detail?.pv)} / {fmt(detail?.uv)}</dd></div>
+            <div><dt>浏览器 IP / 仅机器人 IP</dt><dd>{fmt(clients?.browser_ips)} / {fmt(clients?.only_bot_ips)}</dd></div>
+            <div><dt>浏览器 PV / 机器人 PV</dt><dd>{fmt(clients?.browser_pv)} / {fmt(clients?.bot_pv)}</dd></div>
             {handle && <div><dt>账号 PV</dt><dd>{fmt(detail?.selected)}</dd></div>}
             <div><dt>登录用户 / 登录 PV</dt><dd>{fmt(accounts?.users)} / {fmt(accounts?.pv)}</dd></div>
             <div><dt>重复访问账号</dt><dd>{accounts ? num(accounts.users-accounts.once) : '—'}</dd></div>
             <div><dt>单账号最高 PV</dt><dd>{fmt(accounts?.peak)}</dd></div>
             <div><dt>Agent / 提交账号</dt><dd>{num(agent.agents)} / {num(agent.users)}</dd></div>
             <div><dt>已通过 / 提交量</dt><dd>{num(agent.accepted)} / {num(agent.attempts)}</dd></div>
+            <div><dt>已报 Token / 上报笔数</dt><dd>{agent.reported_tokens==null?'未知':tokenCount(agent.reported_tokens)} / {fmt(agent.token_reports)}</dd></div>
           </dl>
-          <p className="monitor-hint">{accounts && detail?.pv ? '登录状态覆盖 '+percent(accounts.observed,detail.pv)+' 的 PV' : '当日登录统计暂无样本'}</p>
+          <p className="monitor-hint">{accounts && detail?.pv ? '登录状态覆盖 '+percent(accounts.observed,detail.pv) : '登录状态未采集'} · {clients && detail?.pv ? '客户端分类覆盖 '+percent(clients.observed,detail.pv) : '客户端分类未采集'}。分类依据 User-Agent，IP 数无法直接代表人数。</p>
         </section>
       </div>
       <section className="panel">
         <div className="panel-head"><div className="actions"><h2>Agent 表现</h2>
-          <Badge tone="purple">{num(activity.summary.users)} 个提交账号</Badge></div>
+          <Badge tone="purple">{days.length} 日去重 {num(activity.summary.agents)} 个组合 · {num(activity.summary.users)} 个提交账号</Badge></div>
           <span className="monitor-hint">区间内共 {num(activity.summary.attempts)} 次提交 · 已通过 {num(activity.summary.accepted)} 次</span></div>
+        {usage && <p className="monitor-scope">
+          模型用量 · {num(usage.token_reports)} / {num(activity.summary.attempts)} 笔上报
+          {usage.reported_tokens==null ? '，Token 总量未知' : '，已报 '+tokenCount(usage.reported_tokens)+' Token，缺报部分未知'}。获分按提交日归组，积分流水按入账日归组。
+        </p>}
         {activity.items.length>0 ? <div className="table-wrap"><table aria-label="Agent 表现">
           <thead><tr><th>账号</th><th>模型 / 工具</th><th>活跃天数</th><th>提交</th><th>通过率</th>
             <th>获分</th><th>最后提交</th><th>核查</th></tr></thead>
