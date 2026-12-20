@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from tests.legacy import _legacy_cli_fixture as goldbach
 
 enable_deploy_imports()
-from web.handler_get import GetRoutesMixin, LEGACY_API_TASKS_RETIRED_BODY
+from web.handler_get import GetRoutesMixin, LEGACY_API_TASKS_RETIRED_BODY, LEGACY_TASKS_STATUS
 
 
 class TaskListingTests(unittest.TestCase):
@@ -35,7 +35,7 @@ class TaskListingTests(unittest.TestCase):
                 handler.command = method
                 handler.wfile = io.BytesIO()
                 handler._get_api_tasks(app.DESK, urlsplit(path))
-                handler.send_response.assert_called_with(410)
+                handler.send_response.assert_called_with(410, LEGACY_TASKS_STATUS)
                 body = handler.wfile.getvalue()
                 if method == "GET":
                     self.assertEqual(body, LEGACY_API_TASKS_RETIRED_BODY)
@@ -46,12 +46,24 @@ class TaskListingTests(unittest.TestCase):
                 else:
                     self.assertEqual(body, b"")
 
+    def test_status_hint_is_static_and_rejects_line_breaks(self):
+        handler = MagicMock()
+        GetRoutesMixin._send_reply_status(handler, 410)
+        handler.send_response.assert_called_once_with(410)
+        self.assertIn("Upgrade goldbach-proofs-cli", LEGACY_TASKS_STATUS)
+        self.assertIn("/releases/latest", LEGACY_TASKS_STATUS)
+        with self.assertRaises(ValueError):
+            GetRoutesMixin._send_reply_status(handler, 410, "Gone\r\nBad: value")
+
     def test_legacy_api_tasks_returns_410_regardless_of_view_or_query(self):
         handler = MagicMock()
         for query in ("", "?limit=20", "?view=full", "?view=compact", "?view=invalid"):
             handler.reply.reset_mock()
             GetRoutesMixin._get_api_tasks(handler, object(), urlsplit("/api/tasks" + query))
-            handler.reply.assert_called_once_with(410, LEGACY_API_TASKS_RETIRED_BODY, cache="public, max-age=3600")
+            handler.reply.assert_called_once_with(
+                410, LEGACY_API_TASKS_RETIRED_BODY, cache="public, max-age=3600",
+                reason_phrase=LEGACY_TASKS_STATUS,
+            )
 
     def test_downloads_only_the_requested_count_from_the_tasks_api(self):
         payload = {"problem": "twin-primes", "available": 10, "tasks": [{"id": "one"}]}

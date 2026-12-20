@@ -88,6 +88,26 @@ class SharedRewardDeskTest(DeskServerTestCase):
 
 
 class DeskScaleTest(DeskServerTestCase):
+    def test_retired_list_shows_upgrade_in_old_urllib_clients(self):
+        from urllib.error import HTTPError
+        from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
+
+        opener = build_opener(ProxyHandler({}), HTTPSHandler(context=self.context))
+        upgrade = "https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest"
+        for path in ("/api/tasks?limit=1&view=full", "/problems/log-rank/api/tasks?view=compact"):
+            req = Request(f"https://127.0.0.1:{self.port}{path}", headers={"Accept-Encoding": "gzip"})
+            with self.assertRaises(HTTPError) as failure:
+                opener.open(req, timeout=10)
+            with failure.exception as err:
+                self.assertEqual(err.code, 410)
+                self.assertIn("Upgrade goldbach-proofs-cli", str(err))
+                self.assertIn(upgrade, str(err))
+                body = json.loads(err.read())
+                self.assertEqual(body["upgrade_url"], upgrade)
+                self.assertIn("升级", body["hint_zh"])
+                self.assertEqual(body["reason"], "legacy_api_tasks_retired")
+                self.assertNotIn("tasks", body)
+
     def test_agent_attribution_across_problem_desks(self):
         for index, path in enumerate(("", "/problems/log-rank")):
             claim = self.request(path + "/api/desk/claim", {"handle": "alice"}, expected=201)
