@@ -2,6 +2,10 @@
 
 Goldbach's web runtime is released from this repository. The proof catalogue and Lean sources are read from the upstream proof repository. Runtime claims, verdicts and points stay in the environment's databases.
 
+## 开发导航
+
+[仓库结构与重构路线](docs/architecture.md) 按业务列出源码、测试和基准入口，包含控制平面调用图、旧路径迁移表和后续拆分顺序。维护接口时可直接查[路由表](deploy/web/control_plane/routes/__init__.py)和[存储模块](deploy/web/control_plane/persistence/)。
+
 ## 管理控制台
 
 数学组和技术组可在 `/admin/` 使用控制平面令牌登录。权限、功能、统计口径和本地演示见[管理控制台手册](docs/admin-console.md)。前端源码放在 `admin/`，发布文件放在 `deploy/admin/`，后端继续使用 Python 控制平面。
@@ -66,15 +70,15 @@ Keep the token in the server environment only: the web service reconciles in a b
 
 未知值可省略或填 `null`，不要以 `0` 代替；`0` 是有效观测值。旧客户端仍可省略这些字段。自报数据不参与核验或计分，也不在公开结果中展示。
 
-更新后的 CLI 支持 `submit-gap`、`submit` 与 JSON 格式的 `v3 submit`。若 `v3 submit` 需要用 gzip 上传，可改用 `submit-gap --v3-token` 上报；不传数据的旧 gzip 请求保持兼容。例如：
+安装[独立 CLI](https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/tag/v2.12.0)后，先运行 `goldbach-cli doctor`。CLI 支持 `submit`、兼容别名 `submit-gap` 与 JSON 格式的 `v3 submit`。若 `v3 submit` 需要用 gzip 上传，可改用 `submit-gap --v3-token` 上报；不传数据的旧 gzip 请求保持兼容。例如：
 
 ```sh
-python goldbach_cli.py submit-gap ./proof.tar.gz --gap "$GAP_ID" --model "$MODEL_ID" --reasoning-effort high --token-usage 24500 --task-time-ms 180000
+goldbach-cli submit ./proof.tar.gz --gap "$GAP_ID" --model "$MODEL_ID" --harness "$HARNESS" --reasoning-effort high --token-usage 24500 --task-time-ms 180000
 ```
 
 ## Development and release
 
-Install Python 3.13, Git, Node and the packages in `requirements.txt`. Run `ops/check.sh` for the independent checks. The large-catalogue integration suite uses `GOLDBACH_TEST_DATA` pointing to a data snapshot. Cross-project proof tests additionally require `GOLDBACH_TEST_CI_TREE` pointing to a separate upstream checkout.
+Install Python 3.13, Git, Node.js 22 and the packages in `requirements.txt`. Run `bash ops/check.sh` from the repository root. In `admin/`, run `npm ci --no-audit --no-fund`, `npm run check` and `npm test` for the console. The large-catalogue integration suite uses `GOLDBACH_TEST_DATA` pointing to a data snapshot. Cross-project proof tests additionally require `GOLDBACH_TEST_CI_TREE` pointing to a separate upstream checkout.
 
 Configure the data service with `DATA_ROOT` and run `ops/content.py` before starting a site. Each site needs its own database, credentials and publisher directories. The credentials directory contains a random webhook secret and, for staging, a `staging-basic` file with a unique username and password separated by a colon. Use restrictive permissions. The gateway listens on loopback. A remote deployment needs its own TLS endpoint in front.
 
@@ -106,6 +110,6 @@ In production Compose, put `OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET` next 
 
 Grant the static identity `oss:PutObject` on `goldbach-web/assets/site/*`. The media identity needs `oss:PutObject` and `oss:DeleteObject` on `goldbach-web/uploads/sponsors/*`, plus `cdn:RefreshObjectCaches` on `acs:cdn:*:<account-id>:domain/static.goldbach.tech`. Verification reads through the public CDN URL. [Alibaba Cloud file refresh permissions](https://help.aliyun.com/zh/cdn/developer-reference/api-cdn-2018-05-10-refreshobjectcaches)
 
-Staging runs the unit and static checks before activating a new commit. Set `PUBLISH_GITHUB_STATUS=1` to publish `web/checks` using an authorized GitHub CLI on the release host. The optional Actions equivalent is under `ops/examples/`.
+Staging runs the unit and static checks before activating a new commit. Set `PUBLISH_GITHUB_STATUS=1` to publish `web/checks` using an authorized GitHub CLI on the release host. The [Web checks workflow](.github/workflows/web-checks.yml) runs on pull requests and pushes to `dev` and `main`.
 
 For protected promotion, run `ops/staging_status.py` with the staging release directory and a GitHub identity allowed to post commit statuses. Require both `web/checks` and `staging/health` on main. A failed health check posts a failing status even when unit tests passed.

@@ -8,26 +8,19 @@ Strictly scoped to `/api/v1/*` and `/downloads/gb.py` so the original frontend (
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 import logging
-import os
 import re
 import threading
-import tempfile
 import time
 import traceback
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import agent_exchange, bridge, ci_v4, console, mcp_http, policy, scoring_tiers, task_ratings
+from . import bridge, ci_v4, console, operations, operations_points, operations_settings, policy
 from ..metrics import read_body_chunk
-from .bundles import (
-    bounded_gzip_decompress as _bounded_gzip_decompress,
-    parse_submission_payload as _parse_submission_payload,
-    parse_ticket_files,
-)
+from .bundles import bounded_gzip_decompress, parse_submission_payload, parse_ticket_files
 from .store import (
     DEFAULT_PRIORITY_QUEUE_LEVEL,
     PlatformStore,
@@ -35,12 +28,16 @@ from .store import (
     has_priority_queue_scope,
 )
 
-LOG = logging.getLogger("goldbach.control_plane")
+from .routes import Request, dispatch
+from .routes.tasks import MAX_FULL_TASK_LIST_LIMIT as MAX_FULL_TASK_LIST_LIMIT
+from .routes.tokens import STAGING_BOOTSTRAP_SHA256 as STAGING_BOOTSTRAP_SHA256
 
+LOG = logging.getLogger("goldbach.control_plane")
 MAX_REQUEST_BODY_BYTES = 24 * 1024 * 1024  # 24 MiB
 
-# SHA-256 of the one-time staging bootstrap secret (only active when WEB_ENV == "staging" and 0 tokens exist).
-STAGING_BOOTSTRAP_SHA256 = "f81f0809c9502b67d6b67fdd98a53be8a67f7031c8e4d0d27a49e207509d7dbb"
+# Existing benchmark scripts import these names when comparing revisions.
+_bounded_gzip_decompress = bounded_gzip_decompress
+_parse_submission_payload = parse_submission_payload
 
 
 def should_close_unread_body(handler: Any, status: int) -> bool:
@@ -407,6 +404,45 @@ class ControlPlane:
             return auth[7:].strip()
         return (handler.headers.get("X-Goldbach-Token") or "").strip()
 
+    def _authenticate_task_reader(self, handler: Any) -> dict[str, Any]:
+        """Authenticate GET/HEAD /api/v1/tasks via Bearer/X-Goldbach-Token or X-Goldbach-Auth contributor pass."""
+        bearer = self._bearer_token(handler)
+        if bearer:
+            return self.store.authenticate_token(bearer)
+
+        contrib_header = (handler.headers.get("X-Goldbach-Auth") or "").strip()
+        if contrib_header:
+            if self.app_view is None:
+                raise StoreError("invalid_contributor_pass", "invalid or expired contributor pass", status=401)
+            now = int(time.time())
+            try:
+                from ..desk.protocol import verify_contributor_pass
+            except ImportError:
+                from web.desk.protocol import verify_contributor_pass  # type: ignore[no-redef]
+            secret = getattr(self.app_view, "SECRET", None)
+            verified = verify_contributor_pass(secret, contrib_header, now) if secret else None
+            if not verified:
+                raise StoreError("invalid_contributor_pass", "invalid or expired contributor pass", status=401)
+            github_uid, handle = int(verified[0]), str(verified[1])
+            desk_obj = getattr(self.app_view, "DESK", None)
+            if desk_obj is not None and hasattr(desk_obj, "ban_status"):
+                ban = desk_obj.ban_status(github_uid, handle, now)
+                if ban is not None:
+                    raise StoreError("actor_banned", str(ban.get("reason") or "account banned"), status=403)
+            return {
+                "actor_id": None,
+                "handle": handle,
+                "github_uid": github_uid,
+                "scopes": ["submit"],
+                "auth_method": "contributor_pass",
+            }
+
+        raise StoreError(
+            "auth_required",
+            "missing bearer token or X-Goldbach-Auth contributor pass",
+            status=401,
+        )
+
     def _authenticate_hard_flag_user(self, handler: Any, *, require_csrf: bool = False) -> dict[str, Any]:
         """Authenticate any non-banned contributor via Bearer token, CLI X-Goldbach-Auth pass, or Web Zhihu+GitHub cookie."""
         bearer = self._bearer_token(handler)
@@ -719,15 +755,6 @@ class ControlPlane:
         )
 
     @staticmethod
-    def _parse_query_int(raw: str, default: int, *, field: str) -> int:
-        if raw == "":
-            return default
-        try:
-            return int(raw)
-        except ValueError as exc:
-            raise StoreError("invalid_query", f"{field} must be an integer") from exc
-
-    @staticmethod
     def _read_body(handler: Any, *, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> bytes:
         raw_len = handler.headers.get("Content-Length")
         if raw_len is None:
@@ -789,6 +816,34 @@ class ControlPlane:
         else:
             handler.reply(status, raw, "application/json")
 
+    @staticmethod
+    def _send_conditional_json(
+        handler: Any,
+        payload: Any,
+        *,
+        cache: str = "private, no-cache",
+        vary: str = "Accept-Encoding, Authorization, X-Goldbach-Auth",
+    ) -> None:
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+        headers = getattr(handler, "headers", None)
+        inm = headers.get("If-None-Match", "") if headers is not None else ""
+        validators = {
+            item.strip().removeprefix("W/").removeprefix("w/").strip()
+            for item in str(inm).split(",")
+            if item.strip()
+        }
+        if etag in validators or "*" in validators:
+            try:
+                handler.reply(304, b"", "application/json", cache=cache, etag=etag, vary=vary)
+            except TypeError:
+                handler.reply(304, b"", "application/json")
+            return
+        try:
+            handler.reply(200, raw, "application/json", cache=cache, etag=etag, vary=vary)
+        except TypeError:
+            handler.reply(200, raw, "application/json")
+
     def _console_view(
         self, path: str, require_auth: Callable[[str], dict[str, Any]], query: console.Query,
     ) -> dict[str, Any]:
@@ -814,1248 +869,32 @@ class ControlPlane:
             case "audit":
                 require_auth("admin")
                 return console.audit(self.store, query)
+            case "traffic":
+                require_auth("admin")
+                return console.traffic(self.store, query)
+            case "operations/activity":
+                require_auth("admin")
+                return operations.activity(self.store, self.app_view, query)
+            case "operations/agent":
+                require_auth("admin")
+                return operations.agent(self.store, query)
+            case "operations/points":
+                require_auth("admin")
+                return operations_points.points(self.store, self.app_view, query)
+            case "operations/load":
+                require_auth("admin")
+                return operations.load(self.app_view)
+            case "operations/settings":
+                require_auth("admin")
+                return operations_settings.settings(self.store)
         raise StoreError("not_found", f"unknown GET {path}", status=404)
 
     def handle_request(self, handler: Any, method: str) -> None:
         parsed = urlparse(handler.path)
         path = unquote(parsed.path).rstrip("/") or "/"
-        qs = parse_qs(parsed.query)
-        q1 = lambda key, default="": (qs.get(key) or [default])[0]
-
-        def require_auth(scope: str | None = None) -> dict[str, Any]:
-            return self.store.authenticate_token(self._bearer_token(handler), required_scope=scope)
-
-        def require_token_manager() -> dict[str, Any]:
-            req_scope = "super_admin" if self.store.has_active_super_admin() else "admin"
-            return require_auth(req_scope)
-
-        def optional_auth() -> dict[str, Any] | None:
-            return self.store.try_authenticate_token(self._bearer_token(handler))
-
-        def task_access(*, for_console: bool = False) -> dict[str, bool]:
-            viewer = require_auth("publish") if for_console else optional_auth()
-            scopes = set((viewer or {}).get("scopes", ()))
-            return {"can_view_reserve": bool(scopes & {"admin", "publish"}), "can_view_deleted": "admin" in scopes}
-
+        req = Request(self, handler, method, path, parse_qs(parsed.query))
         try:
-            if method in ("GET", "HEAD"):
-                if path in ("/downloads/gb.py", "/downloads/goldbach-cli/gb.py"):
-                    handler.reply(200, self.render_cli_bytes(), "text/plain", cache="public, max-age=60")
-                    return
-                if path == "/api/v1/policy":
-                    actor = optional_auth() or {}
-                    limits = policy.bundle_limits_for_scopes(actor.get("scopes"))
-                    self._send_json(
-                        handler, 200, policy.export_policy_document(self.store.verified_imports_sha256(), limits=limits),
-                    )
-                    return
-                if path == "/api/v1/overview":
-                    self._send_json(handler, 200, self.store.overview(public_only=True))
-                    return
-                if path == "/api/v1/whoami":
-                    self._send_json(handler, 200, require_auth())
-                    return
-                if path.startswith("/api/v1/console/"):
-                    self._send_json(handler, 200, self._console_view(path, require_auth, q1))
-                    return
-                if path == "/api/v1/desks":
-                    viewer = optional_auth()
-                    scopes = set(viewer.get("scopes", ())) if viewer else set()
-                    is_admin = "admin" in scopes
-                    can_view_reserve = is_admin or ("publish" in scopes)
-                    vis = (q1("visibility") or "").strip().lower() or None
-                    inc = q1("include_hidden") in ("1", "true", "yes")
-                    if is_admin:
-                        desks_list = self.store.list_desks(include_hidden=inc, visibility=vis)
-                    elif can_view_reserve:
-                        if vis == "deleted":
-                            raise StoreError("forbidden", "viewing deleted desks requires admin scope", status=403)
-                        if vis == "reserve":
-                            desks_list = self.store.list_desks(include_hidden=True, visibility="reserve")
-                        elif inc or vis == "all":
-                            desks_list = [d for d in self.store.list_desks(include_hidden=True) if d.get("visibility") != "deleted"]
-                        else:
-                            desks_list = self.store.list_desks(include_hidden=False, visibility="public")
-                    else:
-                        desks_list = self.store.list_desks(include_hidden=False, visibility="public")
-                    self._send_json(handler, 200, {"desks": desks_list})
-                    return
-                m = re.fullmatch(r"/api/v1/desks/([^/]+)", path)
-                if m:
-                    self._send_json(handler, 200, self.store.get_desk(m.group(1), **task_access()))
-                    return
-                if path == "/api/v1/routes":
-                    for_console = q1("view") == "console"
-                    access = task_access(for_console=for_console)
-                    can_see_non_approved = access["can_view_reserve"]
-                    req_status = (q1("status", "approved") or "approved").strip().lower()
-                    if req_status != "approved" and not can_see_non_approved:
-                        raise StoreError("forbidden", "viewing non-approved routes requires publish or admin scope", status=403)
-                    routes = self.store.list_routes(
-                        desk=q1("desk") or None,
-                        status=req_status,
-                        include_all=can_see_non_approved and req_status != "approved",
-                    )
-                    res = {"routes": routes}
-                    if for_console:
-                        res = console.research_list(self.store, "routes", res, include_deleted=access["can_view_deleted"])
-                    self._send_json(handler, 200, res)
-                    return
-                if path == "/api/v1/tasks":
-                    for_console = q1("view") == "console"
-                    access = task_access(for_console=for_console)
-                    can_view_reserve = access["can_view_reserve"]
-                    req_vis = (q1("visibility", "public") or "public").strip().lower()
-                    if req_vis != "public" and not can_view_reserve:
-                        raise StoreError("forbidden", "viewing reserve-pool tasks requires publish or admin scope", status=403)
-                    res = self.store.list_tasks(
-                        desk=q1("desk") or None,
-                        status=q1("status", "open"),
-                        ready_only=q1("ready_only") in ("1", "true", "yes"),
-                        summary=q1("summary") in ("1", "true", "yes"),
-                        query=q1("q") or None,
-                        visibility=req_vis if can_view_reserve else "public",
-                        **access,
-                        limit=int(q1("limit", "50")),
-                        offset=int(q1("offset", "0")),
-                    )
-                    if for_console:
-                        res = console.research_list(self.store, "tasks", res, include_deleted=access["can_view_deleted"])
-                    self._send_json(handler, 200, res)
-                    return
-                m = re.fullmatch(r"/api/v1/tasks/([^/]+)", path)
-                if m:
-                    task_res = self.store.get_task(m.group(1), **task_access())
-                    viewer = optional_auth()
-                    preview_handle = (viewer.get("handle") if viewer else "") or q1("handle")
-                    if preview_handle and isinstance(task_res.get("points"), int):
-                        sp = scoring_tiers.evaluate_for_store(
-                            self.store,
-                            handle=preview_handle,
-                            task_raw_points=task_res["points"],
-                            kind=q1("kind", "prove") or "prove",
-                        )
-                        task_res["scoring_preview"] = sp
-                        if sp.get("reduced") and sp.get("warning"):
-                            task_res["scoring_warning"] = sp["warning"]
-                    self._send_json(handler, 200, task_res)
-                    return
-                if path == "/api/v1/scoring-tiers":
-                    self._send_json(handler, 200, scoring_tiers.get_settings(self.store, include_admin_meta=False))
-                    return
-                if path == "/api/v1/submissions":
-                    subs = self.store.list_submissions(
-                        public_only="admin" not in (optional_auth() or {}).get("scopes", ()),
-                        handle=q1("handle") or None,
-                        task_id=q1("task_id") or None,
-                        limit=int(q1("limit", "30")),
-                    )
-                    self._send_json(handler, 200, {"submissions": subs})
-                    return
-                m = re.fullmatch(r"/api/v1/submissions/([^/]+)", path)
-                if m:
-                    sub = self.store.get_submission(m.group(1), viewer=optional_auth())
-                    if "files" in sub:
-                        sub.update(self.fetch_ci_v4_log_fields(submission_id=m.group(1), include_stage=False))
-                    self._send_json(handler, 200, sub)
-                    return
-                m = re.fullmatch(r"/api/v1/jobs/([^/]+)", path)
-                if m:
-                    self._send_json(handler, 200, self.store.get_job(m.group(1), viewer=optional_auth()))
-                    return
-                if path == "/api/v1/rankings":
-                    self._send_json(handler, 200, {"rankings": self.store.rankings(limit=int(q1("limit", "50")))})
-                    return
-                if path == "/api/v1/workers":
-                    self._send_json(handler, 200, {"workers": self.store.list_workers()})
-                    return
-                if path == "/api/v1/hard-flags/my-permission":
-                    optional_mode = q1("optional") in ("1", "true", "yes")
-                    try:
-                        ident = self._authenticate_hard_flag_user(handler, require_csrf=False)
-                    except StoreError as exc:
-                        if optional_mode and exc.code in ("auth_required", "github_link_required"):
-                            auth_state = (exc.details or {}).get("auth_state", "login") if isinstance(exc.details, dict) else "login"
-                            self._send_json(
-                                handler,
-                                200,
-                                {
-                                    "authenticated": False,
-                                    "can_flag": False,
-                                    "auth_state": auth_state,
-                                    "max_pending": policy.HARD_FLAG_MAX_PENDING_PER_USER,
-                                },
-                            )
-                            return
-                        raise
-                    self._send_json(handler, 200, self.store.get_hard_flag_permission(ident))
-                    return
-                if path == "/api/v1/hard-flags":
-                    viewer = optional_auth()
-                    scopes = set(viewer.get("scopes", ())) if viewer else set()
-                    can_review = bool(scopes & {"publish", "admin"})
-                    default_status = "pending_review" if can_review else "active"
-                    res = self.store.list_hard_flags(
-                        status=q1("status", default_status),
-                        desk=q1("desk") or None,
-                        task_id=q1("task_id") or None,
-                        flagger_handle=q1("flagger_handle") or None,
-                        limit=int(q1("limit", "50")),
-                        offset=int(q1("offset", "0")),
-                        include_review_details=can_review,
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-                m = re.fullmatch(r"/api/v1/hard-flags/([1-9][0-9]*)", path)
-                if m:
-                    require_auth("publish")
-                    self._send_json(handler, 200, self.store.get_hard_flag(int(m.group(1))))
-                    return
-                if path == "/api/v1/admin/hard-flag-permissions":
-                    require_auth("admin")
-                    inc = q1("include_restored") in ("1", "true", "yes")
-                    perms = self.store.list_hard_flag_permissions(
-                        include_restored=inc,
-                        limit=int(q1("limit", "100")),
-                    )
-                    self._send_json(handler, 200, {"permissions": perms})
-                    return
-                if path == "/api/v1/mcp":
-                    self._authenticate_mcp_user(handler, require_channel_header=False)
-                    raise StoreError("method_not_allowed", "use POST /api/v1/mcp for MCP JSON-RPC requests", status=405)
-                if path == "/api/v1/agent-exchange/status":
-                    caller = self._authenticate_mcp_user(handler, require_channel_header=True)
-                    self._send_json(handler, 200, agent_exchange.get_caller_status(self.store, caller))
-                    return
-                if path == "/api/v1/agent-exchange/entries":
-                    caller = self._authenticate_mcp_user(handler, require_channel_header=True)
-                    can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
-                    res = agent_exchange.list_entries(
-                        self.store,
-                        task_id=q1("task_id") or None,
-                        desk=q1("desk") or None,
-                        query=q1("q") or q1("query") or None,
-                        author_handle=q1("author_handle") or None,
-                        pr_repo=q1("pr_repo") or None,
-                        include_deleted=False,
-                        admin_view=False,
-                        can_view_reserve=can_view_reserve,
-                        limit=self._parse_query_int(q1("limit"), 20, field="limit"),
-                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/exchange", path)
-                if m:
-                    caller = self._authenticate_mcp_user(handler, require_channel_header=True)
-                    can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
-                    res = agent_exchange.list_entries(
-                        self.store,
-                        task_id=m.group(1),
-                        query=q1("q") or q1("query") or None,
-                        author_handle=q1("author_handle") or None,
-                        pr_repo=q1("pr_repo") or None,
-                        include_deleted=False,
-                        admin_view=False,
-                        can_view_reserve=can_view_reserve,
-                        limit=self._parse_query_int(q1("limit"), 20, field="limit"),
-                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-                if path == "/api/v1/admin/agent-exchange/settings":
-                    require_auth("admin")
-                    self._send_json(handler, 200, agent_exchange.get_settings(self.store, include_stats=True))
-                    return
-                if path == "/api/v1/admin/scoring-tiers":
-                    require_auth("admin")
-                    self._send_json(handler, 200, scoring_tiers.get_settings(self.store, include_admin_meta=True))
-                    return
-                if path == "/api/v1/admin/agent-exchange/entries":
-                    require_auth("admin")
-                    inc_del = q1("include_deleted") in ("1", "true", "yes")
-                    res = agent_exchange.list_entries(
-                        self.store,
-                        task_id=q1("task_id") or None,
-                        desk=q1("desk") or None,
-                        query=q1("q") or q1("query") or None,
-                        author_handle=q1("author_handle") or None,
-                        pr_repo=q1("pr_repo") or None,
-                        include_deleted=inc_del,
-                        admin_view=True,
-                        can_view_reserve=True,
-                        limit=self._parse_query_int(q1("limit"), 50, field="limit"),
-                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-                if path == "/api/v1/admin/agent-exchange/mutes":
-                    require_auth("admin")
-                    inc_inactive = q1("include_inactive") in ("1", "true", "yes")
-                    res = agent_exchange.list_mutes(
-                        self.store,
-                        include_inactive=inc_inactive,
-                        query=q1("q") or q1("query") or None,
-                        limit=self._parse_query_int(q1("limit"), 50, field="limit"),
-                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-                if path == "/api/v1/task-ratings/board":
-                    viewer_ident, auth_state = self._optional_rating_user(handler)
-                    res = task_ratings.list_rating_board(
-                        self.store,
-                        desk=q1("desk"),
-                        label=q1("label", "all"),
-                        status=q1("status", "all"),
-                        q=q1("q") or q1("query"),
-                        sort=q1("sort", "order"),
-                        limit=self._parse_query_int(q1("limit"), 24, field="limit"),
-                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
-                        caller_identity_key=viewer_ident["identity_key"] if viewer_ident else None,
-                        caller_rater_type=viewer_ident["default_rater_type"] if viewer_ident else "human",
-                    )
-                    res["viewer"] = (
-                        {
-                            "authenticated": True,
-                            "auth_state": "ready",
-                            "display_name": viewer_ident["display_name"],
-                            "author_handle": viewer_ident["handle"],
-                            "rater_type": viewer_ident["default_rater_type"],
-                            "auth_method": viewer_ident["auth_method"],
-                        }
-                        if viewer_ident
-                        else {
-                            "authenticated": False,
-                            "auth_state": auth_state,
-                        }
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/rating", path)
-                if m:
-                    tid = m.group(1)
-                    if not self.store.task_exists(tid) and self.app_view is not None and hasattr(self.app_view, "gap_desk"):
-                        desk_obj = self.app_view.gap_desk(tid)
-                        if desk_obj is not None:
-                            bridge.ensure_legacy_cut_task_seeded(self.store, desk_obj.slug, desk_obj, tid)
-                    optional = q1("optional") in ("1", "true", "yes")
-                    if optional:
-                        viewer_ident, auth_state = self._optional_rating_user(handler)
-                    else:
-                        viewer_ident, auth_state = self._authenticate_rating_user(handler, require_csrf=False), "ready"
-                    can_view_reserve = bool(
-                        viewer_ident and (set(viewer_ident.get("scopes") or ()) & {"publish", "admin", "super_admin"})
-                    )
-                    res = task_ratings.get_task_rating_detail(
-                        self.store,
-                        task_id=tid,
-                        caller_identity_key=viewer_ident["identity_key"] if viewer_ident else None,
-                        caller_rater_type=viewer_ident["default_rater_type"] if viewer_ident else None,
-                        caller_model=q1("model") or None,
-                        allow_hidden_task=can_view_reserve,
-                    )
-                    res["authenticated"] = viewer_ident is not None
-                    res["auth_state"] = auth_state
-                    if viewer_ident is not None:
-                        res["viewer"] = {
-                            "display_name": viewer_ident["display_name"],
-                            "author_handle": viewer_ident["handle"],
-                            "rater_type": viewer_ident["default_rater_type"],
-                            "auth_method": viewer_ident["auth_method"],
-                        }
-                    self._send_json(handler, 200, res)
-                    return
-                if path == "/api/v1/admin/task-ratings":
-                    require_auth("admin")
-                    inc_del = q1("include_deleted") in ("1", "true", "yes")
-                    raw_stars = q1("stars")
-                    stars_filter = (
-                        self._parse_query_int(raw_stars, 0, field="stars")
-                        if raw_stars != ""
-                        else None
-                    )
-                    res = task_ratings.list_admin_ratings(
-                        self.store,
-                        desk=q1("desk"),
-                        task_id=q1("task_id"),
-                        rater_type=q1("rater_type"),
-                        source_channel=q1("source_channel"),
-                        stars=stars_filter,
-                        q=q1("q") or q1("query"),
-                        include_deleted=inc_del,
-                        limit=self._parse_query_int(q1("limit"), 50, field="limit"),
-                        offset=self._parse_query_int(q1("offset"), 0, field="offset"),
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-                if path == "/api/v1/admin/task-ratings/settings":
-                    require_auth("admin")
-                    self._send_json(handler, 200, task_ratings.get_label_settings(self.store, include_admin_meta=True))
-                    return
-                if path == "/api/v1/admin/tokens":
-                    require_token_manager()
-                    self._send_json(handler, 200, {"tokens": self.store.list_tokens()})
-                    return
-                raise StoreError("not_found", f"unknown GET {path}", status=404)
-
-            if method == "POST":
-                if path == "/api/v1/admin/bootstrap":
-                    if os.environ.get("WEB_ENV") != "staging":
-                        raise StoreError("not_found", f"unknown POST {path}", status=404)
-                    self._read_body(handler)
-                    supplied = (handler.headers.get("X-Goldbach-Bootstrap") or "").strip()
-                    supplied_hash = hashlib.sha256(supplied.encode("utf-8")).hexdigest()
-                    if not supplied or not hmac.compare_digest(supplied_hash, STAGING_BOOTSTRAP_SHA256):
-                        raise StoreError("invalid_bootstrap_secret", "invalid bootstrap secret", status=403)
-                    with self.store._lock:
-                        cnt = self.store._conn.execute("SELECT COUNT(*) FROM api_tokens").fetchone()[0]
-                    if cnt > 0:
-                        raise StoreError("already_bootstrapped", "tokens already exist", status=403)
-                    admin_tok = self.store.issue_token(
-                        "staging-admin",
-                        ["admin", "priority_queue", "publish", "submit", "super_admin"],
-                        label="staging-bootstrap-admin",
-                        issued_by="bootstrap",
-                    )
-                    worker_tok = self.store.issue_token(
-                        "staging-worker", ["worker"], label="staging-bootstrap-worker", issued_by="bootstrap"
-                    )
-                    self._send_json(handler, 201, {"admin": admin_tok, "worker": worker_tok})
-                    return
-
-                if path == "/api/v1/prepare":
-                    body = self._read_json(handler)
-                    task_id = str(body.get("task_id", "")).strip()
-                    kind = str(body.get("kind", "prove")).strip().lower()
-                    if not task_id:
-                        raise StoreError("missing_task_id", "task_id is required")
-                    prep = self.store.prepare_task_target(
-                        task_id, kind=kind, **task_access(),
-                    )
-                    viewer = optional_auth()
-                    preview_handle = (viewer.get("handle") if viewer else "") or str(body.get("handle") or "").strip()
-                    raw_pts = (prep.get("task") or {}).get("points")
-                    if preview_handle and isinstance(raw_pts, int):
-                        sp = scoring_tiers.evaluate_for_store(
-                            self.store,
-                            handle=preview_handle,
-                            task_raw_points=raw_pts,
-                            kind=kind,
-                        )
-                        prep["scoring_preview"] = sp
-                        if sp.get("reduced") and sp.get("warning"):
-                            prep["scoring_warning"] = sp["warning"]
-                    self._send_json(handler, 200, prep)
-                    return
-
-                if path == "/api/v1/tasks":
-                    actor = require_auth("publish")
-                    body = self._read_json(handler)
-                    desk = str(body.get("desk") or body.get("problem") or "goldbach").strip()
-                    items = body.get("tasks") if isinstance(body.get("tasks"), list) else [body]
-                    skip = bool(body.get("skip_lean_check")) or (q1("skip_lean_check") in ("1", "true", "yes"))
-                    if skip and "admin" not in actor["scopes"]:
-                        raise StoreError("forbidden", "skip_lean_check requires admin scope", status=403)
-                    dry_run = bool(body.get("dry_run")) or (q1("dry_run") in ("1", "true", "yes"))
-                    res = self.store.create_tasks(
-                        desk=desk,
-                        items=items,
-                        actor=actor,
-                        skip_lean_check=skip,
-                        dry_run=dry_run,
-                    )
-                    if res.get("status") == "published" and self.app_view is not None:
-                        pub_ids = [t["id"] for t in (res.get("tasks") or []) if isinstance(t, dict) and "id" in t]
-                        bridge.sync_dynamic_tasks_to_desks(
-                            self.app_view, self.store, task_ids=pub_ids, newly_created=True,
-                        )
-                    elif res.get("ci_backend") == "v4":
-                        self.ci_v4_dispatcher.wake()
-                    self._send_json(handler, 201 if res.get("status") == "published" else 202, res)
-                    return
-
-                if path == "/api/v1/tasks/batch-visibility":
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    task_ids = body.get("task_ids") if isinstance(body.get("task_ids"), list) else []
-                    res = self.store.set_task_visibility(
-                        task_ids,
-                        str(body.get("visibility", "")),
-                        actor_handle=actor["handle"],
-                        reason=str(body.get("reason", "")),
-                    )
-                    if self.app_view is not None and task_ids:
-                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=[str(t) for t in task_ids])
-                    self._send_json(handler, 200, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/move", path)
-                if m:
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = self.store.move_task(
-                        m.group(1),
-                        target_desk=body.get("desk") or body.get("target_desk"),
-                        route_id=body.get("route_id"),
-                        program=body.get("program"),
-                        visibility=body.get("visibility"),
-                        depends_on=body.get("depends_on"),
-                        points_base=body.get("points_base"),
-                        actor_handle=actor["handle"],
-                        reason=str(body.get("reason", "")),
-                    )
-                    old_desk = res.pop("_old_desk", None)
-                    if self.app_view is not None:
-                        if old_desk and old_desk != res.get("desk"):
-                            bridge.migrate_task_records_between_desks(self.app_view, old_desk, res["desk"], m.group(1))
-                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=[m.group(1)])
-                        if old_desk and old_desk != res.get("desk"):
-                            bridge.remove_task_from_desk(self.app_view, old_desk, m.group(1), reason="moved")
-                    self._send_json(handler, 200, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/visibility", path)
-                if m:
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = self.store.set_task_visibility(
-                        [m.group(1)],
-                        str(body.get("visibility", "")),
-                        actor_handle=actor["handle"],
-                        reason=str(body.get("reason", "")),
-                    )
-                    if self.app_view is not None:
-                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=[m.group(1)])
-                    self._send_json(handler, 200, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/delete", path)
-                if m:
-                    actor = require_auth("publish")
-                    body = self._read_json(handler)
-                    is_admin = "admin" in actor["scopes"]
-                    res = self.store.delete_task(
-                        m.group(1),
-                        actor_handle=actor["handle"],
-                        is_admin=is_admin,
-                        reason=str(body.get("reason", "")),
-                    )
-                    if self.app_view is not None:
-                        bridge.remove_task_from_desk(self.app_view, res["desk"], m.group(1), reason="deleted")
-                    self._send_json(handler, 200, res)
-                    return
-
-                if path == "/api/v1/mcp":
-                    caller = self._authenticate_mcp_user(handler, require_channel_header=False)
-                    c_name, c_ver = self._extract_client_info(handler)
-                    caller = {**caller, "client_name": c_name, "client_version": c_ver}
-                    raw_body = self._read_body(handler)
-                    status_code, payload = mcp_http.handle_mcp_payload(self.store, self.app_view, caller, raw_body)
-                    if payload is None:
-                        handler.reply(status_code, b"", "application/json")
-                    else:
-                        self._send_json(handler, status_code, payload)
-                    return
-
-                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/rating", path)
-                if m:
-                    caller = self._authenticate_rating_user(handler, require_csrf=True)
-                    body = self._read_json(handler)
-                    tid = m.group(1)
-                    if not self.store.task_exists(tid) and self.app_view is not None and hasattr(self.app_view, "gap_desk"):
-                        desk_obj = self.app_view.gap_desk(tid)
-                        if desk_obj is not None:
-                            bridge.ensure_legacy_cut_task_seeded(self.store, desk_obj.slug, desk_obj, tid)
-                    if caller["source_channel"] == "web":
-                        rater_type = "human"
-                        source_channel = "web"
-                    else:
-                        req_type = str(body.get("rater_type") or caller["default_rater_type"]).strip().lower()
-                        rater_type = req_type
-                        req_channel = str(body.get("source_channel") or caller["source_channel"]).strip().lower()
-                        source_channel = (
-                            req_channel
-                            if req_channel in ("cli", "mcp", "http_mcp", "api")
-                            else caller["source_channel"]
-                        )
-                    can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
-                    res = task_ratings.upsert_rating(
-                        self.store,
-                        task_id=tid,
-                        stars=body.get("stars"),
-                        feedback=body.get("feedback", ""),
-                        rater_type=rater_type,
-                        identity_key=caller["identity_key"],
-                        actor_id=caller.get("actor_id"),
-                        zhihu_uid=caller.get("zhihu_uid", ""),
-                        github_uid=caller.get("github_uid"),
-                        author_handle=caller.get("handle", ""),
-                        display_name=caller.get("display_name") or caller.get("handle", ""),
-                        auth_method=caller.get("auth_method", ""),
-                        source_channel=source_channel,
-                        model=body.get("model", ""),
-                        harness=body.get("harness", ""),
-                        client_name=body.get("client_name") or caller.get("client_name", ""),
-                        client_version=body.get("client_version") or caller.get("client_version", ""),
-                        allow_hidden_task=can_view_reserve,
-                    )
-                    if self.app_view is not None and res.get("desk"):
-                        bridge.invalidate_desk_views(self.app_view, {res["desk"]})
-                    self._send_json(handler, 201 if res["action"] == "created" else 200, res)
-                    return
-
-                if path == "/api/v1/admin/task-ratings/settings":
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = task_ratings.save_label_settings(
-                        self.store,
-                        payload=body,
-                        actor_handle=actor["handle"],
-                        note=body.get("note", ""),
-                    )
-                    if self.app_view is not None:
-                        desks_map = getattr(self.app_view, "DESKS", None) or {}
-                        if desks_map:
-                            bridge.invalidate_desk_views(self.app_view, set(desks_map.keys()))
-                    self._send_json(handler, 200, res)
-                    return
-
-                if path == "/api/v1/agent-exchange/entries":
-                    caller = self._authenticate_mcp_user(handler, require_channel_header=True)
-                    body = self._read_json(handler)
-                    tid = str(body.get("task_id") or "").strip()
-                    if tid and not self.store.task_exists(tid) and self.app_view is not None and hasattr(self.app_view, "gap_desk"):
-                        desk_obj = self.app_view.gap_desk(tid)
-                        if desk_obj is not None:
-                            bridge.ensure_legacy_cut_task_seeded(self.store, desk_obj.slug, desk_obj, tid)
-                    can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
-                    res = agent_exchange.create_entry(
-                        self.store,
-                        task_id=tid,
-                        summary=body.get("summary"),
-                        pr_url=body.get("pr_url"),
-                        author=caller,
-                        model=body.get("model", ""),
-                        harness=body.get("harness", ""),
-                        source_channel=caller.get("source_channel", "mcp"),
-                        can_view_reserve=can_view_reserve,
-                    )
-                    self._send_json(handler, 201, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/exchange", path)
-                if m:
-                    caller = self._authenticate_mcp_user(handler, require_channel_header=True)
-                    body = self._read_json(handler)
-                    tid = m.group(1)
-                    if not self.store.task_exists(tid) and self.app_view is not None and hasattr(self.app_view, "gap_desk"):
-                        desk_obj = self.app_view.gap_desk(tid)
-                        if desk_obj is not None:
-                            bridge.ensure_legacy_cut_task_seeded(self.store, desk_obj.slug, desk_obj, tid)
-                    can_view_reserve = bool(set(caller.get("scopes") or ()) & {"publish", "admin", "super_admin"})
-                    res = agent_exchange.create_entry(
-                        self.store,
-                        task_id=tid,
-                        summary=body.get("summary"),
-                        pr_url=body.get("pr_url"),
-                        author=caller,
-                        model=body.get("model", ""),
-                        harness=body.get("harness", ""),
-                        source_channel=caller.get("source_channel", "mcp"),
-                        can_view_reserve=can_view_reserve,
-                    )
-                    self._send_json(handler, 201, res)
-                    return
-
-                if path == "/api/v1/admin/agent-exchange/settings":
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = agent_exchange.set_enabled(
-                        self.store,
-                        enabled=body.get("enabled"),
-                        actor_handle=actor["handle"],
-                        note=body.get("note", ""),
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-
-                if path == "/api/v1/admin/scoring-tiers":
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = scoring_tiers.save_settings(
-                        self.store,
-                        payload=body,
-                        actor_handle=actor["handle"],
-                        note=body.get("note", ""),
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-
-                if path == "/api/v1/admin/scoring-tiers/preview":
-                    require_auth("admin")
-                    body = self._read_json(handler)
-                    if isinstance(body.get("config"), dict):
-                        try:
-                            cfg = scoring_tiers.validate_config(body["config"])
-                        except ValueError as exc:
-                            raise StoreError("invalid_scoring_tiers", str(exc)) from exc
-                    else:
-                        cfg = scoring_tiers.get_settings(self.store, include_admin_meta=False)
-                    try:
-                        u_pts = int(body.get("user_points", 0))
-                        t_pts = int(body.get("task_raw_points", 0))
-                    except (TypeError, ValueError) as exc:
-                        raise StoreError("invalid_preview_input", "user_points and task_raw_points must be integers") from exc
-                    kind = str(body.get("kind", "prove") or "prove").strip().lower()
-                    self._send_json(
-                        handler,
-                        200,
-                        scoring_tiers.evaluate(cfg, user_points=u_pts, task_raw_points=t_pts, kind=kind),
-                    )
-                    return
-
-                m = re.fullmatch(r"/api/v1/admin/agent-exchange/entries/([^/]+)/delete", path)
-                if m:
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = agent_exchange.admin_delete_entry(
-                        self.store,
-                        entry_id=m.group(1),
-                        actor_handle=actor["handle"],
-                        reason=body.get("reason", body.get("note", "")),
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/admin/agent-exchange/entries/([^/]+)/restore", path)
-                if m:
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = agent_exchange.admin_restore_entry(
-                        self.store,
-                        entry_id=m.group(1),
-                        actor_handle=actor["handle"],
-                        note=body.get("note", body.get("reason", "")),
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-
-                if path == "/api/v1/admin/agent-exchange/mutes":
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = agent_exchange.mute_user(
-                        self.store,
-                        handle=body.get("handle", ""),
-                        actor_handle=actor["handle"],
-                        reason=body.get("reason", ""),
-                        identity_key=body.get("identity_key", ""),
-                        actor_id=body.get("actor_id"),
-                        github_uid=body.get("github_uid"),
-                        duration_hours=body.get("duration_hours"),
-                        expires_at=body.get("expires_at"),
-                    )
-                    self._send_json(handler, 201, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/admin/agent-exchange/mutes/([^/]+)/unmute", path)
-                if m:
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = agent_exchange.unmute_user(
-                        self.store,
-                        target=m.group(1),
-                        actor_handle=actor["handle"],
-                        note=body.get("note", body.get("reason", "")),
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/hard-flag", path)
-                if m:
-                    flagger = self._authenticate_hard_flag_user(handler, require_csrf=True)
-                    body = self._read_json(handler)
-                    tid = m.group(1)
-                    if not self.store.task_exists(tid) and self.app_view is not None and hasattr(self.app_view, "gap_desk"):
-                        desk_obj = self.app_view.gap_desk(tid)
-                        if desk_obj is not None:
-                            bridge.ensure_legacy_cut_task_seeded(self.store, desk_obj.slug, desk_obj, tid)
-                    res = self.store.create_hard_flag(
-                        task_id=tid,
-                        reason_short=body.get("reason_short", body.get("reason")),
-                        model=body.get("model"),
-                        evidence=body.get("evidence", ""),
-                        harness=str(body.get("harness") or ""),
-                        source_channel=str(body.get("source_channel") or flagger.get("source_channel") or "api"),
-                        flagger=flagger,
-                    )
-                    if self.app_view is not None and res.get("desk"):
-                        bridge.invalidate_desk_views(self.app_view, {res["desk"]})
-                    self._send_json(handler, 201, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/hard-flags/([1-9][0-9]*)/review", path)
-                if m:
-                    reviewer = require_auth("publish")
-                    body = self._read_json(handler)
-                    res = self.store.review_hard_flag(
-                        int(m.group(1)),
-                        decision=str(body.get("decision") or ""),
-                        review_note=body.get("review_note", body.get("note", "")),
-                        reviewer=reviewer,
-                    )
-                    credit_legacy = bool(res.pop("_credit_legacy_desk", False))
-                    adj = res.pop("_point_adjustment", None)
-                    if credit_legacy and adj is not None and self.app_view is not None:
-                        adj["flag_id"] = int(m.group(1))
-                        adj_id = bridge.sync_hard_flag_points_to_desk(self.app_view, self.store, adj)
-                        if adj_id is not None and isinstance(res.get("flag"), dict):
-                            res["flag"]["point_adjustment_id"] = adj_id
-                    if self.app_view is not None and res.get("desk"):
-                        bridge.invalidate_desk_views(self.app_view, {res["desk"]})
-                    self._send_json(handler, 200, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/admin/hard-flag-permissions/([^/]+)/restore", path)
-                if m:
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = self.store.restore_hard_flag_permission(
-                        m.group(1),
-                        note=str(body.get("note") or body.get("reason") or ""),
-                        admin_handle=actor["handle"],
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/tasks/([^/]+)/(close|reopen)", path)
-                if m:
-                    actor = require_auth("publish")
-                    body = self._read_json(handler)
-                    res = self.store.set_task_closed(
-                        m.group(1),
-                        closed=(m.group(2) == "close"),
-                        reason=str(body.get("reason", "")),
-                        actor_handle=actor["handle"],
-                        is_admin=("admin" in actor["scopes"]),
-                    )
-                    if self.app_view is not None:
-                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=[m.group(1)])
-                    self._send_json(handler, 200, res)
-                    return
-
-                if path == "/api/v1/routes":
-                    actor = require_auth("publish")
-                    body = self._read_json(handler)
-                    is_admin = "admin" in actor["scopes"]
-                    desk_slug = str(body.get("desk", "goldbach")).strip()
-                    res = self.store.upsert_route(
-                        desk=desk_slug,
-                        route_id=str(body.get("id", "")).strip(),
-                        title_zh=str(body.get("title_zh", "")),
-                        title_en=str(body.get("title_en", "")),
-                        description_zh=str(body.get("description_zh", "")),
-                        description_en=str(body.get("description_en", "")),
-                        feeds=body.get("feeds") or [],
-                        actor_handle=actor["handle"],
-                        is_admin=is_admin,
-                    )
-                    if self.app_view is not None:
-                        bridge.invalidate_desk_views(self.app_view, {desk_slug})
-                    self._send_json(handler, 201 if res.get("status") == "approved" else 202, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/routes/([^/]+)/([^/]+)/(approve|reject)", path)
-                if m:
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = self.store.review_route(
-                        m.group(1),
-                        m.group(2),
-                        approve=(m.group(3) == "approve"),
-                        actor_handle=actor["handle"],
-                        note=str(body.get("note", "")),
-                    )
-                    if self.app_view is not None:
-                        bridge.invalidate_desk_views(self.app_view, {m.group(1)})
-                    self._send_json(handler, 200, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/routes/([^/]+)/([^/]+)/delete", path)
-                if m:
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = self.store.delete_route(
-                        m.group(1),
-                        m.group(2),
-                        actor_handle=actor["handle"],
-                        reason=str(body.get("reason", "")),
-                    )
-                    if self.app_view is not None:
-                        task_route = getattr(self.app_view, "TASK_ROUTE", None)
-                        gap_desks = getattr(self.app_view, "GAP_DESKS", None) or {}
-                        if isinstance(task_route, dict):
-                            for tid, rid in list(task_route.items()):
-                                if rid == m.group(2) and gap_desks.get(tid, m.group(1)) == m.group(1):
-                                    task_route.pop(tid, None)
-                        if res.get("reassigned_tasks"):
-                            bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
-                        bridge.invalidate_desk_views(self.app_view, {m.group(1)})
-                    self._send_json(handler, 200, res)
-                    return
-
-                if path == "/api/v1/desks":
-                    actor = require_auth("publish")
-                    body = self._read_json(handler)
-                    dry_run = bool(body.get("dry_run")) or (q1("dry_run") in ("1", "true", "yes"))
-                    res = self.store.create_desk(
-                        body,
-                        actor_handle=actor["handle"],
-                        is_admin=("admin" in actor["scopes"]),
-                        dry_run=dry_run,
-                    )
-                    if not dry_run and self.app_view is not None and res.get("visibility") == "public":
-                        bridge.invalidate_desk_views(self.app_view, {res["slug"]})
-                    self._send_json(handler, 200 if dry_run else 201, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/desks/([^/]+)/visibility", path)
-                if m:
-                    actor = require_auth("publish")
-                    body = self._read_json(handler)
-                    res = self.store.set_desk_visibility(
-                        m.group(1),
-                        str(body.get("visibility", "")).strip().lower(),
-                        actor_handle=actor["handle"],
-                        reason=str(body.get("reason", "")),
-                        is_admin=("admin" in actor["scopes"]),
-                    )
-                    if self.app_view is not None:
-                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
-                        bridge.invalidate_desk_views(self.app_view, {m.group(1)})
-                    self._send_json(handler, 200, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/desks/([^/]+)/delete", path)
-                if m:
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = self.store.delete_desk(
-                        m.group(1),
-                        actor_handle=actor["handle"],
-                        reason=str(body.get("reason", "")),
-                        hard=bool(body.get("hard")),
-                    )
-                    if self.app_view is not None:
-                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
-                        bridge.invalidate_desk_views(self.app_view, {m.group(1)})
-                    self._send_json(handler, 200, res)
-                    return
-
-                if path == "/api/v1/submissions":
-                    actor = require_auth("submit")
-                    limits = policy.bundle_limits_for_scopes(actor.get("scopes"))
-                    with tempfile.TemporaryDirectory(
-                        prefix=".upload-", dir=self.store.state_dir,
-                    ) as upload_dir:
-                        raw_body_path = Path(upload_dir) / "request-body"
-                        self._read_body_to_path(
-                            handler, raw_body_path, max_bytes=limits.max_bundle_archive_bytes,
-                        )
-                        with raw_body_path.open("rb") as raw_body:
-                            meta, files = _parse_submission_payload(
-                                handler.headers.get("Content-Type", ""), raw_body, qs,
-                                limits=limits, temp_dir=Path(upload_dir),
-                            )
-                        sub_task_id = str(meta.get("task_id", "")).strip()
-                        sub_desk = self.store.get_task_desk(sub_task_id, allow_reserved=True)
-                        if not sub_desk:
-                            raise StoreError("task_not_found", f"task {sub_task_id!r} not found", status=404)
-                        self._enforce_assembly_lock(sub_desk, sub_task_id)
-                        no_prio_hdr = (handler.headers.get("X-Goldbach-No-Priority") or "").strip().lower() in ("1", "true", "yes")
-                        no_prio_meta = str(meta.get("no_priority", "")).strip().lower() in ("1", "true", "yes")
-                        explicit_zero = str(meta.get("priority", "")).strip() == "0"
-                        eff_priority = (
-                            DEFAULT_PRIORITY_QUEUE_LEVEL
-                            if has_priority_queue_scope(actor.get("scopes")) and not (no_prio_hdr or no_prio_meta or explicit_zero)
-                            else 0
-                        )
-                        res = self.store.create_submission(
-                            task_id=sub_task_id,
-                            kind=str(meta.get("kind", "prove")).strip().lower(),
-                            files=files,
-                            actor=actor,
-                            model=str(meta.get("model", "")),
-                            harness=str(meta.get("harness", "")),
-                            harness_version=str(meta.get("harness_version", "")),
-                            reasoning_effort=meta.get("reasoning_effort"),
-                            token_usage=meta.get("token_usage"),
-                            task_time_ms=meta.get("task_time_ms"),
-                            compile_profile=str(meta.get("compile_profile", "")),
-                            priority=eff_priority,
-                        )
-                    for old_jid in res.pop("_superseded_job_ids", ()):
-                        bridge.sync_cancelled_to_desk(
-                            self.app_view,
-                            self.store,
-                            old_jid,
-                            reason="superseded_by_new_submission",
-                            diagnostic="Superseded by newer submission.",
-                        )
-                    for old_v4_id in res.pop("_cancelled_v4_job_ids", ()):
-                        self.ci_v4_dispatcher.cancel_remote_async(old_v4_id, reason="superseded_by_new_submission")
-                    if res.get("ci_backend") == "v4":
-                        self.ci_v4_dispatcher.wake()
-                    try:
-                        sub_task = self.store.get_task(sub_task_id, can_view_reserve=True)
-                        raw_pts = sub_task.get("points")
-                        if isinstance(raw_pts, int):
-                            sp = scoring_tiers.evaluate_for_store(
-                                self.store,
-                                handle=actor["handle"],
-                                task_raw_points=raw_pts,
-                                kind=str(meta.get("kind", "prove")).strip().lower(),
-                            )
-                            res["scoring_preview"] = sp
-                            if sp.get("reduced") and sp.get("warning"):
-                                res["scoring_warning"] = sp["warning"]
-                    except Exception:
-                        pass
-                    self._send_json(handler, 201, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/submissions/([^/]+)/cancel", path)
-                if m:
-                    actor = require_auth("submit")
-                    self._read_body(handler)
-                    res = self.store.cancel_submission(m.group(1), actor=actor)
-                    for jid in res.pop("_cancelled_job_ids", ()):
-                        bridge.sync_cancelled_to_desk(
-                            self.app_view,
-                            self.store,
-                            jid,
-                            reason="cancelled_by_user",
-                            diagnostic="Cancelled by submitter.",
-                        )
-                    for v4_id in res.pop("_cancelled_v4_job_ids", ()):
-                        self.ci_v4_dispatcher.cancel_remote_async(v4_id, reason="cancelled_by_user")
-                    self._send_json(handler, 200, res)
-                    return
-
-                if path == "/api/v1/ci-v4/events":
-                    raw_body = self._read_body(handler)
-                    secret = self.ci_v4_dispatcher.client.token
-                    if not ci_v4.verify_ci_v4_webhook(
-                        secret,
-                        handler.headers.get("X-Goldbach-CI-Timestamp") or "",
-                        handler.headers.get("X-Goldbach-CI-Signature") or "",
-                        raw_body,
-                    ):
-                        raise StoreError("invalid_signature", "invalid CI v4 webhook signature", status=401)
-                    try:
-                        body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                        raise StoreError("invalid_json", f"invalid JSON: {exc}")
-                    if not isinstance(body, dict):
-                        raise StoreError("invalid_json", "JSON body must be an object")
-                    res = self.store.apply_ci_v4_event(body)
-                    self._handle_ci_v4_event_outcome(body, res, raise_on_recovery_busy=True)
-                    self._send_json(handler, 200, res)
-                    return
-
-                if path == "/api/v1/ci-v4/archived":
-                    raw_body = self._read_body(handler)
-                    secret = self.ci_v4_dispatcher.client.token
-                    if not ci_v4.verify_ci_v4_webhook(
-                        secret,
-                        handler.headers.get("X-Goldbach-CI-Timestamp") or "",
-                        handler.headers.get("X-Goldbach-CI-Signature") or "",
-                        raw_body,
-                    ):
-                        raise StoreError("invalid_signature", "invalid CI v4 webhook signature", status=401)
-                    try:
-                        body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                        raise StoreError("invalid_json", f"invalid JSON: {exc}")
-                    if not isinstance(body, dict):
-                        raise StoreError("invalid_json", "JSON body must be an object")
-                    res = self.store.apply_ci_v4_archived(body)
-                    self._handle_ci_v4_archived_outcome(res)
-                    self._send_json(handler, 200, res)
-                    return
-
-                if path == "/api/v1/admin/tokens":
-                    actor = require_token_manager()
-                    body = self._read_json(handler)
-                    res = self.store.issue_token(
-                        handle=str(body.get("handle", "")),
-                        scopes=body.get("scopes") or ["submit"],
-                        label=str(body.get("label", "")),
-                        ttl_seconds=body.get("ttl_seconds"),
-                        issued_by=actor["handle"],
-                    )
-                    self._send_json(handler, 201, res)
-                    return
-
-                m = re.fullmatch(r"/api/v1/admin/tokens/([^/]+)/revoke", path)
-                if m:
-                    actor = require_token_manager()
-                    self._read_body(handler)
-                    ok = self.store.revoke_token(m.group(1), revoked_by=actor["handle"])
-                    self._send_json(handler, 200, {"revoked": ok, "token_id": m.group(1)})
-                    return
-
-                m = re.fullmatch(r"/api/v1/admin/tokens/([^/]+)/scopes", path)
-                if m:
-                    actor = require_token_manager()
-                    body = self._read_json(handler)
-                    raw_scopes = body.get("scopes")
-                    if not isinstance(raw_scopes, list) or not raw_scopes:
-                        raise StoreError("invalid_scopes", "scopes must be a non-empty list")
-                    res = self.store.update_token_scopes(
-                        m.group(1),
-                        [str(s) for s in raw_scopes],
-                        updated_by=actor["handle"],
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-
-                raise StoreError("not_found", f"unknown POST {path}", status=404)
-
-            if method == "PUT":
-                if path == "/api/v1/desk-upload":
-                    self._handle_desk_upload(handler)
-                    return
-                raise StoreError("not_found", f"unknown PUT {path}", status=404)
-
-            if method == "PATCH":
-                m = re.fullmatch(r"/api/v1/tasks/([^/]+)", path)
-                if m:
-                    actor = require_auth("publish")
-                    body = self._read_json(handler)
-                    is_admin = "admin" in actor["scopes"]
-                    res = self.store.update_task_metadata(
-                        m.group(1), body, actor_handle=actor["handle"], is_admin=is_admin
-                    )
-                    old_desk = res.pop("_old_desk", None)
-                    if self.app_view is not None:
-                        if old_desk and old_desk != res.get("desk"):
-                            bridge.migrate_task_records_between_desks(self.app_view, old_desk, res["desk"], m.group(1))
-                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=[m.group(1)])
-                        if old_desk and old_desk != res.get("desk"):
-                            bridge.remove_task_from_desk(self.app_view, old_desk, m.group(1), reason="moved")
-                    self._send_json(handler, 200, res)
-                    return
-                m = re.fullmatch(r"/api/v1/desks/([^/]+)", path)
-                if m:
-                    actor = require_auth("publish")
-                    body = self._read_json(handler)
-                    prev = (
-                        self.store.get_desk(m.group(1), can_view_reserve=True, can_view_deleted=True)
-                        if self.app_view is not None
-                        else None
-                    )
-                    prev_vis = prev.get("visibility") if prev else None
-                    res = self.store.update_desk(
-                        m.group(1),
-                        body,
-                        actor_handle=actor["handle"],
-                        is_admin=("admin" in actor["scopes"]),
-                    )
-                    if self.app_view is not None and (
-                        res.get("visibility") != prev_vis
-                        or ("visibility" in body and body["visibility"] is not None)
-                    ):
-                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
-                        bridge.invalidate_desk_views(self.app_view, {m.group(1)})
-                    self._send_json(handler, 200, res)
-                    return
-                m = re.fullmatch(r"/api/v1/admin/agent-exchange/entries/([^/]+)", path)
-                if m:
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = agent_exchange.admin_update_entry(
-                        self.store,
-                        entry_id=m.group(1),
-                        actor_handle=actor["handle"],
-                        summary=body["summary"] if "summary" in body else agent_exchange._UNSET,
-                        pr_url=body["pr_url"] if "pr_url" in body else agent_exchange._UNSET,
-                        edit_reason=body.get("edit_reason", body.get("note", "")),
-                    )
-                    self._send_json(handler, 200, res)
-                    return
-                raise StoreError("not_found", f"unknown PATCH {path}", status=404)
-
-            if method == "DELETE":
-                m = re.fullmatch(r"/api/v1/tasks/([^/]+)", path)
-                if m:
-                    actor = require_auth("publish")
-                    body = self._read_json(handler)
-                    res = self.store.delete_task(
-                        m.group(1),
-                        actor_handle=actor["handle"],
-                        is_admin=("admin" in actor["scopes"]),
-                        reason=str(body.get("reason", "") or q1("reason", "")),
-                    )
-                    if self.app_view is not None:
-                        bridge.remove_task_from_desk(self.app_view, res["desk"], m.group(1), reason="deleted")
-                    self._send_json(handler, 200, res)
-                    return
-                m = re.fullmatch(r"/api/v1/routes/([^/]+)/([^/]+)", path)
-                if m:
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = self.store.delete_route(
-                        m.group(1),
-                        m.group(2),
-                        actor_handle=actor["handle"],
-                        reason=str(body.get("reason", "") or q1("reason", "")),
-                    )
-                    if self.app_view is not None:
-                        task_route = getattr(self.app_view, "TASK_ROUTE", None)
-                        gap_desks = getattr(self.app_view, "GAP_DESKS", None) or {}
-                        if isinstance(task_route, dict):
-                            for tid, rid in list(task_route.items()):
-                                if rid == m.group(2) and gap_desks.get(tid, m.group(1)) == m.group(1):
-                                    task_route.pop(tid, None)
-                        if res.get("reassigned_tasks"):
-                            bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
-                        bridge.invalidate_desk_views(self.app_view, {m.group(1)})
-                    self._send_json(handler, 200, res)
-                    return
-                m = re.fullmatch(r"/api/v1/desks/([^/]+)", path)
-                if m:
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = self.store.delete_desk(
-                        m.group(1),
-                        actor_handle=actor["handle"],
-                        reason=str(body.get("reason", "") or q1("reason", "")),
-                        hard=bool(body.get("hard")) or (q1("hard") in ("1", "true", "yes")),
-                    )
-                    if self.app_view is not None:
-                        bridge.sync_dynamic_tasks_to_desks(self.app_view, self.store, task_ids=None)
-                        bridge.invalidate_desk_views(self.app_view, {m.group(1)})
-                    self._send_json(handler, 200, res)
-                    return
-                m = re.fullmatch(r"/api/v1/admin/task-ratings/([^/]+)", path)
-                if m:
-                    actor = require_auth("admin")
-                    body = self._read_json(handler)
-                    res = task_ratings.delete_admin_rating(
-                        self.store,
-                        rating_id=m.group(1),
-                        actor_handle=actor["handle"],
-                        reason=body.get("reason") or q1("reason"),
-                    )
-                    if self.app_view is not None and res.get("desk"):
-                        bridge.invalidate_desk_views(self.app_view, {res["desk"]})
-                    self._send_json(handler, 200, res)
-                    return
-                raise StoreError("not_found", f"unknown DELETE {path}", status=404)
-
-            raise StoreError("method_not_allowed", f"method {method} not allowed", status=405)
-
+            dispatch(req)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             handler.close_connection = True
             LOG.debug("control-plane %s %s client disconnected", method, path)
@@ -2085,9 +924,9 @@ class ControlPlane:
         if self.app_view is None:
             raise StoreError("desk_unavailable", "desk bridge unavailable", status=503)
         try:
-            from ..desk.protocol import submission_files_digest, verify_contributor_pass, verify_upload_ticket
+            from ..desk.protocol import verify_contributor_pass, verify_upload_ticket
         except ImportError:
-            from web.desk.protocol import submission_files_digest, verify_contributor_pass, verify_upload_ticket  # type: ignore[no-redef]
+            from web.desk.protocol import verify_contributor_pass, verify_upload_ticket  # type: ignore[no-redef]
 
         raw_body = self._read_body(handler)
         ticket_tok = (handler.headers.get("X-Goldbach-Upload-Ticket") or "").strip()

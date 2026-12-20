@@ -6,15 +6,20 @@ from pathlib import Path
 
 CLI_REPO_URL = "https://github.com/Goldbach-Proofs/goldbach-proofs-cli"
 CLI_RELEASES_URL = f"{CLI_REPO_URL}/releases/latest"
+CLI_VERSION = "2.12.0"
+CLI_PACKAGE_URL = f"{CLI_REPO_URL}/releases/tag/v{CLI_VERSION}"
+CLI_WHEEL = f"goldbach_proofs_cli-{CLI_VERSION}-py3-none-any.whl"
+CLI_SKILLS_ZIP = f"goldbach-skills-{CLI_VERSION}.zip"
+CLI_INSTALL = f"python -m pip install --no-index --no-deps --upgrade ./{CLI_WHEEL}"
 
 
-DEFAULT_SKILLS = (
+BUNDLED_SKILLS = (
     {
         "id": "goldbach-cli",
         "name": "Goldbach Official CLI",
         "category": "cli",
-        "summary_zh": "官方零依赖 CLI：Desk 攻关全流程、submit-gap 多文件压缩包直传（含 refute）、v3 控制面发题/上研究台与本地 MCP 服务",
-        "summary_en": "Official zero-dependency CLI: Desk workflow, submit-gap multi-file archive uploads (prove & refute), v3 control-plane task/desk publishing, and local MCP server",
+        "summary_zh": "安装与诊断 CLI、获取证明或反驳模板、预检、私密提交和按回执查询结果",
+        "summary_en": "Set up the CLI, prepare a proof or refutation, preflight, submit privately and check the receipt",
         "repo": "Goldbach-Proofs/goldbach-proofs-cli",
         "path": ".agents/skills/goldbach-cli",
     },
@@ -22,38 +27,87 @@ DEFAULT_SKILLS = (
         "id": "goldbach-desk-launch",
         "name": "Research Desk Launcher (Skill + MCP)",
         "category": "catalogue",
-        "summary_zh": "管理员本地 Skill + AI + MCP 一键上线新研究台、配置路线、发布首批 Lean 4 命题并完成线上验收（复用发题 publish Token 权限）",
-        "summary_en": "Local Skill + AI + MCP workflow for launching new research desks, routes, and initial Lean 4 tasks using publish-scoped tokens",
+        "summary_zh": "检查研究台草稿、路线和首批题目，获授权后发布并验收。新研究台默认 reserve，公开需显式选择 public",
+        "summary_en": "Validate desk drafts, routes and initial tasks, then publish with permission. New desks default to reserve. Select public explicitly to go live.",
         "repo": "Goldbach-Proofs/goldbach-proofs-cli",
         "path": ".agents/skills/goldbach-desk-launch",
     },
     {
-        "id": "goldbach-research-tasks",
-        "name": "Research Task Publisher",
+        "id": "goldbach-research-loop",
+        "name": "Research Loop",
         "category": "catalogue",
-        "summary_zh": "标准化发布/定题/更新题库与路线图元数据",
-        "summary_en": "Publish, freeze, and update conjecture catalogue and roadmap metadata",
-        "repo": "CGandGameEngineLearner/goldbach-proofs",
-        "path": ".agents/skills/goldbach-research-tasks",
+        "summary_zh": "拆分研究目标、独立复核候选任务、跟踪发布裁决并回接已验证成果",
+        "summary_en": "Decompose a goal, review proposed tasks, track publication verdicts and reuse verified results",
+        "repo": "Goldbach-Proofs/goldbach-proofs-cli",
+        "path": ".agents/skills/goldbach-research-loop",
     },
-    {
-        "id": "goldbach-lean-tools",
-        "name": "Lean 4 Proof & Checking Tools",
-        "category": "lean",
-        "summary_zh": "本地 Lean 4 证明检查、非空性校验与依赖排查工具集",
-        "summary_en": "Local Lean 4 proof checking, non-vacuity audit, and dependency diagnostics",
-        "repo": "CGandGameEngineLearner/goldbach-proofs",
-        "path": ".agents/skills/goldbach-lean-tools",
-    },
+)
+
+PROOF_SKILLS = (
     {
         "id": "goldbach-proof-teams",
         "name": "Multi-Agent Proof Teams",
         "category": "workflow",
-        "summary_zh": "多 Agent 分工协作攻关与子题拆解工作流",
-        "summary_en": "Multi-agent collaborative proof and lemma decomposition workflow",
+        "summary_zh": "按证明依赖分配多人或多 Agent 任务，检查哪些结果能合并。",
+        "summary_en": "Coordinate agents around proof dependencies and check which results combine.",
         "repo": "CGandGameEngineLearner/goldbach-proofs",
         "path": ".agents/skills/goldbach-proof-teams",
     },
+    {
+        "id": "goldbach-lean-tools",
+        "name": "Reusable Lean Modules",
+        "category": "lean",
+        "summary_zh": "把已核验引理整理为可导入的 Lean 模块，检查依赖和公理。",
+        "summary_en": "Turn verified lemmas into reusable Lean modules and audit imports and axioms.",
+        "repo": "CGandGameEngineLearner/goldbach-proofs",
+        "path": ".agents/skills/goldbach-lean-tools",
+    },
+    {
+        "id": "goldbach-result-cards",
+        "name": "Verified Result Cards",
+        "category": "workflow",
+        "summary_zh": "核对公开裁决，区分证明、反驳和拆题，再生成成果卡。",
+        "summary_en": "Verify public verdicts and make a result card distinguishing proofs, refutations and reductions.",
+        "repo": "CGandGameEngineLearner/goldbach-proofs",
+        "path": ".agents/skills/goldbach-result-cards",
+    },
+)
+
+TOOLKIT_SKILLS = (
+    {
+        "id": "goldbach-toolkit",
+        "name": "Community Toolkit Guide",
+        "category": "community-toolkit",
+        "summary_zh": "查找可复用工具，核对适用前提和交付方式。",
+        "summary_en": "Find reusable tools, check assumptions and prepare contributions.",
+        "repo": "goldbach-proofs-resources/goldbach-grh-circle-toolkit",
+        "path": "skills/goldbach-toolkit",
+    },
+    {
+        "id": "lean-ci-memory-precommit",
+        "name": "Lean Memory and Stack Checks",
+        "category": "lean",
+        "summary_zh": "排查本地可编译、干净环境却内存不足或栈溢出的问题。",
+        "summary_en": "Diagnose memory and stack failures in clean builds.",
+        "repo": "goldbach-proofs-resources/goldbach-grh-circle-toolkit",
+        "path": "skills/lean-ci-memory-precommit",
+    },
+    {
+        "id": "twisted-prime-sums",
+        "name": "Twisted Prime Sums",
+        "category": "community-toolkit",
+        "summary_zh": "查找含狄利克雷特征和加性相位的素数和估计，核对 GRH 等假设。",
+        "summary_en": "Find bounds for prime sums with characters and additive phases, and check GRH assumptions.",
+        "repo": "goldbach-proofs-resources/goldbach-grh-circle-toolkit",
+        "path": "skills/twisted-prime-sums",
+    },
+)
+
+DEFAULT_SKILLS = (
+    *BUNDLED_SKILLS,
+    *PROOF_SKILLS,
+    *TOOLKIT_SKILLS,
+    # Keep the collection link for existing clients. It is not an installable CLI skill.
     {
         "id": "goldbach-grh-circle-toolkit",
         "name": "GRH & Circle Method Community Toolkit",
@@ -95,10 +149,12 @@ def render_cli_deprecation_shim(origin: str, *, legacy_name: str = "goldbach.py"
         f"SITE = {origin!r}\n\n"
         "sys.exit(\n"
         f'    "[DEPRECATED] Single-file {legacy_name} hosted on " + SITE + " has been retired.\\n"\n'
-        '    "Clone or download the unified official CLI instead (Desk, submit-gap, and v3 control-plane commands):\\n"\n'
-        '    "  git clone " + CLI_REPO + ".git\\n"\n'
-        '    "  python goldbach-proofs-cli/goldbach_cli.py --help\\n"\n'
-        '    "  python goldbach-proofs-cli/goldbach_cli.py v3 --help\\n"\n'
+        f'    "Download the wheel and SHA256SUMS.txt from {CLI_PACKAGE_URL}. Verify the digest, then run\\n"\n'
+        f'    "  {CLI_INSTALL}\\n"\n'
+        '    "  goldbach-cli --version\\n"\n'
+        '    "  goldbach-cli doctor\\n"\n'
+        '    "  goldbach-cli skills list\\n"\n'
+        '    "For a source checkout, run python goldbach_cli.py --help inside " + CLI_REPO + "\\n"\n'
         '    "Releases: " + CLI_RELEASES + "\\n"\n'
         ")\n"
     )

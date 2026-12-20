@@ -89,7 +89,7 @@ class ClaimMixin:
             "kind": kind,
             "lease": {"token": token, "expires_at": expires, "absolute_expires_at": absolute},
         }
-        if kind != "cut" and (pool := self.reward_pool(conn, gap)):
+        if kind != "cut" and self.reward_pool(conn, gap):
             receipt["arbitration"] = {
                 "other_active_leases": active,
                 "first_accepted_proof_wins": False,

@@ -42,10 +42,25 @@ TASK_SUMMARY_FIELDS = frozenset({
     "hard_flag",
 })
 TASK_CLI_UPGRADE = (
-    "Update Goldbach CLI (git pull in the CLI checkout), then use tasks --compact "
-    "for smaller listings. https://github.com/Goldbach-Proofs/goldbach-proofs-cli"
+    "Install the latest wheel from https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest, run goldbach-cli doctor, then use goldbach-cli tasks --compact "
+    "for smaller listings."
 )
 LEGACY_TASK_PAGE_MAX_BYTES = 256 * 1024
+LEGACY_API_TASKS_RETIRED_BODY = json.dumps(
+    {
+        "error": "endpoint_retired",
+        "reason": "legacy_api_tasks_retired",
+        "replacement": "/api/v1/tasks",
+        "hint": (
+            "Legacy /api/tasks has been retired. Please upgrade goldbach-proofs-cli "
+            "(https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest). Run goldbach-cli auth, then goldbach-cli tasks --compact, or use authenticated "
+            "GET /api/v1/tasks?summary=1 (with Accept-Encoding: gzip and either "
+            "Authorization: Bearer <token> or X-Goldbach-Auth contributor pass); "
+            "fetch individual task details via GET /api/v1/tasks/{task_id}."
+        ),
+    },
+    separators=(",", ":"),
+).encode("utf-8")
 _FAVICON_CACHE: dict[tuple[str, int], bytes] = {}
 
 
@@ -239,54 +254,7 @@ class GetRoutesMixin:
         return self.reply(200, app.version_assets(page).encode(), "text/html")
 
     def _get_api_tasks(self, desk, url):
-        app = self.APP
-        query = parse_qs(url.query, keep_blank_values=True)
-        limit = query.get("limit", ["20"])
-        offset = query.get("offset", ["0"])
-        ready_only = query.get("ready_only", ["0"])
-        include_challenges = query.get("include_challenges", ["0"])
-        full_statement = query.get("full_statement", ["0"])
-        view = query.get("view", ["legacy"])
-        if (
-            not set(query) <= {"limit", "offset", "ready_only", "include_challenges", "full_statement", "view"}
-            or view not in (["legacy"], ["full"], ["compact"])
-            or (view == ["compact"] and full_statement != ["0"])
-            or len(offset) != 1
-            or not re.fullmatch(r"[0-9]{1,6}", offset[0])
-            or len(limit) != 1
-            or not re.fullmatch(r"[1-9][0-9]{0,2}", limit[0])
-            or not 1 <= int(limit[0]) <= 100
-            or any(len(flag) != 1 or flag[0] not in {"0", "1"} for flag in (ready_only, include_challenges, full_statement))
-        ):
-            return self.reply(400, b'{"error":"invalid limit"}')
-        try:
-            payload = app.available_tasks_cached(
-                desk,
-                int(limit[0]),
-                int(offset[0]),
-                ready_only=(ready_only[0] == "1"),
-                include_challenges=(include_challenges[0] == "1"),
-                full_statement=(full_statement[0] == "1"),
-            )
-            if view == ["compact"]:
-                payload["tasks"] = [
-                    {key: value for key, value in task.items() if key in TASK_SUMMARY_FIELDS}
-                    for task in payload["tasks"]
-                ]
-            elif view == ["legacy"]:
-                payload["cli_upgrade"] = TASK_CLI_UPGRADE
-                body = json_bytes(payload)
-                if len(body) <= LEGACY_TASK_PAGE_MAX_BYTES:
-                    return self.public_json_body(body, reuse_encoding=True)
-                payload = {
-                    "problem": payload["problem"],
-                    "tasks": [],
-                    "upgrade_required": True,
-                    "cli_upgrade": TASK_CLI_UPGRADE,
-                }
-            return self.public_json(payload, reuse_encoding=True)
-        except sqlite3.Error:
-            return self.reply(503, b'{"error":"tasks unavailable"}')
+        return self.reply(410, LEGACY_API_TASKS_RETIRED_BODY, cache="public, max-age=3600")
 
     def _get_api_task(self, desk, slug, url):
         app = self.APP
@@ -717,12 +685,16 @@ class GetRoutesMixin:
             signer_uid = int(self.headers.get("X-PM-Uid", ""))
         except ValueError:
             return self.reply(401, b'{"error":"bad_signer"}')
+        if signer_uid <= 0:
+            return self.reply(401, b'{"error":"bad_signer"}')
         unix_time = self.headers.get("X-PM-Time", "")
         signature = self.headers.get("X-PM-Signature", "")
+        if not receiver.signature_headers_valid(unix_time, signature):
+            return self.reply(401, b'{"error":"bad_signature"}')
         db_path = getattr(self.APP, "ADMIN_DB_PATH", None) or getattr(self.APP, "DB", None)
         if db_path is None:
             return self.reply(503, b'{"error":"storage_unavailable"}')
-        with closing(connect_service(db_path, timeout=30, read_only=True)) as db:
+        with closing(connect_service(db_path, timeout=30, read_only=True, pooled_read=True)) as db:
             db.row_factory = sqlite3.Row
             return self._proofmesh_credit_status(db, receiver, desk, submission_id, signer_uid, unix_time, signature)
 

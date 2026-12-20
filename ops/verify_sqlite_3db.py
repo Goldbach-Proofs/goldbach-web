@@ -267,6 +267,9 @@ def verify(root, merged, report):
     report["sha256_before"] = before
     expected = {name: set() for name in AUX}
     global_tables = {name: set(names.split()) for name, (_, names) in GLOBAL.items()}
+    with readonly(inputs["page-views"]) as views:
+        if "account_views_daily" in objects(views, "table"):
+            global_tables["page-views"].add("account_views_daily")
     with readonly(inputs["link-clicks"]) as clicks:
         if objects(clicks, "table") & CLICK_TARGETS:
             global_tables["link-clicks"].update(CLICK_TARGETS)
@@ -298,6 +301,8 @@ def verify(root, merged, report):
                 expected[CORE].update(schema.AGENT_EXCHANGE_TABLES)
             if name == CORE and schema.validate_task_ratings(db):
                 expected[CORE].update(schema.TASK_RATING_TABLES)
+            if name == CORE and schema.validate_papers(db):
+                expected[CORE].update(schema.PAPER_TABLES)
             if name == CORE and schema.validate_proofmesh(db):
                 expected[CORE].update(schema.PROOFMESH_TABLES)
             require(tables == expected[name] | AUX[name], f"{name} 业务表或辅助表清单不符")

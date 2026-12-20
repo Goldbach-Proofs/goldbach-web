@@ -8,7 +8,7 @@
  */
 
 import { fetchHardFlagPermission, invalidateTaskDetail, loadDisclosure, loadTaskDetail, loadTaskPage, submitHardFlag } from './api.mjs';
-import { PAGE_SIZE, lang, locale, repository, strings } from './config.mjs';
+import { PAGE_SIZE, lang, locale, problemFlag, repository, strings } from './config.mjs';
 import { anchor, bindPromptCopy, closedClaimLabel, element, messageRow, reportLabel, runLink, verdictTag } from './dom.mjs';
 import { additionalProofEvidence, cutEvidence, dependencyEvidence, taskClaimMetrics } from './evidence.mjs';
 import { plainTextOf, renderMathIn } from './latex.mjs';
@@ -247,7 +247,7 @@ function renderHardFlagForm(gap) {
       if (!panel.isConnected) return;
       if (!info.authenticated) {
         permNotice.hidden = false;
-        const cliCmd = `python goldbach-proofs-cli/goldbach_cli.py flag-hard ${gap.id} --reason "不超过15字理由" --model MODEL_ID`;
+        const cliCmd = `goldbach-cli flag-hard ${gap.id}${problemFlag} --reason "${lang === 'zh' ? '填写4到15字理由' : 'Short reason'}" --model MODEL_ID`;
         permNotice.textContent = info.auth_state === 'link'
           ? (lang === 'zh'
             ? '请先在账号设置页绑定 GitHub 账号后再在网页提交标记，或在终端运行：' + cliCmd

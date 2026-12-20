@@ -1,0 +1,157 @@
+.monitor {--monitor-gap:16px}
+.monitor-nav,.monitor-toolbar,.monitor-search,.monitor-legend,.monitor-foot,.monitor-warn,.monitor-rate {
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0
+}
+.monitor-nav,.monitor-toolbar,.monitor-foot {justify-content:space-between}
+.monitor-nav {border-bottom:1px solid var(--line);margin-top:-5px;gap:12px}
+.monitor-nav>div:first-child {display:flex;align-items:stretch;gap:22px}
+.monitor-nav button.ghost {padding:10px 1px 14px;border-bottom:2px solid transparent;border-radius:0;color:#667189;gap:7px}
+.monitor-nav button.ghost[aria-pressed=true] {color:var(--accent);border-color:var(--accent);font-weight:650}
+.monitor-nav .actions {padding-bottom:7px}
+.monitor-hint,.monitor-foot {font-size:12.5px;line-height:1.65;color:var(--muted);overflow-wrap:anywhere}
+.monitor-foot {align-items:flex-start}
+.monitor-foot span:first-child {flex:1 1 460px}
+.monitor-toolbar select {max-width:205px}
+.monitor-search {flex-wrap:nowrap;gap:7px}
+.monitor-search input {width:180px;min-width:0}
+.monitor-search button {flex:none}
+.monitor-warn {padding:10px 14px;border-radius:9px;border:1px solid #f8dca6;color:#874800;background:#fff8ea;font-size:13px}
+.monitor-warn button {padding-block:4px;min-height:30px}
+.monitor-toolbar .badge,.monitor-chart .badge {max-width:100%;overflow-wrap:anywhere;white-space:normal}
+.monitor .stat-name {padding-right:32px}
+.monitor .stat-value {overflow-wrap:anywhere;font-size:clamp(26px,2.2vw,34px)}
+.monitor .panel-head a {display:inline-flex;align-items:center;gap:2px;font-size:13px}
+.monitor .panel-head a svg {width:14px;height:14px}
+.monitor-pair,.monitor-config {display:grid;grid-template-columns:minmax(0,2.2fr) minmax(285px,1fr);gap:var(--monitor-gap)}
+.monitor-config {grid-template-columns:minmax(0,1.8fr) minmax(305px,1fr);align-items:start}
+.monitor-side,.monitor-chart {display:flex;flex-direction:column}
+.monitor-pair .panel-head {padding:16px 20px 8px;min-height:54px;border-bottom:none}
+.monitor-side dl {display:grid;gap:12px;align-content:space-between;padding:12px 20px 16px;font-size:13px;flex:1}
+.monitor-side dl div,.monitor-sources>div>div,.monitor-rules>div {
+  display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 12px
+}
+.monitor-side dt {color:#58647d}
+.monitor-side dd {font-weight:600}
+.monitor-side p {padding:12px 20px;border-top:1px solid var(--line);margin-top:auto}
+.monitor-side .text-link {font-size:inherit}
+.monitor-identifier {max-width:360px;min-width:145px;white-space:normal;overflow-wrap:anywhere}
+.monitor table button.text-link {max-width:100%;overflow-wrap:anywhere}
+.monitor table button.text-link svg {width:14px;height:14px;flex:none}
+.monitor-rate {flex-wrap:nowrap;font-size:12px}
+.monitor-rate progress {width:65px;accent-color:#129b84}
+.monitor-rate progress::-webkit-progress-value {background:#129b84}
+.monitor-gain {color:#078664}
+.monitor-loss {color:#c7364d}
+.monitor-sources {padding:12px 20px 18px;font-size:13px;display:grid;gap:14px}
+.monitor-sources progress {width:100%;display:block;margin-top:6px;height:6px}
+
+.monitor-plot {display:flex;flex-direction:column;flex:1;min-width:0;padding:4px 26px 38px 21px}
+.monitor-legend {font-size:12px;color:var(--muted);gap:6px 18px;min-height:23px;margin:2px 0 22px}
+.monitor-legend strong,.monitor-legend b {font-weight:600;color:var(--ink)}
+.monitor-legend i {display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
+.monitor-graph {position:relative;margin-left:41px;min-height:188px;flex:1;cursor:crosshair}
+.monitor-graph>* {pointer-events:none}
+.monitor-graph svg {position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.monitor-graph>i {position:absolute;width:7px;height:7px;border-radius:50%;border:1.5px solid white;transform:translate(-50%,-50%)}
+.monitor-graph>i.active {height:11px;width:11px;border-width:2px;box-shadow:0 1px 5px #141c5130}
+.monitor-cursor {position:absolute;top:0;height:100%;border-left:1px dashed #a7afcb}
+.monitor-y,.monitor-x {position:absolute;color:#778096;font-size:11px;line-height:1;white-space:nowrap}
+.monitor-y {right:calc(100% + 11px);transform:translateY(-50%)}
+.monitor-x {top:calc(100% + 13px);transform:translateX(-50%)}
+.monitor-empty {flex:1;min-height:210px}
+.monitor-rules>div {padding:16px 22px;border-bottom:1px solid var(--line);flex-wrap:nowrap}
+.monitor-rules>div:last-child {border:0}
+.monitor-rules dt {font-size:13px}
+.monitor-rules dd {font-weight:650;font-size:18px;white-space:nowrap}
+.monitor-rules small {font-size:12px;color:var(--muted);font-weight:400}
+.monitor-revision .padded {font-size:13px;color:#525e77;line-height:1.7}
+.monitor-revision .padded span+p {margin-top:12px}
+.monitor-tools>a {display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:12px;
+  border-top:1px solid var(--line);font-size:13px;font-weight:550;color:var(--ink);padding:16px 20px}
+.monitor-tools>a:first-of-type {border:0}
+.monitor-tools>a:hover {color:var(--accent);background:#f9faff}
+.monitor-tools>a>svg {color:var(--muted)}
+.monitor-tools .subline {font-weight:400}
+.monitor-edit small {font-size:12px}
+.monitor-diff {display:flex;flex-wrap:wrap;gap:10px 16px;margin:16px 0;font-size:13px;color:#454c6a;background:#f6f6fc;padding:12px 14px;border-radius:8px}
+.monitor-diff b {color:var(--accent)}
+.monitor-reason {display:grid;gap:6px;font-size:13px;margin-bottom:8px}
+.monitor-reason textarea {min-height:64px}
+@media(max-width:1190px) {
+  .monitor {--monitor-gap:12px}
+  .monitor-nav>div:first-child {gap:15px}
+  .monitor .stat-name {font-size:13px}
+  .monitor-legend {gap:6px 12px}
+  .monitor-toolbar select {max-width:170px}
+}
+@media(max-width:1090px) {
+  .monitor-pair,.monitor-config {grid-template-columns:minmax(0,1fr)}
+  .monitor-side dl {grid-template-columns:repeat(2,minmax(0,1fr));column-gap:26px}
+  .monitor .stat-value {font-size:25px}
+}
+@media(max-width:780px) {
+  .monitor-nav {gap:10px;border:0}
+  .monitor-nav>div:first-child {width:100%;justify-content:space-between;border-bottom:1px solid var(--line)}
+  .monitor-nav .actions {padding:0;justify-content:space-between;width:100%}
+  .monitor-toolbar select {max-width:100%;flex:1 1 90px}
+  .monitor-toolbar>.actions {width:100%}
+  .monitor-search {flex:1 1 270px}
+  .monitor-search input {width:auto;flex:1}
+  .monitor-toolbar .auto {margin-right:0}
+}
+@media(max-width:640px) {
+  .monitor-nav>div:first-child {gap:4px}
+  .monitor-nav button.ghost {font-size:13px;gap:5px;padding-bottom:10px}
+  .monitor-nav button.ghost svg {display:none}
+  .monitor .stat-name {font-size:12px;padding-right:22px}
+  .monitor .stat-value {font-size:24px}
+  .monitor-pair .panel-head {padding:14px 14px 8px;min-height:50px;gap:8px}
+  .monitor-chart .segmented button {padding-inline:7px}
+  .monitor-side dl {grid-template-columns:1fr;gap:9px;padding:8px 14px 12px}
+  .monitor-side p {padding:10px 14px}
+  .monitor-rules>div,.monitor-tools>a {padding:14px}
+  .monitor-plot {padding:3px 22px 33px 13px}
+  .monitor-graph {margin-left:33px;min-height:150px}
+  .monitor-x,.monitor-y {font-size:10px}
+  .monitor-y {right:calc(100% + 7px)}
+  .monitor-hint,.monitor-foot {font-size:12px}
+  .monitor-legend {font-size:11.5px;margin-bottom:17px}
+  .monitor-edit {grid-template-columns:1fr}
+}
+@media(max-width:720px) {
+  .monitor table,.monitor tbody {display:block;white-space:normal}
+  .monitor thead {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .monitor tbody tr {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding:14px 16px;
+    border-top:1px solid var(--line);gap:12px 8px;align-items:center}
+  .monitor tbody td {padding:0;border:0;min-width:0;max-width:none;overflow-wrap:anywhere;font-weight:550}
+  .monitor td[data-label]::before {content:attr(data-label);display:block;font-size:11px;font-weight:400;color:var(--muted);margin-bottom:3px}
+  .monitor td .monitor-rate {font-size:inherit}
+  .monitor td progress {display:none}
+  .monitor table[aria-label="Agent 表现"] td:nth-child(-n+2),.monitor table[aria-label="路由负载"] td:first-child {grid-column:span 2}
+  .monitor table[aria-label="Agent 表现"] td:nth-child(2) {text-align:right}
+  .monitor table[aria-label="Agent 表现"] td:nth-child(7) {grid-column:span 3;display:flex;gap:6px;
+    align-items:baseline;font-size:11px;font-weight:400;color:var(--muted);flex-wrap:wrap}
+  .monitor table[aria-label="Agent 表现"] td:last-child {justify-self:end}
+  .monitor table[aria-label="Agent 每日表现"] td:first-child {grid-column:1/-1}
+  .monitor table[aria-label="入账明细"] td {grid-column:span 2}
+  .monitor table[aria-label="入账明细"] td:nth-child(2) {order:-1}
+  .monitor table[aria-label="入账明细"] td:nth-child(1) {font-size:12px;font-weight:400;text-align:right}
+  .monitor table[aria-label="入账明细"] td:nth-child(4) {grid-column:1/-1;order:1}
+  .monitor table[aria-label="入账明细"] td:nth-child(5) {text-align:right}
+  .monitor table[aria-label="入账明细"] td:last-child {grid-column:1/-1;order:2}
+}
+@media(max-width:490px) {
+  .monitor-graph .monitor-x.secondary {display:none}
+  .monitor-toolbar select {flex:1 1 105px}
+  .monitor-toolbar select[aria-label="积分研究桌"] {order:1;flex-basis:100%}
+  .monitor table[aria-label="Agent 每日表现"] tr {padding-inline:2px}
+}
+@media(max-width:365px) {
+  .monitor-nav button.ghost {font-size:12px}
+  .monitor .stat-name .stat-icon {display:none}
+  .monitor .stat-name {padding:0}
+  .monitor .stat-value {font-size:21px}
+  .monitor tbody tr {padding:12px}
+  .monitor table[aria-label="Agent 表现"] td:nth-child(7) {grid-column:span 2}
+  .monitor table[aria-label="Agent 表现"] td:last-child {grid-column:span 2}
+}

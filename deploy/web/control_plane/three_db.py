@@ -7,6 +7,7 @@ import threading
 import time
 
 from ..desk.three_db_lifecycle import Lifecycle, LifecycleError, _connect
+from .errors import StoreError
 from .store import PlatformStore
 
 
@@ -369,7 +370,6 @@ def sync_task_fences(db, service):
 def bind_submission(db, task, revision, head, handle, kind, module, files, now, *, github_uid=None):
     """Bind the signed upload and its job under the same BEGIN IMMEDIATE."""
     from ..desk.protocol import submission_files_digest
-    from .store import StoreError
 
     allowed_desk_visibility = ('public',) if head else ('public', 'reserve')
     placeholders = ','.join('?' for _ in allowed_desk_visibility)
@@ -422,7 +422,6 @@ def archive_job(store, job_id, module, payload, now):
     """Archive only this job's modules and receipt, atomically with the event ID."""
     import re
     from .bridge import apply_bound_archives_locked
-    from .store import StoreError
 
     db = store._conn
     sha = str(payload.get('commit_sha') or '').strip().lower()

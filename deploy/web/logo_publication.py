@@ -3,7 +3,6 @@ from contextlib import closing, contextmanager
 import json
 import logging
 import os
-import sqlite3
 from .three_db_guard import connect_service
 from threading import Thread
 from urllib.error import HTTPError
@@ -13,6 +12,10 @@ from . import image_cdn, oss_cdn
 
 LOG = logging.getLogger(__name__)
 BATCH = 12
+TRANSIENT_BACKOFF_BASE = 60
+PERMISSION_BACKOFF_BASE = 900
+MAX_RETRY_BACKOFF = 3600
+_FAILURE_STREAKS = {}
 ACTIVE = """s.id=p.logo_id AND s.revision=p.revision AND s.state='approved'
             AND s.participant_duplicate=0 AND s.png IS NOT NULL"""
 PUBLISHED = """EXISTS (SELECT 1 FROM logo_publications p WHERE p.logo_id=sponsor_logos.id
@@ -123,8 +126,9 @@ def retire(db, ident, revision, phase, key, *, drain=False):
             return
     # Persist the next operation before relinquishing ownership. A crash can retry either API.
     if phase != "purge":
-        with db:
-            db.execute("UPDATE logo_publications SET phase='delete' WHERE logo_id=? AND revision=?", (ident, revision))
+        if phase != "delete":
+            with db:
+                db.execute("UPDATE logo_publications SET phase='delete' WHERE logo_id=? AND revision=?", (ident, revision))
         oss_cdn.delete_logo(key)
         with db:
             db.execute("UPDATE logo_publications SET phase='purge' WHERE logo_id=? AND revision=?", (ident, revision))
@@ -175,13 +179,34 @@ def _publication_lock(path):
         yield True
 
 
-def sync_batch(path, render):
+def _retry_delay_and_summary(path, ident, revision, exc):
+    key = (str(path), ident, revision)
+    if len(_FAILURE_STREAKS) >= 4096 and key not in _FAILURE_STREAKS:
+        _FAILURE_STREAKS.clear()
+    streak = _FAILURE_STREAKS.get(key, 0) + 1
+    _FAILURE_STREAKS[key] = streak
+    status_code = getattr(exc, "status_code", None)
+    code = getattr(exc, "code", None)
+    operation = getattr(exc, "operation", None)
+    if status_code in (401, 403):
+        delay = min(MAX_RETRY_BACKOFF, PERMISSION_BACKOFF_BASE * (2 ** min(streak - 1, 3)))
+    else:
+        delay = min(MAX_RETRY_BACKOFF, TRANSIENT_BACKOFF_BASE * (2 ** min(streak - 1, 6)))
+    if operation:
+        detail = " ".join(str(part) for part in (status_code, code) if part) or type(exc).__name__
+        summary = f"{operation}: {detail}"
+    else:
+        summary = type(exc).__name__
+    return delay, summary
+
+
+def _sync_batch(path, render):
     if os.getenv("WEB_ENV") != "production":
-        return 0
+        return 0, 0
     # Blue and green share state. Lock a separate file so uploads never block moderation writes.
     with _publication_lock(path) as acquired:
         if not acquired:
-            return 0
+            return 0, 0
         with closing(connect_service(path)) as db:
             publish, drain = enabled(), draining()
             if publish or drain:
@@ -204,16 +229,26 @@ def sync_batch(path, render):
                 AND (p.retry_at<=? OR (s.id IS NULL AND p.phase NOT IN ('delete','purge')))
                 ORDER BY s.id IS NOT NULL, p.logo_id, p.revision LIMIT ?""",
                              (drain, publish, int(time.time()), BATCH)).fetchall()
+            succeeded = 0
             for ident, revision in due:
                 try:
                     sync_one(db, ident, revision, render, publish, drain)
                 except Exception as exc:
-                    # Signed SDK requests must not appear in logs.
-                    LOG.warning("Logo %s-%s will retry (%s)", ident, revision, type(exc).__name__)
+                    # Signed SDK requests must not appear in logs; only sanitized status/code is logged.
+                    delay, summary = _retry_delay_and_summary(path, ident, revision, exc)
+                    LOG.warning("Logo %s-%s will retry in %ds (%s)", ident, revision, delay, summary)
                     with db:
                         db.execute("UPDATE logo_publications SET retry_at=? WHERE logo_id=? AND revision=?",
-                                   (int(time.time()) + 60, ident, revision))
-            return len(due)
+                                   (int(time.time()) + delay, ident, revision))
+                else:
+                    _FAILURE_STREAKS.pop((str(path), ident, revision), None)
+                    succeeded += 1
+            return len(due), succeeded
+
+
+def sync_batch(path, render):
+    processed, _ = _sync_batch(path, render)
+    return processed
 
 
 def start(path, render, stop):
@@ -227,7 +262,8 @@ def start(path, render, stop):
     def run():
         while not stop.is_set():
             try:
-                if sync_batch(path, render) == BATCH:
+                _, succeeded = _sync_batch(path, render)
+                if succeeded == BATCH:
                     continue
             except Exception as exc:
                 LOG.warning("Logo publisher will retry (%s)", type(exc).__name__)

@@ -43,7 +43,7 @@ function Job({id}: {id:string}) {
     {j.result && <Details title="作业结果" value={j.result}/>}
   </div>
 }
-function SubmissionDetail({id, close}: {id:string; close:()=>void}) {
+export function SubmissionDetail({id, close}: {id:string; close:()=>void}) {
   const {user,isAdmin,go,notify,refresh,request} = useConsole()
   const path = '/api/v1/submissions/'+encodeURIComponent(id)
   const detail = useQuery<Submission>(path)

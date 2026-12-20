@@ -608,7 +608,9 @@ def goldbach_tracks(app):
     digest = hashlib.sha256(
         json.dumps(merged, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:16]
-    return merged, f"{app.RELEASE_SHA[:12]}-{digest}"
+    # Direct server.py runs have no snapshot revision.
+    prefix = app.RELEASE_SHA[:12] if app.RELEASE_SHA else "local"
+    return merged, f"{prefix}-{digest}"
 
 
 def build_task_routes(desks, gaps, problems, goldbach_catalogue):

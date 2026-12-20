@@ -19,6 +19,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 if __package__:
     from . import donations, sponsors
     from .github_identity import GITHUB_DEVICE_URL, GithubProofError, PROOF_FILENAME, new_challenge, proof_text, verify_gist
+    from .web import library, paper_schema
     from .web import community_submissions as community
     from .web.logging_util import emit_event
     from .web.three_db_guard import connect_service
@@ -26,6 +27,7 @@ else:
     import donations
     import sponsors
     from github_identity import GITHUB_DEVICE_URL, GithubProofError, PROOF_FILENAME, new_challenge, proof_text, verify_gist
+    from web import library, paper_schema
     from web import community_submissions as community
     from web.logging_util import emit_event
     from web.three_db_guard import connect_service
@@ -169,6 +171,15 @@ class ZhihuOAuth:
             sponsors.setup(db)
             donations.setup(db)
             community.setup(db)
+            paper_schema.install_sqlite(db)
+
+    def start_paper_writer(self):
+        # Prepared instances also render standby snapshots. Only the promoted
+        # staging writer may install the optional extension on SQLite.
+        if self.prepared and os.getenv("WEB_ENV") == "staging":
+            with closing(self._connect(write=True)) as db:
+                if not hasattr(db, "pg"):
+                    paper_schema.install_sqlite(db)
 
     def public_profiles(self, handles=None):
         if handles is not None and not handles:
@@ -208,23 +219,39 @@ class ZhihuOAuth:
         return digest(token) if token else ""
 
     def renew_cookie(self, headers):
+        return self.page_session(headers)[0]
+
+    def page_session(self, headers):
+        """Reuse the renewal lookup. None means unobserved, an empty subject means guest."""
         if not self.config or headers.get("Host", "").lower() not in CANONICAL_HOSTS:
-            return None
+            return None, None
         token = self.session_token(headers)
         if not token:
-            return None
+            return None, ""
         now = int(time.time())
         sid = digest(token)
         with closing(self._connect(timeout=5, write=True)) as db:
             cutoff = now + LOGIN_LIFETIME - RENEW_INTERVAL
             query = "WHERE sid=? AND subject IS NOT NULL AND expires>? AND expires<=?"
-            if db.execute("SELECT 1 FROM sessions " + query, (sid, now, cutoff)).fetchone():
+            row = db.execute("SELECT subject, expires FROM sessions WHERE sid=? AND subject IS NOT NULL AND expires>?",
+                             (sid, now)).fetchone()
+            if not row:
+                return None, ""
+            if row[1] <= cutoff:
                 with db:
                     renewed = db.execute("UPDATE sessions SET expires=? " + query,
                                          (now + LOGIN_LIFETIME, sid, now, cutoff)).rowcount
                 if renewed:
-                    return session_cookie(token, LOGIN_LIFETIME)
-        return None
+                    return session_cookie(token, LOGIN_LIFETIME), row[0]
+        return None, row[0]
+
+    def linked_subject(self, handle):
+        """Resolve only a current, exact link for a scoped account report."""
+        if not self.config or not handle:
+            return None
+        with closing(connect_service(self.db, read_only=True, pooled_read=True)) as db:
+            row = db.execute("SELECT subject FROM links WHERE lower(handle)=lower(?)", (handle,)).fetchone()
+        return row[0] if row else None
 
     def account_data(self, headers, lang):
         zh = lang == "zh"
@@ -232,11 +259,12 @@ class ZhihuOAuth:
         sid = self.session_id(headers) if headers.get("Host","").lower() in CANONICAL_HOSTS else ""
         if sid:
             with closing(self._connect()) as db:
-                record = db.execute("SELECT profile FROM sessions WHERE sid=? AND expires>? AND subject IS NOT NULL",
+                record = db.execute("SELECT profile,subject FROM sessions WHERE sid=? AND expires>? AND subject IS NOT NULL",
                                     (sid,int(time.time()))).fetchone()
+                access = library.role(db, record[1]) if record else None
             if record:
                 profile = json.loads(record[0])
-                return {"url": url, "label": "设置" if zh else "Settings",
+                return {**({"admin": access} if access else {}), "url": url, "label": "设置" if zh else "Settings",
                         "name": profile["name"], "avatar_url": profile["avatar_url"]}
         return {"url": url + "&entry=home", "label": "知乎登录" if zh else "Zhihu login"}
 
@@ -535,6 +563,7 @@ class ZhihuOAuth:
                             db.execute("DELETE FROM sessions WHERE sid=?", (sid,))
                             sponsors.bootstrap(db, profile, os.environ.get("GOLDBACH_INITIAL_ADMIN_PROFILE"),
                                                os.environ.get("GOLDBACH_INITIAL_ADMIN_UID"))
+                            library.activate(db, profile)
                             new_token = self.session(db, lang, profile)
                             db.commit()
                             self._remember_destination(digest(new_token), step_code)
@@ -589,6 +618,8 @@ class ZhihuOAuth:
                     return "origin_mismatch"
                 return "csrf_mismatch"
 
+            if path == library.PATH:
+                return library.handle(db, row, method, params, valid_csrf)
             if community.is_route(path):
                 if method == "GET" and path == community.DESK:
                     if row and row["subject"]:

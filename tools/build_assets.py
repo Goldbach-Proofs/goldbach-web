@@ -13,7 +13,6 @@ Why bundle into single files instead of runtime multi-file loading?
 import argparse
 import hashlib
 from html import escape as html_escape
-import importlib.util
 import json
 import os
 from pathlib import Path

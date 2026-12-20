@@ -22,7 +22,7 @@ import zlib
 from pathlib import Path
 
 from . import policy
-from .store import StoreError
+from .errors import StoreError
 
 _GBDL1 = b"GBDL\x01"
 _GBDL2 = b"GBDL\x02"
