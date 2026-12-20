@@ -125,6 +125,7 @@ qr_asset = _community.qr_asset
 theme_toggle_button = _community.theme_toggle_button
 RANKINGS_PAGE_SIZE = _share.RANKINGS_PAGE_SIZE
 SHARE_SITES = _share.SHARE_SITES
+share_top_lemmas = _share.share_top_lemmas
 share_recent_lemmas = _share.share_recent_lemmas
 share_site = _share.share_site
 ENDPOINT = _board.ENDPOINT
@@ -783,7 +784,7 @@ class Handler(
         ).encode("utf-8")
         return self.reply(429, payload, retry_after=decision.retry_after, rate_limit=decision)
 
-    def reply(self, status, body, content_type="application/json", language=None, encoding=None, static=False, cache=None, etag=None, vary=False, retry_after=None, rate_limit=None, close_connection=False, disposition=None):
+    def reply(self, status, body, content_type="application/json", language=None, encoding=None, static=False, cache=None, etag=None, vary=False, retry_after=None, rate_limit=None, close_connection=False, disposition=None, *, reason_phrase=None):
         renewed_cookie = None
         if status == 200 and self.command == "GET" and content_type == "text/html":
             try:
@@ -814,7 +815,7 @@ class Handler(
         close_conn = close_connection or _control_plane.should_close_unread_body(self, status)
         if close_conn:
             self.close_connection = True
-        self.send_response(status)
+        self._send_reply_status(status, reason_phrase)
         if close_conn:
             self.send_header("Connection", "close")
         if content_type == "text/html":

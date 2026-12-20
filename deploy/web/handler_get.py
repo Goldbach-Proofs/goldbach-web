@@ -46,19 +46,26 @@ TASK_CLI_UPGRADE = (
     "for smaller listings."
 )
 LEGACY_TASK_PAGE_MAX_BYTES = 256 * 1024
+CLI_UPGRADE_URL = "https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest"
+# Older urllib clients print only HTTPError, discarding the JSON and headers.
+# Use a constant ASCII phrase. Other clients should read the structured body.
+LEGACY_TASKS_STATUS = f"Gone - Upgrade goldbach-proofs-cli to the latest version at {CLI_UPGRADE_URL}"
 LEGACY_API_TASKS_RETIRED_BODY = json.dumps(
     {
         "error": "endpoint_retired",
         "reason": "legacy_api_tasks_retired",
         "replacement": "/api/v1/tasks",
+        "upgrade_url": CLI_UPGRADE_URL,
+        "hint_zh": "旧选题接口已停用。请升级到最新版 goldbach-proofs-cli，运行 goldbach-cli auth 后重试。自写脚本请迁移到 /api/v1/tasks。",
         "hint": (
             "Legacy /api/tasks has been retired. Please upgrade goldbach-proofs-cli "
-            "(https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest). Run goldbach-cli auth, then goldbach-cli tasks --compact, or use authenticated "
+            f"({CLI_UPGRADE_URL}). Run goldbach-cli auth, then goldbach-cli tasks --compact, or use authenticated "
             "GET /api/v1/tasks?summary=1 (with Accept-Encoding: gzip and either "
             "Authorization: Bearer <token> or X-Goldbach-Auth contributor pass); "
             "fetch individual task details via GET /api/v1/tasks/{task_id}."
         ),
     },
+    ensure_ascii=False,
     separators=(",", ":"),
 ).encode("utf-8")
 _FAVICON_CACHE: dict[tuple[str, int], bytes] = {}
@@ -169,6 +176,13 @@ def render_homepage(app, slug, lang, headers):
 class GetRoutesMixin:
     APP = None
 
+    def _send_reply_status(self, status, reason_phrase=None):
+        if reason_phrase is None:
+            return self.send_response(status)
+        if not reason_phrase.isascii() or not reason_phrase.isprintable():
+            raise ValueError("Expected a printable ASCII HTTP reason phrase")
+        return self.send_response(status, reason_phrase)
+
     def public_json(self, payload, cache="public, max-age=10", *, catalogue=False, reuse_encoding=False):
         """Serialize once for live traffic, read-only previews and handoff captures."""
         return self.public_json_body(json_bytes(payload), cache=cache,
@@ -254,7 +268,10 @@ class GetRoutesMixin:
         return self.reply(200, app.version_assets(page).encode(), "text/html")
 
     def _get_api_tasks(self, desk, url):
-        return self.reply(410, LEGACY_API_TASKS_RETIRED_BODY, cache="public, max-age=3600")
+        return self.reply(
+            410, LEGACY_API_TASKS_RETIRED_BODY, cache="public, max-age=3600",
+            reason_phrase=LEGACY_TASKS_STATUS,
+        )
 
     def _get_api_task(self, desk, slug, url):
         app = self.APP
@@ -493,8 +510,6 @@ class GetRoutesMixin:
             return self.reply(400, b'{"error":"invalid rankings query"}')
         try:
             if scope == ["site"]:
-                if mode_param[0] not in {"hour", "all_time"}:
-                    return self.reply(400, b'{"error":"invalid rankings query"}')
                 if desk.three_db_lifecycle is None:
                     return self.reply(503, b'{"error":"site rankings unavailable"}')
                 with app.BOARD_CACHE.refresh_lock:
