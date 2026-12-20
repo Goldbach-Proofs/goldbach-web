@@ -362,14 +362,23 @@
       text(ctx, value, 101, y, sans(30, 700), ink);
     }
     if (lemmas.length) {
-      heading(tr('我的近期证明', 'My recent proofs'), 638);
+      const formatPoints = value => {
+        const num = Number(value);
+        if (!Number.isFinite(num)) return String(value ?? '');
+        const formatted = num.toLocaleString('en-US', {maximumFractionDigits: 2});
+        return (num > 0 ? '+' : '') + formatted + tr(' 分', ' pts');
+      };
+      heading(tr('我的最佳战绩', 'My top proofs'), 638);
       text(ctx, tr('获得积分', 'Points'), 846, 642, sans(19), '#506564', 'right');
       lemmas.forEach((item, i) => {
         const y = 703 + i * 63;
         panel(ctx, 54, y, 150, 38, '#e2eee6', null, 6);
         label(item.desk, 129, y + 8, sans(18), ink, 142, 'center');
-        label(item.brief || item.id, 222, y + 5, sans(23), ink, 496);
-        label((item.points > 0 ? '+' : '') + item.points, 846, y + 4, serif(25), '#007368', 121, 'right');
+        label(item.brief || item.id, 222, y + 5, sans(23), ink, 460);
+        const score = formatPoints(item.points);
+        let scoreSize = 25;
+        while (scoreSize > 16 && width(ctx, score, serif(scoreSize)) > 148) scoreSize -= 1;
+        label(score, 846, y + 4 + (25 - scoreSize) * 0.6, serif(scoreSize), '#007368', 148, 'right');
         ctx.fillStyle = '#deded2';
         ctx.fillRect(54, y + 50, 792, 1);
       });

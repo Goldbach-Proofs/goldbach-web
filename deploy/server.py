@@ -125,6 +125,7 @@ qr_asset = _community.qr_asset
 theme_toggle_button = _community.theme_toggle_button
 RANKINGS_PAGE_SIZE = _share.RANKINGS_PAGE_SIZE
 SHARE_SITES = _share.SHARE_SITES
+share_top_lemmas = _share.share_top_lemmas
 share_recent_lemmas = _share.share_recent_lemmas
 share_site = _share.share_site
 ENDPOINT = _board.ENDPOINT

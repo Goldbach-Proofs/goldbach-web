@@ -178,7 +178,10 @@ class SiteRankings:
         self.desk = desk
 
     def public_status(self):
-        return {"rankings": self.desk.site_rankings(int(time.time())), "agent_rankings": {}}
+        now = int(time.time())
+        if hasattr(self.desk, "site_public_status"):
+            return self.desk.site_public_status(now)
+        return {"rankings": self.desk.site_rankings(now), "agent_rankings": {}}
 
 
 def rankings_page(cache, zhihu, desk, mode, offset, limit):
@@ -214,8 +217,8 @@ def share_site(index, lang):
     }
 
 
-def share_recent_lemmas(desk, handle, lang, limit=3):
-    """The contributor's most recent credited acceptances and re-verified proofs, with published briefs."""
+def share_top_lemmas(desk, handle, lang, limit=3):
+    """The contributor's highest-scoring credited acceptances and re-verified proofs, with published briefs."""
     now = int(time.time())
     with desk.transaction() as conn:
         rows = conn.execute(f"""
@@ -234,7 +237,7 @@ def share_recent_lemmas(desk, handle, lang, limit=3):
                   AND lower(ap.handle) = lower(?)
             )
             SELECT gap, finished_at, points FROM combined
-            ORDER BY finished_at DESC LIMIT ?
+            ORDER BY points DESC, finished_at DESC, gap ASC LIMIT ?
         """, (now, handle, now, handle, now, now, handle, limit)).fetchall()
         lemmas = []
         for row in rows:
@@ -253,12 +256,15 @@ def share_recent_lemmas(desk, handle, lang, limit=3):
     return lemmas
 
 
+share_recent_lemmas = share_top_lemmas
+
+
 def share_card_payload(cache, public, snapshot, identity, lang):
     """Aggregate complete public leaderboards, never the paginated preview rows."""
     handle = identity["handle"].lower()
     totals = {}
     overview = {"desks": len(public), "published": 0, "accepted": 0}
-    recent = []
+    top = []
     for desk, title in public:
         counts = snapshot(desk)["counts"]
         for key in ("published", "accepted"):
@@ -272,7 +278,7 @@ def share_card_payload(cache, public, snapshot, identity, lang):
             total["latest"] = max(total["latest"], row["latest_accepted_at"] or 0)
             total["desks"] += 1
             if key == handle and row["accepted"]:
-                recent.extend(dict(item, desk=title) for item in share_recent_lemmas(desk, handle, lang))
+                top.extend(dict(item, desk=title) for item in share_top_lemmas(desk, handle, lang))
 
     order = sorted(totals, key=lambda key: (-totals[key]["points"], -totals[key]["accepted"],
                                            -totals[key]["latest"], key))
@@ -297,7 +303,15 @@ def share_card_payload(cache, public, snapshot, identity, lang):
         ],
         "desk_count": mine["desks"],
         "overview": overview,
-        "lemmas": sorted(recent, key=lambda item: item["finished_at"], reverse=True)[:3],
+        "lemmas": sorted(
+            top,
+            key=lambda item: (
+                -(item.get("points") or 0),
+                -(item.get("finished_at") or 0),
+                item.get("desk", ""),
+                item.get("id", ""),
+            ),
+        )[:3],
         "achievements": latest_progress(lang),
         "invite": {"url": "https://www.goldbach.tech/" + ("join-zh.txt" if zh else "join.txt")},
         "sites": [share_site(index, lang) for index in range(len(SHARE_SITES))],

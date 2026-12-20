@@ -493,8 +493,6 @@ class GetRoutesMixin:
             return self.reply(400, b'{"error":"invalid rankings query"}')
         try:
             if scope == ["site"]:
-                if mode_param[0] not in {"hour", "all_time"}:
-                    return self.reply(400, b'{"error":"invalid rankings query"}')
                 if desk.three_db_lifecycle is None:
                     return self.reply(503, b'{"error":"site rankings unavailable"}')
                 with app.BOARD_CACHE.refresh_lock:
