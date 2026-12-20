@@ -463,6 +463,43 @@ class HardFlagCoreTests(unittest.TestCase):
                 self.assertEqual(post_st, 404)
                 self.assertEqual(post_data["error"], "not_found")
 
+    def test_public_hard_flag_listing_hides_reserve_tasks_and_reserve_desks(self):
+        task_id = "L-goldbach-hard-case-1"
+        # Create a flag on a public task, then move the task to reserve.
+        st, created = self._call(
+            "POST",
+            f"/api/v1/tasks/{task_id}/hard-flag",
+            {"reason_short": "依赖未证广义黎曼猜想", "model": "claude-opus-4-6"},
+            token=self.alice_tok,
+        )
+        self.assertEqual(st, 201, created)
+
+        # Public listing sees the flag while the task is public.
+        st, pub_before = self._call("GET", "/api/v1/hard-flags?status=active")
+        self.assertEqual(st, 200)
+        self.assertEqual(pub_before["total"], 1)
+        self.assertEqual([f["task_id"] for f in pub_before["flags"]], [task_id])
+
+        # Move task to reserve -> public listing must hide it completely (total=0), reviewer still sees it.
+        self.store.set_task_visibility([task_id], "reserve", actor_handle="admin-user")
+        st, pub_after = self._call("GET", "/api/v1/hard-flags?status=active")
+        self.assertEqual(st, 200)
+        self.assertEqual(pub_after["total"], 0)
+        self.assertEqual(pub_after["flags"], [])
+
+        st, rev_after = self._call("GET", "/api/v1/hard-flags?status=pending_review", token=self.pub_tok)
+        self.assertEqual(st, 200)
+        self.assertEqual(rev_after["total"], 1)
+
+        # Restore task to public, then hide its desk -> public listing must hide it again.
+        self.store.set_task_visibility([task_id], "public", actor_handle="admin-user")
+        with self.store._tx():
+            self.store._conn.execute("UPDATE desks SET visibility = 'reserve' WHERE slug = 'goldbach'")
+        st, pub_hidden_desk = self._call("GET", "/api/v1/hard-flags?status=active")
+        self.assertEqual(st, 200)
+        self.assertEqual(pub_hidden_desk["total"], 0)
+        self.assertEqual(pub_hidden_desk["flags"], [])
+
 
 class HardFlagThreeDbFullSceneTests(unittest.TestCase):
     def _build_three_db_fixture(self, parent: Path) -> tuple[Path, Path, str]:

@@ -45,11 +45,30 @@ def bootstrap(req: Request) -> None:
 def issue_token(req: Request) -> None:
     actor = req.require_token_manager()
     body = req.read_json()
+    raw_handle = body.get("handle", "")
+    if not isinstance(raw_handle, str):
+        raise StoreError("invalid_handle", "handle must be a string")
+    raw_label = body.get("label", "")
+    if raw_label is None:
+        raw_label = ""
+    elif not isinstance(raw_label, str):
+        raise StoreError("invalid_label", "label must be a string")
+    raw_scopes = body.get("scopes")
+    if raw_scopes is None:
+        scopes: list[str] = ["submit"]
+    elif not isinstance(raw_scopes, list) or not raw_scopes or not all(isinstance(s, str) for s in raw_scopes):
+        raise StoreError("invalid_scopes", "scopes must be a non-empty list of strings")
+    else:
+        scopes = raw_scopes
+    raw_ttl = body.get("ttl_seconds")
+    if raw_ttl is not None:
+        if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int) or raw_ttl <= 0:
+            raise StoreError("invalid_ttl", "ttl_seconds must be a positive integer or null")
     res = req.store.issue_token(
-        handle=str(body.get("handle", "")),
-        scopes=body.get("scopes") or ["submit"],
-        label=str(body.get("label", "")),
-        ttl_seconds=body.get("ttl_seconds"),
+        handle=raw_handle,
+        scopes=scopes,
+        label=raw_label,
+        ttl_seconds=raw_ttl,
         issued_by=actor["handle"],
     )
     req.send_json(201, res)
@@ -66,11 +85,11 @@ def update_scopes(req: Request, token_id: str) -> None:
     actor = req.require_token_manager()
     body = req.read_json()
     raw_scopes = body.get("scopes")
-    if not isinstance(raw_scopes, list) or not raw_scopes:
-        raise StoreError("invalid_scopes", "scopes must be a non-empty list")
+    if not isinstance(raw_scopes, list) or not raw_scopes or not all(isinstance(s, str) for s in raw_scopes):
+        raise StoreError("invalid_scopes", "scopes must be a non-empty list of strings")
     res = req.store.update_token_scopes(
         token_id,
-        [str(s) for s in raw_scopes],
+        raw_scopes,
         updated_by=actor["handle"],
     )
     req.send_json(200, res)

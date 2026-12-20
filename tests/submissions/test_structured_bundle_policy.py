@@ -304,6 +304,25 @@ class TestStructuredBundlePolicy(unittest.TestCase):
                 bundles.parse_submission_payload("application/gzip", tar_buf.getvalue(), {})
             self.assertEqual(exc.exception.code, "case_collision_path")
 
+    def test_valid_folder_submission_allows_underscore_helper_names(self):
+        from deploy.web.desk.protocol import submission_files_digest, valid_folder_submission
+
+        entry = "lean/Conjectures/Goldbach/UnderscoreTask.lean"
+        helper = "lean/Conjectures/Goldbach/UnderscoreTask/Helper_1.lean"
+        src_entry = b"import Conjectures.Goldbach.UnderscoreTask.Helper_1\n"
+        src_helper = b"import Mathlib\n"
+        manifest = [
+            {"bytes": len(src_entry), "path": entry, "sha256": hashlib.sha256(src_entry).hexdigest()},
+            {"bytes": len(src_helper), "path": helper, "sha256": hashlib.sha256(src_helper).hexdigest()},
+        ]
+        self.assertTrue(
+            valid_folder_submission(
+                {"files": manifest, "kproof_sha256": None, "source_sha256": submission_files_digest(manifest)},
+                "prove",
+                entry,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
