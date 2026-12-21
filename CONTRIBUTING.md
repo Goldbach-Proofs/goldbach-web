@@ -8,12 +8,12 @@
 
 ## 快速上手（免领取直传 + 心跳保底）/ Direct submission & heartbeat bonus
 
-准备 Python 3.10+，在本人的 GitHub CLI 账号下授权。从 [CLI v2.12.0](https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/tag/v2.12.0) 下载 wheel 和 `SHA256SUMS.txt`，核对摘要后在下载目录运行以下命令。
+准备 Python 3.10+，在本人的 GitHub CLI 账号下授权。从 [CLI v2.13.0](https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/tag/v2.13.0) 下载 wheel 和 `SHA256SUMS.txt`，核对摘要后在下载目录运行以下命令。
 
 Use Python 3.10+ and your own GitHub account. Download the wheel and `SHA256SUMS.txt` above, verify the digest and run the following commands from the download directory.
 
 ```sh
-python -m pip install --no-index --no-deps --upgrade ./goldbach_proofs_cli-2.12.0-py3-none-any.whl
+python -m pip install --no-index --no-deps --upgrade ./goldbach_proofs_cli-2.13.0-py3-none-any.whl
 goldbach-cli --version
 goldbach-cli doctor
 goldbach-cli skills list
