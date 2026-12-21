@@ -23,6 +23,7 @@ def board(req: Request) -> None:
         desk=req.param("desk"),
         label=req.param("label", "all"),
         status=req.param("status", "all"),
+        rarity=req.param("rarity", "all"),
         q=req.param("q") or req.param("query"),
         sort=req.param("sort", "order"),
         limit=req.int_param("limit", 24),
