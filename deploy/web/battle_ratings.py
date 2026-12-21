@@ -319,15 +319,11 @@ def _route_key_for_gap(gap: dict[str, Any]) -> str:
     return str(gap.get("track") or gap.get("program") or "default").strip() or "default"
 
 
-def attach_desk_battle_ratings(
-    gaps: list[dict[str, Any]],
-    *,
-    desk_slug: str,
+def desk_battle_topology(
+    gap_route: dict[str, str], dependencies: dict[str, Iterable[str]],
     tracks: Iterable[dict[str, Any]] | None = None,
-) -> None:
-    """Compute and attach `battle_rating` to every task dict in a desk in O(N)."""
-    if not gaps:
-        return
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Return route degrees and reverse dependency counts for one visible desk."""
 
     route_neighbors: dict[str, set[str]] = defaultdict(set)
     if tracks:
@@ -344,24 +340,10 @@ def attach_desk_battle_ratings(
                         route_neighbors[tid].add(p)
                         route_neighbors[p].add(tid)
 
-    gap_route: dict[str, str] = {}
-    for gap in gaps:
-        gid = str(gap.get("id") or gap.get("task_id") or "")
-        if gid:
-            gap_route[gid] = _route_key_for_gap(gap)
-
     rev_deps: dict[str, int] = defaultdict(int)
-    for gap in gaps:
-        gid = str(gap.get("id") or gap.get("task_id") or "")
+    for gid, parents in dependencies.items():
         g_route = gap_route.get(gid, "")
-        parents = set(_iter_str_ids(gap.get("depends_on")))
-        for sr in gap.get("static_reductions") or ():
-            if isinstance(sr, dict):
-                parents.update(_iter_str_ids(sr.get("inputs")))
-        for cut in gap.get("cuts") or ():
-            if isinstance(cut, dict) and cut.get("status") in ("live", "completed"):
-                parents.update(_iter_str_ids(cut.get("children")))
-        for parent in parents:
+        for parent in set(parents):
             if not parent or parent == gid:
                 continue
             rev_deps[parent] += 1
@@ -370,20 +352,47 @@ def attach_desk_battle_ratings(
                 route_neighbors[p_route].add(g_route)
                 route_neighbors[g_route].add(p_route)
 
+    return {key: len(peers) for key, peers in route_neighbors.items()}, rev_deps
+
+
+def rate_desk_task(
+    gap: dict[str, Any], desk_slug: str, topology: tuple[dict[str, int], dict[str, int]],
+) -> dict[str, Any]:
+    degrees, rev_deps = topology
+    track = str(gap.get("track") or "").strip()
+    return rate_task(
+        gap,
+        desk_slug=desk_slug,
+        route_degree=max(degrees.get(_route_key_for_gap(gap), 0), degrees.get(track, 0)),
+        dependents_count=rev_deps.get(str(gap.get("id") or gap.get("task_id") or ""), 0),
+    )
+
+
+def attach_desk_battle_ratings(
+    gaps: list[dict[str, Any]],
+    *,
+    desk_slug: str,
+    tracks: Iterable[dict[str, Any]] | None = None,
+) -> None:
+    """Compute and attach `battle_rating` to every task dict in a desk in O(N)."""
+    gap_route = {}
+    dependencies = {}
     for gap in gaps:
         gid = str(gap.get("id") or gap.get("task_id") or "")
-        rkey = gap_route.get(gid, "")
-        track_key = str(gap.get("track") or "").strip()
-        deg = max(
-            len(route_neighbors.get(rkey, ())),
-            len(route_neighbors.get(track_key, ())) if track_key else 0,
-        )
-        gap["battle_rating"] = rate_task(
-            gap,
-            desk_slug=desk_slug,
-            route_degree=deg,
-            dependents_count=rev_deps.get(gid, 0),
-        )
+        if gid:
+            gap_route[gid] = _route_key_for_gap(gap)
+        parents = set(_iter_str_ids(gap.get("depends_on")))
+        for sr in gap.get("static_reductions") or ():
+            if isinstance(sr, dict):
+                parents.update(_iter_str_ids(sr.get("inputs")))
+        for cut in gap.get("cuts") or ():
+            if isinstance(cut, dict) and cut.get("status") in ("live", "completed"):
+                parents.update(_iter_str_ids(cut.get("children")))
+        if parents:
+            dependencies[gid] = parents
+    topology = desk_battle_topology(gap_route, dependencies, tracks)
+    for gap in gaps:
+        gap["battle_rating"] = rate_desk_task(gap, desk_slug, topology)
 
 
 def summarize_cards(ratings: Iterable[dict[str, Any] | str]) -> dict[str, Any]:

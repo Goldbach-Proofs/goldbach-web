@@ -744,6 +744,75 @@ def get_task_rating_detail(
     }
 
 
+def _battle_track(row, meta):
+    route = row["route_id"] or ""
+    core = row["desk"] == "goldbach" and route in ("", "default") and row["origin"] == "seed"
+    return str(meta.get("track") or ("" if core else (route or "default")))
+
+
+def _list_json(value):
+    try:
+        values = json.loads(value or "[]")
+    except (TypeError, ValueError):
+        return []
+    return values if isinstance(values, list) else []
+
+
+def battle_input(row, meta):
+    """Keep card inputs independent of the endpoint's response projection."""
+    zh, en = _extract_task_plain(meta)
+    return {
+        "id": row["id"], "desk": row["desk"], "route_id": row["route_id"] or "",
+        "track": _battle_track(row, meta), "program": str(meta.get("program") or ""),
+        "role": _extract_task_role(meta), "status": row["status"] or "open",
+        "plain_zh": zh, "plain_en": en, "challenge_only": _extract_task_challenge_only(meta),
+        "resolved_module": row["resolved_module"], "canonical_submission_id": row["canonical_submission_id"],
+    }
+
+
+def public_battle_rows(db, rows):
+    """Read one narrow graph for the desks on this page, independent of its filters."""
+    desks = sorted({r["desk"] for r in rows if r["visibility"] == r["_desk_visibility"] == "public"})
+    if not desks:
+        return []
+    marks = ",".join("?" for _ in desks)
+    # Only missing/unclassified route IDs need the metadata fallback for an
+    # edge endpoint. Do not fetch statements or hydrate the rest of the desk.
+    return db.execute(f"""
+        SELECT t.desk, t.id, t.route_id, t.origin, t.depends_on_json,
+               CASE WHEN trim(t.route_id) IN ('', 'unclassified') THEN t.metadata_json END AS meta,
+               NULL AS feeds
+        FROM tasks t JOIN desks d ON d.slug=t.desk
+        WHERE t.desk IN ({marks}) AND t.visibility='public' AND d.visibility='public'
+        UNION ALL
+        SELECT r.desk, r.id, NULL, NULL, NULL, NULL, r.feeds_json
+        FROM routes r JOIN desks d ON d.slug=r.desk
+        WHERE r.desk IN ({marks}) AND d.visibility='public' AND r.status='approved'
+    """, (*desks, *desks)).fetchall()
+
+
+def public_battle_topologies(graph):
+    """Build the graph after releasing the reader. Most tasks have no edges."""
+    by_desk = {}
+    for row in graph:
+        desk = row["desk"]
+        if desk not in by_desk:
+            by_desk[desk] = ({}, {}, [])
+        gap_route, dependencies, routes = by_desk[desk]
+        tid = row["id"]
+        if row["feeds"] is not None:
+            routes.append({"id": tid, "feeds": _list_json(row["feeds"])})
+            continue
+        route = (row["route_id"] or "").strip()
+        if not route or route == "unclassified":
+            meta = _parse_task_metadata(row["meta"])
+            route = (_battle_track(row, meta) or meta.get("program") or "default").strip()
+        gap_route[tid] = route or "default"
+        if row["depends_on_json"] not in ("", "[]"):
+            dependencies[tid] = [p for p in _list_json(row["depends_on_json"]) if isinstance(p, str)]
+    return {desk: battle_ratings.desk_battle_topology(*data) for desk, data in by_desk.items()}
+
+
 def list_rating_board(
     store: Any,
     *,
@@ -839,18 +908,13 @@ def list_rating_board(
 
         routes_by_desk: dict[str, list[dict[str, Any]]] = {}
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='routes'").fetchone():
-            rt_sql = "SELECT desk, id, feeds_json FROM routes"
+            rt_sql = "SELECT desk, id, feeds_json FROM routes WHERE status='approved'"
             rt_params: list[Any] = []
             if clean_desk and clean_desk != "all":
-                rt_sql += " WHERE desk = ?"
+                rt_sql += " AND desk = ?"
                 rt_params.append(clean_desk)
             for rr in db.execute(rt_sql, rt_params).fetchall():
-                try:
-                    feeds = json.loads(rr["feeds_json"] or "[]")
-                    if not isinstance(feeds, list):
-                        feeds = []
-                except (TypeError, ValueError):
-                    feeds = []
+                feeds = _list_json(rr["feeds_json"])
                 routes_by_desk.setdefault(str(rr["desk"]), []).append(
                     {"id": str(rr["id"]), "feeds": feeds}
                 )
@@ -903,33 +967,12 @@ def list_rating_board(
         tid = str(row["id"])
         meta = _parse_task_metadata(row["metadata_json"])
         source = _extract_task_source(meta)
-        plain_zh, plain_en = _extract_task_plain(meta)
-        route_id = str(row["route_id"] or "")
-        desk_slug = str(row["desk"])
-        summary = summaries.get(tid) or empty_rating_summary(config=cfg)
-        try:
-            deps = json.loads(row["depends_on_json"] or "[]")
-            if not isinstance(deps, list):
-                deps = []
-        except (TypeError, ValueError):
-            deps = []
-        br_input = {
-            "id": tid,
-            "desk": desk_slug,
-            "route_id": route_id,
-            "track": str(meta.get("track") or ("" if (desk_slug == "goldbach" and route_id in ("", "default") and str(row["origin"] or "") == "seed") else (route_id or "default"))),
-            "program": str(meta.get("program") or ""),
-            "role": _extract_task_role(meta),
-            "status": str(row["status"] or "open"),
-            "plain_zh": plain_zh,
-            "plain_en": plain_en,
-            "depends_on": deps,
-            "challenge_only": _extract_task_challenge_only(meta),
-            "hard_flag": tid in approved_hard_flags,
-            "rating_summary": summary,
-            "resolved_module": row["resolved_module"],
-            "canonical_submission_id": row["canonical_submission_id"],
-        }
+        br_input = battle_input(row, meta)
+        plain_zh, plain_en = br_input["plain_zh"], br_input["plain_en"]
+        route_id, desk_slug = br_input["route_id"], br_input["desk"]
+        br_input["depends_on"] = _list_json(row["depends_on_json"])
+        br_input["hard_flag"] = tid in approved_hard_flags
+        br_input["rating_summary"] = summaries.get(tid) or empty_rating_summary(config=cfg)
         desk_buckets.setdefault(desk_slug, []).append(br_input)
         parsed_rows.append((row, meta, source, plain_zh, plain_en, route_id, br_input))
 

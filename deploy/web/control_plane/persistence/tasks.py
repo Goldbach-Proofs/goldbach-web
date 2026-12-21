@@ -11,7 +11,6 @@ from typing import Any
 from ... import battle_ratings, impact as impact_score
 from .. import _task_batch, _task_reads, policy, task_ratings, verification
 from ..errors import StoreError
-from .schema import _conn_has_hard_flag_tables
 from .tokens import DEFAULT_PRIORITY_QUEUE_LEVEL
 
 
@@ -51,7 +50,18 @@ class TaskMixin:
     def _task_readiness(rank: int) -> str:
         return ("ready", "deps_incomplete", "blocked_refuted")[rank]
 
-    def _hydrate_task(self, row: dict[str, Any], *, now: int | None = None) -> dict[str, Any]:
+    def _catalogue_features(self, db):
+        # Standalone stores install both features in SCHEMA_SQL. Older migrated
+        # cores may omit either, so probe them together on the existing reader.
+        if self.three_db_lifecycle is None:
+            return True, True
+        tables = {r[0] for r in db.execute("""
+            SELECT name FROM sqlite_master WHERE type='table' AND name IN
+                ('task_hard_flags', 'actor_hard_flag_permissions', 'task_ratings')
+        """)}
+        return {"task_hard_flags", "actor_hard_flag_permissions"} <= tables, "task_ratings" in tables
+
+    def _hydrate_task(self, row: dict[str, Any], topologies, *, now: int | None = None) -> dict[str, Any]:
         deps = json.loads(row["depends_on_json"] or "[]")
         imports = json.loads(row["imports_json"] or "[]")
         meta = json.loads(row["metadata_json"] or "{}")
@@ -100,23 +110,18 @@ class TaskMixin:
             "updated_at": row["updated_at"],
             "hard_flag": hard_flag,
         }
-        route_id_str = str(row["route_id"] or "")
-        track_val = str(
-            meta.get("track")
-            or (
-                ""
-                if (
-                    row["desk"] == "goldbach"
-                    and route_id_str in ("", "default")
-                    and str(row["origin"] or "") == "seed"
-                )
-                else (route_id_str or "default")
+        card = task_ratings.battle_input(row, meta)
+        card["hard_flag"] = hard_flag
+        if row["visibility"] == row["_desk_visibility"] == "public":
+            card["rating_count"] = int(row.get("_rated", 0))
+            task_dict["battle_rating"] = battle_ratings.rate_desk_task(
+                card, row["desk"], topologies.get(row["desk"], ({}, {})),
             )
-        )
-        task_dict["battle_rating"] = battle_ratings.rate_task(
-            {**task_dict, "track": track_val},
-            desk_slug=task_dict["desk"],
-        )
+        else:
+            # Operator-only tasks keep their standalone rating.
+            task_dict["battle_rating"] = battle_ratings.rate_task(
+                {**task_dict, "track": card["track"]}, desk_slug=row["desk"],
+            )
         return task_dict
 
     def list_tasks(
@@ -185,11 +190,14 @@ class TaskMixin:
         # Recheck visibility, desk, status and search after ranking. A fresh
         # reader also sees external commits on SQLite's snapshot isolation.
         with self._read_core() as db:
+            flags, ratings = (False, False) if summary else self._catalogue_features(db)
             rows = _task_reads.task_rows(
                 db, clauses, params, page_ids=page_ids,
-                flags=not summary and _conn_has_hard_flag_tables(db), summary=summary, desk=desk,
+                flags=flags, ratings=ratings, summary=summary, desk=desk,
                 exclude_challenges=exclude_challenges,
             )
+            graph = [] if summary else task_ratings.public_battle_rows(db, rows)
+        topologies = task_ratings.public_battle_topologies(graph)
         page = {row["id"]: dict(row) for row in rows}
         for task_id in page_ids:
             row = page.get(task_id)
@@ -204,7 +212,7 @@ class TaskMixin:
                     "challenge_only": bool(row.get("_challenge_only")),
                 })
             else:
-                result["tasks"].append(self._hydrate_task(row, now=now))
+                result["tasks"].append(self._hydrate_task(row, topologies, now=now))
         return result
 
     def get_task(self, task_id: str, *, can_view_reserve: bool = True,
@@ -215,8 +223,9 @@ class TaskMixin:
         elif not can_view_deleted:
             clauses.append("d.visibility!='deleted'")
         with self._read_core(short=True) as db:
+            flags, ratings = self._catalogue_features(db)
             rows = _task_reads.task_rows(
-                db, clauses, [task_id], flags=_conn_has_hard_flag_tables(db), detail=True,
+                db, clauses, [task_id], flags=flags, ratings=ratings, detail=True,
             )
             if not rows:
                 raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
@@ -227,7 +236,8 @@ class TaskMixin:
                 impact_score.task_impact(db, row["desk"], task_id, row["statement_sha256"])
                 if has_proof else None
             )
-        task = self._hydrate_task(row)
+            graph = task_ratings.public_battle_rows(db, rows)
+        task = self._hydrate_task(row, task_ratings.public_battle_topologies(graph))
         task["reductions"] = cuts
         task["verified_proof"] = (
             {key: row["_proof_" + key] for key in _task_reads.PROOF_FIELDS}
