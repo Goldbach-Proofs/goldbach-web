@@ -10,9 +10,9 @@ import json
 from typing import Any
 
 from . import agent_exchange, bridge, policy, task_ratings
-from .store import StoreError
+from .errors import StoreError
 
-SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INFO = {
     "name": "goldbach-agent-exchange-mcp",
     "version": "1.0.0",
@@ -48,6 +48,17 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         "default": "open",
                     },
                     "ready_only": {"type": "boolean", "default": False},
+                    "exclude_challenges": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "When true, omit challenge_only=true tasks from results and total.",
+                    },
+                    "sort": {
+                        "type": "string",
+                        "enum": ["points_desc", "points_asc", "newest", "updated_desc"],
+                        "default": "points_desc",
+                        "description": "Ordering within each readiness tier.",
+                    },
                     "query": {"type": "string", "description": "Keyword search across task_id, statement, and metadata."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
                     "offset": {"type": "integer", "minimum": 0, "default": 0},
@@ -230,6 +241,49 @@ def _tool_definitions() -> list[dict[str, Any]]:
 
 
 TOOLS = _tool_definitions()
+_READ_ONLY_TOOLS = frozenset({
+    "goldbach_list_tasks",
+    "goldbach_get_task",
+    "goldbach_exchange_status",
+    "goldbach_list_task_exchange",
+    "goldbach_get_task_rating",
+    "goldbach_list_task_ratings",
+})
+for _tool in TOOLS:
+    _tool["annotations"] = {"readOnlyHint": _tool["name"] in _READ_ONLY_TOOLS}
+_TOOL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
+    tool["name"]: frozenset((tool.get("inputSchema") or {}).get("properties", {}).keys())
+    for tool in TOOLS
+}
+
+
+def _ensure_legacy_task(store: Any, app_view: Any, task_id: str) -> bool:
+    if not task_id or app_view is None or not hasattr(app_view, "gap_desk"):
+        return False
+    if store.task_exists(task_id):
+        return False
+    desk_obj = app_view.gap_desk(task_id)
+    if desk_obj is not None:
+        return bool(bridge.ensure_legacy_cut_task_seeded(store, desk_obj.slug, desk_obj, task_id))
+    return False
+
+
+def _parse_bool_arg(args: dict[str, Any], key: str, default: bool = False) -> bool:
+    raw = args.get(key)
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise StoreError("invalid_arguments", f"{key} must be a boolean")
+    return raw
+
+
+def _parse_optional_str_arg(args: dict[str, Any], key: str) -> str | None:
+    raw = args.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise StoreError("invalid_arguments", f"{key} must be a string")
+    return raw.strip() or None
 
 
 def _jsonrpc_ok(req_id: Any, result: Any) -> dict[str, Any]:
@@ -274,19 +328,35 @@ def _call_tool(
     can_view_reserve = bool(scopes & {"publish", "admin", "super_admin"})
 
     try:
+        allowed_keys = _TOOL_ALLOWED_ARGS.get(name)
+        if allowed_keys is None:
+            return {"error": "unknown_tool", "message": f"unknown tool: {name}"}, True
+        unknown_keys = sorted(str(k) for k in arguments.keys() if k not in allowed_keys)
+        if unknown_keys:
+            raise StoreError(
+                "invalid_arguments",
+                f"unknown argument(s) for {name}: {', '.join(unknown_keys)}",
+            )
+
         if name == "goldbach_list_tasks":
             limit = _parse_int_arg(arguments, "limit", 20, minimum=1, maximum=100)
             offset = _parse_int_arg(arguments, "offset", 0, minimum=0, maximum=1_000_000)
-            status = str(arguments.get("status") or "open").strip()
+            status = _parse_optional_str_arg(arguments, "status") or "open"
             if status not in ("open", "proved", "refuted", "closed", "all"):
                 raise StoreError("invalid_arguments", f"invalid status: {status!r}")
-            ready_only = bool(arguments.get("ready_only", False))
-            desk = str(arguments.get("desk") or "").strip() or None
-            query = str(arguments.get("query") or "").strip() or None
+            ready_only = _parse_bool_arg(arguments, "ready_only", False)
+            exclude_challenges = _parse_bool_arg(arguments, "exclude_challenges", False)
+            sort = (_parse_optional_str_arg(arguments, "sort") or "points_desc").lower()
+            if sort not in ("points_desc", "points_asc", "newest", "updated_desc"):
+                raise StoreError("invalid_arguments", f"invalid sort: {sort!r}")
+            desk = _parse_optional_str_arg(arguments, "desk")
+            query = _parse_optional_str_arg(arguments, "query")
             res = store.list_tasks(
                 desk=desk,
                 status=None if status == "all" else status,
                 ready_only=ready_only,
+                exclude_challenges=exclude_challenges,
+                sort=sort,
                 query=query,
                 limit=limit,
                 offset=offset,
@@ -319,10 +389,16 @@ def _call_tool(
             return payload, False
 
         if name == "goldbach_get_task":
-            tid = str(arguments.get("task_id") or "").strip()
+            tid = _parse_optional_str_arg(arguments, "task_id") or ""
             if not tid:
                 raise StoreError("invalid_arguments", "task_id is required")
-            task = store.get_task(tid, can_view_reserve=can_view_reserve)
+            try:
+                task = store.get_task(tid, can_view_reserve=can_view_reserve)
+            except StoreError as exc:
+                if exc.status == 404 and _ensure_legacy_task(store, app_view, tid):
+                    task = store.get_task(tid, can_view_reserve=can_view_reserve)
+                else:
+                    raise
             out = dict(task)
             settings = agent_exchange.get_settings(store, include_stats=False)
             if settings["enabled"]:
@@ -356,27 +432,31 @@ def _call_tool(
         if name == "goldbach_list_task_exchange":
             limit = _parse_int_arg(arguments, "limit", 20, minimum=1, maximum=50)
             offset = _parse_int_arg(arguments, "offset", 0, minimum=0, maximum=1_000_000)
-            res = agent_exchange.list_entries(
-                store,
-                task_id=str(arguments.get("task_id") or "").strip() or None,
-                desk=str(arguments.get("desk") or "").strip() or None,
-                query=str(arguments.get("query") or "").strip() or None,
-                author_handle=str(arguments.get("author_handle") or "").strip() or None,
-                pr_repo=str(arguments.get("pr_repo") or "").strip() or None,
+            tid = _parse_optional_str_arg(arguments, "task_id")
+            kw = dict(
+                task_id=tid,
+                desk=_parse_optional_str_arg(arguments, "desk"),
+                query=_parse_optional_str_arg(arguments, "query"),
+                author_handle=_parse_optional_str_arg(arguments, "author_handle"),
+                pr_repo=_parse_optional_str_arg(arguments, "pr_repo"),
                 include_deleted=False,
                 admin_view=False,
                 can_view_reserve=can_view_reserve,
                 limit=limit,
                 offset=offset,
             )
+            try:
+                res = agent_exchange.list_entries(store, **kw)
+            except StoreError as exc:
+                if tid and exc.status == 404 and _ensure_legacy_task(store, app_view, tid):
+                    res = agent_exchange.list_entries(store, **kw)
+                else:
+                    raise
             return res, False
 
         if name == "goldbach_submit_task_exchange":
-            tid = str(arguments.get("task_id") or "").strip()
-            if tid and not store.task_exists(tid) and app_view is not None and hasattr(app_view, "gap_desk"):
-                desk_obj = app_view.gap_desk(tid)
-                if desk_obj is not None:
-                    bridge.ensure_legacy_cut_task_seeded(store, desk_obj.slug, desk_obj, tid)
+            tid = _parse_optional_str_arg(arguments, "task_id") or ""
+            _ensure_legacy_task(store, app_view, tid)
             res = agent_exchange.create_entry(
                 store,
                 task_id=tid,
@@ -391,11 +471,8 @@ def _call_tool(
             return res, False
 
         if name == "goldbach_rate_task":
-            tid = str(arguments.get("task_id") or "").strip()
-            if tid and not store.task_exists(tid) and app_view is not None and hasattr(app_view, "gap_desk"):
-                desk_obj = app_view.gap_desk(tid)
-                if desk_obj is not None:
-                    bridge.ensure_legacy_cut_task_seeded(store, desk_obj.slug, desk_obj, tid)
+            tid = _parse_optional_str_arg(arguments, "task_id") or ""
+            _ensure_legacy_task(store, app_view, tid)
             res = task_ratings.upsert_rating(
                 store,
                 task_id=tid,
@@ -420,17 +497,14 @@ def _call_tool(
             return res, False
 
         if name == "goldbach_get_task_rating":
-            tid = str(arguments.get("task_id") or "").strip()
-            if tid and not store.task_exists(tid) and app_view is not None and hasattr(app_view, "gap_desk"):
-                desk_obj = app_view.gap_desk(tid)
-                if desk_obj is not None:
-                    bridge.ensure_legacy_cut_task_seeded(store, desk_obj.slug, desk_obj, tid)
+            tid = _parse_optional_str_arg(arguments, "task_id") or ""
+            _ensure_legacy_task(store, app_view, tid)
             res = task_ratings.get_task_rating_detail(
                 store,
                 task_id=tid,
                 caller_identity_key=caller["identity_key"],
                 caller_rater_type="ai",
-                caller_model=str(arguments.get("model") or "").strip() or None,
+                caller_model=_parse_optional_str_arg(arguments, "model"),
                 allow_hidden_task=can_view_reserve,
             )
             return res, False
@@ -440,11 +514,11 @@ def _call_tool(
             offset = _parse_int_arg(arguments, "offset", 0, minimum=0, maximum=1_000_000)
             res = task_ratings.list_rating_board(
                 store,
-                desk=str(arguments.get("desk") or "").strip(),
-                label=str(arguments.get("label") or "all").strip(),
-                status=str(arguments.get("status") or "all").strip(),
-                q=str(arguments.get("query") or "").strip(),
-                sort=str(arguments.get("sort") or "order").strip(),
+                desk=_parse_optional_str_arg(arguments, "desk") or "",
+                label=_parse_optional_str_arg(arguments, "label") or "all",
+                status=_parse_optional_str_arg(arguments, "status") or "all",
+                q=_parse_optional_str_arg(arguments, "query") or "",
+                sort=_parse_optional_str_arg(arguments, "sort") or "order",
                 limit=limit,
                 offset=offset,
                 caller_identity_key=caller["identity_key"],
@@ -495,17 +569,24 @@ def handle_mcp_payload(
     if not isinstance(message, dict):
         return 200, _jsonrpc_error(None, -32600, "Invalid Request: JSON object expected")
 
-    method = message.get("method")
+    if message.get("jsonrpc") != "2.0":
+        return 200, _jsonrpc_error(None, -32600, "Invalid Request: jsonrpc must be '2.0'")
+
+    has_id = "id" in message
     req_id = message.get("id")
+    if has_id and req_id is not None and type(req_id) not in (str, int):
+        return 200, _jsonrpc_error(None, -32600, "Invalid Request: id must be a string or integer")
+
+    method = message.get("method")
     params = message.get("params")
     if params is None:
         params = {}
 
     if not isinstance(method, str) or not method:
-        return 200, _jsonrpc_error(req_id, -32600, "Invalid Request: missing method")
+        return 200, _jsonrpc_error(req_id if has_id else None, -32600, "Invalid Request: missing method")
 
     # JSON-RPC notification (no id): acknowledge with HTTP 202 Accepted and no body.
-    if "id" not in message:
+    if not has_id:
         return 202, None
 
     if method == "initialize":

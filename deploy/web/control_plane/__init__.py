@@ -56,5 +56,6 @@ __all__ = [
     "StoreError",
     "bridge",
     "init_control_plane",
+    "should_close_unread_body",
     "policy",
 ]

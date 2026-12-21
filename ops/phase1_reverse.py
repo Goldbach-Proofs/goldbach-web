@@ -32,6 +32,8 @@ def split_database(target, db_path, path, name, desk, totals):
             # lacked verdicts. It may have received its first verdict since.
             schema.create_empty(
                 out, name, include_recovery=True, include_open_gap=bool(desk),
+                include_account_views=name == 'page-views' and 'account_views_daily' in c.tables(target),
+                include_client_views=name == 'page-views' and 'client_views_daily' in c.tables(target),
                 include_click_targets=name == 'link-clicks' and schema.has_click_targets(c.tables(target)),
                 include_mirrored_logos=name == 'contributor-links' and 'mirrored_cdn_logos' in c.tables(target),
                 include_desk_profiles=name == 'platform' and 'desk_profiles' in c.tables(target),

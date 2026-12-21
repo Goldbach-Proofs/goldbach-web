@@ -22,7 +22,7 @@ import zlib
 from pathlib import Path
 
 from . import policy
-from .store import StoreError
+from .errors import StoreError
 
 _GBDL1 = b"GBDL\x01"
 _GBDL2 = b"GBDL\x02"
@@ -114,6 +114,42 @@ def bounded_gzip_decompress(raw: bytes, max_bytes: int = policy.MAX_DECOMPRESSED
         return _read_all(read)
 
 
+def _register_case_safe_path(
+    rel: str,
+    seen_folded: dict[str, str],
+    seen_dirs: dict[str, str],
+    *,
+    is_dir: bool = False,
+    label: str = "bundle",
+) -> None:
+    """Reject case-colliding file or directory paths that break Windows/macOS checkouts."""
+    folded = rel.casefold()
+    existing = seen_folded.get(folded)
+    if existing is not None and existing != rel:
+        raise StoreError(
+            "case_collision_path",
+            f"case-insensitive {label} path collision between {existing!r} and {rel!r}",
+        )
+    for parent in _parent_paths(rel):
+        pfolded = parent.casefold()
+        existing_dir = seen_dirs.get(pfolded)
+        if existing_dir is not None and existing_dir != parent:
+            raise StoreError(
+                "case_collision_path",
+                f"case-insensitive {label} directory collision between {existing_dir!r} and {parent!r}",
+            )
+        seen_dirs[pfolded] = parent
+    if is_dir:
+        existing_dir = seen_dirs.get(folded)
+        if existing_dir is not None and existing_dir != rel:
+            raise StoreError(
+                "case_collision_path",
+                f"case-insensitive {label} directory collision between {existing_dir!r} and {rel!r}",
+            )
+        seen_dirs[folded] = rel
+    seen_folded[folded] = rel
+
+
 def _json_files(raw_body: bytes | Any, limits, *, temp_dir: Path | None = None):
     try:
         raw = raw_body if isinstance(raw_body, bytes) else raw_body.read()
@@ -131,6 +167,8 @@ def _json_files(raw_body: bytes | Any, limits, *, temp_dir: Path | None = None):
     if limits.max_files is not None and len(items) > limits.max_files:
         raise StoreError("too_many_files", f"file count exceeds {limits.max_files}", status=413)
     files: dict[str, bytes | Path] = {}
+    seen_folded: dict[str, str] = {}
+    seen_dirs: dict[str, str] = {}
     total = 0
     temp_index = 0
     for item in items:
@@ -160,6 +198,7 @@ def _json_files(raw_body: bytes | Any, limits, *, temp_dir: Path | None = None):
             )
             if rel in files:
                 raise StoreError("duplicate_path", f"duplicate bundle path {rel!r}")
+            _register_case_safe_path(rel, seen_folded, seen_dirs, label="bundle")
             if limits.max_file_bytes is not None and size > limits.max_file_bytes:
                 raise StoreError("file_too_large", f"{rel} exceeds {limits.max_file_bytes} bytes", status=413)
             total += size
@@ -209,6 +248,8 @@ def _gbdl_files(
         raise StoreError("too_many_files", f"GBDL v2 file count must be 1..{limits.max_files}", status=413)
 
     files = {}
+    seen_folded: dict[str, str] = {}
+    seen_dirs: dict[str, str] = {}
     manifest = []
     total = 0
     for _ in range(count):
@@ -228,6 +269,7 @@ def _gbdl_files(
         rel = _validate_bundle_member_path(rel, directory=False, allow_precompiled=False)
         if rel in files:
             raise StoreError("duplicate_path", f"duplicate GBDL v2 path {rel!r}")
+        _register_case_safe_path(rel, seen_folded, seen_dirs, label="GBDL v2")
         expected = entry[plen:plen + 32]
         size = _U32.unpack_from(entry, plen + 32)[0]
         if limits.max_file_bytes is not None and size > limits.max_file_bytes:
@@ -282,6 +324,8 @@ def parse_ticket_files(raw_body: bytes, ticket: dict[str, Any]) -> dict[str, byt
 def _tar_files(read: _Read, prefix: bytes, limits, *, temp_dir: Path | None = None):
     files: dict[str, bytes | Path] = {}
     seen: dict[str, bool] = {}
+    seen_folded: dict[str, str] = {}
+    seen_dirs: dict[str, str] = {}
     total = file_count = 0
     temp_index = 0
     try:
@@ -298,6 +342,7 @@ def _tar_files(read: _Read, prefix: bytes, limits, *, temp_dir: Path | None = No
                 )
                 if rel in seen:
                     raise StoreError("duplicate_path", f"duplicate tar path {rel!r}")
+                _register_case_safe_path(rel, seen_folded, seen_dirs, is_dir=is_dir, label="tar")
                 if any(parent in seen and not seen[parent] for parent in _parent_paths(rel)):
                     raise StoreError("invalid_path", f"tar path {rel!r} is nested under a file")
                 if not is_dir and any(existing.startswith(rel + "/") for existing in seen):

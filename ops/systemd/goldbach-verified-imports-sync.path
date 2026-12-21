@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch Goldbach verified-imports.json and active socket for changes
+
+[Path]
+PathChanged=/var/lib/private/goldbach-web/control-plane/verified-imports.json
+PathChanged=/opt/goldbach-web-compose/active.sock
+Unit=goldbach-verified-imports-sync.service
+
+[Install]
+WantedBy=multi-user.target

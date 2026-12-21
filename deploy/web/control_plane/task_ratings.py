@@ -20,7 +20,8 @@ import secrets
 import time
 from typing import Any
 
-from . import policy
+from . import _task_reads, policy
+from .errors import StoreError
 
 
 TASK_RATINGS_TABLE_NAMES = ("task_ratings",)
@@ -71,8 +72,6 @@ def _has_settings_table(db: Any) -> bool:
 
 def _ensure_settings_table_locked(conn: Any) -> None:
     import sqlite3
-    from .store import StoreError
-
     if _has_settings_table(conn):
         return
     if not isinstance(conn, sqlite3.Connection):
@@ -206,8 +205,6 @@ def save_label_settings(
     actor_handle: str,
     note: Any = "",
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     try:
         cfg = validate_label_config(payload)
     except ValueError as exc:
@@ -501,8 +498,6 @@ def upsert_rating(
     allow_hidden_task: bool = False,
 ) -> dict[str, Any]:
     """Create or update a task rating (1..5 stars + optional <=100-char private feedback)."""
-    from .store import StoreError
-
     clean_task_id = str(task_id or "").strip()
     if not clean_task_id or not policy.TASK_ID_RE.fullmatch(clean_task_id):
         raise StoreError("invalid_task_id", f"invalid task_id: {clean_task_id!r}", status=400)
@@ -677,8 +672,6 @@ def get_task_rating_detail(
     allow_hidden_task: bool = False,
 ) -> dict[str, Any]:
     """Return public rating summary for a task plus the caller's own rating(s) if signed in."""
-    from .store import StoreError
-
     clean_task_id = str(task_id or "").strip()
     if not clean_task_id or not policy.TASK_ID_RE.fullmatch(clean_task_id):
         raise StoreError("invalid_task_id", f"invalid task_id: {clean_task_id!r}", status=400)
@@ -764,8 +757,6 @@ def list_rating_board(
     caller_rater_type: str = "human",
 ) -> dict[str, Any]:
     """Return paginated public task rating board (strictly excluding others' private feedback)."""
-    from .store import StoreError
-
     clean_desk = str(desk or "").strip().lower()
     clean_label = str(label or "").strip().lower()
     if clean_label and clean_label != "all" and clean_label not in LABEL_DEFINITIONS:
@@ -820,7 +811,7 @@ def list_rating_board(
             f"""
             SELECT
                 t.id, t.desk, t.route_id, t.status, t.origin,
-                t.points_base, t.metadata_json,
+                t.points_base, t.opened_at, t.updated_at, t.metadata_json,
                 t.author_handle, t.created_at,
                 d.title_zh AS desk_title_zh, d.title_en AS desk_title_en
             FROM tasks t
@@ -857,12 +848,13 @@ def list_rating_board(
                 if tid not in my_by_task:
                     my_by_task[tid] = _format_self_rating(r)
 
+    now = int(time.time())
     label_counts = {k: 0 for k in LABEL_DEFINITIONS}
     total_ratings = 0
     human_ratings = 0
     ai_ratings = 0
     rated_tasks = 0
-    weighted_sum = 0.0
+    star_sum_total = 0
 
     items: list[dict[str, Any]] = []
     for seq_index, row in enumerate(task_rows, start=1):
@@ -886,10 +878,16 @@ def list_rating_board(
             total_ratings += rc
             human_ratings += int(summary["human_count"])
             ai_ratings += int(summary["ai_count"])
-            weighted_sum += float(summary["avg_stars"] or 0.0) * rc
+            dist = summary.get("distribution") or {}
+            star_sum_total += sum(s * int(dist.get(str(s), 0)) for s in range(1, 6))
 
         if clean_label and clean_label != "all" and summary["label_key"] != clean_label:
             continue
+
+        row_status = str(row["status"] or "open")
+        opened_at = int(row["opened_at"] or now)
+        effective_now = now if row_status == "open" else int(row["updated_at"] or opened_at)
+        dynamic_points = max(1, int(row["points_base"] or 1)) + max(0, effective_now - opened_at) // _task_reads.POINT_STEP_SECONDS
 
         items.append(
             {
@@ -900,11 +898,11 @@ def list_rating_board(
                 "desk_title_en": str(row["desk_title_en"] or row["desk_title_zh"] or row["desk"]),
                 "route_id": route_id,
                 "role": _extract_task_role(meta),
-                "status": str(row["status"] or "open"),
+                "status": row_status,
                 "origin": str(row["origin"] or "seed"),
                 "plain_zh": plain_zh,
                 "plain_en": plain_en,
-                "points": int(row["points_base"] or 1),
+                "points": dynamic_points,
                 "challenge_only": _extract_task_challenge_only(meta),
                 "source": source,
                 "rating_summary": summary,
@@ -961,7 +959,7 @@ def list_rating_board(
             "total_ratings": total_ratings,
             "human_ratings": human_ratings,
             "ai_ratings": ai_ratings,
-            "overall_avg_stars": round(weighted_sum / total_ratings, 2) if total_ratings > 0 else None,
+            "overall_avg_stars": round(star_sum_total / total_ratings, 2) if total_ratings > 0 else None,
             "label_counts": label_counts,
         },
         "label_config": cfg,
@@ -984,8 +982,6 @@ def list_admin_ratings(
     offset: int = 0,
 ) -> dict[str, Any]:
     """Admin-only view with full rater identity, channel/model provenance, task origin, and private feedback."""
-    from .store import StoreError
-
     clean_desk = str(desk or "").strip().lower()
     clean_task = str(task_id or "").strip()
     clean_rater = str(rater_type or "").strip().lower()
@@ -1195,8 +1191,6 @@ def delete_admin_rating(
     reason: Any = "",
 ) -> dict[str, Any]:
     """Soft-delete a rating from admin console and record an audit log entry."""
-    from .store import StoreError
-
     clean_id = str(rating_id or "").strip()
     if not clean_id:
         raise StoreError("invalid_rating_id", "rating_id is required", status=400)

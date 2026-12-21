@@ -176,15 +176,19 @@ def has_telemetry(conn, table):
     return bool(present)
 
 
-def create_empty(conn, name, *, include_recovery=False, include_click_targets=False,
+def create_empty(conn, name, *, include_recovery=False, include_click_targets=False, include_account_views=False,
                  include_mirrored_logos=False, include_desk_profiles=False, include_hard_flags=False,
                  include_agent_exchange=False, include_task_ratings=False, include_open_gap=False,
-                 include_telemetry=False):
+                 include_telemetry=False, include_client_views=False):
     """Create a schema-only fixture matching the 2026-12-08 source or its dev upgrade."""
     if name not in ALL_SOURCES:
         raise ValueError(f"未知源库 {name}")
     if name not in ALL_DESKS:
         conn.executescript(_sections()[name])
+        if name == "page-views" and include_account_views:
+            conn.executescript(_sections()["account-views"])
+        if name == "page-views" and include_client_views:
+            conn.executescript(_sections()["client-views"])
         if name == "link-clicks" and include_click_targets:
             conn.executescript(_sections()["click-targets"])
         if name == "contributor-links" and include_mirrored_logos:
@@ -386,6 +390,10 @@ def validate(conn, name):
         raise ValueError(f"未知源库 {name}")
     actual = _catalog(conn)
     sections = [name]
+    if name == "page-views" and ("table", "account_views_daily") in actual:
+        sections.append("account-views")
+    if name == "page-views" and ("table", "client_views_daily") in actual:
+        sections.append("client-views")
     if name == "link-clicks" and has_click_targets(t for kind, t in actual if kind == "table"):
         sections.append("click-targets")
     if name == "contributor-links" and ("table", "mirrored_cdn_logos") in actual:

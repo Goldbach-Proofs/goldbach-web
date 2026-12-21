@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Goldbach hourly traffic and billing collector every minute
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=goldbach-traffic-billing.service
+
+[Install]
+WantedBy=timers.target

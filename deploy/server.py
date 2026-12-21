@@ -1,10 +1,8 @@
 """Goldbach web application bootstrap, state wiring, HTTP handler, and TLS server."""
 
-from contextlib import closing
 from functools import lru_cache
 import gzip
 import hashlib
-import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -16,6 +14,7 @@ import ssl
 import sys
 from threading import BoundedSemaphore, Event, Thread
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 import time
 from urllib.parse import parse_qs
 
@@ -35,10 +34,8 @@ except Exception:
 # Keep each site in one import namespace. Mixed imports duplicate dependency
 # indexes, exception classes, connection pools and process-level locks.
 if __package__:
-    from . import donations, qr, reductions, sponsors
-    from .desk import Desk, QUEUE_BATCH, WORKBENCH_WINDOW, canonical_handle, model_catalog_payload
-    from .github_identity import GithubDeviceAuth, GithubProofError
-    from .landau import BASELINE, exponent_record
+    from . import desk as _desk, donations, github_identity as _identity, landau as _landau
+    from . import qr as qr, reductions, sponsors
     from .presence import SitePresence
     from .zhihu_oauth import BASE as ZHIHU_PATH, ZhihuOAuth
     from .web import (
@@ -63,12 +60,12 @@ if __package__:
         storage as _storage,
     )
 else:
-    from desk import Desk, QUEUE_BATCH, WORKBENCH_WINDOW, canonical_handle, model_catalog_payload
+    import desk as _desk
     import donations
-    from github_identity import GithubDeviceAuth, GithubProofError
-    from landau import BASELINE, exponent_record
+    import github_identity as _identity
+    import landau as _landau
     from presence import SitePresence
-    import qr
+    import qr as qr
     import reductions
     import sponsors
     from zhihu_oauth import BASE as ZHIHU_PATH, ZhihuOAuth
@@ -101,6 +98,15 @@ def _gzip_task_listing(body):
 
 
 # Re-exported constants and pure helpers for backward compatibility.
+Desk = _desk.Desk
+QUEUE_BATCH = _desk.QUEUE_BATCH
+WORKBENCH_WINDOW = _desk.WORKBENCH_WINDOW
+canonical_handle = _desk.canonical_handle
+model_catalog_payload = _desk.model_catalog_payload
+GithubDeviceAuth = _identity.GithubDeviceAuth
+GithubProofError = _identity.GithubProofError
+BASELINE = _landau.BASELINE
+exponent_record = _landau.exponent_record
 ADMIN_ASSETS = _storage.ADMIN_ASSETS
 ASSETS = _storage.ASSETS | ADMIN_ASSETS
 TRACK_KEYS = _storage.TRACK_KEYS
@@ -119,6 +125,7 @@ qr_asset = _community.qr_asset
 theme_toggle_button = _community.theme_toggle_button
 RANKINGS_PAGE_SIZE = _share.RANKINGS_PAGE_SIZE
 SHARE_SITES = _share.SHARE_SITES
+share_top_lemmas = _share.share_top_lemmas
 share_recent_lemmas = _share.share_recent_lemmas
 share_site = _share.share_site
 ENDPOINT = _board.ENDPOINT
@@ -146,6 +153,16 @@ problem_formula = _pages.problem_formula
 
 class _ModuleView:
     """Live view over this module instance's globals, safe under dynamic spec_from_file_location reloads."""
+
+    if TYPE_CHECKING:
+        from collections.abc import Callable
+
+        # ops/runtime.py injects the catalogue before loading a three-DB site.
+        MERGED_CATALOGUES: dict[str, dict]
+        DESK_CATALOGUE: Callable[[object, str], dict[str, dict]]
+        # _publish_desks replaces these together with the active desk collection.
+        TASK_ROUTE: dict[str, str]
+        BOARD_CACHE: _board.BoardCache
 
     __slots__ = ("_ns",)
 
@@ -195,8 +212,8 @@ if THREE_DB_DIR:
     else:
         from web.desk.three_db_lifecycle import Lifecycle
     _DESK_WORKSPACE = Lifecycle(THREE_DB_DIR)
-    GOLDBACH_CATALOGUE = MERGED_CATALOGUES["goldbach"]
-    PROBLEMS = {slug: doc for slug, doc in MERGED_CATALOGUES.items() if slug != "goldbach"}
+    GOLDBACH_CATALOGUE = _APP.MERGED_CATALOGUES["goldbach"]
+    PROBLEMS = {slug: doc for slug, doc in _APP.MERGED_CATALOGUES.items() if slug != "goldbach"}
 else:
     GOLDBACH_CATALOGUE = json.loads((CATALOGUE_ROOT / "gaps.json").read_text(encoding="utf-8"))
     PROBLEMS = json.loads(PROBLEM_FILE.read_text(encoding="utf-8")) if PROBLEM_FILE.exists() else {}
@@ -286,7 +303,8 @@ if ANALYTICS is None:
 
 
 CERTIFICATE_JOBS = (_certificate_jobs.CertificateJobs(STATE_ROOT / 'certificate-copy.sqlite3',
-                                                     _certificate_copy.generate_copy)
+                                                     _certificate_copy.generate_copy,
+                                                     on_event=_logging_util.emit_event)
                     if os.getenv('MINIMAX_MPLAN_API_KEY', '').strip() else None)
 _CERTIFICATE_THREAD = None
 
@@ -337,15 +355,26 @@ def _run_certificate_jobs():
                     continue
                 try:
                     following = discover_certificate_jobs(desk, cursor)
-                except (sqlite3.Error, ValueError):
-                    _logging_util.emit_event('certificate_discovery_error', level='ERROR', desk=slug)
+                except Exception as exc:
+                    _logging_util.emit_event(
+                        'certificate_discovery_error',
+                        level='ERROR',
+                        desk=slug,
+                        error_type=type(exc).__name__,
+                    )
                     scans[slug] = (cursor, time.monotonic() + 30)
                 else:
                     scans[slug] = (following, 0) if following is not None else ((0, 0), time.monotonic() + 30)
             if CERTIFICATE_JOBS.run_once(resolve=resolve_certificate_copy, stop=_PRESENCE_STOP):
                 continue
-        except (sqlite3.Error, ValueError):
-            _logging_util.emit_event('certificate_worker_error', level='ERROR')
+        except Exception as exc:
+            _logging_util.emit_event(
+                'certificate_worker_error',
+                level='ERROR',
+                error_type=type(exc).__name__,
+            )
+            _PRESENCE_STOP.wait(5)
+            continue
         _PRESENCE_STOP.wait(2)
 
 
@@ -431,7 +460,7 @@ def _publish_desks(desks, problems, routes):
 
 def _seed_projection():
     """Restore hidden seed rows from the approved catalogue, including route and order."""
-    docs = DESK_CATALOGUE(CONTROL_PLANE.store._conn, "goldbach")
+    docs = _APP.DESK_CATALOGUE(CONTROL_PLANE.store._conn, "goldbach")
     gold, problems = _dep_overlay.apply_dependency_overlay(docs.pop("goldbach"), docs, DEPENDENCY_OVERLAY)
     rows = {slug: {gap["id"]: gap for gap in doc["gaps"]} for slug, doc in {"goldbach": gold, **problems}.items()}
     desks = {slug: SimpleNamespace(gaps=gaps) for slug, gaps in rows.items()}
@@ -490,7 +519,7 @@ def _stage_desk_upsert(slug, doc):
         # and failed legacy transactions never leave orphan SQLite files on disk.
         desks = dict(DESKS)
         problems = dict(PROBLEMS)
-        routes = dict(TASK_ROUTE)
+        routes = dict(_APP.TASK_ROUTE)
         candidate = _make_desk(slug, doc["gaps"], sync_catalogue=False)
         if candidate.gaps.keys() & GAP_DESKS.keys():
             raise ValueError("duplicate public task")
@@ -504,7 +533,7 @@ def _stage_desk_upsert(slug, doc):
 def _stage_desk_visibility(slug, visibility, *, profile_override=None):
     desks = dict(DESKS)
     problems = dict(PROBLEMS)
-    routes = dict(TASK_ROUTE)
+    routes = dict(_APP.TASK_ROUTE)
     if visibility == "public":
         try:
             if not re.fullmatch(r"[a-z]+(?:-[a-z]+)*", slug) or slug == DB.stem:
@@ -512,7 +541,7 @@ def _stage_desk_visibility(slug, visibility, *, profile_override=None):
             if THREE_DB_DIR:
                 # Use the same pinned catalogue and overlay as cold startup. This is a
                 # read-only preflight; failed promotion must not create legacy files.
-                docs = DESK_CATALOGUE(CONTROL_PLANE.store._conn, slug)
+                docs = _APP.DESK_CATALOGUE(CONTROL_PLANE.store._conn, slug)
                 _, enriched = _dep_overlay.apply_dependency_overlay({}, {slug: docs[slug]}, DEPENDENCY_OVERLAY)
                 doc = dict(enriched[slug])
                 if profile_override:
@@ -590,37 +619,37 @@ CONTROL_PLANE.store.stage_desk_visibility = _stage_desk_visibility
 
 
 attach_zhihu_profiles = lambda rows: _share.attach_zhihu_profiles(ZHIHU, rows)
-rankings_snapshot = lambda desk: _share.rankings_snapshot(BOARD_CACHE, desk)
-rankings_page = lambda desk, mode, offset, limit: _share.rankings_page(BOARD_CACHE, ZHIHU, desk, mode, offset, limit)
+rankings_snapshot = lambda desk: _share.rankings_snapshot(_APP.BOARD_CACHE, desk)
+rankings_page = lambda desk, mode, offset, limit: _share.rankings_page(_APP.BOARD_CACHE, ZHIHU, desk, mode, offset, limit)
 def share_card_payload(desk, identity, lang):
     hidden = _pages.hidden_desks(_APP)
     profiles = {"goldbach": _pages.GOLDBACH_PROFILE, **PROBLEMS}
     public = [(item, profiles[slug]["title"][lang]) for slug, item in DESKS.items()
               if slug in profiles and slug not in hidden]
-    return _share.share_card_payload(BOARD_CACHE, public, board_snapshot, identity, lang)
+    return _share.share_card_payload(_APP.BOARD_CACHE, public, board_snapshot, identity, lang)
 
 
 research_status = lambda desk=DESK, *, compact=False, board=False, index=False: _board.research_status(
     _APP, desk, compact=compact, board=board, index=index
 )
-invalidate_desk_cache = lambda desk, *, verdicts=False, soft=False: BOARD_CACHE.invalidate(
+invalidate_desk_cache = lambda desk, *, verdicts=False, soft=False: _APP.BOARD_CACHE.invalidate(
     desk, verdicts=verdicts, desks=DESKS, soft=soft
 )
-invalidate_rejection = lambda desk: BOARD_CACHE.invalidate_rejection(desk, DESKS)
-desk_claim_counts = lambda desk: _board.desk_claim_counts(BOARD_CACHE, desk)
+invalidate_rejection = lambda desk: _APP.BOARD_CACHE.invalidate_rejection(desk, DESKS)
+desk_claim_counts = lambda desk: _board.desk_claim_counts(_APP.BOARD_CACHE, desk)
 board_snapshot_bundle = lambda desk: _board.board_snapshot_bundle(_APP, desk)
 board_snapshot = lambda desk: _board.board_snapshot(_APP, desk)
 available_tasks_cached = lambda desk, limit, offset=0, **kw: _board.available_tasks_cached(_APP, desk, limit, offset, **kw)
 task_detail_cached = lambda desk, gap_id: _board.task_detail_cached(_APP, desk, gap_id)
 map_route = lambda desk, gap: _board.map_route(DESK, desk, gap)
 board_overview = lambda desk, data, lang=None, known_tracks=None: _board.board_overview(
-    DESK, desk, data, lang=lang, known_tracks=known_tracks, cache=BOARD_CACHE, atlas=_ATLAS_PUBLISHER
+    DESK, desk, data, lang=lang, known_tracks=known_tracks, cache=_APP.BOARD_CACHE, atlas=_ATLAS_PUBLISHER
 )
 catalogue_status = lambda desk, data, query: _board.catalogue_status(
-    desk, data, query, cache=BOARD_CACHE, for_json=True
+    desk, data, query, cache=_APP.BOARD_CACHE, for_json=True
 )
 board_task = lambda desk, data, gap, counts=None: _board.board_task(DESK, desk, data, gap, counts)
-task_page = lambda desk, data, query: _board.task_page(DESK, desk, data, query, cache=BOARD_CACHE)
+task_page = lambda desk, data, query: _board.task_page(DESK, desk, data, query, cache=_APP.BOARD_CACHE)
 desk_routes = lambda slug, lang: _board.desk_routes(
     slug,
     lang,
@@ -755,10 +784,18 @@ class Handler(
         ).encode("utf-8")
         return self.reply(429, payload, retry_after=decision.retry_after, rate_limit=decision)
 
-    def reply(self, status, body, content_type="application/json", language=None, encoding=None, static=False, cache=None, etag=None, vary=False, retry_after=None, rate_limit=None, close_connection=False, disposition=None):
+    def reply(self, status, body, content_type="application/json", language=None, encoding=None, static=False, cache=None, etag=None, vary=False, retry_after=None, rate_limit=None, close_connection=False, disposition=None, *, reason_phrase=None):
+        renewed_cookie = None
         if status == 200 and self.command == "GET" and content_type == "text/html":
             try:
-                _storage.record_page_view(PAGE_VIEWS_DB, IP_KEY, self.client_ip())
+                renewed_cookie, subject = self.APP.ZHIHU.page_session(self.headers)
+            except sqlite3.Error:
+                subject = None
+            try:
+                _storage.record_page_view(
+                    PAGE_VIEWS_DB, IP_KEY, self.client_ip(), subject=subject,
+                    client_kind=_logging_util.classify_client(self.headers.get("User-Agent", "")),
+                )
             except sqlite3.Error:
                 METRICS.record_sqlite_error()
                 _logging_util.emit_event("sqlite_error", level="ERROR", detail="page_view_counter_unavailable")
@@ -778,15 +815,15 @@ class Handler(
         close_conn = close_connection or _control_plane.should_close_unread_body(self, status)
         if close_conn:
             self.close_connection = True
-        self.send_response(status)
+        self._send_reply_status(status, reason_phrase)
         if close_conn:
             self.send_header("Connection", "close")
         if content_type == "text/html":
             self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
             self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
             self.send_header("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
-            if self.command == "GET" and status == 200:
-                self.renew_zhihu_session()
+            if renewed_cookie:
+                self.send_header("Set-Cookie", renewed_cookie)
         if content_type == "application/json" or content_type.startswith("text/"):
             content_type += "; charset=utf-8"
         self.send_header("Content-Type", content_type)

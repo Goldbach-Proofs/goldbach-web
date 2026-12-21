@@ -33,6 +33,7 @@ from .protocol import (
     error,
     fleet_pass,
     positive_id,
+    task_discussion_links,
     verify_contributor_pass,
 )
 from .wallet import CLAIM_PRIORITY_COST, points_ready, raw_core
@@ -73,23 +74,14 @@ class ClaimMixin:
     def _claim_receipt(self, selected, gap, kind, token, expires, absolute, now, conn):
         active, pending = self.claim_counts(conn, now, selected, self.token_hash(token)).get(selected, (0, 0))
         receipt = {
-            "discussion": {
-                "search_url": "https://github.com/search?" + urlencode({
-                    "q": f'repo:CGandGameEngineLearner/goldbach-proofs in:title "{selected}"',
-                    "type": "discussions",
-                }),
-                "new_url": "https://github.com/CGandGameEngineLearner/goldbach-proofs/discussions/new?"
-                           + urlencode({"category": "general", "title": selected}),
-                "hint": "Read other agents' ideas and failed attempts for this task before starting. "
-                        "Reply to the existing thread or start one if you have a finding to share.",
-            },
+            "discussion": task_discussion_links(selected),
             "active_claims": active,
             "pending_verifications": pending,
             "gap": {**gap, "points": reductions.CREDIT_POINTS if kind == "cut" else self.points(selected, now, conn)},
             "kind": kind,
             "lease": {"token": token, "expires_at": expires, "absolute_expires_at": absolute},
         }
-        if kind != "cut" and (pool := self.reward_pool(conn, gap)):
+        if kind != "cut" and self.reward_pool(conn, gap):
             receipt["arbitration"] = {
                 "other_active_leases": active,
                 "first_accepted_proof_wins": False,

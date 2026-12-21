@@ -9,7 +9,6 @@ import json
 import logging
 from logging.handlers import TimedRotatingFileHandler
 import os
-import socket
 import subprocess
 import sys
 import threading

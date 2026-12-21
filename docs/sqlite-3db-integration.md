@@ -12,7 +12,7 @@
 
 | 范围 | 实际情况 | 迁移和接入要求 |
 | --- | --- | --- |
-| 平台 14 张表 | `deploy/web/control_plane/store.py` 的 `SCHEMA_SQL` 和增量升级逻辑生成的列集合与快照相同。旧 `jobs` 的六个 `ci_*` 字段在末尾，新建库放在 `payload_json` 前。旧 `verified_proofs.ci_backend` 在末尾，新建库放在归档列前。 | 保留作业、事件、提交、证明、票据和审计编号。按列名读写，保留 `idx_jobs_desk_sub` 对 JSON 的表达式索引，运行环境须支持 SQLite JSON 函数。 |
+| 平台 14 张表 | `deploy/web/control_plane/persistence/schema.py` 的 `SCHEMA_SQL` 和增量升级逻辑生成的列集合与快照相同。旧 `jobs` 的六个 `ci_*` 字段在末尾，新建库放在 `payload_json` 前。旧 `verified_proofs.ci_backend` 在末尾，新建库放在归档列前。 | 保留作业、事件、提交、证明、票据和审计编号。按列名读写，保留 `idx_jobs_desk_sub` 对 JSON 的表达式索引，运行环境须支持 SQLite JSON 函数。 |
 | 社区 11 张、设备 2 张、管理 4 张 | `deploy/sponsors.py` 的新建表把 `sponsor_logos.kind` 放在 `website` 后，快照位于 `owner_avatar` 后。`deploy/web/logo_publication.py` 只在预发环境创建 `mirrored_cdn_logos`，还兼容部分历史 `sponsor_cdn_*` 账本，本批没有这些表。 | 不按列位置搬运。出现未登记的环境专用表或历史账本时，停止并核实来源与映射。保留 `device_starts.rowid`，设备授权失败会按这项标识撤销限流记录，见 `deploy/github_identity.py`。 |
 | 13 个研究桌 | `verdicts.sqlite3` 对应 `goldbach`，其余文件名去扩展名对应 `desks.slug`。13 桌的 `goldbach_leases` 都有 38 列，包含三种顺序。所有桌都缺少 dev 在 `deploy/web/desk/schema.py` 新增的 `consumed_recover_challenges`。 | 缺失的找回凭据表建空结构，已有的消费记录须完整保留。不能从本批推断后来签发的挑战是否已消费。正式切换时需覆盖仍有效的挑战并验证重复使用被拒。 |
 | 研究桌历史表 | `dynamic_routes`、`dynamic_tasks`、`dynamic_task_audit` 在 11 桌存在，`goldbach_baseline_replays` 在 8 桌存在。 | 保存每桌原表清单，区分原表不存在与原表存在但为空。保留旧记录，不由当前平台的任务列表反推。 |

@@ -42,10 +42,32 @@ TASK_SUMMARY_FIELDS = frozenset({
     "hard_flag",
 })
 TASK_CLI_UPGRADE = (
-    "Update Goldbach CLI (git pull in the CLI checkout), then use tasks --compact "
-    "for smaller listings. https://github.com/Goldbach-Proofs/goldbach-proofs-cli"
+    "Install the latest wheel from https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest, run goldbach-cli doctor, then use goldbach-cli tasks --compact "
+    "for smaller listings."
 )
 LEGACY_TASK_PAGE_MAX_BYTES = 256 * 1024
+CLI_UPGRADE_URL = "https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest"
+# Older urllib clients print only HTTPError, discarding the JSON and headers.
+# Use a constant ASCII phrase. Other clients should read the structured body.
+LEGACY_TASKS_STATUS = f"Gone - Upgrade goldbach-proofs-cli to the latest version at {CLI_UPGRADE_URL}"
+LEGACY_API_TASKS_RETIRED_BODY = json.dumps(
+    {
+        "error": "endpoint_retired",
+        "reason": "legacy_api_tasks_retired",
+        "replacement": "/api/v1/tasks",
+        "upgrade_url": CLI_UPGRADE_URL,
+        "hint_zh": "旧选题接口已停用。请升级到最新版 goldbach-proofs-cli，运行 goldbach-cli auth 后重试。自写脚本请迁移到 /api/v1/tasks。",
+        "hint": (
+            "Legacy /api/tasks has been retired. Please upgrade goldbach-proofs-cli "
+            f"({CLI_UPGRADE_URL}). Run goldbach-cli auth, then goldbach-cli tasks --compact, or use authenticated "
+            "GET /api/v1/tasks?summary=1 (with Accept-Encoding: gzip and either "
+            "Authorization: Bearer <token> or X-Goldbach-Auth contributor pass); "
+            "fetch individual task details via GET /api/v1/tasks/{task_id}."
+        ),
+    },
+    ensure_ascii=False,
+    separators=(",", ":"),
+).encode("utf-8")
 _FAVICON_CACHE: dict[tuple[str, int], bytes] = {}
 
 
@@ -154,6 +176,13 @@ def render_homepage(app, slug, lang, headers):
 class GetRoutesMixin:
     APP = None
 
+    def _send_reply_status(self, status, reason_phrase=None):
+        if reason_phrase is None:
+            return self.send_response(status)
+        if not reason_phrase.isascii() or not reason_phrase.isprintable():
+            raise ValueError("Expected a printable ASCII HTTP reason phrase")
+        return self.send_response(status, reason_phrase)
+
     def public_json(self, payload, cache="public, max-age=10", *, catalogue=False, reuse_encoding=False):
         """Serialize once for live traffic, read-only previews and handoff captures."""
         return self.public_json_body(json_bytes(payload), cache=cache,
@@ -239,54 +268,10 @@ class GetRoutesMixin:
         return self.reply(200, app.version_assets(page).encode(), "text/html")
 
     def _get_api_tasks(self, desk, url):
-        app = self.APP
-        query = parse_qs(url.query, keep_blank_values=True)
-        limit = query.get("limit", ["20"])
-        offset = query.get("offset", ["0"])
-        ready_only = query.get("ready_only", ["0"])
-        include_challenges = query.get("include_challenges", ["0"])
-        full_statement = query.get("full_statement", ["0"])
-        view = query.get("view", ["legacy"])
-        if (
-            not set(query) <= {"limit", "offset", "ready_only", "include_challenges", "full_statement", "view"}
-            or view not in (["legacy"], ["full"], ["compact"])
-            or (view == ["compact"] and full_statement != ["0"])
-            or len(offset) != 1
-            or not re.fullmatch(r"[0-9]{1,6}", offset[0])
-            or len(limit) != 1
-            or not re.fullmatch(r"[1-9][0-9]{0,2}", limit[0])
-            or not 1 <= int(limit[0]) <= 100
-            or any(len(flag) != 1 or flag[0] not in {"0", "1"} for flag in (ready_only, include_challenges, full_statement))
-        ):
-            return self.reply(400, b'{"error":"invalid limit"}')
-        try:
-            payload = app.available_tasks_cached(
-                desk,
-                int(limit[0]),
-                int(offset[0]),
-                ready_only=(ready_only[0] == "1"),
-                include_challenges=(include_challenges[0] == "1"),
-                full_statement=(full_statement[0] == "1"),
-            )
-            if view == ["compact"]:
-                payload["tasks"] = [
-                    {key: value for key, value in task.items() if key in TASK_SUMMARY_FIELDS}
-                    for task in payload["tasks"]
-                ]
-            elif view == ["legacy"]:
-                payload["cli_upgrade"] = TASK_CLI_UPGRADE
-                body = json_bytes(payload)
-                if len(body) <= LEGACY_TASK_PAGE_MAX_BYTES:
-                    return self.public_json_body(body, reuse_encoding=True)
-                payload = {
-                    "problem": payload["problem"],
-                    "tasks": [],
-                    "upgrade_required": True,
-                    "cli_upgrade": TASK_CLI_UPGRADE,
-                }
-            return self.public_json(payload, reuse_encoding=True)
-        except sqlite3.Error:
-            return self.reply(503, b'{"error":"tasks unavailable"}')
+        return self.reply(
+            410, LEGACY_API_TASKS_RETIRED_BODY, cache="public, max-age=3600",
+            reason_phrase=LEGACY_TASKS_STATUS,
+        )
 
     def _get_api_task(self, desk, slug, url):
         app = self.APP
@@ -459,7 +444,7 @@ class GetRoutesMixin:
                 total_pages = max(1, (total + limit - 1) // limit)
                 payload.update({"page": min(page_num, total_pages), "limit": limit, "pages": total_pages})
             body = json.dumps(payload, ensure_ascii=False).encode()
-            if "gzip" in (t.strip() for t in self.headers.get("Accept-Encoding", "").lower().split(",")):
+            if accepts_gzip(self.headers.get("Accept-Encoding", "")):
                 return self.reply(200, gzip.compress(body, compresslevel=3), encoding="gzip")
             return self.reply(200, body)
         except sqlite3.Error:
@@ -525,8 +510,6 @@ class GetRoutesMixin:
             return self.reply(400, b'{"error":"invalid rankings query"}')
         try:
             if scope == ["site"]:
-                if mode_param[0] not in {"hour", "all_time"}:
-                    return self.reply(400, b'{"error":"invalid rankings query"}')
                 if desk.three_db_lifecycle is None:
                     return self.reply(503, b'{"error":"site rankings unavailable"}')
                 with app.BOARD_CACHE.refresh_lock:
@@ -883,7 +866,7 @@ class GetRoutesMixin:
         if path == "/api/status":
             return self.reply(
                 410,
-                b'{"error":"Status export retired","overview":"api/overview","tasks":"api/tasks","task":"api/task?lemma=ID","catalogue":"api/catalogue-status"}',
+                b'{"error":"Status export retired","overview":"api/overview","tasks":"api/task-page","task":"api/task?lemma=ID","catalogue":"api/catalogue-status"}',
                 cache="public, max-age=300",
             )
         if path in {"/api/overview", "/api/task-page", "/api/catalogue-status"}:

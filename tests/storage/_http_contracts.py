@@ -1,0 +1,571 @@
+"""HTTP assertions shared by the SQLite and PostgreSQL suites.
+
+Inherit these mixins with ThreeDatabaseHTTPFixture in a test module. They
+intentionally have no database policy and are not standalone TestCases.
+"""
+import base64
+import gzip
+import hashlib
+import json
+import sqlite3
+import time
+from contextlib import closing
+from io import BytesIO
+from unittest.mock import patch
+from urllib.parse import urlencode
+from zipfile import ZipFile
+
+from ops.sqlite_3db import files
+from tests.support.runtime import SignedRequests
+from tests.support.submission_flows import SubmissionFlows
+
+
+class SubmissionContract(SubmissionFlows):
+    def replay_events(self):
+        for path, payload in self.events:
+            status, _, body = SignedRequests._post_v4_webhook(self, path, payload)
+            self.assertEqual(status, 200, body)
+            self.assertTrue(json.loads(body)["duplicate"])
+
+    def check_callbacks(self, commit):
+        self.replay_events()
+        with self.connection("goldbach.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM ci_v4_events").fetchone()[0], len(self.events))
+            self.assertEqual(db.execute("SELECT desk,state FROM jobs").fetchall(), [("goldbach", "completed")])
+            self.assertEqual(db.execute("SELECT desk,state FROM submissions").fetchall(), [("goldbach", "accepted")])
+            self.assertEqual(db.execute("SELECT desk,status FROM tasks WHERE status='proved'").fetchall(),
+                             [("goldbach", "proved")])
+            self.assertEqual(db.execute("SELECT desk,archived_commit_sha FROM verified_proofs").fetchall(),
+                             [("goldbach", commit)])
+            self.assertEqual(db.execute("SELECT desk FROM verdicts").fetchall(), [("goldbach",)])
+            entry, file_hash = db.execute("SELECT entry_file,entry_sha256 FROM verified_proofs").fetchone()
+            self.assertEqual(files.digest(self.state_dir / "control-plane/proofs" / entry), file_hash)
+
+    def test_native_submission_and_signed_completion(self):
+        self.complete_native_submission()
+
+    def complete_native_submission(self):
+        self.verify_native_proof()
+        self.check_callbacks("a" * 40)
+
+    def test_dynamic_desk_upload_and_signed_completion(self):
+        self.complete_desk_upload()
+
+    def complete_desk_upload(self):
+        self.verify_dynamic_task_through_legacy_cli()
+        self.check_callbacks("b" * 40)
+        with self.connection("goldbach.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT desk,verdict,published_sha FROM goldbach_leases").fetchall(),
+                             [("goldbach", "ACCEPTED", "b" * 40)])
+
+    def test_certificate_eligibility_for_bound_native_proof(self):
+        self.complete_desk_upload()
+        desk = self.rt.current_app.DESKS["goldbach"]
+        with desk.transaction() as conn:
+            run, attempt = conn.execute("SELECT run_id, attempt FROM verdicts").fetchone()
+            record = desk.certificate_record(conn, run, attempt)
+            self.assertEqual(record["github_uid"], 12345)
+            self.assertEqual(record["handle"], "matthew-test")
+            self.assertEqual(record["gap"]["id"], record["task_id"])
+            self.assertEqual(record["run"], run)
+            self.assertEqual(record["attempt"], attempt)
+            self.assertTrue(record["evidence_url"].endswith("/commit/" + "b" * 40))
+            self.assertIsNone(desk.certificate_record(conn, run, attempt + 1))
+
+        for query in ("", "?view=summary"):
+            with self.subTest(query=query):
+                status, _, raw = self._req("GET", "/api/records" + query)
+                self.assertEqual(status, 200)
+                result, = json.loads(raw)["results"]
+                self.assertIs(result["certificate"], True)
+                self.assertNotIn("github_uid", result)
+
+        from web.certificate import ORIGIN
+
+        path = f"/certificate?run={run}&attempt={attempt}&lang=en"
+        status, headers, body = self._req("GET", path)
+        self.assertEqual(status, 503, body)
+        self.assertIn(b"not configured", body)
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
+
+        from types import SimpleNamespace
+        draft = dict(statement_zh="命题摘要", value_zh="研究价值",
+                     statement_en="Verified statement", value_en="Research significance")
+        queue = SimpleNamespace(lookup=lambda key: ("ready", draft))
+        jobs = patch.dict(self.rt.current_app._APP._ns, CERTIFICATE_JOBS=queue)
+        jobs.start()
+        self.addCleanup(jobs.stop)
+        status, headers, body = self._req("GET", path)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
+        self.assertIn(b"matthew-test", body)
+        self.assertIn(f"GB-{run}-{attempt}".encode(), body)
+        self.assertIn(b"&amp;download=pdf", body)
+        from web import certificate
+
+        # The dedicated renderer test checks the real PDF. Here inspect the exact HTML
+        # that crosses the renderer boundary, including the chosen private signature.
+        def pdf_payload(html):
+            return b"%PDF-TEST\n" + html
+
+        renderer = patch.object(certificate, "render_certificate_pdf", side_effect=pdf_payload)
+        renderer.start()
+        self.addCleanup(renderer.stop)
+        status, headers, body = self._req("GET", path + "&download=pdf")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(headers["Content-Type"], "application/pdf")
+        self.assertEqual(headers["Content-Disposition"], f'attachment; filename="GB-{run}-{attempt}.pdf"')
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
+        self.assertTrue(body.startswith(b"%PDF-"))
+        status, headers, body = self._req("GET", path + "&download=1")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(headers["Content-Disposition"], f'attachment; filename="GB-{run}-{attempt}.zip"')
+        self.assertEqual(headers["Content-Type"], "application/zip")
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
+        with ZipFile(BytesIO(body)) as archive:
+            page = archive.read(f"GB-{run}-{attempt}.html")
+            pdf = archive.read(f"GB-{run}-{attempt}.pdf")
+        self.assertIn(f'href="GB-{run}-{attempt}.pdf" download'.encode(), page)
+        self.assertTrue(pdf.startswith(b"%PDF-"))
+        self.assertIn(b"matthew-test", page)
+        self.assertNotIn(b"<form", page)
+
+        oauth = self.rt.current_app.ZHIHU
+        def identity(headers, uid):
+            if headers.get("Cookie") == "test_owner=1" and uid == 12345:
+                return {"handle": "matthew-test", "name": "Unselected nickname", "csrf": "owner-token"}
+            return None
+
+        form = {"csrf": "owner-token", "signature": "real", "real_name": "Example Author", "action": "pdf"}
+        req_headers = {"Origin": ORIGIN, "Content-Type": "application/x-www-form-urlencoded", "Cookie": "test_owner=1"}
+        with patch.object(oauth, "certificate_identity", side_effect=identity):
+            for overrides, fields in (({"Cookie": ""}, {}), ({"Origin": "https://example.org"}, {}),
+                                      ({}, {"csrf": "wrong-token"})):
+                with self.subTest(overrides=overrides, fields=fields):
+                    status, headers, body = self._req("POST", path, headers={**req_headers, **overrides},
+                                                      body=urlencode({**form, **fields}).encode())
+                    self.assertEqual(status, 403, body)
+                    self.assertIn("no-store", headers["Cache-Control"].split(", "))
+            for action in ("preview", "pdf", "download"):
+                with self.subTest(action=action):
+                    status, headers, body = self._req("POST", path, headers=req_headers,
+                                                      body=urlencode({**form, "action": action}).encode())
+                    self.assertEqual(status, 200, body)
+                    self.assertEqual(headers["Cache-Control"], "private, no-store")
+                    self.assertEqual("Content-Disposition" in headers, action != "preview")
+                    if action == "pdf":
+                        self.assertEqual(headers["Content-Type"], "application/pdf")
+                        self.assertEqual(headers["Content-Disposition"], f'attachment; filename="GB-{run}-{attempt}.pdf"')
+                        self.assertTrue(body.startswith(b"%PDF-"))
+                    elif action == "download":
+                        self.assertEqual(headers["Content-Type"], "application/zip")
+                        with ZipFile(BytesIO(body)) as archive:
+                            self.assertIn(b"Example Author", archive.read(f"GB-{run}-{attempt}.pdf"))
+                            body = archive.read(f"GB-{run}-{attempt}.html")
+                    if action != "preview":
+                        self.assertNotIn(b"<form", body)
+                        self.assertNotIn(b"owner-token", body)
+                        self.assertNotIn(b"Unselected nickname", body)
+                    self.assertIn(b"Example Author", body)
+
+        for query, expected in ((f"run={run}&attempt={attempt + 1}", 404),
+                                (f"run={run}&run={run}&attempt={attempt}", 400)):
+            status, headers, _ = self._req("GET", "/certificate?" + query)
+            self.assertEqual(status, expected)
+            self.assertEqual(headers["Cache-Control"], "private, no-store")
+
+        with desk.transaction() as conn:
+            original, = conn.execute("SELECT body FROM verdicts WHERE run_id=? AND attempt=?", (run, attempt)).fetchone()
+        for patch_fields in ({"manifest": None}, {"kind": "refute"}, {"head_sha": "f" * 40}):
+            with self.subTest(verdict_fields=patch_fields):
+                with desk.transaction(write=True) as conn:
+                    conn.execute("UPDATE verdicts SET body=? WHERE run_id=? AND attempt=?",
+                                 (json.dumps({**json.loads(original), **patch_fields}).encode(), run, attempt))
+                with desk.transaction() as conn:
+                    self.assertIsNone(desk.certificate_record(conn, run, attempt))
+                status, _, raw = self._req("GET", "/api/records?view=summary")
+                self.assertEqual(status, 200)
+                self.assertIs(json.loads(raw)["results"][0]["certificate"], False)
+        with desk.transaction(write=True) as conn:
+            conn.execute("UPDATE verdicts SET body=? WHERE run_id=? AND attempt=?", (original, run, attempt))
+        with self.connection("goldbach.sqlite3", write=True) as db, db:
+            db.execute("UPDATE tasks SET visibility='reserve' WHERE id=?", (record["task_id"],))
+        with desk.transaction() as conn:
+            self.assertIsNone(desk.certificate_record(conn, run, attempt))
+        status, headers, _ = self._req("GET", f"/certificate?run={run}&attempt={attempt}")
+        self.assertEqual(status, 404)
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
+
+    def test_signed_rejection_preserves_history(self):
+        self.reject_and_check_records()
+        self.replay_events()
+        with self.connection("goldbach.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT desk,state FROM submissions").fetchall(), [("goldbach", "rejected")])
+            self.assertEqual(db.execute("SELECT count(*) FROM verified_proofs").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT count(*) FROM verdicts WHERE desk='goldbach'").fetchone(), (2,))
+            self.assertEqual(db.execute("SELECT count(*) FROM ci_v4_events").fetchone(), (1,))
+
+    def test_task_edits_and_display_lease_release(self):
+        self.edit_and_hydrate_task()
+        with self.connection("goldbach.sqlite3") as db:
+            released = db.execute("SELECT count(*) FROM goldbach_leases WHERE released_at IS NOT NULL").fetchone()
+            self.assertEqual(released, (1,))
+            self.assertEqual(db.execute("SELECT count(*) FROM core_outbox WHERE processed_at IS NULL").fetchone(), (0,))
+            expected = db.execute("SELECT desk,id,task_rev,status FROM tasks ORDER BY id").fetchall()
+        with self.connection("activity.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM task_display_leases").fetchone(), (0,))
+            fences = db.execute("SELECT desk,gap,task_rev,status FROM task_fences ORDER BY gap").fetchall()
+            self.assertEqual(fences, expected)
+
+
+class VisibilityContract:
+    tid = "L-erdos-visibility-test"
+
+    def problem_fixture(self):
+        title = {"zh": "预留测试", "en": "Reserve test"}
+        gap = dict(id=self.tid, module="Conjectures.Erdos.Visibility", statement="True\n",
+                   file="lean/Conjectures/Erdos/Visibility.lean", plain_statement=title,
+                   imports=[], depends_on=["L-goldbach-prime-weight-extraction"], role="target", track="original")
+        with closing(sqlite3.connect(self.platform)) as db, db:
+            db.execute("""INSERT INTO tasks(id,desk,module,file,statement,statement_sha256,
+                             origin,opened_at,created_at,updated_at)
+                          VALUES(?,'erdos',?,?,?,?,'seed',1,1,1)""",
+                       (self.tid, gap["module"], gap["file"], "True", hashlib.sha256(b"True").hexdigest()))
+            db.execute("UPDATE tasks SET metadata_json=?, route_id='original' WHERE id=?",
+                       (json.dumps({"route_overridden": True}), self.tid))
+        with closing(sqlite3.connect(self.paths["erdos"])) as db, db:
+            db.execute("INSERT INTO goldbach_task_openings VALUES(?,1)", (self.tid,))
+        stage = dict(route_id="original", en=["Original", ""], zh=["原路线", ""],
+                     tasks=[dict(id=self.tid, **title)])
+        return {"erdos": dict(title=title, question=title, formula="x", summary=title, roadmap=[stage], gaps=[gap])}
+
+    def setUp(self):
+        super().setUp()
+        self.app = self.rt.current_app
+        self.store = self.app.CONTROL_PLANE.store
+        self.tokens = {scope: self.store.issue_token("actor-" + scope, [scope])["token"]
+                       for scope in ("admin", "publish", "submit")}
+
+    def call(self, path, status=200, *, method="GET", scope=None, **payload):
+        headers = {"Content-Type": "application/json"}
+        if scope:
+            headers["Authorization"] = "Bearer " + self.tokens[scope]
+        result, _, raw = self._req(method, path, headers=headers, body=json.dumps(payload).encode() if payload else None)
+        self.assertEqual(result, status, (method, path, raw[:300]))
+        return raw
+
+    def check_public(self, public):
+        expected = 200 if public else 404
+        self.assertEqual(b'href="erdos/' in self.call("/problems/"), public)
+        self.assertEqual(b'"erdos"' in self.call("/api/v1/desks"), public)
+        self.call("/api/v1/tasks?desk=erdos", 401)
+        self.assertEqual(self.tid.encode() in self.call("/api/v1/tasks?desk=erdos", scope="submit"), public)
+        self.assertEqual(json.loads(self.call("/api/v1/overview"))["tasks"]["open"], 1 + int(public))
+        self.assertEqual(self.tid.encode() in self.call("/api/graph/summary"), public)
+        self.call("/problems/erdos/", expected)
+        self.call("/problems/erdos/api/tasks", 410 if public else 404)
+        self.call("/problems/erdos/api/task?lemma=" + self.tid, expected)
+        self.call("/api/graph/summary?desk=erdos", expected)
+        self.call("/api/graph/subgraph?root=" + self.tid, expected)
+        self.call("/api/v1/tasks/" + self.tid, expected)
+        self.call("/api/v1/prepare", expected, method="POST", task_id=self.tid)
+        self.assertEqual(self.tid in self.app.GAP_DESKS, public)
+        self.assertEqual(self.tid in self.app.TASK_ROUTE, public)
+        self.assertEqual("erdos" in {desk.slug for desk in self.app.PRESENCE.desks}, public)
+        if public:
+            self.assertEqual(self.app.TASK_ROUTE[self.tid], "original")
+            self.assertEqual(self.app.DESKS["erdos"].gaps[self.tid]["role"], "target")
+            self.assertEqual(self.app.DESKS["erdos"].statement_hashes[self.tid], hashlib.sha256(b"True\n").hexdigest())
+
+    def test_compact_and_full_listings_revalidate_after_hiding_a_desk(self):
+        visibility = "/api/v1/desks/erdos/visibility"
+        self.call(visibility, method="POST", scope="admin", visibility="public")
+        self.call("/problems/erdos/api/tasks?view=compact", 410)
+        url = "/api/v1/tasks?desk=erdos&limit=200&summary=1"
+        request_headers = {"Authorization": "Bearer " + self.tokens["submit"]}
+        status, headers, body = self._req("GET", url, headers=request_headers)
+        self.assertEqual(status, 200)
+        self.assertIn("ETag", headers)
+        self.assertEqual(headers["Cache-Control"], "private, no-cache")
+        compact = json.loads(body)
+        self.assertEqual([item["id"] for item in compact["tasks"]], [self.tid])
+        self.assertNotIn("plain_statement", compact["tasks"][0])
+        self.call("/api/v1/tasks?desk=erdos&limit=51", 426, scope="submit")
+        full = json.loads(self.call("/api/v1/tasks?desk=erdos&limit=50", scope="submit"))
+        self.assertIn("plain_statement", full["tasks"][0])
+        request_headers["If-None-Match"] = headers["ETag"]
+        self.assertEqual(self._req("GET", url, headers=request_headers)[0], 304)
+        self.call(visibility, method="POST", scope="admin", visibility="reserve")
+        status_hidden, _, body_hidden = self._req("GET", url, headers=request_headers)
+        self.assertEqual(status_hidden, 200)
+        self.assertEqual(json.loads(body_hidden)["tasks"], [])
+        self.call("/problems/erdos/api/tasks?view=compact", 404)
+
+    def test_promote_hide_restore_and_soft_delete(self):
+        self.check_public(False)
+        self.call("/api/v1/desks/erdos/visibility", method="POST", scope="admin", visibility="public")
+        self.check_public(True)
+        self.call("/api/v1/desks/erdos", method="PATCH", scope="admin", visibility="reserve")
+        self.check_public(False)
+        self.call("/api/v1/desks/erdos", method="PATCH", scope="admin", visibility="public")
+        self.check_public(True)
+        with self.connection("goldbach.sqlite3") as db:
+            promoted_rows = db.execute("SELECT gap,opened_at FROM goldbach_task_openings WHERE desk='erdos'").fetchall()
+        self.assertEqual(len(promoted_rows), 1)
+        self.assertEqual(promoted_rows[0][0], self.tid)
+        self.assertGreater(promoted_rows[0][1], 1)
+        self.call("/api/v1/desks/erdos", method="DELETE", scope="admin", hard=True)
+        self.check_public(False)
+        self.call("/api/v1/prepare", 404, method="POST", scope="publish", task_id=self.tid)
+        self.assertNotIn(self.tid.encode(), self.call("/api/v1/tasks?visibility=all", scope="publish"))
+        self.call("/api/v1/tasks/" + self.tid, scope="admin")
+        self.call("/api/v1/desks/erdos/visibility", method="POST", scope="admin", visibility="public")
+        self.check_public(True)
+        with self.connection("goldbach.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT gap,opened_at FROM goldbach_task_openings WHERE desk='erdos'").fetchall(),
+                             promoted_rows)
+            self.assertEqual(db.execute("SELECT id,origin FROM tasks WHERE desk='erdos'").fetchall(), [(self.tid, "seed")])
+
+    def test_impact_rankings_separate_desks_on_a_shared_core(self):
+        from ops.sqlite_3db.schema import create_agent_exchange
+        from web import impact
+
+        now = int(time.time())
+        with self.connection("goldbach.sqlite3", write=True) as db, db:
+            if isinstance(db, sqlite3.Connection):
+                create_agent_exchange(db)  # Optional in older SQLite snapshots, installed on PostgreSQL.
+        # Preview an empty ledger, then publish rewards through another checkout.
+        self.assertEqual(self.app.DESK.public_status()["rankings"]["all_time"], [])
+        with self.connection("goldbach.sqlite3", write=True) as db, db:
+            for desk, uid, handle, points, age in (
+                ("goldbach", 11, "alice", 60, 30),
+                ("erdos", 11, "alice", 20, 7200),
+                ("erdos", 12, "bob", 40, 60),
+            ):
+                task = f"T-{uid}"
+                key = impact.REWARD_PREFIX + impact._sid(desk, task, "sha") + ":" + str(uid)
+                reward = dict(github_uid=uid, handle=handle, numerator=points, denominator=1, credited_at=now - age)
+                impact._put_setting(db, key, reward, now, f"{desk}:{task}")
+
+        self.call("/api/v1/desks/erdos/visibility", method="POST", scope="admin", visibility="public")
+
+        def scores(url):
+            rows = json.loads(self.call(url))["items"]
+            return [(row["handle"], row["points"], row["impact_points"]) for row in rows]
+
+        self.assertEqual(scores("/api/rankings"), [("alice", 60, 60)])
+        self.assertEqual(scores("/problems/erdos/api/rankings"), [("bob", 40, 40), ("alice", 20, 20)])
+        self.assertEqual(scores("/problems/erdos/api/rankings?mode=hour"), [("bob", 40, 40)])
+        self.assertEqual(scores("/api/rankings?scope=site"), [("alice", 80, 80), ("bob", 40, 40)])
+        self.assertEqual(scores("/api/rankings?scope=site&mode=hour"), [("alice", 60, 60), ("bob", 40, 40)])
+
+        with self.connection("goldbach.sqlite3", write=True) as db, db:
+            for desk_slug, seq, gap_id, run_id, handle, uid, pts, model, harness in (
+                ("goldbach", 501, "G-site-1", 9501, "alice", 11, 30, "gpt-5.2", "codex"),
+                ("erdos", 501, "G-site-1", 9502, "bob", 12, 45, "gpt-5.2", "codex"),
+                ("erdos", 502, "G-site-2", 9503, "carol", 13, 25, "claude-opus-4-6", "claude-code"),
+            ):
+                db.execute("""
+                    INSERT INTO main.lifecycle_cut_tasks(desk, id, statement_sha256, status, task_rev)
+                    VALUES (?, ?, 'sha', 'open', 1)
+                """, (desk_slug, gap_id))
+                db.execute(
+                    "INSERT INTO main.goldbach_task_openings(desk, gap, opened_at) VALUES (?, ?, 1)",
+                    (desk_slug, gap_id),
+                )
+                db.execute("""
+                    INSERT INTO main.goldbach_leases
+                    (desk, lease_seq, token_hash, gap, task_rev, statement_sha256, handle, github_uid,
+                     ip_key, claimed_at, expires_at, absolute_expires_at,
+                     run_id, finished_at, verdict, points, model, harness, kind)
+                    VALUES (?, ?, ?, ?, 1, 'sha', ?, ?, 'net', 1, 2, 3, ?, ?, 'ACCEPTED', ?, ?, ?, 'prove')
+                """, (desk_slug, seq, f"tok-{desk_slug}-{seq}", gap_id, handle, uid, run_id, now - 10, pts, model, harness))
+        self.app.BOARD_CACHE.rankings_snapshots.clear()
+        self.app.BOARD_CACHE.rankings_snapshots_stale.clear()
+
+        def agent_scores(mode):
+            rows = json.loads(self.call(f"/api/rankings?scope=site&mode={mode}"))["items"]
+            return [(row["name"], row["points"], row["accepted"]) for row in rows]
+
+        self.assertEqual(agent_scores("providers"), [("OpenAI", 75, 2), ("Anthropic", 25, 1)])
+        self.assertEqual(agent_scores("models"), [("gpt-5.2", 75, 2), ("claude-opus-4-6", 25, 1)])
+        self.assertEqual(agent_scores("harnesses"), [("codex", 75, 2), ("claude-code", 25, 1)])
+        top = self.app.share_top_lemmas(self.app.DESK, "alice", "zh", limit=3)
+        self.assertEqual([(item["id"], item["points"]) for item in top], [("G-site-1", 30)])
+
+    def test_models_and_rankings_revalidate_encoded_bytes_and_hidden_desks(self):
+        visibility = "/api/v1/desks/erdos/visibility"
+        self.call(visibility, method="POST", scope="admin", visibility="public")
+        validators = {}
+        for endpoint in ("models?limit=5", "rankings?mode=models"):
+            url = "/problems/erdos/api/" + endpoint
+            plain = self.call(url)
+            headers = {"Accept-Encoding": "gzip"}
+            status, response, body = self._req("GET", url, headers=headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(response["Cache-Control"], "public, no-cache")
+            self.assertEqual(response["Vary"], "Accept-Encoding")
+            self.assertEqual(response["Content-Encoding"], "gzip")
+            self.assertEqual(body, gzip.compress(plain, compresslevel=3, mtime=0))
+            self.assertEqual(response["ETag"], '"' + hashlib.sha256(body).hexdigest() + '"')
+            headers["If-None-Match"] = response["ETag"]
+            validators[url] = headers
+            for method in ("GET", "HEAD"):
+                self.assertEqual(self._req(method, url, headers=headers)[0], 304)
+        self.call(visibility, method="POST", scope="admin", visibility="reserve")
+        for url, headers in validators.items():
+            for method in ("GET", "HEAD"):
+                self.assertEqual(self._req(method, url, headers=headers)[0], 404)
+
+    def test_prepare_and_detail_require_the_same_permissions(self):
+        for scope in (None, "submit", "publish", "admin"):
+            expected = 200 if scope in ("publish", "admin") else 404
+            self.call("/api/v1/tasks/" + self.tid, expected, scope=scope)
+            self.call("/api/v1/prepare", expected, method="POST", scope=scope, task_id=self.tid)
+        self.call("/api/v1/desks/erdos/visibility", 403, method="POST", scope="publish", visibility="public")
+        self.call("/api/v1/desks/erdos/visibility", method="POST", scope="admin", visibility="public")
+        self.call("/api/v1/tasks/" + self.tid + "/visibility", method="POST", scope="admin", visibility="reserve")
+        self.call("/api/v1/prepare", 404, method="POST", task_id=self.tid)
+        self.call("/api/v1/prepare", method="POST", scope="publish", task_id=self.tid)
+        self.call("/api/v1/tasks/batch-visibility", method="POST", scope="admin",
+                  visibility="public", task_ids=[self.tid])
+        self.check_public(True)
+
+    def test_seed_hydration_keeps_frozen_dependencies_until_explicit_override(self):
+        path = "/api/v1/desks/erdos/visibility"
+        self.call(path, method="POST", scope="admin", visibility="public")
+        self.assertEqual(self.app.DESKS["erdos"].gaps[self.tid]["depends_on"], list(self.app.DESK.gaps))
+        self.tokens["editor"] = self.store.issue_token("editor", ["admin", "publish"])["token"]
+        self.call("/api/v1/tasks/" + self.tid, method="PATCH", scope="editor", depends_on=[])
+        self.assertEqual(self.app.DESKS["erdos"].gaps[self.tid]["depends_on"], [])
+        self.call(path, method="POST", scope="admin", visibility="reserve")
+        self.call(path, method="POST", scope="admin", visibility="public")
+        self.assertEqual(self.app.DESKS["erdos"].gaps[self.tid]["depends_on"], [])
+
+    def test_assembly_batch_on_scoped_desk(self):
+        from deploy import reductions
+
+        desk = self.app.DESKS["goldbach"]
+        gaps = {"parent": {"statement": "True"}, "left": {}, "right": {}}
+        with desk.transaction(write=True) as db:
+            db.execute("INSERT INTO reductions VALUES (501,'parent','Cut','live',NULL)")
+            db.execute("INSERT INTO cut_premises VALUES (501,1,'right')")
+            db.execute("INSERT INTO cut_premises VALUES (501,0,'left')")
+            for run, gap, kind in ((501, "parent", "cut"), (502, "right", "prove"), (503, "left", "prove")):
+                body = dict(lemma_id=gap, run_id=run, kind=kind, verdict="ACCEPTED", module=gap,
+                            manifest={"rests_on": [{"module": gap, "sha256": "a" * 64}]})
+                db.execute("INSERT INTO verdicts VALUES(?,1,?)", (run, json.dumps(body).encode()))
+        with desk.transaction() as db:
+            plan, = reductions.assembly_plans(db, gaps, after=500)
+            self.assertEqual(plan["run"], 501)
+            self.assertEqual([p["run"] for p in plan["proof"]["premises"]], [503, 502])
+
+    def test_public_records_keep_retired_ids_and_filter_moved_tasks_before_paging(self):
+        desk = self.app.DESKS["goldbach"]
+        with desk.transaction(write=True) as db:
+            for run, tid in ((7, "L-retired"), (8, "L-old"), (9, self.tid)):
+                body = dict(lemma_id=tid, verdict="REJECTED", kind="prove", run_id=run, run_attempt=1,
+                            manifest={"task_id": tid})
+                db.execute("INSERT INTO verdicts VALUES(?,1,?)", (run, json.dumps(body).encode()))
+        self.app.invalidate_desk_cache(desk, verdicts=True)
+        for public in (False, True, False):
+            self.call("/api/v1/desks/erdos/visibility", method="POST", scope="admin",
+                      visibility="public" if public else "reserve")
+            page = json.loads(self.call("/api/records?view=summary&page=1&limit=1"))
+            self.assertEqual((page["total"], page["pages"]), (3, 3) if public else (2, 2))
+            self.assertEqual(page["results"][0]["run_id"], 9 if public else 8)
+            self.assertEqual(page["next"], "9-1" if public else "8-1")
+            old = json.loads(self.call("/api/records?before=" + page["next"]))
+            self.assertEqual(old["results"][-1]["lemma_id"], "L-retired")
+            self.assertEqual(self.tid.encode() in self.call("/api/records"), public)
+            self.assertEqual(self.tid.encode() in self.call("/api/overview"), public)
+            self.call("/api/record-manifest?run=9&attempt=1", 200 if public else 404)
+            self.call("/api/record-manifest?run=7&attempt=1")
+        with self.connection("goldbach.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM verdicts").fetchone()[0], 3)
+
+    def test_hidden_submission_and_visibility_preserve_private_history(self):
+        path = "/api/v1/desks/erdos/visibility"
+        proof = dict(task_id=self.tid, source="theorem solved_demo : True := by trivial")
+        hidden_sub = json.loads(self.call("/api/v1/submissions", 201, method="POST", scope="submit", **proof))
+        self.call("/api/v1/submissions/" + hidden_sub["submission_id"] + "/cancel", method="POST", scope="submit")
+        self.call(path, method="POST", scope="admin", visibility="public")
+        sub = json.loads(self.call("/api/v1/submissions", 201, method="POST", scope="submit", **proof))
+        sub_path = "/api/v1/submissions/" + sub["submission_id"]
+        job_path = "/api/v1/jobs/" + sub["job_id"]
+        self.call(path, 409, method="POST", scope="admin", visibility="reserve")
+        self.check_public(True)
+        self.call(sub_path + "/cancel", method="POST", scope="submit")
+        self.call(path, method="POST", scope="admin", visibility="reserve")
+        self.assertNotIn(self.tid.encode(), self.call("/api/v1/submissions"))
+        for url in (sub_path, job_path):
+            self.call(url, 404)
+            self.call(url, scope="submit")
+            self.call(url, scope="admin")
+        self.call(path, method="POST", scope="admin", visibility="public")
+        self.assertIn(self.tid.encode(), self.call("/api/v1/submissions"))
+        self.call(sub_path)
+        self.call(job_path)
+
+    def test_token_submission_persists_validated_telemetry(self):
+        path = "/api/v1/submissions"
+        encoded = base64.b64encode(b"theorem solved_demo : True := by trivial").decode("ascii")
+        proof = dict(task_id=self.tid, files=[{"path": "Proof.lean", "content_b64": encoded}], model="test-model")
+        first = json.loads(self.call(path, 201, method="POST", scope="submit", **proof))
+        for fields in ({"reasoning_effort": "private reasoning text"}, {"token_usage": -1},
+                       {"token_usage": False}, {"token_usage": "1"}, {"task_time_ms": 1.5},
+                       {"task_time_ms": 2**63}):
+            with self.subTest(fields=fields):
+                self.call(path, 400, method="POST", scope="submit", **proof, **fields)
+        with self.store._lock:
+            row = self.store._conn.execute("SELECT state FROM submissions WHERE id=?",
+                                           (first["submission_id"],)).fetchone()
+        self.assertEqual(row["state"], first["state"])
+        for fields, expected in (({}, (None, None, None)),
+                                 ({"reasoning_effort": "none", "token_usage": None, "task_time_ms": 0},
+                                  ("none", None, 0))):
+            sub = json.loads(self.call(path, 201, method="POST", scope="submit", **proof, **fields))
+            with self.store._lock:
+                row = self.store._conn.execute(
+                    "SELECT model, reasoning_effort, token_usage, task_time_ms FROM submissions WHERE id=?",
+                    (sub["submission_id"],),
+                ).fetchone()
+            self.assertEqual(tuple(row), ("test-model", *expected))
+            self.assertTrue({"reasoning_effort", "token_usage", "task_time_ms"}.isdisjoint(sub))
+
+    def test_submission_accepts_a_hidden_task_by_id(self):
+        desk_path = "/api/v1/desks/erdos/visibility"
+        task_path = "/api/v1/tasks/" + self.tid + "/visibility"
+        proof = dict(task_id=self.tid, source="theorem solved_hidden : True := by trivial")
+
+        self.call(desk_path, method="POST", scope="admin", visibility="public")
+        self.call(task_path, method="POST", scope="admin", visibility="reserve")
+        sub = json.loads(self.call("/api/v1/submissions", 201, method="POST", scope="submit", **proof))
+        self.call("/api/v1/submissions/" + sub["submission_id"] + "/cancel", method="POST", scope="submit")
+
+        self.call(task_path, method="POST", scope="admin", visibility="public")
+        self.call(desk_path, method="POST", scope="admin", visibility="reserve")
+        sub = json.loads(self.call("/api/v1/submissions", 201, method="POST", scope="submit", **proof))
+        self.call("/api/v1/submissions/" + sub["submission_id"] + "/cancel", method="POST", scope="submit")
+
+        self.call(desk_path, method="POST", scope="admin", visibility="public")
+        self.call(task_path, method="POST", scope="admin", visibility="public")
+        self.call("/api/v1/submissions", 401, method="POST", **proof)
+
+    def test_failed_transaction_never_publishes_staged_view(self):
+        with patch.object(self.store, "_audit_locked", side_effect=RuntimeError("rollback")), self.assertRaises(RuntimeError):
+            self.store.set_desk_visibility("erdos", "public", actor_handle="admin")
+        self.check_public(False)
+        result = json.loads(self.call("/api/v1/desks/sieve-parity/delete", method="POST", scope="admin", hard=True))
+        self.assertFalse(result["hard"])
+        self.assertIn("sieve-parity", self.store.hidden_desk_slugs())
+
+    def test_reject_missing_catalogue_and_protect_flagship(self):
+        for slug, visibility in (("goldbach", "reserve"), ("goldbach", "deleted"), ("sieve-parity", "public")):
+            self.call(f"/api/v1/desks/{slug}/visibility", 409, method="POST", scope="admin", visibility=visibility)
+            self.call(f"/api/v1/desks/{slug}", 409, method="PATCH", scope="admin", visibility=visibility)
+        self.call("/problems/twin-primes/", 404)
+        self.call("/problems/twin-primes", 404)
+        self.assertNotIn(b'href="twin-primes/', self.call("/problems/"))
+        self.assertEqual(list(self.app.DESKS), ["goldbach"])
+        self.assertEqual([desk["slug"] for desk in self.store.list_desks()], ["goldbach"])

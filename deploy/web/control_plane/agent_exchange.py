@@ -7,6 +7,7 @@ only through authenticated MCP channels and admin console management APIs.
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import sqlite3
@@ -14,6 +15,7 @@ import time
 from typing import Any
 
 from . import policy
+from .errors import StoreError
 
 
 _UNSET = object()
@@ -95,8 +97,6 @@ def is_enabled_on_conn(db: Any) -> tuple[bool, dict[str, Any]]:
 
 
 def _require_enabled_locked(store: Any) -> None:
-    from .store import StoreError
-
     enabled, meta = is_enabled_on_conn(store._conn)
     if not enabled:
         reason = (
@@ -321,8 +321,6 @@ def set_enabled(
     actor_handle: str,
     note: Any = "",
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     if not isinstance(enabled, bool):
         raise StoreError("invalid_setting", "enabled must be a boolean")
     try:
@@ -419,8 +417,6 @@ def create_entry(
     source_channel: str = "mcp",
     can_view_reserve: bool = False,
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     tid = str(task_id or "").strip()
     if not policy.TASK_ID_RE.fullmatch(tid):
         raise StoreError("invalid_task_id", f"invalid task_id: {task_id!r}")
@@ -591,8 +587,6 @@ def list_entries(
     limit: int = 20,
     offset: int = 0,
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     lim = max(1, min(100 if admin_view else 50, int(limit)))
     off = max(0, int(offset))
     tid = str(task_id or "").strip() or None
@@ -811,8 +805,6 @@ def admin_update_entry(
     pr_url: Any = _UNSET,
     edit_reason: Any = "",
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     eid = str(entry_id or "").strip()
     if not eid:
         raise StoreError("invalid_entry_id", "entry_id is required")
@@ -891,8 +883,6 @@ def admin_delete_entry(
     actor_handle: str,
     reason: Any = "",
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     eid = str(entry_id or "").strip()
     if not eid:
         raise StoreError("invalid_entry_id", "entry_id is required")
@@ -933,8 +923,6 @@ def admin_restore_entry(
     actor_handle: str,
     note: Any = "",
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     eid = str(entry_id or "").strip()
     if not eid:
         raise StoreError("invalid_entry_id", "entry_id is required")
@@ -997,8 +985,6 @@ def mute_user(
     duration_hours: Any = None,
     expires_at: Any = None,
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     clean_handle = str(handle or "").strip()
     raw_key = str(identity_key or "").strip()
     if not clean_handle and not raw_key:
@@ -1015,6 +1001,8 @@ def mute_user(
     now = int(time.time())
     exp: int | None = None
     if expires_at is not None and str(expires_at).strip() != "":
+        if isinstance(expires_at, bool):
+            raise StoreError("invalid_expires_at", "expires_at must be an integer Unix timestamp")
         try:
             exp = int(expires_at)
         except (TypeError, ValueError) as exc:
@@ -1022,16 +1010,18 @@ def mute_user(
         if exp <= now:
             raise StoreError("invalid_expires_at", "expires_at must be in the future")
     elif duration_hours is not None and str(duration_hours).strip() != "":
+        if isinstance(duration_hours, bool):
+            raise StoreError("invalid_duration", "duration_hours must be a positive number")
         try:
             hours = float(duration_hours)
         except (TypeError, ValueError) as exc:
             raise StoreError("invalid_duration", "duration_hours must be a positive number") from exc
-        if hours <= 0 or hours > 24 * 365 * 10:
+        if not math.isfinite(hours) or hours <= 0 or hours > 24 * 365 * 10:
             raise StoreError("invalid_duration", "duration_hours must be between 0 and 87600")
         exp = now + max(60, int(hours * 3600))
 
-    parsed_actor_id = int(actor_id) if isinstance(actor_id, int) and actor_id > 0 else None
-    parsed_github_uid = int(github_uid) if isinstance(github_uid, int) and github_uid > 0 else None
+    parsed_actor_id = int(actor_id) if type(actor_id) is int and actor_id > 0 else None
+    parsed_github_uid = int(github_uid) if type(github_uid) is int and github_uid > 0 else None
 
     with store._tx():
         store._ensure_agent_exchange_tables_locked()
@@ -1117,8 +1107,6 @@ def unmute_user(
     actor_handle: str,
     note: Any = "",
 ) -> dict[str, Any]:
-    from .store import StoreError
-
     clean_target = str(target or "").strip()
     if not clean_target:
         raise StoreError("invalid_target", "target identity_key or handle is required")
