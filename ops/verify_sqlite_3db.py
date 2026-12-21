@@ -267,6 +267,10 @@ def verify(root, merged, report):
     report["sha256_before"] = before
     expected = {name: set() for name in AUX}
     global_tables = {name: set(names.split()) for name, (_, names) in GLOBAL.items()}
+    with readonly(inputs["page-views"]) as views:
+        for table in ("account_views_daily", "client_views_daily"):
+            if table in objects(views, "table"):
+                global_tables["page-views"].add(table)
     with readonly(inputs["link-clicks"]) as clicks:
         if objects(clicks, "table") & CLICK_TARGETS:
             global_tables["link-clicks"].update(CLICK_TARGETS)
@@ -279,6 +283,10 @@ def verify(root, merged, report):
             global_tables["platform"].add("desk_profiles")
         if schema.has_hard_flags(plat_tables):
             global_tables["platform"].update(schema.HARD_FLAG_TABLES)
+        if schema.has_agent_exchange(plat_tables):
+            global_tables["platform"].update(schema.AGENT_EXCHANGE_TABLES)
+        if schema.has_task_ratings(plat_tables):
+            global_tables["platform"].update(schema.TASK_RATING_TABLES)
     for name, (target, _) in GLOBAL.items():
         expected[target].update(global_tables[name])
     expected[CORE] |= (DESK_TABLES - {"reductions"}) | {"desk_reductions"} | DYNAMIC | REPLAYS | RECOVERY
@@ -290,6 +298,14 @@ def verify(root, merged, report):
             tables, views = inventory(db, name, report)
             if name == CORE and schema.validate_points(db):
                 expected[CORE].update(schema.POINT_TABLES)
+            if name == CORE and schema.validate_agent_exchange(db):
+                expected[CORE].update(schema.AGENT_EXCHANGE_TABLES)
+            if name == CORE and schema.validate_task_ratings(db):
+                expected[CORE].update(schema.TASK_RATING_TABLES)
+            if name == CORE and schema.validate_papers(db):
+                expected[CORE].update(schema.PAPER_TABLES)
+            if name == CORE and schema.validate_proofmesh(db):
+                expected[CORE].update(schema.PROOFMESH_TABLES)
             require(tables == expected[name] | AUX[name], f"{name} 业务表或辅助表清单不符")
             require(views == (VIEWS if name == CORE else set()), f"{name} 视图清单不符")
             require(sequence_map(db).keys() == (GLOBAL_IDS.keys() & tables), f"{name} 全局序列清单异常")

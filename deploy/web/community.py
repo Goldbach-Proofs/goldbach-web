@@ -24,6 +24,9 @@ def load_qr_codes(path):
     return {route: (urls[route], style) for route, style in styles.items()}
 
 
+# Public join link advertised in both language editions of the desk.
+PROOFMESH_JOIN_URL = "https://proofmesh.goldbach.tech/join#invite?code=pmi_y07ZzuAuclYBd2DUdAOaUy9_&scope=prover"
+
 QR_CODES = load_qr_codes(Path(__file__).with_name("qr-invites.json"))
 WECHAT_GROUP_URL = QR_CODES["/discussion-wechat-qr.svg"][0]
 QQ_GROUP_URL = QR_CODES["/discussion-qr.svg"][0]

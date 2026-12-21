@@ -2,3 +2,4 @@ Pillow==13.0.0
 alibabacloud-oss-v2==1.4.2
 alibabacloud-cdn20180510==9.2.0
 psycopg[binary]==3.3.10
+WeasyPrint==70.0

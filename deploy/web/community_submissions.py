@@ -52,20 +52,45 @@ def setup(db):
     """)
 
 
-def public_works(db_path) -> list[dict]:
+PUBLIC_PAGE_SIZE = 24
+
+
+def _approved_works(db_path, *, before=None, limit=None):
     path = Path(db_path).resolve()
     if not path.is_file():
         return []
     from .core_postgres import connect
-    pg = connect(path, read_only=True)
+    pg = connect(path, read_only=True, pooled=True)
     with closing(pg or sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='community_works'").fetchone():
             return []
-        return [dict(row) for row in db.execute("""
-            SELECT title, description, purpose, url, author FROM community_works
-            WHERE status='approved' ORDER BY id DESC
-        """)]
+        query = """SELECT id, title, description, purpose, url, author FROM community_works
+                   WHERE status='approved'"""
+        params = []
+        if before is not None:
+            query += " AND id < ?"
+            params.append(before)
+        query += " ORDER BY id DESC"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+        return [dict(row) for row in db.execute(query, params)]
+
+
+def public_works(db_path) -> list[dict]:
+    """The server-rendered workshop still displays the full list."""
+    rows = _approved_works(db_path)
+    for row in rows:
+        del row["id"]
+    return rows
+
+
+def public_page(db_path, before=None):
+    # Advance past rejected URLs as well, even when the entire page is filtered.
+    rows = _approved_works(db_path, before=before, limit=PUBLIC_PAGE_SIZE + 1)
+    cursor = str(rows[PUBLIC_PAGE_SIZE - 1]["id"]) if len(rows) > PUBLIC_PAGE_SIZE else None
+    return rows[:PUBLIC_PAGE_SIZE], cursor
 
 
 def is_route(path):

@@ -55,7 +55,7 @@ const labels:Record<string,string> = {
   '<=10':'≤ 10 ms', '<=50':'10–50 ms', '<=200':'50–200 ms', '<=1000':'200–1,000 ms', '>1000':'> 1,000 ms',
   '1xx':'1xx 信息', '2xx':'2xx 成功', '3xx':'3xx 重定向', '4xx':'4xx 客户端', '5xx':'5xx 服务端', other:'其他',
 }
-const routeLabels:Record<string,string> = {
+export const routeLabels:Record<string,string> = {
   overview:'研究概览', tasks:'任务列表与搜索', task_detail:'任务详情', desk_write:'研究桌操作',
   console:'管理控制台', control_plane:'控制平面', ci_callback:'CI 回调', html:'网页', static:'静态文件',
   platform:'站点服务', graph:'依赖图', verdict:'裁决', ops:'运维', internal:'内部请求', other:'其他', unparsed:'解析中',
@@ -449,6 +449,11 @@ const actionNames: Record<string,string> = {
   'task.close':'关闭任务','task.reopen':'重开任务','task.delete':'移除任务',
   'hard_flag.created':'标记难题','hard_flag.approved':'通过难题标记','hard_flag.rejected':'驳回难题标记',
   'hard_flag.permission_restored':'恢复标记权限','hard_flag.superseded':'标记失效',
+  'agent_exchange.toggle':'切换 AI 交流开关','agent_exchange.create':'发布 AI 交流',
+  'agent_exchange.edit':'编辑 AI 交流','agent_exchange.delete':'删除 AI 交流',
+  'agent_exchange.restore':'恢复 AI 交流','agent_exchange.user_mute':'禁言 AI 交流用户',
+  'agent_exchange.user_unmute':'解除 AI 交流禁言',
+  'task_rating.delete':'删除题目评价','task_rating_labels.update':'更新题目评价标签阈值',
 }
 type AuditEvent = {seq:number; action:string; actor_handle:string; target:string; created_at:number}
 type Log = {events:AuditEvent[]; total:number; actions:string[]; offset:number; limit:number}

@@ -1,0 +1,10 @@
+[Unit]
+Description=Goldbach hourly traffic and billing snapshot collector
+After=network-online.target nginx.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/goldbach-traffic-billing-collector.py --owner 62166:62166 --public-accounting
+Nice=10
+IOSchedulingClass=best-effort
+TimeoutStartSec=180

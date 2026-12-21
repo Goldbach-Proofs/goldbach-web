@@ -120,6 +120,11 @@ def catalogue(db, directory, *, include_desks=()):
                 for field in ('source', 'program', 'role', 'plain_statement', 'brief'):
                     if field in meta:
                         g[field] = meta[field]
+                if 'challenge_only' in meta:
+                    if meta['challenge_only']:
+                        g['challenge_only'] = True
+                    else:
+                        g.pop('challenge_only', None)
             moved = meta.get('desk_overridden') or meta.get('route_overridden')
             if moved:
                 g['track'] = row['route_id'] or 'default'
@@ -151,6 +156,8 @@ def catalogue(db, directory, *, include_desks=()):
                 g.update(dynamic=True, depth=row['depth'] or 0)
             if row['parent_id']:
                 g['route_parent'] = row['parent_id']
+            if meta.get('challenge_only'):
+                g['challenge_only'] = True
         if row['status'] == 'closed':
             g['claims_closed'] = True
             if row['closed_reason'] and row['closed_reason'] != 'seed_claims_closed':
@@ -213,6 +220,8 @@ def build(work, directory, origin):
         public_profiles = ZhihuOAuth.public_profiles
         def _connect(self):
             return _connect(self.db)
+        def account_data(self, headers, lang):
+            return {"url": None, "label": "本地只读" if lang == "zh" else "Local preview"}
         def account_link(self, headers, lang):
             return '<span>本地只读</span>' if lang == 'zh' else '<span>Local preview</span>'
     app.ZHIHU = Profiles()
@@ -279,7 +288,7 @@ def make_handler(app, *, published=False):
                 else:
                     text = text.replace('<title>', '<title>本地只读 · ', 1)
                 body = text.encode()
-            self.send_response(status)
+            self._send_reply_status(status, kw.get('reason_phrase'))
             self.send_header('Content-Type', content_type + ('; charset=utf-8' if content_type.startswith('text/') else ''))
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
@@ -319,6 +328,8 @@ def make_handler(app, *, published=False):
                 data = app.graph(slug)
                 data.pop('desks', None)
                 return self.public_json(data)
+            if path.startswith('/api/frontend/'):
+                return super().do_GET()
             if path in ('/community','/community/','/problems','/problems/') or path.removeprefix('/problems/') in app.PROBLEMS:
                 return super().do_GET()
             if not (desk and (sub in app.ASSETS or sub in ('/', '/platform-logo.svg', '/research-changes',

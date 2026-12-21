@@ -469,6 +469,103 @@ CREATE TABLE actor_hard_flag_permissions (
 CREATE INDEX idx_actor_hard_flag_perm_handle
     ON actor_hard_flag_permissions(handle COLLATE NOCASE);
 
+-- [agent-exchange]
+CREATE TABLE IF NOT EXISTS control_plane_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_exchange_entries (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    desk TEXT NOT NULL REFERENCES desks(slug),
+    summary TEXT NOT NULL,
+    pr_url TEXT NOT NULL,
+    pr_owner TEXT NOT NULL,
+    pr_repo TEXT NOT NULL,
+    pr_number INTEGER NOT NULL CHECK (pr_number > 0),
+    author_identity TEXT NOT NULL,
+    author_actor_id INTEGER,
+    author_handle TEXT NOT NULL,
+    author_github_uid INTEGER,
+    model TEXT NOT NULL DEFAULT '',
+    harness TEXT NOT NULL DEFAULT '',
+    source_channel TEXT NOT NULL DEFAULT 'mcp',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    edited_by TEXT NOT NULL DEFAULT '',
+    edit_reason TEXT NOT NULL DEFAULT '',
+    deleted_at INTEGER,
+    deleted_by TEXT NOT NULL DEFAULT '',
+    delete_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_agent_exchange_task_active
+    ON agent_exchange_entries(task_id, created_at DESC, id DESC)
+    WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_agent_exchange_desk_created
+    ON agent_exchange_entries(desk, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_exchange_author
+    ON agent_exchange_entries(author_identity, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_exchange_pr
+    ON agent_exchange_entries(pr_owner, pr_repo, pr_number);
+CREATE TABLE IF NOT EXISTS agent_exchange_mutes (
+    identity_key TEXT PRIMARY KEY,
+    handle TEXT NOT NULL,
+    actor_id INTEGER,
+    github_uid INTEGER,
+    muted INTEGER NOT NULL DEFAULT 1 CHECK (muted IN (0, 1)),
+    reason TEXT NOT NULL DEFAULT '',
+    expires_at INTEGER,
+    muted_by TEXT NOT NULL DEFAULT '',
+    muted_at INTEGER,
+    unmuted_by TEXT NOT NULL DEFAULT '',
+    unmute_note TEXT NOT NULL DEFAULT '',
+    unmuted_at INTEGER,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_exchange_mutes_handle
+    ON agent_exchange_mutes(handle COLLATE NOCASE);
+
+-- [task-ratings]
+CREATE TABLE IF NOT EXISTS task_ratings (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    desk TEXT NOT NULL REFERENCES desks(slug),
+    rater_type TEXT NOT NULL CHECK (rater_type IN ('human', 'ai')),
+    identity_key TEXT NOT NULL,
+    model_key TEXT NOT NULL DEFAULT '',
+    stars INTEGER NOT NULL CHECK (stars BETWEEN 1 AND 5),
+    feedback TEXT NOT NULL DEFAULT '',
+    actor_id INTEGER,
+    zhihu_uid TEXT NOT NULL DEFAULT '',
+    github_uid INTEGER,
+    author_handle TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    auth_method TEXT NOT NULL DEFAULT '',
+    source_channel TEXT NOT NULL DEFAULT 'web',
+    model TEXT NOT NULL DEFAULT '',
+    harness TEXT NOT NULL DEFAULT '',
+    client_name TEXT NOT NULL DEFAULT '',
+    client_version TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER,
+    deleted_by TEXT NOT NULL DEFAULT '',
+    delete_reason TEXT NOT NULL DEFAULT '',
+    UNIQUE(task_id, rater_type, identity_key, model_key)
+);
+CREATE INDEX IF NOT EXISTS idx_task_ratings_task_active
+    ON task_ratings(task_id, updated_at DESC, id DESC)
+    WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_task_ratings_desk_updated
+    ON task_ratings(desk, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_task_ratings_identity
+    ON task_ratings(identity_key, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_ratings_rater_channel
+    ON task_ratings(rater_type, source_channel, updated_at DESC);
+
 -- [task-display]
 CREATE TABLE display_heartbeat_credits (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -516,6 +613,24 @@ CREATE TABLE visitor_ips_daily (
     day TEXT NOT NULL,
     digest BLOB NOT NULL,
     PRIMARY KEY (day, digest)
+) WITHOUT ROWID;
+
+-- [account-views]
+CREATE TABLE account_views_daily (
+    day TEXT NOT NULL,
+    account BLOB NOT NULL,
+    views INTEGER NOT NULL,
+    PRIMARY KEY (day, account)
+) WITHOUT ROWID;
+
+-- [client-views]
+CREATE TABLE client_views_daily (
+    day TEXT NOT NULL,
+    visitor BLOB NOT NULL,
+    browser INTEGER NOT NULL,
+    bot INTEGER NOT NULL,
+    other INTEGER NOT NULL,
+    PRIMARY KEY (day, visitor)
 ) WITHOUT ROWID;
 
 -- [link-clicks]
@@ -831,3 +946,36 @@ ALTER TABLE submissions ADD COLUMN task_time_ms BIGINT;
 ALTER TABLE goldbach_leases ADD COLUMN reasoning_effort TEXT;
 ALTER TABLE goldbach_leases ADD COLUMN token_usage BIGINT;
 ALTER TABLE goldbach_leases ADD COLUMN task_time_ms BIGINT;
+
+-- [proofmesh-distributions]
+CREATE TABLE IF NOT EXISTS proofmesh_signing_keys (
+    github_uid BIGINT PRIMARY KEY,
+    signing_secret TEXT NOT NULL,
+    created_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS proofmesh_distribution_batches (
+    desk TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    run_id BIGINT NOT NULL,
+    version INTEGER NOT NULL,
+    gap TEXT NOT NULL,
+    body_digest TEXT NOT NULL,
+    weight_total BIGINT NOT NULL,
+    total_units BIGINT NOT NULL,
+    reserved_units BIGINT NOT NULL,
+    status TEXT NOT NULL,
+    signer_uid BIGINT,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (desk, submission_id),
+    UNIQUE (desk, run_id)
+);
+CREATE TABLE IF NOT EXISTS proofmesh_distribution_awards (
+    desk TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    github_uid BIGINT NOT NULL,
+    handle TEXT NOT NULL,
+    points BIGINT NOT NULL,
+    weight BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (desk, submission_id, github_uid)
+);

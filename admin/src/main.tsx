@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  Activity, ArrowUpRight, Boxes, CheckCircle2, ChevronRight, CircleHelp, ClipboardList, Cpu, Files,
+  Activity, ArrowUpRight, ChartNoAxesCombined, Boxes, CheckCircle2, ChevronRight, CircleHelp, ClipboardList, Coins, Cpu, Files,
   FileClock, Flag, GitBranch, KeyRound, LayoutDashboard, LineChart, ListChecks, LogOut,
-  Menu, PanelLeft, RefreshCw, Search, Settings2, ShieldCheck, UsersRound, X, type LucideIcon,
+  Menu, MessagesSquare, PanelLeft, RefreshCw, Search, Settings2, ShieldCheck, SlidersHorizontal, Star, UsersRound, X, type LucideIcon,
 } from 'lucide-react'
 import { client, ConsoleContext, sessionPath, useConsole, useQuery, type Session } from './api'
 import { Badge, Fields, Modal } from './ui'
@@ -15,13 +15,18 @@ import Research from './Research'
 import { Audit, Rankings, Runtime, Policy, Workers, type Health } from './Operations'
 import Submissions from './Submissions'
 import Records from './Records'
+import Exchange from './Exchange'
+import ScoringTiers from './ScoringTiers'
+import Ratings from './Ratings'
+import Traffic from './Traffic'
+import Monitoring from './monitoring'
 
 type Item = [string, string, LucideIcon, string?]
 const groups: [string, Item[]][] = [
-  ['工作空间', [['overview','系统总览', LayoutDashboard], ['progress','研究进度', LineChart], ['rankings','贡献排行', UsersRound]]],
+  ['工作空间', [['overview','系统总览', LayoutDashboard], ['operations','运营监控', ChartNoAxesCombined,'admin'], ['progress','研究进度', LineChart], ['rankings','贡献排行', UsersRound]]],
   ['数学研究', [['desks','研究桌', Boxes], ['routes','研究路线', GitBranch], ['tasks','任务管理', ListChecks], ['flags','难题审核', Flag]]],
-  ['技术运维', [['submissions','提交与作业', ClipboardList], ['workers','工作节点', Cpu], ['runtime','运行监控', Activity], ['policy','验证策略', Settings2]]],
-  ['权限与审计', [['tokens','令牌管理', KeyRound,'tokens'], ['permissions','标记权限', ShieldCheck,'admin'], ['records','运营核查', Files,'admin'], ['audit','审计日志', FileClock,'admin']]],
+  ['技术运维', [['submissions','提交与作业', ClipboardList], ['workers','工作节点', Cpu], ['runtime','运行监控', Activity], ['traffic','流量与计费', Coins,'admin'], ['policy','验证策略', Settings2]]],
+  ['权限与审计', [['tokens','令牌管理', KeyRound,'tokens'], ['permissions','标记权限', ShieldCheck,'admin'], ['scoring-tiers','分段计分', SlidersHorizontal,'admin'], ['ratings','题目评价', Star,'admin'], ['exchange','AI 交流', MessagesSquare,'admin'], ['records','运营核查', Files,'admin'], ['audit','审计日志', FileClock,'admin']]],
 ]
 const envName: Record<string, string> = {local: '本地环境', production: '生产环境', staging: '预发环境'}
 const role = (user: Session) => user.scopes.includes('super_admin') ? '超级管理员' : user.is_admin ? '管理员' : '发布者'
@@ -33,11 +38,16 @@ function CurrentPage({page, health}: {page: string; health: ReturnType<typeof us
     case 'flags': case 'permissions': case 'tokens': return <Governance page={page}/>
     case 'overview': case 'progress': return <Overview progress={page === 'progress'}/>
     case 'runtime': return <Runtime health={health}/>
+    case 'operations': return <Monitoring/>
+    case 'traffic': return <Traffic/>
     case 'policy': return <Policy/>
     case 'workers': return <Workers/>
     case 'rankings': return <Rankings/>
     case 'audit': return <Audit/>
     case 'records': return <Records/>
+    case 'exchange': return <Exchange/>
+    case 'scoring-tiers': return <ScoringTiers/>
+    case 'ratings': return <Ratings/>
     case 'submissions': return <Submissions/>
     default: return <div className="panel padded">该页面不存在或当前令牌没有访问权限。 <a href="#overview">返回总览</a></div>
   }
@@ -76,7 +86,7 @@ function Shell({logout}: {logout: () => void}) {
   const page = item?.[0] || ''
   const title = item?.[1] || '无法访问'
   const group = groups.find(g => g[1].some(i => i[0] === page))?.[0]
-  const canAuto = ['overview','progress','submissions','workers','runtime'].includes(page)
+  const canAuto = ['overview','progress','submissions','workers','runtime','traffic'].includes(page)
   useEffect(() => {
     document.title = title + ' · Goldbach 控制台'
     const change = () => {
@@ -156,7 +166,7 @@ function Shell({logout}: {logout: () => void}) {
       <div className="modal-actions"><button onClick={logout}><LogOut/>退出登录</button></div>
     </Modal>}
     {dialog === 'help' && <Modal title="使用帮助" onClose={()=>setDialog(null)}><div className="stack help">
-      <p>按 Ctrl / ⌘ + K 可查找功能和任务。时间按北京时间显示。刷新按钮同步当前页面数据与权限，浏览器重新加载会退出登录。</p>
+      <p>按 Ctrl / ⌘ + K 可查找功能和任务。除标明 UTC 的统计日期外，时间按北京时间显示。刷新按钮同步当前页面数据与权限，浏览器重新加载会退出登录。</p>
       <p>发布者可以维护研究内容、审核难题，查看公开提交。管理员还可管理任务可见性、审批路线、查看审计记录与非公开提交。已有超级管理员时，仅超级管理员可管理令牌。</p>
       <p>请在运行监控中核对当前环境与发布版本。维护、恢复、封禁和人工补分需按站点运维手册在受控环境执行。</p>
       <a href="/" target="_blank" rel="noreferrer">研究平台 <ArrowUpRight/></a>

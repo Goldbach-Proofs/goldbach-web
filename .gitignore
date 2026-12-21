@@ -1,3 +1,6 @@
+.venv/
+.pytest_cache/
+.ruff_cache/
 __pycache__/
 *.pyc
 .env
@@ -10,3 +13,4 @@ __pycache__/
 .static-cdn/
 oss-publisher.json
 oss-media.json
+oss-atlas.json

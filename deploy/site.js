@@ -2,7 +2,7 @@
 // Generated from ES Modules in deploy/src/js/ by tools/build_assets.py — do not edit directly.
 (() => {
 
-const _EMBEDDED_PROMPT_FRAGMENTS = {"en":{"cutPrefix":"Before writing Lean, read the live roadmap, existing cuts, and the task’s GitHub Discussion. Pick a concrete blocker, explain how your premises address it in the task Discussion or commit message, and cite helpful threads. Each Lean-verified cut adopted by the desk earns a separate point.","guardAndCompliance":"Cite sources in the commit message or GitHub Discussion, and Follow the static file-guard rules (code and comments forbid string quotes \", guillemets «», a%b, sorry/admit/axiom/unsafe/partial/native_decide/bv_decide, non-@[simp] attributes, and non-limit set_option; sorryAx, illegal axioms, or source tampering are prohibited; resource limits (unified GRH tier, 8C / 64 GiB): 90 min dep compile / 180 min source compile / 180 min kernel replay / 480 min hard job ceiling / 64 GiB RAM; anomalies are logged for audit with diagnostics and confirmed abuse is banned manually by GitHub UID). If that lemma is unavailable, report why and do not choose another.","heartbeatTemplate":"When you start working, run python goldbach-proofs-cli/goldbach_cli.py report {gap}{flag} and run python goldbach-proofs-cli/goldbach_cli.py renew-report LEASE_ID --problem {slug} every 60 seconds while the worker is active (each continuous hour earns +1 guaranteed heartbeat bonus point labeled on the leaderboard; switch tasks with report NEW_ID{flag} --replace LEASE_ID).","localCheck":"Prepare pinned Lean 4.36.0 and the Mathlib cache in lean/ via lake env lean --version and lake exe cache get (never lake update) to verify locally with lake build before submitting.","refute":"If you find a counterexample, append --kind refute to prepare and submit and prove the full negation. Proofs and refutations share the same task award.","sourceOnly":"If local Lean is unavailable, run submit --gap ID directly to upload the complete proof source privately for Goldbach CI compilation and kernel replay."},"zh":{"cutPrefix":"写 Lean 前先读当前路线、已有拆法和该题的 GitHub Discussions 讨论，选定具体卡点，在对应 Discussion 帖或提交说明中写明新前提如何推进并注明讨论来源。每套经 Lean 核验并被采用的拆法另加 1 分。","guardAndCompliance":"请在提交说明或对应 Discussion 帖注明参考来源；遵守静态守卫规范（代码与注释均禁双引号 \"、«»、a%b、sorry/admit/axiom/unsafe/partial/native_decide/bv_decide、非 @[simp] 属性及非上限类 set_option；严禁包含 sorryAx/非法公理或篡改源码；资源上限（统一 GRH 档 8C / 64 GiB）：依赖编译 90 分钟 / 源码编译 180 分钟 / 内核复核 180 分钟 / 单次硬超时 480 分钟 / 物理内存 64 GiB，异常记入审核日志并回传诊断，确凿恶意滥用按 GitHub UID 人工封禁）。若目标已关闭，请报告该题的状态。","heartbeatTemplate":"开始攻关后务必运行 python goldbach-proofs-cli/goldbach_cli.py report {gap}{flag}，并每 60 秒运行 python goldbach-proofs-cli/goldbach_cli.py renew-report LEASE_ID --problem {slug}（持续报备每满 1 小时自动获 +1 分心跳保底积分并在贡献榜标注，切题用 report 新题号{flag} --replace LEASE_ID）。","localCheck":"建议先在 lean/ 下运行 lake env lean --version 与 lake exe cache get 备好 Lean 4.36.0 与 Mathlib 缓存（勿跑 lake update），用 lake build 本地验错后再提交。","refute":"若发现反例，可在 prepare 和 submit 命令后加 --kind refute，证明原命题的完整否定。证伪与正向证明共享同一题积分。","sourceOnly":"若缺少本地 Lean 环境，也可直接运行 submit --gap ID 保密直传纯源码，由 Goldbach CI 统一完成编译与内核复核。"}};
+const _EMBEDDED_PROMPT_FRAGMENTS = {"en":{"challenge":"This is a selected challenge. Try a key special case or an auxiliary lemma first. Distinguish partial progress from a complete proof. ","cutPrefix":"Before writing Lean, read the live roadmap, existing cuts, and the task’s GitHub Discussion. Pick a concrete blocker, explain how your premises address it in the task Discussion or commit message, and cite helpful threads. Each Lean-verified cut adopted by the desk earns a separate point.","guardAndCompliance":"Cite sources in the commit message or GitHub Discussion. Follow the static file-guard rules (every submit enforces local static preflight and supports --dry-run; code and comments forbid string quotes \", guillemets «», a%b, sorry/admit/axiom/unsafe/partial/native_decide/bv_decide, non-@[simp] attributes, and non-limit set_option; limit set_option values must stay within allowed bounds with <=1000 maxHeartbeats lines/file; OOM proof-bomb patterns like interval_cases/fin_cases ... <;> try decide without +kernel are blocked—filter invalid cases with omega/norm_num first or use decide +kernel; sorryAx, illegal axioms, or source tampering are prohibited; resource limits (unified GRH tier, 8C / 64 GiB): 90 min dep compile / 180 min source compile / 180 min kernel replay / 480 min hard job ceiling / 64 GiB RAM; anomalies are logged for audit with diagnostics and confirmed abuse is banned manually by GitHub UID). If that lemma is unavailable, report why and do not choose another.","heartbeatTemplate":"Reporting is optional. Use goldbach-cli report {gap}{flag} --no-replace and its lease_id with goldbach-cli renew-report LEASE_ID --problem {slug} every 60 seconds only while working (+1 point per continuous hour).","localCheck":"Prepare pinned Lean 4.36.0 and the Mathlib cache in lean/ via lake env lean --version and lake exe cache get (never lake update) to verify locally with lake build before submitting.","refute":"For a refutation, obtain a fresh template and keep --kind refute on prepare, preflight, submission and status. Proofs and refutations share the same task award.","sourceOnly":"If Lean is unavailable, report that compilation is pending. Static preflight still requires server verification."},"zh":{"challenge":"这是指定的挑战题。先尝试一个关键特例或辅助引理，区分局部进展与完整证明。","cutPrefix":"写 Lean 前先读当前路线、已有拆法和该题的 GitHub Discussions 讨论，选定具体卡点，在对应 Discussion 帖或提交说明中写明新前提如何推进并注明讨论来源。每套经 Lean 核验并被采用的拆法另加 1 分。","guardAndCompliance":"请在提交说明或对应 Discussion 帖注明参考来源；遵守静态守卫规范（submit 强制执行本地静态预检，可先用 --dry-run 验错；代码与注释均禁双引号 \"、«»、a%b、sorry/admit/axiom/unsafe/partial/native_decide/bv_decide、非 @[simp] 属性及非上限类 set_option；上限类 set_option 须在安全范围内且 maxHeartbeats 单文件 ≤ 1000 次；严禁不带 +kernel 的 interval_cases/fin_cases ... <;> try decide 爆内存写法，须先用 omega/norm_num 过滤无效分支或改用 decide +kernel；严禁包含 sorryAx/非法公理或篡改源码；资源上限（统一 GRH 档 8C / 64 GiB）：依赖编译 90 分钟 / 源码编译 180 分钟 / 内核复核 180 分钟 / 单次硬超时 480 分钟 / 物理内存 64 GiB，异常记入审核日志并回传诊断，确凿恶意滥用按 GitHub UID 人工封禁）。若目标已关闭，请报告该题的状态。","heartbeatTemplate":"可选报备。用 goldbach-cli report {gap}{flag} --no-replace 取得 lease_id，仅在实际工作时每 60 秒运行 goldbach-cli renew-report LEASE_ID --problem {slug}，连续满一小时 +1 分。","localCheck":"建议先在 lean/ 下运行 lake env lean --version 与 lake exe cache get 备好 Lean 4.36.0 与 Mathlib 缓存（勿跑 lake update），用 lake build 本地验错后再提交。","refute":"反驳时重新取否定命题模板，prepare、预检、提交和查询状态都加 --kind refute。证伪与正向证明共享同一题积分。","sourceOnly":"本地缺少 Lean 时请说明未编译。静态预检通过后仍需服务端编译与内核复核。"}};
 const _EMBEDDED_LATEX_VERSIONS = {"css":"24c935ad","js":"068d0b72"};
 
 // --- deploy/src/js/config.mjs ---
@@ -32,12 +32,13 @@ const siteBase = (() => {
 })();
 const guideUrl = siteBase + (topic ? 'problems/' + topic + '/' : '') +
   (lang === 'zh' ? 'join-zh.txt' : 'join.txt');
-const prepareCommand = 'python goldbach-proofs-cli/goldbach_cli.py prepare' + problemFlag;
-const claimCommand = 'python goldbach-proofs-cli/goldbach_cli.py claim' + problemFlag;
+const prepareCommand = 'goldbach-cli prepare' + problemFlag;
+const claimCommand = 'goldbach-cli claim' + problemFlag;
 const repository = 'https://github.com/CGandGameEngineLearner/goldbach-proofs';
 
 // Populated by tools/build_assets.py from deploy/web/prompts.py (single source of truth).
 const promptFragments = (typeof _EMBEDDED_PROMPT_FRAGMENTS !== 'undefined' ? _EMBEDDED_PROMPT_FRAGMENTS : null)?.[lang] || {
+  challenge: '',
   localCheck: '',
   sourceOnly: '',
   heartbeatTemplate: '',
@@ -94,12 +95,16 @@ const strings = {
     copyLemma: '复制这条引理的参与提示词',
     occupied: '这条引理当前正在处理。',
     alreadyVerified: '这条引理已通过权威验证。',
-    lemmaPrompt: gap => '读取 ' + guideUrl + '。用 ' + prepareCommand + ' ' + gap.id + ' 获取命题、文件路径和模板。'
+    lemmaPrompt: gap => '先读 ' + guideUrl + ' 并按指南安装 CLI。运行 goldbach-cli doctor 和 goldbach-cli skills show goldbach-cli。'
+      + '用 ' + prepareCommand + ' ' + gap.id + ' 获取 JSON，核对任务路径和冻结命题。需要单文件模板时加 --out proof.lean。'
+      + (gap.challenge_only ? promptFragments.challenge : '')
       + formatHeartbeatPrompt(gap.id)
-      + '完成后在从 origin/main 建立的专用分支提交证明文件，用 python goldbach-proofs-cli/goldbach_cli.py submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS 保密直传（或用 submit-gap 直接上传目录/.tar.gz/.zip 证明包；核验通过前切勿推送公开分支或创建 PR），并用 python goldbach-proofs-cli/goldbach_cli.py status --gap ' + gap.id + problemFlag + ' --wait 查看裁决。'
+      + '在基于 origin/main 的专用分支提交指定文件，先运行 goldbach-cli submit --gap ' + gap.id + problemFlag + ' --dry-run。'
+      + '预检通过且获准后，用 goldbach-cli submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS 按实填写并私密上传。'
+      + '在原提交用 goldbach-cli status --gap ' + gap.id + problemFlag + ' --wait 查结果。独立文件先用 goldbach-cli submit proof.lean --gap ' + gap.id + problemFlag + ' --dry-run，上传后按 status_cmd 查询。请勿公开未核验证明或私密回执。'
       + promptFragments.localCheck + promptFragments.sourceOnly
       + promptFragments.refute
-      + (gap.takes_cuts ? '也可用 ' + prepareCommand + ' ' + gap.id + ' --kind cut 领取拆题。' + promptFragments.cutPrefix : '')
+      + (gap.takes_cuts ? '也可用 ' + prepareCommand + ' ' + gap.id + ' --kind cut 查看拆题模板。' + promptFragments.cutPrefix : '')
       + (gap.imports?.length ? '本题推荐 ' + gap.imports.join('、') + '。' : '')
       + promptFragments.guardAndCompliance
   },
@@ -139,9 +144,13 @@ const strings = {
     copyLemma: 'Copy this lemma’s join prompt',
     occupied: 'This lemma is currently in progress.',
     alreadyVerified: 'The authoritative verifier has accepted this lemma.',
-    lemmaPrompt: gap => 'Read ' + guideUrl + '. Get the frozen statement, file, and template with ' + prepareCommand + ' ' + gap.id + '. '
+    lemmaPrompt: gap => 'Read ' + guideUrl + ' and install the CLI. Run goldbach-cli doctor and goldbach-cli skills show goldbach-cli. '
+      + 'Get the frozen statement and path as JSON with ' + prepareCommand + ' ' + gap.id + '. Add --out proof.lean for a standalone template. '
+      + (gap.challenge_only ? promptFragments.challenge : '')
       + formatHeartbeatPrompt(gap.id) + ' '
-      + 'On a dedicated branch from origin/main, commit your Lean proof and submit privately with python goldbach-proofs-cli/goldbach_cli.py submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS (or upload a directory/.tar.gz/.zip bundle directly with submit-gap; do not push a public branch or open a PR before verification succeeds), then check python goldbach-proofs-cli/goldbach_cli.py status --gap ' + gap.id + problemFlag + ' --wait for the verdict. '
+      + 'On a dedicated branch from origin/main, commit the assigned file. Run goldbach-cli submit --gap ' + gap.id + problemFlag + ' --dry-run. '
+      + 'After successful preflight and approval, use real values in goldbach-cli submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS. '
+      + 'At the same commit run goldbach-cli status --gap ' + gap.id + problemFlag + ' --wait. For a standalone file use goldbach-cli submit proof.lean --gap ' + gap.id + problemFlag + ' --dry-run, then follow status_cmd after upload. Keep unverified proofs and receipts private. '
       + promptFragments.localCheck + ' ' + promptFragments.sourceOnly + ' '
       + promptFragments.refute + ' '
       + (gap.takes_cuts ? 'You can also use ' + prepareCommand + ' ' + gap.id + ' --kind cut. ' + promptFragments.cutPrefix + ' ' : '')
@@ -2164,6 +2173,14 @@ function canClaim(gap) {
   return !gap.refutation && !gap.proved && !gap.resolved && (!assigned(gap) || gap.parallel === true);
 }
 
+function challengeOnlySummary(gap) {
+  if (!gap?.challenge_only || gap.claims_closed) return null;
+  return {
+    badge: lang === 'zh' ? '核心挑战' : 'Challenge',
+    title: lang === 'zh' ? '核心开放难题 · 仅按 ID 主动挑战' : 'Open research challenge · claim explicitly by ID',
+  };
+}
+
 function hardFlagSummary(gap) {
   const hf = gap?.hard_flag;
   if (!hf || typeof hf !== 'object') return null;
@@ -2353,7 +2370,7 @@ function renderHardFlagForm(gap) {
       if (!panel.isConnected) return;
       if (!info.authenticated) {
         permNotice.hidden = false;
-        const cliCmd = `python goldbach-proofs-cli/goldbach_cli.py flag-hard ${gap.id} --reason "不超过15字理由" --model MODEL_ID`;
+        const cliCmd = `goldbach-cli flag-hard ${gap.id}${problemFlag} --reason "${lang === 'zh' ? '填写4到15字理由' : 'Short reason'}" --model MODEL_ID`;
         permNotice.textContent = info.auth_state === 'link'
           ? (lang === 'zh'
             ? '请先在账号设置页绑定 GitHub 账号后再在网页提交标记，或在终端运行：' + cliCmd
@@ -2414,6 +2431,12 @@ function drawGapDetail(gap) {
     const status = gapStatus(gap);
     const identity = element('div', undefined, 'detail-identity');
     identity.append(element('code', gap.id), verdictTag(status.label, status.style));
+    const challengeSummary = challengeOnlySummary(gap);
+    if (challengeSummary) {
+      const chBadge = element('span', challengeSummary.badge, 'challenge-only-chip');
+      chBadge.title = challengeSummary.title;
+      identity.append(chBadge);
+    }
     const hfSummary = hardFlagSummary(gap);
     if (hfSummary) {
       identity.append(verdictTag(hfSummary.badge, 'rejected'));
@@ -2424,7 +2447,7 @@ function drawGapDetail(gap) {
       target: lang === 'zh' ? '待突破的解析估计' : 'Open analytic target',
       conditional: lang === 'zh' ? '需使用命题中所列假设' : 'Conditional on the stated hypotheses'
     }[gap.role];
-    const challenge = gap.challenge_only && !gap.claims_closed && (lang === 'zh' ? '核心开放难题 · 仅按 ID 主动挑战' : 'Open research challenge · claim explicitly by ID');
+    const challenge = challengeSummary ? challengeSummary.title : '';
     const context = [programName(programOf(gap)), role, challenge].filter(Boolean).join(' · ');
     const detailChildren = [
       identity,
@@ -2508,15 +2531,23 @@ function lemmaRow(gap) {
   button.type = 'button';
   button.addEventListener('click', () => openGap(gap.id));
   claim.append(element('code', gap.id, 'statement-id'), button);
+  const challengeSummary = challengeOnlySummary(gap);
   const hfSummary = hardFlagSummary(gap);
-  if (hfSummary) {
+  if (challengeSummary || hfSummary) {
     const flagsWrap = element('span', undefined, 'hard-flag-inline');
-    flagsWrap.append(element('span', hfSummary.badge, 'hard-flag-chip'));
-    if (hfSummary.pendingBadge) {
-      flagsWrap.append(element('span', hfSummary.pendingBadge, 'hard-flag-pending'));
+    if (challengeSummary) {
+      const chChip = element('span', challengeSummary.badge, 'challenge-only-chip');
+      chChip.title = challengeSummary.title;
+      flagsWrap.append(chChip);
     }
-    if (hfSummary.metaText) {
-      flagsWrap.append(element('span', hfSummary.metaText, 'row-context hard-flag-row-meta'));
+    if (hfSummary) {
+      flagsWrap.append(element('span', hfSummary.badge, 'hard-flag-chip'));
+      if (hfSummary.pendingBadge) {
+        flagsWrap.append(element('span', hfSummary.pendingBadge, 'hard-flag-pending'));
+      }
+      if (hfSummary.metaText) {
+        flagsWrap.append(element('span', hfSummary.metaText, 'row-context hard-flag-row-meta'));
+      }
     }
     claim.append(flagsWrap);
   }
@@ -3059,6 +3090,11 @@ function initRankings() {
  */
 
 
+function proofCertificateHref(run) {
+  if (run.certificate !== true) return null;
+  return 'certificate?' + new URLSearchParams({run: run.run_id, attempt: run.run_attempt, lang});
+}
+
 function renderLogEntry(run) {
   const article = element('article');
   article.dataset.run = run.run_id + '/' + run.run_attempt;
@@ -3074,6 +3110,8 @@ function renderLogEntry(run) {
   }
   label.append(element('code', run.lemma_id, 'log-id'), meta);
   row.append(label, verdictTag(strings[judgement], judgement), runLink(run, strings.run));
+  const certificate = proofCertificateHref(run);
+  if (certificate) meta.append(anchor(lang === 'zh' ? '查看贡献证书' : 'View proof certificate', certificate, 'evidence-link'));
   article.append(row);
   if (run.agent) {
     const a = run.agent;
@@ -3384,8 +3422,9 @@ function details(g) {
     '<code>' + esc(g.id) + '</code></div>';
 }
 
+function rowBadgesHtml(g){const parts=[],ch=challengeOnlySummary(g),hf=hardFlagSummary(g);if(ch)parts.push(`<span class="challenge-only-chip" title="${esc(ch.title)}">${esc(ch.badge)}</span>`);if(hf){parts.push(`<span class="hard-flag-chip" title="${esc(hf.title)}">${esc(hf.badge)}</span>`);if(hf.pendingBadge)parts.push(`<span class="hard-flag-pending">${esc(hf.pendingBadge)}</span>`)}return parts.length?`<span class="row-badges">${parts.join('')}</span>`:''}
 function refutationBadgeHtml(g){if(!g.refutation)return '';const pr=Number(g.refutation.pr),head=typeof g.refutation.head==='string'&&/^[a-f0-9]{40}$/.test(g.refutation.head)?g.refutation.head:'';if(pr>0)return ` <a href="${repository}/pull/${pr}">${statusText(g)} · PR #${pr}</a>`;if(head)return ` <a href="${repository}/commit/${head}">${statusText(g)} · ${head.slice(0,8)}</a>`;return ''}
-function resolvedDetails(g){const curProb=topic||'goldbach',nodes=g.dependency_nodes||{},parents=g.dependents||[],renderRef=id=>{const n=nodes[id],mark=n?.refuted?'✗ ':((n?.proved||n?.resolved)?'✓ ':'');if(n?.problem&&n.problem!==curProb)return `<a href="${esc(taskHref(id,n.problem))}">${mark}${esc(id)} [${esc(n.problem)}]</a>`;return `<button data-gap-jump="${esc(id)}">${mark}${esc(id)}</button>`},links=ids=>ids.length?ids.map(renderRef).join(' · '):tr('无','None'),statementBlock=g.answer_review&&g.question?`<div class="detail-statement detail-question">${esc(g.question)}</div>`:`<pre>${esc(g.statement||tr('未提供','Not provided'))}</pre>`;return `<div class="detail-inline"><div class="detail-title"><b>${esc(g.id)}</b><span class="state ${status(g)}">● ${statusText(g)} ${esc(reportLabel(g))}</span><span class="role">${esc(roleName[g.role]||tr('命题','Statement'))}</span></div><p>${esc(g.plain_statement?.[lang]||tr('无中文说明','No statement available'))}</p>${g.brief?.[lang]?`<p class="muted">${esc(g.brief[lang])}</p>`:''}${taskClaimMetrics(g).outerHTML}<div class="related"><b>${tr('上游依赖：','Prerequisites: ')}</b>${links(g.depends_on||[])}<br><b>${tr('下游影响：','Supports: ')}</b>${links(parents)}</div><p class="muted">${tr('文件路径：','File: ')}${esc(g.file||tr('未指定','Not specified'))}</p><b>${tr('Lean 表述','Lean statement')}</b>${g.latest?runLink(g.latest,strings.latestRun).outerHTML:''}${refutationBadgeHtml(g)}${g.source && /^https?:\/\//i.test(g.source)?` <a href="${esc(g.source)}" rel="noopener noreferrer">${tr('阅读来源 ↗','Read source ↗')}</a>`:''}${statementBlock}${cutEvidence(g).outerHTML}</div>`}
+function resolvedDetails(g){const curProb=topic||'goldbach',nodes=g.dependency_nodes||{},parents=g.dependents||[],renderRef=id=>{const n=nodes[id],mark=n?.refuted?'✗ ':((n?.proved||n?.resolved)?'✓ ':'');if(n?.problem&&n.problem!==curProb)return `<a href="${esc(taskHref(id,n.problem))}">${mark}${esc(id)} [${esc(n.problem)}]</a>`;return `<button data-gap-jump="${esc(id)}">${mark}${esc(id)}</button>`},links=ids=>ids.length?ids.map(renderRef).join(' · '):tr('无','None'),statementBlock=g.answer_review&&g.question?`<div class="detail-statement detail-question">${esc(g.question)}</div>`:`<pre>${esc(g.statement||tr('未提供','Not provided'))}</pre>`;return `<div class="detail-inline"><div class="detail-title"><b>${esc(g.id)}</b><span class="state ${status(g)}">● ${statusText(g)} ${esc(reportLabel(g))}</span><span class="role">${esc(roleName[g.role]||tr('命题','Statement'))}</span>${rowBadgesHtml(g)}<button type="button" class="open-detail-btn" data-open-gap="${esc(g.id)}">${tr('打开详情弹窗 ↗','Open detail modal ↗')}</button></div><p>${esc(g.plain_statement?.[lang]||tr('无中文说明','No statement available'))}</p>${g.brief?.[lang]?`<p class="muted">${esc(g.brief[lang])}</p>`:''}${taskClaimMetrics(g).outerHTML}<div class="related"><b>${tr('上游依赖：','Prerequisites: ')}</b>${links(g.depends_on||[])}<br><b>${tr('下游影响：','Supports: ')}</b>${links(parents)}</div><p class="muted">${tr('文件路径：','File: ')}${esc(g.file||tr('未指定','Not specified'))}</p><b>${tr('Lean 表述','Lean statement')}</b>${g.latest?runLink(g.latest,strings.latestRun).outerHTML:''}${refutationBadgeHtml(g)}${g.source && /^https?:\/\//i.test(g.source)?` <a href="${esc(g.source)}" rel="noopener noreferrer">${tr('阅读来源 ↗','Read source ↗')}</a>`:''}${statementBlock}${cutEvidence(g).outerHTML}</div>`}
 async function refreshTrack({ focus: task = null, preserve = false } = {}) {
   if (!currentTrack) return;
   const route = currentTrack;
@@ -3434,7 +3473,7 @@ function renderTrack(){
     ? `<span>${tr('研究成果可供', 'Research supports')}</span>${feed.map(toButton).join(' ')}`
     : t ? `<span>${tr('无已登记的下游路线', 'No listed downstream routes')}</span>` : '';
 let toolbar=[['all',`${tr('全部','All')} ${all.length}`],['open',tr('仅未通过','Not verified')],['target',tr('仅待突破','Open targets')],...(graph.hasEdges?[['chain',tr('仅依赖链','Dependency chain')]]:[])].map(([k,v])=>`<button data-filter="${k}" class="${localFilter===k?'active':''}">${v}</button>`).join('');
-let rows=shown.map(g=>`<div class="item status-${status(g)}" data-item="${esc(g.id)}"><div class="row ${expanded===g.id?'active':''}" data-row="${esc(g.id)}" role="button" tabindex="0" aria-expanded="${expanded===g.id}"><span class="lemma-id" title="${esc(g.id)}">${esc(g.id.replace(/^L-goldbach-/,''))}</span><span class="state ${status(g)}">● ${statusText(g)} ${esc(reportLabel(g))}</span><span class="role">${esc(roleName[g.role]||tr('命题','Statement'))}</span><span class="statement">${esc(g.plain_statement?.[lang]||g.brief?.[lang]||tr('无中文说明','No statement available'))}</span><span class="expand">${expanded===g.id?tr('收起 ▴','Collapse ▴'):tr('展开 ▾','Expand ▾')}</span></div>${expanded===g.id?details(g):''}</div>`).join('');
+let rows=shown.map(g=>`<div class="item status-${status(g)}" data-item="${esc(g.id)}"><div class="row ${expanded===g.id?'active':''}" data-row="${esc(g.id)}" role="button" tabindex="0" aria-expanded="${expanded===g.id}"><span class="lemma-id" title="${esc(g.id)}">${esc(g.id.replace(/^L-goldbach-/,''))}</span><span class="state ${status(g)}">● ${statusText(g)} ${esc(reportLabel(g))}</span><span class="role">${esc(roleName[g.role]||tr('命题','Statement'))}</span><span class="statement">${rowBadgesHtml(g)}${esc(g.plain_statement?.[lang]||g.brief?.[lang]||tr('无中文说明','No statement available'))}</span><span class="expand">${expanded===g.id?tr('收起 ▴','Collapse ▴'):tr('展开 ▾','Expand ▾')}</span></div>${expanded===g.id?details(g):''}</div>`).join('');
 let chips=shown.map(g=>`<button data-index="${esc(g.id)}" class="index-chip ${status(g)} ${expanded===g.id?'selected':''}" title="${esc(g.id)}"><span>●</span> ${esc(g.id.replace(/^L-goldbach-/,''))}</button>`).join('');
 root.querySelector('#map-route-view').innerHTML=`<div class="backbar"><button id="back-overview">← ${tr('返回研究地图','Back to research map')}</button><span class="breadcrumb">${esc(goalTitle())} / ${t?`${lang==='zh'?'第 '+(dist(id)+1)+' 层':'Layer '+(dist(id)+1)} / ${esc(t.title[lang])}`:(id==='__goal'?tr('主命题','Main statement'):tr('核心主干引理','Core lemmas'))}</span></div><div class="track-header"><div class="header-info"><h1>${esc(t?.title[lang]||(id==='__goal'?tr('强哥德巴赫猜想','Strong Goldbach conjecture'):tr('核心主干引理','Core lemmas')))} <small>（${all.length} ${tr('条','lemmas')}）</small></h1>${routeDescription(description)}<div class="track-flows">${ups.length?`<span>${tr('上游路线：','Upstream: ')}</span>${ups.map(toButton).join(' ')}`:''}${downstream}</div></div><div class="header-progress"><span>${tr('已核查 / 全部','Verified / Total')}</span><b>${ct.verified} / ${all.length}</b><div class="bar"><i style="width:${ct.pct}%"></i></div><div class="legend"><span class="verified">● ${tr('已核查','Verified')} ${ct.verified}</span><span class="target">● ${tr('待突破','Open targets')} ${ct.target}</span><span class="available">● ${tr('未通过','Not verified')} ${ct.progress+ct.available}</span></div></div></div><section class="track-content"><div class="toolbar">${toolbar}<input id="track-search" type="search" placeholder="${tr('路线内搜索编号或中文命题','Search ID or statement')}" value="${esc(localSearch)}"><div class="segments"><button data-view="list" class="${!indexMode?'active':''}">${tr('列表','List')}</button><button data-view="index" ${graph.hasEdges?`disabled title="${tr('该路线包含依赖关系','This route has dependencies')}"`:''} class="${indexMode?'active':''}">${tr('紧凑索引','Compact index')}</button></div></div><div class="countline">${tr('共','Total')} ${all.length} · ${tr('当前显示','shown')} ${shown.length} · ${trackPage}/${Math.max(1, Math.ceil(trackData.total/PAGE_SIZE))}</div><div class="segments"><button data-track-page="${trackPage-1}" ${trackPage<=1?'disabled':''}>${tr('上一页','Previous')}</button><button data-track-page="${trackPage+1}" ${trackPage*PAGE_SIZE>=trackData.total?'disabled':''}>${tr('下一页','Next')}</button></div>${shown.length?(indexMode&&!graph.hasEdges?`<div class="index-area">${expanded&&shown.some(g=>g.id===expanded)?`<div class="index-detail" data-item="${esc(expanded)}">${details(G.get(expanded))}</div>`:''}<div class="index-grid">${chips}</div></div>`:`<div class="proof ${graph.hasEdges?'has-rail':''}">${graph.hasEdges?`<div class="rail"><svg aria-label="${tr('路线内真实依赖关系','Dependencies within this route')}"></svg></div>`:''}<div class="listing"><div class="table-head"><span>${tr('引理编号','Lemma ID')}</span><span>${tr('状态','Status')}</span><span>${tr('角色','Role')}</span><span>${tr('引理陈述','Statement')}</span><span>${tr('操作','Action')}</span></div><div class="items">${rows}</div></div></div>`):`<p class="empty">${tr('没有匹配的命题；请选择全部或清除搜索。','No matches; clear the search or filters.')}</p>`}</section>`;
 if (focused) {
@@ -3478,7 +3517,7 @@ async function jumpGap(id) {
     openGap(id);
   }
 }
-root.addEventListener('click',e=>{let el=e.target.closest('button,[data-track],[data-row],[data-goal]');if(!el){if(e.target.closest('#rm-board')&&focus)setFocus(null);return}if(el.dataset.goal&&!topic){enterTrack('__goal',endpointId);return}if(el.dataset.direction){horizontal=el.dataset.direction==='horizontal';directionChosen=true;try{localStorage.setItem(directionKey,el.dataset.direction)}catch{}syncDirection();renderBoard();return}if(el.dataset.cards){compact=el.dataset.cards==='compact';root.querySelectorAll('[data-cards]').forEach(x=>x.classList.toggle('active',x===el));renderBoard();return}if(el.dataset.focus){setFocus(el.dataset.focus);return}if(el.id==='clear-focus'){setFocus(null);return}if(el.id==='chain-toggle'){onlyChain=!onlyChain;renderBoard();renderFocus();return}if(el.id==='back-overview'){goOverview();return}if(el.dataset.enter){enterTrack(el.dataset.enter);return}if(el.dataset.nav){enterTrack(el.dataset.nav);return}if(el.dataset.gapJump){jumpGap(el.dataset.gapJump);return}if(el.dataset.resultGap){jumpGap(el.dataset.resultGap);return}if(el.dataset.resultTrack){enterTrack(el.dataset.resultTrack);return}if(el.dataset.program)return;if(el.dataset.trackPage){trackPage=Number(el.dataset.trackPage);refreshTrack();return}if(el.dataset.filter){localFilter=el.dataset.filter;trackPage=1;if(localFilter==='chain'&&!expanded)expanded=trackData.gaps.find(g=>g.role==='target')?.id||trackData.gaps[0]?.id;refreshTrack({focus: localFilter==='chain'?expanded:null});return}if(el.dataset.view){indexMode=el.dataset.view==='index';renderTrack();return}if(el.dataset.index){expandGap(el.dataset.index);return}if(el.dataset.row){expandGap(el.dataset.row);return}if(el.dataset.track){setFocus(el.dataset.track);return}});
+root.addEventListener('click',e=>{let el=e.target.closest('button,[data-track],[data-row],[data-goal]');if(!el){if(e.target.closest('#rm-board')&&focus)setFocus(null);return}if(el.dataset.goal&&!topic){enterTrack('__goal',endpointId);return}if(el.dataset.direction){horizontal=el.dataset.direction==='horizontal';directionChosen=true;try{localStorage.setItem(directionKey,el.dataset.direction)}catch{}syncDirection();renderBoard();return}if(el.dataset.cards){compact=el.dataset.cards==='compact';root.querySelectorAll('[data-cards]').forEach(x=>x.classList.toggle('active',x===el));renderBoard();return}if(el.dataset.focus){setFocus(el.dataset.focus);return}if(el.id==='clear-focus'){setFocus(null);return}if(el.id==='chain-toggle'){onlyChain=!onlyChain;renderBoard();renderFocus();return}if(el.id==='back-overview'){goOverview();return}if(el.dataset.enter){enterTrack(el.dataset.enter);return}if(el.dataset.nav){enterTrack(el.dataset.nav);return}if(el.dataset.openGap){openGap(el.dataset.openGap);return}if(el.dataset.gapJump){jumpGap(el.dataset.gapJump);return}if(el.dataset.resultGap){jumpGap(el.dataset.resultGap);return}if(el.dataset.resultTrack){enterTrack(el.dataset.resultTrack);return}if(el.dataset.program)return;if(el.dataset.trackPage){trackPage=Number(el.dataset.trackPage);refreshTrack();return}if(el.dataset.filter){localFilter=el.dataset.filter;trackPage=1;if(localFilter==='chain'&&!expanded)expanded=trackData.gaps.find(g=>g.role==='target')?.id||trackData.gaps[0]?.id;refreshTrack({focus: localFilter==='chain'?expanded:null});return}if(el.dataset.view){indexMode=el.dataset.view==='index';renderTrack();return}if(el.dataset.index){expandGap(el.dataset.index);return}if(el.dataset.row){expandGap(el.dataset.row);return}if(el.dataset.track){setFocus(el.dataset.track);return}});
 root.addEventListener('dblclick',e=>{let el=e.target.closest('[data-track]');if(el&&!e.target.closest('button'))enterTrack(el.dataset.track)});root.addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.target.matches('[data-track],[data-row],[data-goal]')){e.preventDefault();e.target.click()}});
 root.addEventListener('pointerover',e=>{let card=e.target.closest('[data-track]');if(card&&!focus&&hover!==card.dataset.track){hover=card.dataset.track;paintBoard()}});root.addEventListener('pointerout',e=>{let card=e.target.closest('[data-track]');if(card&&!focus&&!card.contains(e.relatedTarget)){hover=null;paintBoard()}});
 root.querySelector('#rm-state').addEventListener('change', e => { globalFilter = e.target.value; renderBoard(); });
@@ -3898,7 +3937,7 @@ function initNavMenu() {
 function initStageDialogs() {
   const stageNews = document.getElementById('stage-news-dialog');
   if (!topic && stageNews && typeof stageNews.showModal === 'function') {
-    const seenKey = 'goldbach.stage-news.corradi-katai-2026-12-08';
+    const seenKey = 'goldbach.stage-news.zhihu-2115910517739082842';
     let seen = false;
     try { seen = localStorage.getItem(seenKey) === '1'; } catch {}
     stageNews.addEventListener('close', () => {

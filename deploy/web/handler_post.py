@@ -278,6 +278,37 @@ class PostRoutesMixin:
                                 if isinstance(result.get("gap"), dict):
                                     result["gap"] = {**result["gap"], "hard_flag": hf}
                                 result["hard_flag"] = hf
+                    if (
+                        cp is not None
+                        and path in ("/api/desk/prepare-task", "/api/desk/claim")
+                        and isinstance(result.get("gap"), dict)
+                        and "scoring_preview" not in result
+                    ):
+                        raw_pts = result["gap"].get("points")
+                        if isinstance(raw_pts, int):
+                            preview_handle = str(body.get("handle") or "").strip() if isinstance(body, dict) else ""
+                            preview_uid = None
+                            auth_hdr = self.headers.get("X-Goldbach-Auth")
+                            if auth_hdr:
+                                verified = verify_contributor_pass(app.SECRET, auth_hdr, int(time.time()))
+                                if verified:
+                                    preview_uid, preview_handle = verified[0], verified[1]
+                            if preview_handle:
+                                try:
+                                    from .control_plane import scoring_tiers
+
+                                    sp = scoring_tiers.evaluate_for_store(
+                                        cp.store,
+                                        handle=preview_handle,
+                                        github_uid=preview_uid,
+                                        task_raw_points=raw_pts,
+                                        kind=str(result.get("kind") or (body.get("kind") if isinstance(body, dict) else "") or "prove"),
+                                    )
+                                    result["scoring_preview"] = sp
+                                    if sp.get("reduced") and sp.get("warning"):
+                                        result["scoring_warning"] = sp["warning"]
+                                except Exception:
+                                    pass
                 if (
                     path == "/api/desk/status"
                     and status == 200
@@ -287,10 +318,14 @@ class PostRoutesMixin:
                     cp = getattr(app, "CONTROL_PLANE", None)
                     if cp is not None:
                         try:
+                            is_terminal = result.get("state") in {
+                                "accepted", "rejected", "error", "released", "expired",
+                            }
                             result.update(
                                 cp.fetch_ci_v4_log_fields(
                                     desk_submission_id=str(result["submission_id"]),
                                     include_stage=True,
+                                    use_cache=not is_terminal,
                                 )
                             )
                         except Exception:
@@ -497,6 +532,125 @@ class PostRoutesMixin:
             return self.reply(503, b'{"ec":500,"em":"storage unavailable"}')
         return self.reply(200, b'{"ec":200,"em":""}')
 
+    def proofmesh_distributions_post(self):
+        """ProofMesh score-report receiver (ProofMesh-org/ProofMesh#507, #540 contract shape).
+
+        Verifies the per-member HMAC signature (X-PM-Uid / X-PM-Time /
+        X-PM-Signature), plans server-authoritative awards from the submitted
+        weights and records them in point_adjustments; pending / no_credit
+        verdicts come from the existing credit-state checks.
+        """
+        if __package__ and __package__.startswith("deploy."):
+            from .. import proofmesh_receiver as receiver
+        else:
+            import proofmesh_receiver as receiver
+
+        # X4: three-DB / PG deployments run the receiver against the desk's own
+        # scoped database (the same lifecycle transaction the desk writer uses);
+        # the legacy single-DB path keeps the plain verdicts connection.
+        # X5: this endpoint is unauthenticated except for the per-member
+        # signature, so it must not be an unthrottled 401 oracle.
+        # X5: the signature is computed over the raw request bytes; decode the
+        # JSON body only after verification so a non-UTF-8 body cannot 500.
+        app = self.APP
+        rate_limiter = getattr(app, "RATE_LIMITER", None)
+        if rate_limiter is not None:
+            decision = rate_limiter.check_bucket("proofmesh_internal", self.client_ip())
+            if not decision.allowed:
+                return self.reply_rate_limited(decision)
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            size = 0
+        if not 1 <= size <= 65536:
+            return self.reply(400, b'{"error":"params incomplete"}')
+        self.connection.settimeout(10)
+        try:
+            raw = _read_exact_body(self, size)
+        except ValueError:
+            return self.reply(400, b'{"error":"params incomplete"}')
+        try:
+            signer_uid = int(self.headers.get("X-PM-Uid", ""))
+        except ValueError:
+            return self.reply(401, b'{"error":"bad_signer"}')
+        if signer_uid <= 0:
+            return self.reply(401, b'{"error":"bad_signer"}')
+        unix_time = self.headers.get("X-PM-Time", "")
+        signature = self.headers.get("X-PM-Signature", "")
+        if not receiver.signature_headers_valid(unix_time, signature):
+            return self.reply(401, b'{"error":"bad_signature"}')
+        db_path = getattr(self.APP, "ADMIN_DB_PATH", None) or getattr(self.APP, "DB", None)
+        if db_path is None:
+            return self.reply(503, b'{"error":"storage_unavailable"}')
+        # Phase 1: verify HMAC on a bounded pooled read-only connection before
+        # acquiring any write lock or write connection (prevents unauthenticated
+        # RDS connection exhaustion).
+        with closing(connect_service(db_path, timeout=30, read_only=True, pooled_read=True)) as rdb:
+            rdb.row_factory = sqlite3.Row
+            secret = receiver.lookup_signing_secret(rdb, signer_uid)
+        if secret is None or not receiver.verify_signature(
+            secret, "POST", "/api/internal/proofmesh/distributions", unix_time, raw, signature
+        ):
+            return self.reply(401, b'{"error":"bad_signature"}')
+        try:
+            batch = receiver.parse_batch(json.loads(raw.decode("utf-8")))
+        except (ValueError, UnicodeDecodeError):
+            return self.reply(400, b'{"error":"params incomplete"}')
+
+        # Phase 2: queue writers in-process before checking out a pooled write
+        # session, and run claim_batch inside an explicit BEGIN IMMEDIATE tx.
+        from .desk.sqlite_util import db_write_lock
+
+        now = int(time.time())
+        try:
+            with db_write_lock(db_path), closing(connect_service(db_path, timeout=30, pooled_write=True)) as db, db:
+                db.row_factory = sqlite3.Row
+                status, awards = receiver.claim_batch(db, batch, raw, now, signer_uid)
+        except receiver.BatchForbidden:
+            return self.reply(403, b'{"error":"forbidden"}')
+        except receiver.BatchConflict:
+            return self.reply(409, b'{"error":"batch_conflict"}')
+
+        invalidate = getattr(app, "invalidate_desk_cache", None)
+        if invalidate is not None and status == "posted":
+            desks = getattr(app, "DESKS", None) or {}
+            desk_slug = batch.get("desk") or ""
+            desk_obj = desks.get(desk_slug)
+            board_cache = getattr(app, "BOARD_CACHE", None)
+            site_rankings = (
+                getattr(board_cache, "site_rankings", None)
+                if board_cache is not None
+                else None
+            )
+            for target in (desk_obj, site_rankings):
+                if target is None:
+                    continue
+                try:
+                    invalidate(target, verdicts=False)
+                except Exception:  # noqa: BLE001 - best-effort
+                    emit_event(
+                        "proofmesh_cache_invalidate_failed",
+                        level="WARN",
+                        desk=desk_slug,
+                    )
+        if status == "pending":
+            return self.reply(200, b'{"status":"pending"}')
+        if status == "no_credit":
+            return self.reply(200, b'{"status":"no_credit","awards":[]}')
+        if status == "reversed":
+            return self.reply(
+                200,
+                json.dumps({"status": "reversed", "awards": []}).encode("utf-8"),
+            )
+        payload = json.dumps(
+            {
+                "status": "posted",
+                "awards": [{"uid": uid, "points": points} for uid, points in awards],
+            }
+        ).encode("utf-8")
+        return self.reply(200, payload)
+
+
     def do_POST(self):
         url = urlsplit(self.path)
         if url.path.startswith("/api/v1/"):
@@ -521,8 +675,14 @@ class PostRoutesMixin:
             return self.track_post()
         if url.path == "/api/sponsors/afdian":
             return self.afdian_webhook()
+        if url.path == "/api/internal/proofmesh/distributions":
+            return self.proofmesh_distributions_post()
         if self.path.startswith(ZHIHU_PATH + "/"):
             return self.zhihu_request(url.path)
+        if url.path.endswith("/certificate"):
+            desk, path, slug = self.scope(url.path)
+            if desk is not None and path == "/certificate":
+                return self._certificate_request(desk, slug, url)
         desk, path, slug = self.scope(self.path)
         if desk is not None and path.startswith("/api/desk/"):
             return self.desk_post(desk, path, slug)

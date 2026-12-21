@@ -287,6 +287,14 @@ def main():
         p.error(str(exc))
 
 
+def _clear_runtime_proof_imports_cache():
+    if __package__:
+        from deploy.web.dep_overlay import clear_runtime_proof_imports_cache
+    else:
+        from web.dep_overlay import clear_runtime_proof_imports_cache
+    clear_runtime_proof_imports_cache()
+
+
 class Gate:
     def __init__(self, state, env, sha, origin, creds, active_slot, *, writer_factory=None):
         self.folder = control(state, env, sha)
@@ -298,6 +306,7 @@ class Gate:
         self.is_active = None
         self.writer = None
         self.handoff = None
+        self._asset_cache = None
         self.slot = active_slot
         self.manifest = RELEASE_MANIFEST
         self.scratch = Path('/socket')
@@ -395,8 +404,13 @@ class Gate:
                     if routed and doc['site_revision'] != self.sha:
                         # Also covers a process restarted between its private probe and the route switch.
                         self.prepare_standby(doc)
-                    self.writer = writer.Writer(self.binding, doc, self.writer_factory, self.refused_request, self.active,
-                                                drain_timeout=60 if routed else 0)
+                    asset_cache = self._take_asset_cache()
+                    try:
+                        self.writer = writer.Writer(self.binding, doc, self.writer_factory, self.refused_request, self.active,
+                                                    drain_timeout=60 if routed else 0, asset_cache=asset_cache)
+                    finally:
+                        self._asset_cache = None
+                        _clear_runtime_proof_imports_cache()
                 if self.writer.doc == doc and self.writer.valid():
                     return self.writer
                 return self.refused_request
@@ -417,6 +431,13 @@ class Gate:
             print('Phase 1 approval rejected:', type(exc).__name__, file=sys.stderr)
             return self.unavailable
 
+    def _take_asset_cache(self):
+        cached = self._asset_cache
+        self._asset_cache = None
+        if cached is not None and cached[0] == str(self.binding.parent.resolve()):
+            return cached[1]
+        return {}
+
     def prepare_standby(self, doc):
         root = writer.working_root(self.binding.parent, doc)
         identity = tuple(writer.file_identity(root, doc))
@@ -432,12 +453,21 @@ class Gate:
         root, checked = writer.verify_binding_files(self.binding.parent, doc)
         if tuple(checked) != identity or key_digest != doc['key_hash']:
             raise ValueError('Working set changed during standby validation')
-        with writer.timed('standby'):
-            revision, pages, responses, scope = preview(
-                self.binding.parent, root, doc, self.scratch, self.origin, load_app)
-        if (writer.read_binding(self.binding, self.env) != doc or writer.file_identity(root, doc) != checked
-                or writer.key_digest(self.binding.parent) != key_digest):
-            raise ValueError('Working set changed during standby validation')
+        self._asset_cache = None
+        asset_cache = {}
+        try:
+            with writer.timed('standby'):
+                revision, pages, responses, scope = preview(
+                    self.binding.parent, root, doc, self.scratch, self.origin, load_app,
+                    asset_cache=asset_cache)
+            if (writer.read_binding(self.binding, self.env) != doc or writer.file_identity(root, doc) != checked
+                    or writer.key_digest(self.binding.parent) != key_digest):
+                raise ValueError('Working set changed during standby validation')
+        except BaseException:
+            self._asset_cache = None
+            _clear_runtime_proof_imports_cache()
+            raise
+        self._asset_cache = (str(self.binding.parent.resolve()), asset_cache)
         expires = time.monotonic() + 180
         scope_valid = ScopeGuard(root / 'work', scope)
 

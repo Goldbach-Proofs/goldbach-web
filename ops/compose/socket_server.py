@@ -172,7 +172,21 @@ def connect_to(path):
     return conn
 
 
+def _socket_mode():
+    raw = os.getenv("GOLDBACH_SOCKET_MODE", "").strip()
+    if not raw:
+        return 0o666
+    try:
+        mode = int(raw, 8)
+    except ValueError as exc:
+        raise ValueError(f"Invalid GOLDBACH_SOCKET_MODE: {raw!r}") from exc
+    if mode not in (0o600, 0o660, 0o666):
+        raise ValueError(f"GOLDBACH_SOCKET_MODE must be one of 0600, 0660, or 0666: {raw!r}")
+    return mode
+
+
 def serve_slot(path, *, active_socket=Path('/routing/active.sock')):
+    socket_mode = _socket_mode()
     candidate = path.with_name(f".site-{uuid4().hex}.sock")
     route_fd = None
     try:
@@ -204,7 +218,7 @@ def serve_slot(path, *, active_socket=Path('/routing/active.sock')):
 
                     sha = os.environ["SITE_SHA"]
                     check_candidate(lambda: connect_to(candidate), sha, stylesheet=static_release.expected_stylesheet(sha))
-                candidate.chmod(0o666)
+                candidate.chmod(socket_mode)
                 candidate.replace(path)
                 worker.join()
             finally:

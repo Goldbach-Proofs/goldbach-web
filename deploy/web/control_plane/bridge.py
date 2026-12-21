@@ -11,6 +11,8 @@ from __future__ import annotations
 from contextlib import closing
 import hashlib
 import json
+import logging
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -22,7 +24,10 @@ from . import policy
 from .store import PlatformStore
 from ..dep_overlay import apply_runtime_proof_imports
 from ..desk.protocol import RELEASE_REASONS, submission_files_digest
+from ..desk.scoring import ScoringMixin
 from ..logging_util import emit_event
+
+LOG = logging.getLogger(__name__)
 
 try:
     if __package__ and __package__.startswith("deploy."):
@@ -226,6 +231,8 @@ def ensure_legacy_cut_task_seeded(
         "role": gap.get("role") if gap.get("role") in _VALID_ROLES else "lemma",
         "legacy_cut_task": True,
     }
+    if gap.get("challenge_only"):
+        meta["challenge_only"] = True
     static_deps = [d for d in (gap.get("depends_on") or []) if isinstance(d, str)]
     now = int(time.time())
     with store._tx():
@@ -349,6 +356,7 @@ def _sync_control_plane_reductions(
 
     goldbach_gaps = getattr(app, "GAPS", None)
     problems = getattr(app, "PROBLEMS", None)
+    gap_indexes: dict[int, dict[str, int]] = {}
     touched: set[str] = set()
     for slug, desk_obj in desks.items():
         gaps_map = getattr(desk_obj, "gaps", None) or {}
@@ -368,9 +376,9 @@ def _sync_control_plane_reductions(
                 updated.pop("static_reductions", None)
             desk_obj.gaps[pid] = updated
             if slug == "goldbach":
-                _upsert_gap_list(goldbach_gaps, pid, updated)
+                _upsert_gap_list(goldbach_gaps, pid, updated, indexes=gap_indexes)
             elif isinstance(problems, dict) and slug in problems:
-                _upsert_gap_list(problems[slug].get("gaps"), pid, updated)
+                _upsert_gap_list(problems[slug].get("gaps"), pid, updated, indexes=gap_indexes)
             touched.add(slug)
     return touched
 
@@ -423,6 +431,7 @@ def _apply_control_plane_proof_imports(
         return set()
     goldbach_gaps = getattr(app, "GAPS", None)
     problems = getattr(app, "PROBLEMS", None)
+    gap_indexes: dict[int, dict[str, int]] = {}
     for slug, tids in touched_by_desk.items():
         desk_obj = desks.get(slug)
         if desk_obj is None:
@@ -432,10 +441,187 @@ def _apply_control_plane_proof_imports(
             if gap is None:
                 continue
             if slug == "goldbach":
-                _upsert_gap_list(goldbach_gaps, tid, gap)
+                _upsert_gap_list(goldbach_gaps, tid, gap, indexes=gap_indexes)
             elif isinstance(problems, dict) and slug in problems:
-                _upsert_gap_list(problems[slug].get("gaps"), tid, gap)
+                _upsert_gap_list(problems[slug].get("gaps"), tid, gap, indexes=gap_indexes)
     return set(touched_by_desk.keys())
+
+
+def _sitewide_desk_points_ttl(store: PlatformStore) -> float:
+    raw = os.getenv("GOLDBACH_SCORING_POINTS_CACHE_TTL")
+    if raw is not None and raw.strip() != "":
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    # On PostgreSQL, cache the single sitewide aggregation briefly (30s) so bursts of
+    # /prepare and /submit-direct stay sub-millisecond; on SQLite keep instant reads (0s).
+    return 30.0 if getattr(store._conn, "pg", None) is not None else 0.0
+
+
+def _query_three_db_desk_points_maps(store: PlatformStore) -> tuple[dict[str, float], dict[int, float]]:
+    """Aggregate sitewide Desk leaderboard/wallet points from the merged core + activity DBs."""
+    now = int(time.time())
+    credit_points = _reductions.CREDIT_POINTS if _reductions is not None else 1
+    sql = f"""
+        {ScoringMixin.qualified_acceptances_cte(sitewide=True)}
+        , credited_all AS (
+            SELECT handle, github_uid, points FROM qualified WHERE actor_pos = 1
+            UNION ALL
+            SELECT handle, github_uid, credit AS points
+            FROM main.posted_reward_shares
+            WHERE credited_at <= ?
+            UNION ALL
+            SELECT l.handle, l.github_uid, {credit_points} AS points
+            FROM main.desk_reductions AS r
+            JOIN main.goldbach_leases AS l ON l.desk = r.desk AND l.run_id = r.run
+            WHERE l.kind = 'cut' AND l.verdict = 'ACCEPTED' AND r.reason IS NULL
+              AND EXISTS (SELECT 1 FROM main.cut_premises AS p WHERE p.desk = r.desk AND p.run = r.run)
+              AND l.finished_at <= ?
+            UNION ALL
+            SELECT handle, github_uid, points
+            FROM main.point_adjustments
+            WHERE effective_at <= ?
+        )
+        SELECT lower(COALESCE(handle, '')) AS norm_handle,
+               COALESCE(github_uid, 0) AS uid,
+               COALESCE(SUM(points), 0) AS pts
+        FROM credited_all
+        GROUP BY lower(COALESCE(handle, '')), COALESCE(github_uid, 0)
+    """
+    by_handle: dict[str, float] = {}
+    by_uid: dict[int, float] = {}
+    from .. import impact as impact_score
+    with store._read_core(short=False) as db:
+        rows = db.execute(sql, (now, now, now, now)).fetchall()
+        impact_totals = impact_score.site_totals(db, now)
+    for row in rows:
+        norm = str(row[0] or "").strip().lower()
+        uid = int(row[1] or 0)
+        pts = float(row[2] or 0.0)
+        if norm:
+            by_handle[norm] = by_handle.get(norm, 0.0) + pts
+        if uid > 0:
+            by_uid[uid] = by_uid.get(uid, 0.0) + pts
+    for uid, item in impact_totals.items():
+        pts = float(item["total"])
+        if uid > 0:
+            by_uid[uid] = by_uid.get(uid, 0.0) + pts
+        norm = str(item.get("handle") or "").strip().lower()
+        if norm:
+            by_handle[norm] = by_handle.get(norm, 0.0) + pts
+
+    lifecycle = getattr(store, "three_db_lifecycle", None)
+    if lifecycle is not None:
+        try:
+            with lifecycle.activity_reader() as act_db:
+                hb_rows = act_db.execute(
+                    """
+                    SELECT lower(COALESCE(handle, '')) AS norm_handle,
+                           COALESCE(github_uid, 0) AS uid,
+                           COALESCE(SUM(points), 0) AS pts
+                    FROM display_heartbeat_credits
+                    WHERE credited_at <= ?
+                    GROUP BY lower(COALESCE(handle, '')), COALESCE(github_uid, 0)
+                    """,
+                    (now,),
+                ).fetchall()
+            for row in hb_rows:
+                norm = str(row[0] or "").strip().lower()
+                uid = int(row[1] or 0)
+                pts = float(row[2] or 0.0)
+                if norm:
+                    by_handle[norm] = by_handle.get(norm, 0.0) + pts
+                if uid > 0:
+                    by_uid[uid] = by_uid.get(uid, 0.0) + pts
+        except Exception:
+            LOG.warning("Failed to read display_heartbeat_credits for scoring tiers", exc_info=True)
+    return by_handle, by_uid
+
+
+def bind_scoring_tiers(
+    store: PlatformStore,
+    desks: dict[str, Any],
+    *,
+    app_view: Any = None,
+) -> Any:
+    """Wire sitewide contributor points lookup and Desk scoring-tier evaluator for all modes."""
+    cache_lock = threading.Lock()
+    cached_state: list[Any] = [0.0, {}, {}]  # [expires_at_mono, by_handle, by_uid]
+
+    def current_contributor_points(handle: str, github_uid: int | None = None) -> int:
+        norm = str(handle or "").strip().lower()
+        uid = int(github_uid) if isinstance(github_uid, int) and github_uid > 0 else 0
+        if not norm and uid <= 0:
+            return 0
+
+        if getattr(store, "three_db_lifecycle", None) is not None:
+            ttl = _sitewide_desk_points_ttl(store)
+            now_mono = time.monotonic()
+            if ttl > 0.0 and now_mono < cached_state[0]:
+                by_handle, by_uid = cached_state[1], cached_state[2]
+            else:
+                with cache_lock:
+                    now_mono = time.monotonic()
+                    if ttl > 0.0 and now_mono < cached_state[0]:
+                        by_handle, by_uid = cached_state[1], cached_state[2]
+                    else:
+                        by_handle, by_uid = _query_three_db_desk_points_maps(store)
+                        cached_state[0] = (time.monotonic() + ttl) if ttl > 0.0 else 0.0
+                        cached_state[1] = by_handle
+                        cached_state[2] = by_uid
+            total = max(by_handle.get(norm, 0.0) if norm else 0.0, by_uid.get(uid, 0.0) if uid > 0 else 0.0)
+            return max(0, int(total))
+
+        active_desks = (getattr(app_view, "DESKS", None) if app_view is not None else None) or desks
+        board_cache = getattr(app_view, "BOARD_CACHE", None) if app_view is not None else None
+        rankings_fn = None
+        if board_cache is not None:
+            try:
+                from ..share import rankings_snapshot as rankings_fn
+            except Exception:
+                rankings_fn = None
+        total = 0.0
+        for desk_obj in (active_desks or {}).values():
+            try:
+                if board_cache is not None and rankings_fn is not None:
+                    rankings, _ = rankings_fn(board_cache, desk_obj)
+                    rows = (rankings or {}).get("all_time") or ()
+                else:
+                    status = desk_obj.public_status()
+                    rows = ((status or {}).get("rankings") or {}).get("all_time") or ()
+            except Exception:
+                continue
+            for row in rows:
+                if norm and str(row.get("handle") or "").strip().lower() == norm:
+                    total += float(row.get("points") or 0)
+                    break
+        return max(0, int(total))
+
+    def evaluate_desk_scoring_tier(
+        handle: str,
+        github_uid: int | None,
+        raw_points: int,
+        kind: str = "prove",
+    ) -> dict[str, Any]:
+        from . import scoring_tiers
+
+        return scoring_tiers.evaluate_for_store(
+            store,
+            handle=handle,
+            github_uid=github_uid,
+            task_raw_points=raw_points,
+            kind=kind,
+        )
+
+    store.contributor_points_fn = current_contributor_points
+    store.desk_scoring_tier_evaluator = evaluate_desk_scoring_tier
+    for desk_obj in desks.values():
+        try:
+            desk_obj.scoring_tier_evaluator = evaluate_desk_scoring_tier
+        except AttributeError:
+            pass
+    return evaluate_desk_scoring_tier
 
 
 def seed_tasks_from_desks(
@@ -444,6 +630,7 @@ def seed_tasks_from_desks(
     *,
     catalogue_docs: dict[str, dict[str, Any]] | None = None,
     verified_imports_map: dict[str, str] | None = None,
+    app_view: Any = None,
 ) -> int:
     """Idempotently sync tasks & routes from existing DESKS into PlatformStore without touching proofs_dir."""
     if any(getattr(desk, "three_db_lifecycle", None) is not None for desk in desks.values()):
@@ -511,6 +698,8 @@ def seed_tasks_from_desks(
         if status != "open":
             close_if_open(task["id"], task["desk"], task["module"], status)
         return status
+
+    bind_scoring_tiers(store, desks, app_view=app_view)
 
     with store._tx():
         store.desk_task_status = current_desk_status
@@ -592,6 +781,8 @@ def seed_tasks_from_desks(
                     "program": gap.get("program") or "",
                     "role": gap.get("role") if gap.get("role") in _VALID_ROLES else "lemma",
                 }
+                if gap.get("challenge_only"):
+                    meta["challenge_only"] = True
                 if is_legacy_cut:
                     meta["legacy_cut_task"] = True
                 static_deps = [d for d in (gap.get("depends_on") or []) if isinstance(d, str)]
@@ -822,7 +1013,7 @@ def queue_bound_job(db, job, outcome, now, *, files=()):
 
 
 def _restore_proofs(store, payload, *, verified_map: dict[str, str] | None = None) -> bool:
-    from .store import atomic_write_bytes
+    from .persistence.vault import atomic_copy_path, atomic_write_bytes
 
     if not payload["files"]:
         return False
@@ -838,15 +1029,17 @@ def _restore_proofs(store, payload, *, verified_map: dict[str, str] | None = Non
         _require_binding(proof and tuple(proof) == (expected, job["desk"]))
         if verified_map is None or verified_map.get(module) != expected:
             needs_index = True
-        if dest.exists() and policy.sha256_bytes(dest.read_bytes()) == expected:
+        if dest.exists() and policy.sha256_file(dest) == expected:
             continue
         if job["kind"] == "assembly":
             data = job["payload"]["sources"][rel].encode()
+            _require_binding(policy.sha256_bytes(data) == expected, "缺失的证明与原始提交不一致")
+            atomic_write_bytes(dest, data)
         else:
             root = policy.safe_join(store.submissions_dir, job["target_id"])
-            data = policy.safe_join(root, rel).read_bytes()
-        _require_binding(policy.sha256_bytes(data) == expected, "缺失的证明与原始提交不一致")
-        atomic_write_bytes(dest, data)
+            source = policy.safe_join(root, rel)
+            _require_binding(policy.sha256_file(source) == expected, "缺失的证明与原始提交不一致")
+            atomic_copy_path(dest, source)
     if needs_index:
         store._rebuild_verified_index()
     return needs_index
@@ -1956,6 +2149,10 @@ def invalidate_desk_views(app: Any, desk_slugs: set[str] | list[str]) -> None:
         desk_obj = desks.get(slug)
         if desk_obj is None:
             continue
+        if getattr(desk_obj, "three_db_lifecycle", None) is not None:
+            openings_cache = getattr(desk_obj, "openings", None)
+            if isinstance(openings_cache, dict):
+                openings_cache.clear()
         if hasattr(app, "invalidate_desk_cache"):
             try:
                 app.invalidate_desk_cache(desk_obj, verdicts=True)
@@ -1986,6 +2183,9 @@ def remove_task_from_desk(app: Any, slug: str, tid: str, *, reason: str = "remov
     existed = tid in desk_obj.gaps
     desk_obj.gaps.pop(tid, None)
     desk_obj.statement_hashes.pop(tid, None)
+    openings_cache = getattr(desk_obj, "openings", None)
+    if isinstance(openings_cache, dict):
+        openings_cache.pop(tid, None)
     still_on_other_desk = any(
         other_slug != slug and tid in other_desk.gaps
         for other_slug, other_desk in desks.items()
@@ -2078,10 +2278,18 @@ def migrate_task_records_between_desks(app: Any, old_slug: str, new_slug: str, t
     return counts
 
 
-def _release_closed_task_leases(desk_obj: Any, tid: str, reason: str) -> None:
+def _release_closed_task_leases(
+    desk_obj: Any,
+    tid: str,
+    reason: str,
+    *,
+    closed_tickets: set[tuple[str, str]] | None = None,
+) -> None:
     """Release unsubmitted active Desk leases and display heartbeats for a closed task."""
     lifecycle = getattr(desk_obj, "three_db_lifecycle", None)
     if lifecycle is not None:
+        if closed_tickets is not None and (desk_obj.slug, tid) in closed_tickets:
+            return
         # Old administrative cleanup has neither the initiating version nor an
         # idempotency key. It must never turn into a new close after a reopen.
         state = lifecycle.ticket(desk_obj.slug, tid)
@@ -2199,6 +2407,22 @@ def sync_dynamic_tasks_to_desks(
 
     # The merged catalogue already contains the dynamic tasks in presentation order.
     gap_indexes = {} if task_ids is None and len(rows) > 1 else None
+    store_lifecycle = getattr(store, "three_db_lifecycle", None)
+    closed_tickets: set[tuple[str, str]] | None = None
+    if (
+        service is not None
+        and task_ids is None
+        and store_lifecycle is not None
+        and hasattr(store_lifecycle, "_db")
+        and any(str(r["status"] or "open") == "closed" for r in rows)
+    ):
+        with store_lifecycle._db(store_lifecycle.core_path) as ldb:
+            closed_tickets = {
+                (r[0], r[1])
+                for r in ldb.execute(
+                    "SELECT desk, id FROM lifecycle_tasks WHERE status = 'closed' AND statement_sha256 <> ''"
+                ).fetchall()
+            }
     projected = None
     restored = set()
     membership_changed = False
@@ -2312,6 +2536,11 @@ def sync_dynamic_tasks_to_desks(
                 gap["program"] = str(meta.get("program") or "")
             if meta.get("meta_overridden") and meta.get("role") in _VALID_ROLES:
                 gap["role"] = meta["role"]
+            if meta.get("meta_overridden") and "challenge_only" in meta:
+                if meta["challenge_only"]:
+                    gap["challenge_only"] = True
+                else:
+                    gap.pop("challenge_only", None)
             if (
                 task_ids is not None
                 or moved_from is not None
@@ -2360,6 +2589,10 @@ def sync_dynamic_tasks_to_desks(
                 gap.pop("points_base", None)
             desk_obj.gaps[tid] = gap
             desk_obj.statement_hashes[tid] = hashlib.sha256(gap["statement"].encode("utf-8")).hexdigest()
+            if service is not None:
+                openings_cache = getattr(desk_obj, "openings", None)
+                if isinstance(openings_cache, dict):
+                    openings_cache.pop(tid, None)
             if isinstance(gap_desks, dict):
                 gap_desks[tid] = slug
             if slug == "goldbach":
@@ -2367,7 +2600,8 @@ def sync_dynamic_tasks_to_desks(
             elif isinstance(problems, dict) and slug in problems:
                 _upsert_gap_list(problems[slug].get("gaps"), tid, gap, indexes=gap_indexes)
             if status == "closed" and closed_reason != "seed_claims_closed":
-                _release_closed_task_leases(desk_obj, tid, closed_reason)
+                tickets = closed_tickets if getattr(desk_obj, "three_db_lifecycle", None) is store_lifecycle else None
+                _release_closed_task_leases(desk_obj, tid, closed_reason, closed_tickets=tickets)
             touched_desks.add(slug)
             synced += 1
             continue
@@ -2396,6 +2630,8 @@ def sync_dynamic_tasks_to_desks(
         }
         if row["parent_id"]:
             gap["route_parent"] = row["parent_id"]
+        if meta.get("challenge_only"):
+            gap["challenge_only"] = True
         if status == "closed":
             gap["claims_closed"] = True
             if closed_reason:
@@ -2419,6 +2655,7 @@ def sync_dynamic_tasks_to_desks(
             _upsert_gap_list(goldbach_gaps, tid, gap, indexes=gap_indexes)
         elif isinstance(problems, dict) and slug in problems:
             _upsert_gap_list(problems[slug].get("gaps"), tid, gap, indexes=gap_indexes)
+        opened_at = int(row["opened_at"] or row["created_at"] or time.time())
         if service is None:
             try:
                 with desk_obj.transaction(write=True) as dconn:
@@ -2426,13 +2663,24 @@ def sync_dynamic_tasks_to_desks(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goldbach_task_openings'"
                     ).fetchone():
                         dconn.execute(
-                            "INSERT OR IGNORE INTO goldbach_task_openings(gap, opened_at) VALUES (?, ?)",
-                            (tid, int(row["opened_at"] or row["created_at"] or time.time())),
+                            """
+                            INSERT INTO goldbach_task_openings(gap, opened_at) VALUES (?, ?)
+                            ON CONFLICT(gap) DO UPDATE SET opened_at = excluded.opened_at
+                            """,
+                            (tid, opened_at),
                         )
             except sqlite3.Error:
                 pass
+            openings_cache = getattr(desk_obj, "openings", None)
+            if isinstance(openings_cache, dict):
+                openings_cache[tid] = opened_at
+        else:
+            openings_cache = getattr(desk_obj, "openings", None)
+            if isinstance(openings_cache, dict):
+                openings_cache.pop(tid, None)
         if status == "closed":
-            _release_closed_task_leases(desk_obj, tid, closed_reason)
+            tickets = closed_tickets if getattr(desk_obj, "three_db_lifecycle", None) is store_lifecycle else None
+            _release_closed_task_leases(desk_obj, tid, closed_reason, closed_tickets=tickets)
         touched_desks.add(slug)
         synced += 1
 

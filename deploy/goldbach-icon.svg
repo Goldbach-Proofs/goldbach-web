@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1000" height="1000" viewBox="0 0 1000 1000" role="img" aria-labelledby="title desc">
-<title id="title">Goldbach's Conjecture — Pelican emblem</title>
-<desc id="desc">An imaginary mathematical breakthrough celebrated in a circular academic emblem. Entirely editable vector paths.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1000" height="1000" viewBox="100 100 800 800" role="img" aria-labelledby="title desc">
+<title id="title">OurGoldbachProofs</title>
+<desc id="desc">Goldbach's pelican above the OurGoldbachProofs pixel wordmark.</desc>
 <defs>
 
 
@@ -21,34 +21,26 @@
 
 
 
- <radialGradient id="field" cx=".43" cy=".32" r=".8"><stop stop-color="#31564d"/><stop offset="1" stop-color="#14332e"/></radialGradient>
+ <radialGradient id="field" cx=".43" cy=".32" r=".8"><stop stop-color="#126c65"/><stop offset="1" stop-color="#072132"/></radialGradient>
  <linearGradient id="rim" x1="0" y1="0" x2=".7" y2="1"><stop stop-color="#293f49"/><stop offset="1" stop-color="#142a33"/></linearGradient>
  <clipPath id="medalclip"><circle cx="500" cy="500" r="377"/></clipPath>
- <path id="toptype" d="M94 500 A406 406 0 0 1 906 500"/>
- <path id="bottomtype" d="M62 500 A438 438 0 0 0 938 500"/>
 </defs>
-<!-- Round emblem on a transparent square canvas -->
-<circle cx="500" cy="500" r="474" fill="#162c31"/>
-<circle cx="500" cy="500" r="465" fill="url(#rim)" stroke="#d2ab64" stroke-width="5"/>
-<circle cx="500" cy="500" r="451" fill="none" stroke="#ac854a" stroke-width="1.5"/>
-<circle cx="500" cy="500" r="388" fill="#0e2c27" stroke="#dcb777" stroke-width="3.5"/>
-<circle cx="500" cy="500" r="377" fill="url(#field)" stroke="#af8d52" stroke-width="1.5"/>
+<circle cx="500" cy="500" r="385" fill="url(#field)" stroke="url(#brass)" stroke-width="12"/>
+<defs>
+<linearGradient id="ink" x2="0" y2="1"><stop stop-color="#102e32"/><stop offset="1" stop-color="#061b24"/></linearGradient>
+<linearGradient id="brass" x2=".2" y2="1"><stop stop-color="#fff0b2"/><stop offset=".55" stop-color="#ebae51"/><stop offset="1" stop-color="#ffe1a1"/></linearGradient>
+<path id="spark" d="M-1-5h2v3h1v1h3v2h-3v1h-1v3h-2v-3h-1v-1h-3v-2h3v-1h1Z"/>
+</defs>
 <g clip-path="url(#medalclip)">
- <circle cx="500" cy="500" r="354" fill="none" stroke="#cbb47a" stroke-width="1.2" opacity=".2"/>
- <circle cx="500" cy="500" r="326" fill="none" stroke="#cbb47a" stroke-width="1.2" opacity=".12"/>
- <g stroke="#e4cb91" stroke-width="1.4" opacity=".19" fill="none">
- <path d="M168 456L198 373L265 323M667 185L722 238L760 304M687 542L788 493L822 424"/>
- <circle cx="198" cy="373" r="3"/><circle cx="722" cy="238" r="3"/><circle cx="788" cy="493" r="3"/>
- </g>
- <g fill="#dfbc77" opacity=".85">
- <use xlink:href="#star" transform="translate(275 221) scale(.85)"/>
- <use xlink:href="#star" transform="translate(698 213) scale(1.1)"/>
- <use xlink:href="#star" transform="translate(798 290) scale(.55)"/>
- <use xlink:href="#star" transform="translate(190 443) scale(.5)"/>
- <use xlink:href="#star" transform="translate(759 514) scale(.6)"/>
- </g>
+<circle cx="500" cy="500" r="362" stroke="#e6c278" stroke-width="2" fill="none"/>
+<g fill="#ffda82">
+<use xlink:href="#spark" transform="translate(696 239) scale(5)"/>
+<use xlink:href="#spark" transform="translate(650 207) scale(2)"/>
+<use xlink:href="#spark" transform="translate(208 412) scale(3.5)"/>
+<use xlink:href="#spark" transform="translate(783 510) scale(2.5)"/>
+</g>
  <!-- Character retained and reframed as a mascot bust -->
- <g transform="translate(95 1) scale(1.16)">
+ <g transform="translate(102 24) scale(1.12)">
 
 <g stroke="#594338" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round">
  <path d="M159 556Q113 550 71 573Q98 584 117 602L75 617Q113 645 171 645Z" fill="#576165"/><path d="M83 575Q116 579 145 605M86 617Q124 613 151 628" fill="none" stroke="#313e43" stroke-width="2"/>
@@ -123,28 +115,8 @@
 </g>
 
  </g>
- <!-- A circular, dark-green lower field separates the formula from the character -->
- <path d="M100 734 Q500 609 900 734 V925H100Z" fill="#102b28"/>
- <path d="M100 734 Q500 609 900 734" fill="none" stroke="#d6b476" stroke-width="2.5"/>
+
+<path fill="url(#ink)" d="M110 554Q500 634 890 554V900H110Z"/>
+<path fill="none" stroke="url(#brass)" stroke-width="6" d="M110 554Q500 634 890 554"/>
 </g>
-<!-- Outer ring typography -->
-<g font-family="Georgia, 'DejaVu Serif', serif" text-anchor="middle" fill="#f7e0ad">
- <text font-size="49" font-weight="bold" letter-spacing="5"><textPath xlink:href="#toptype" startOffset="50%">GOLDBACH</textPath></text>
- <text font-size="37" font-weight="bold" letter-spacing="5"><textPath xlink:href="#bottomtype" startOffset="50%">CONJECTURE</textPath></text>
-</g>
-<!-- Symmetrical laurel ornaments on the ring -->
-<g fill="#d7b16a">
- <use xlink:href="#laurel" transform="translate(82 554) rotate(-18) scale(.88)"/>
- <use xlink:href="#laurel" transform="translate(918 554) rotate(18) scale(-.88 .88)"/>
-</g>
-<g fill="#f2d79b"><path d="M80 444l7 11-7 11-7-11zM920 444l7 11-7 11-7-11z"/></g>
-<!-- Central formula cartouche -->
-<path d="M243 689L206 710L218 756L281 750L719 750L782 756L794 710L757 689Z" fill="#122b32" stroke="#b18a4e" stroke-width="2.5" stroke-linejoin="round"/>
-<path d="M222 679Q500 644 778 679L764 766Q500 744 236 766Z" fill="url(#rim)" stroke="#e3bf7d" stroke-width="3.5"/>
-<path d="M234 690Q500 658 766 690M245 753Q500 733 755 753" fill="none" stroke="#ad8b53" stroke-width="1.2"/>
-<g text-anchor="middle" fill="#ffedc7" font-family="Georgia, 'DejaVu Serif', serif">
- <text x="500" y="731" font-size="64" font-style="italic">2n = p + q</text>
- <text x="500" y="809" font-size="28" letter-spacing="5">Q.E.D.</text>
-</g>
-<g fill="none" stroke="#d8b36f" stroke-width="2"><path d="M354 798H412M607 798H646"/><rect x="574" y="789" width="14" height="14"/></g>
-</svg>
+<g aria-label="OurGoldbachProofs"><g transform="translate(224 634) scale(8.8 11)" fill="#fff2d6"><path d="M1 0h3v1h-3zM0 1h2v1h-2zM3 1h2v1h-2zM0 2h2v1h-2zM3 2h2v1h-2zM0 3h2v1h-2zM3 3h2v1h-2zM0 4h2v1h-2zM3 4h2v1h-2zM0 5h2v1h-2zM3 5h2v1h-2zM1 6h3v1h-3z"/><path d="M6 2h2v1h-2zM9 2h2v1h-2zM6 3h2v1h-2zM9 3h2v1h-2zM6 4h2v1h-2zM9 4h2v1h-2zM6 5h2v1h-2zM9 5h2v1h-2zM7 6h4v1h-4z"/><path d="M12 2h2v1h-2zM15 2h1v1h-1zM12 3h3v1h-3zM12 4h2v1h-2zM12 5h2v1h-2zM12 6h2v1h-2z"/><g transform="translate(.75)" fill="#ffcf75"><path d="M18 0h4v1h-4zM17 1h2v1h-2zM17 2h2v1h-2zM17 3h2v1h-2zM20 3h2v1h-2zM17 4h2v1h-2zM21 4h1v1h-1zM17 5h2v1h-2zM21 5h1v1h-1zM18 6h4v1h-4z"/><g transform="translate(-8)"><path d="M32 2h3v1h-3zM31 3h2v1h-2zM34 3h2v1h-2zM31 4h2v1h-2zM34 4h2v1h-2zM31 5h2v1h-2zM34 5h2v1h-2zM32 6h3v1h-3z"/></g><path d="M29 0h2v1h-2zM29 1h2v1h-2zM29 2h2v1h-2zM29 3h2v1h-2zM29 4h2v1h-2zM29 5h2v1h-2zM30 6h2v1h-2z"/><path d="M36 0h2v1h-2zM36 1h2v1h-2zM34 2h4v1h-4zM33 3h2v1h-2zM36 3h2v1h-2zM33 4h2v1h-2zM36 4h2v1h-2zM33 5h2v1h-2zM36 5h2v1h-2zM34 6h4v1h-4z"/><path d="M39 0h2v1h-2zM39 1h2v1h-2zM39 2h4v1h-4zM39 3h2v1h-2zM42 3h2v1h-2zM39 4h2v1h-2zM42 4h2v1h-2zM39 5h2v1h-2zM42 5h2v1h-2zM39 6h4v1h-4z"/><path d="M46 2h3v1h-3zM48 3h2v1h-2zM46 4h4v1h-4zM45 5h2v1h-2zM48 5h2v1h-2zM46 6h4v1h-4z"/><path d="M52 2h4v1h-4zM51 3h2v1h-2zM51 4h2v1h-2zM51 5h2v1h-2zM52 6h4v1h-4z"/><path d="M57 0h2v1h-2zM57 1h2v1h-2zM57 2h4v1h-4zM57 3h2v1h-2zM60 3h2v1h-2zM57 4h2v1h-2zM60 4h2v1h-2zM57 5h2v1h-2zM60 5h2v1h-2zM57 6h2v1h-2zM60 6h2v1h-2z"/></g></g><g fill="#fff2d6" transform="translate(330 737) scale(10 11)"><g transform="translate(-20)"><path d="M20 0h4v1h-4zM20 1h2v1h-2zM23 1h2v1h-2zM20 2h2v1h-2zM23 2h2v1h-2zM20 3h4v1h-4zM20 4h2v1h-2zM20 5h2v1h-2zM20 6h2v1h-2z"/><path d="M26 2h2v1h-2zM29 2h1v1h-1zM26 3h3v1h-3zM26 4h2v1h-2zM26 5h2v1h-2zM26 6h2v1h-2z"/><path d="M32 2h3v1h-3zM31 3h2v1h-2zM34 3h2v1h-2zM31 4h2v1h-2zM34 4h2v1h-2zM31 5h2v1h-2zM34 5h2v1h-2zM32 6h3v1h-3z"/><path d="M38 2h3v1h-3zM37 3h2v1h-2zM40 3h2v1h-2zM37 4h2v1h-2zM40 4h2v1h-2zM37 5h2v1h-2zM40 5h2v1h-2zM38 6h3v1h-3z"/><path d="M45 0h3v1h-3zM44 1h2v1h-2zM43 2h4v1h-4zM44 3h2v1h-2zM44 4h2v1h-2zM44 5h2v1h-2zM44 6h2v1h-2z"/></g><path d="M30 2h4v1h-4zM29 3h2v1h-2zM30 4h3v1h-3zM32 5h2v1h-2zM29 6h4v1h-4z"/></g></g><g fill="#f6c772"><use xlink:href="#spark" transform="translate(288 776) scale(3.2)"/><use xlink:href="#spark" transform="translate(712 776) scale(3.2)"/><path d="M423 840l57 -2v4zM577 840l-57 -2v4zM490 840l10 -8 10 8 -10 8z"/></g></svg>

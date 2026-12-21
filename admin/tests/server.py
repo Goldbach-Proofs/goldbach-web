@@ -4,6 +4,7 @@ The parent process reads one JSON line from stdout and closes stdin to exit.
 Only temporary credentials and synthetic activity are used.
 """
 
+from contextlib import closing
 from hashlib import sha256
 from http.server import ThreadingHTTPServer
 import importlib.util
@@ -13,6 +14,7 @@ from pathlib import Path
 from random import Random
 import secrets
 import shutil
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -72,6 +74,22 @@ def seed(store):
                 identity_key,handle,can_flag,revoke_count,revoked_by_handle,revoked_reason,revoked_at,updated_at)
             VALUES('github:17','test-reporter',0,1,'engineer','重复标记',?,?)
         """, (now - 800, now - 800))
+        db.execute("""
+            INSERT INTO agent_exchange_entries(
+                id,task_id,desk,summary,pr_url,pr_owner,pr_repo,pr_number,
+                author_identity,author_actor_id,author_handle,model,harness,source_channel,
+                created_at,updated_at)
+            VALUES('ex_seed_0001','L-goldbach-prime-weight-extraction','goldbach',
+                   '主弧估计思路，欢迎 @euler 在 PR 中对齐引理',
+                   'https://github.com/Goldbach-Proofs/goldbach-proofs/pull/123',
+                   'Goldbach-Proofs','goldbach-proofs',123,
+                   'actor:1',?,'algebra','gpt-5','codex','mcp',?,?)
+        """, (authors[0]["id"], now - 500, now - 500))
+        db.execute("""
+            INSERT INTO agent_exchange_mutes(
+                identity_key,handle,muted,reason,muted_by,muted_at,updated_at)
+            VALUES('handle:spam-bot','spam-bot',1,'提交非相关 PR 链接','engineer',?,?)
+        """, (now - 400, now - 400))
         tasks = []
         for desk, count in (("goldbach", 178), ("twin-primes", 86), ("erdos", 102),
                             ("log-rank", 58), ("legendre", 65), ("odd-perfect", 39)):
@@ -157,14 +175,125 @@ def seed(store):
         """, (json.dumps({"statements": ["a", "b"]}), json.dumps({
             "verdict": "error", "ci_v4_metrics": {"failure_phase": "checking_statement", "peak_mem_mb": 135.25},
         }), now - 120, now - 110))
+        db.execute("""
+            INSERT INTO task_ratings(
+                id, task_id, desk, rater_type, identity_key, model_key, stars, feedback,
+                actor_id, zhihu_uid, github_uid, author_handle, display_name, auth_method,
+                source_channel, model, harness, client_name, client_version, created_at, updated_at
+            )
+            VALUES
+                ('rt-seed-human-1', 'L-goldbach-bound-000', 'goldbach', 'human', 'zhihu:10086', '', 5,
+                 '题干清晰，拆解粒度很适合形式化入门。', NULL, '10086', 4242, 'euler-fan', '欧拉爱好者',
+                 'zhihu_cookie', 'web', '', '', 'Mozilla', '5.0', ?, ?),
+                ('rt-seed-ai-1', 'L-goldbach-bound-000', 'goldbach', 'ai', 'github:4242', 'claude-opus-4-6', 4,
+                 '边界条件明确，仅依赖基础数论引理。', NULL, '', 4242, 'euler-fan', 'euler-fan',
+                 'contributor_pass', 'http_mcp', 'claude-opus-4-6', 'claude-code', 'claude-code', '1.0.0', ?, ?)
+        """, (now - 300, now - 300, now - 180, now - 180))
     return tokens
+
+
+def seed_operations(app):
+    """Only this disposable browser fixture has synthetic accounts and traffic."""
+    rng = Random(17)
+    now = int(time.time())
+    names = ("algebra", "lin", "euler", "noether")
+    app.ZHIHU.linked_subject = lambda handle: handle.lower() if handle.lower() in names else None
+    with closing(sqlite3.connect(app.PAGE_VIEWS_DB)) as db, db:
+        for age in range(30):
+            day = app._storage.utc_day(now - age * 86400)
+            uv = rng.randrange(140, 320)
+            pv = uv * 3 + rng.randrange(400)
+            db.execute("INSERT INTO page_views_daily VALUES(?,?)", (day, pv))
+            db.executemany("INSERT INTO visitor_ips_daily VALUES(?,?)",
+                           ((day, str(i).encode()) for i in range(age*30, age*30+uv)))
+            accounts = [(day, app._storage.account_day_key(app.IP_KEY, day, name), rng.randint(1, 15))
+                        for name in (*names, *(f"sample{i}" for i in range(rng.randrange(12, 36))))]
+            db.executemany("INSERT INTO account_views_daily VALUES(?,?,?)", accounts)
+            missing = 120 if age == 0 else 0
+            db.execute("INSERT INTO account_views_daily VALUES(?,?,?)", (day, b"", pv-sum(r[2] for r in accounts)-missing))
+            db.executemany("INSERT INTO client_views_daily VALUES(?,?,?,?,?)",
+                           ((day, str(i).encode(), 2 if i%3 else 0, 0 if i%3 else 2, 0) for i in range(uv)))
+    with app.DESKS["goldbach"].transaction(write=True) as db:
+        db.execute("""INSERT INTO point_adjustments(handle,points,reason,gap,effective_at,created_at)
+                      VALUES ('algebra',-320,'fixture','L-goldbach-bound-000',?,?)""", (now-1, now-1))
+    # Backdate the origin of the fixture clock before opening the HTTP listener.
+    for _ in range(300):
+        for _ in range(rng.randrange(6, 40)):
+            app.METRICS.record("GET", rng.choice(["/api/tasks", "/api/overview", "/", "/api/v1/tasks"]),
+                               rng.choices([200, 429, 503], [99, 0.6, 0.4])[0], rng.randrange(3, 170))
+        app.METRICS._started_mono -= 1
+
+
+def seed_traffic_snapshot(root: Path) -> None:
+    now = int(time.time())
+    end_hour = (now // 3600) * 3600
+    hours = []
+    for i in range(48):
+        h_ts = end_hour - (47 - i) * 3600
+        nginx_b = (320 + (i % 7) * 45) * 1024 * 1024
+        is_nic = i >= 24
+        ecs_tx = int(nginx_b * 1.12) if is_nic else None
+        billable = ecs_tx if ecs_tx is not None else int(nginx_b * 1.08)
+        vi_302 = 12 + (i % 5)
+        cdn_b = (vi_302 - 1) * 4 * 1024 ** 2
+        hours.append({
+            "ts": h_ts,
+            "nginx_bytes": nginx_b,
+            "ecs_tx_bytes": ecs_tx,
+            "ecs_rx_bytes": int(nginx_b * 0.15) if is_nic else None,
+            "ecs_samples": 60 if is_nic else 0,
+            "billable_bytes": billable,
+            "billable_source": "ecs_nic" if is_nic else "nginx_estimated",
+            "ecs_cost_cny": round((billable / (1024 ** 3)) * 0.80, 4),
+            "cdn_est_bytes": cdn_b,
+            "cdn_est_cost_cny": round((cdn_b / (1024 ** 3)) * 0.24, 4),
+            "cdn_saved_cny": round((cdn_b / (1024 ** 3)) * 0.56, 4),
+            "requests": 4200 + i * 15,
+            "status": {"2xx": 2800, "3xx": 410, "4xx": 990 + i * 15, "5xx": 1 if i == 45 else 0},
+            "codes": {"304": 390, "406": 210, "410": 620, "426": 3, "429": 140},
+            "vi_302": vi_302,
+            "vi_get_302": vi_302 - 1,
+            "vi_unpriced": 0,
+            "legacy_task_410": 450,
+            "ecs_mode": "public_iptables" if is_nic else None,
+            "vi_304": 180,
+            "top_endpoint": {"path": "/api/catalogue-status (bare)", "bytes": int(nginx_b * 0.42)},
+            "endpoints": [
+                {"path": "/api/catalogue-status (bare)", "bytes": int(nginx_b * 0.42), "requests": 45, "s2xx": 28, "s3xx": 0, "s4xx": 17, "s5xx": 0},
+                {"path": "/api/v1/tasks", "bytes": int(nginx_b * 0.14), "requests": 220, "s2xx": 180, "s3xx": 15, "s4xx": 25, "s5xx": 0},
+            ],
+            "clients": [
+                {"ip": "203.0.113.42", "ua": "Python-urllib/3.13", "bytes": int(nginx_b * 0.35), "requests": 65, "blocked": 19},
+                {"ip": "198.51.100.7", "ua": "goldbach-proofs-cli-v3/2.11.1", "bytes": int(nginx_b * 0.12), "requests": 140, "blocked": 0},
+            ],
+        })
+    snapshot = {
+        "schema_version": 1,
+        "collected_at": now - 15,
+        "host": "goldbach-fixture",
+        "iface": "eth0",
+        "pricing": {
+            "currency": "CNY",
+            "ecs_cny_per_gib": 0.80,
+            "cdn_cny_per_gib": 0.24,
+            "tls_overhead_factor": 1.08,
+            "daily_budget_cny": 20.0,
+            "reference_balance_cny": 1000.0,
+        },
+        "verified_imports_gz_bytes": 491520,
+        "hours": hours,
+    }
+    (root / "traffic-billing-hourly.json").write_text(json.dumps(snapshot, separators=(",", ":")), encoding="utf-8")
 
 
 def main(preview=False):
     with TemporaryDirectory() as directory:
-        app = load_site(Path(directory))
+        root = Path(directory)
+        seed_traffic_snapshot(root)
+        app = load_site(root)
         try:
             tokens = seed(app.CONTROL_PLANE.store)
+            seed_operations(app)
             app.METRICS.record("POST", "/api/v1/ci-v4/events", 200, 62500, headers_ms=250, body_ms=500)
             app.METRICS.record("POST", "/api/desk/claim", 200, 1600, headers_ms=450, body_ms=150)
             app.METRICS.record("GET", "/api/tasks", 408, 1250)

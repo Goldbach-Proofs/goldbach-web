@@ -7,6 +7,7 @@ directly from a read-only Git mirror without mutating upstream ``gaps.json`` or
 ``problems.json`` (preserving 100% compatibility with CI and CLI hash checks).
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from graphlib import TopologicalSorter
 import io
 import json
@@ -14,7 +15,8 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from threading import Thread
+from threading import Lock, Thread
+import time
 
 OVERLAY_VERSION = 2
 SUPPORTED_OVERLAY_VERSIONS = frozenset({1, OVERLAY_VERSION})
@@ -60,10 +62,65 @@ def _reaches(start, target, graph):
     return False
 
 
-def _parse_lean_imports_lines(lines):
-    """Stream Lean header lines and extract imported module names, skipping nested block and line comments."""
+_RACY_FILE_WINDOW_NS = 2_000_000_000
+_RUNTIME_IMPORT_CACHE_LIMIT = 250_000
+_RUNTIME_IMPORT_CACHE_LOCK = Lock()
+_RUNTIME_IMPORT_CACHE = {}
+
+
+def _stat_identity(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _is_non_racy(st, now_ns):
+    return (now_ns - max(st.st_mtime_ns, st.st_ctime_ns)) >= _RACY_FILE_WINDOW_NS
+
+
+def _relevant_runtime_imports(imports):
+    return tuple(imp for imp in imports if isinstance(imp, str) and imp.startswith("Conjectures."))
+
+
+def cache_runtime_proof_imports(proofs_dir, rel, stat_info, imports, *, now_ns=None):
+    """Store non-racy header imports for a verified proof file so startup avoids re-reading it."""
+    return cache_runtime_proof_imports_batch(
+        proofs_dir, ((rel, stat_info, imports),), now_ns=now_ns
+    ) > 0
+
+
+def cache_runtime_proof_imports_batch(proofs_dir, entries, *, now_ns=None):
+    """Batch-store non-racy header imports for verified proof files with a single lock."""
+    ts_ns = time.time_ns() if now_ns is None else now_ns
+    root_key = str(Path(proofs_dir).resolve())
+    staged = []
+    for rel, stat_info, imports in entries:
+        if not rel.startswith("lean/Conjectures/") or not rel.endswith(".lean"):
+            continue
+        if stat_info.st_size > MAX_BLOB_BYTES:
+            continue
+        if not _is_non_racy(stat_info, ts_ns):
+            continue
+        staged.append(((root_key, rel), (_stat_identity(stat_info), _relevant_runtime_imports(imports))))
+    if not staged:
+        return 0
+    with _RUNTIME_IMPORT_CACHE_LOCK:
+        if len(_RUNTIME_IMPORT_CACHE) + len(staged) > _RUNTIME_IMPORT_CACHE_LIMIT:
+            _RUNTIME_IMPORT_CACHE.clear()
+        for key, entry in staged:
+            _RUNTIME_IMPORT_CACHE[key] = entry
+    return len(staged)
+
+
+def clear_runtime_proof_imports_cache():
+    """Drop primed startup header imports once promotion completes."""
+    with _RUNTIME_IMPORT_CACHE_LOCK:
+        _RUNTIME_IMPORT_CACHE.clear()
+
+
+def _parse_lean_imports_stream(lines):
+    """Stream Lean header lines and return (imports, terminated_at_non_header)."""
     imports = []
     in_block = 0
+    terminated = False
     for raw_line in lines:
         if in_block == 0 and "/-" not in raw_line:
             cleaned = raw_line.partition("--")[0].strip()
@@ -95,14 +152,39 @@ def _parse_lean_imports_lines(lines):
             continue
         match = HEADER_IMPORT.match(cleaned)
         if not match:
+            terminated = True
             break
         imports.append(match.group(1).replace("«", "").replace("»", ""))
-    return imports
+    return imports, terminated
+
+
+def _parse_lean_imports_lines(lines):
+    """Stream Lean header lines and extract imported module names, skipping nested block and line comments."""
+    return _parse_lean_imports_stream(lines)[0]
 
 
 def parse_lean_imports(text):
     """Extract module names imported in a Lean file header, skipping nested block and line comments."""
     return _parse_lean_imports_lines(io.StringIO(text, newline=None))
+
+
+def parse_lean_imports_bytes_prefix(chunk, *, complete):
+    """Extract Lean imports from an already-read file prefix without re-opening the file.
+
+    Returns ``None`` if the file is larger than ``chunk`` and the import header did not
+    terminate inside ``chunk`` (caller should fall back to ``parse_lean_imports_file``).
+    """
+    if not complete:
+        nl = chunk.rfind(b"\n")
+        if nl < 0:
+            return None
+        chunk = chunk[: nl + 1]
+    imports, terminated = _parse_lean_imports_stream(
+        io.StringIO(chunk.decode("utf-8", errors="replace"), newline=None)
+    )
+    if complete or terminated:
+        return tuple(imports)
+    return None
 
 
 def parse_lean_imports_file(path):
@@ -675,32 +757,102 @@ def apply_runtime_proof_imports(desks, proofs_dir, *, relpaths=None):
         for gid, gap in by_id.items()
     }
 
+    root_key = str(proofs_base.resolve())
+    candidates = []
     if selected is None:
-        iter_items = []
-        for lean_path in sorted(conjectures_root.rglob("*.lean")):
+        # Walk with os.scandir and filter by owning module BEFORE stat/open.
+        stack = [("lean/Conjectures", str(conjectures_root))]
+        while stack:
+            rel_dir, abs_dir = stack.pop()
             try:
-                rel = lean_path.relative_to(proofs_base).as_posix()
-            except ValueError:
+                with os.scandir(abs_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append((f"{rel_dir}/{name}", entry.path))
+                            elif name.endswith(".lean") and entry.is_file(follow_symlinks=True):
+                                rel = f"{rel_dir}/{name}"
+                                mod_name = rel[5:-5].replace("/", ".")
+                                owner_id = _resolve_module_owner(mod_name, by_module)
+                                if owner_id is None:
+                                    continue
+                                st = entry.stat(follow_symlinks=True)
+                                if st.st_size > MAX_BLOB_BYTES:
+                                    continue
+                                candidates.append((rel, Path(entry.path), owner_id, st))
+                        except OSError:
+                            continue
+            except OSError:
                 continue
-            iter_items.append((rel, lean_path))
+        candidates.sort(key=lambda item: item[0])
     else:
-        iter_items = selected
+        for rel, lean_path in selected:
+            try:
+                if not rel.startswith("lean/") or not rel.endswith(".lean"):
+                    continue
+                mod_name = rel[5:-5].replace("/", ".")
+                owner_id = _resolve_module_owner(mod_name, by_module)
+                if owner_id is None:
+                    continue
+                if not lean_path.is_file():
+                    continue
+                st = lean_path.stat()
+                if st.st_size > MAX_BLOB_BYTES:
+                    continue
+                candidates.append((rel, lean_path, owner_id, st))
+            except OSError:
+                continue
+
+    if not candidates:
+        return {}
+
+    # Resolve imports: reuse primed non-racy header cache on full scans; read misses
+    # in parallel while applying graph edges sequentially in deterministic sorted order.
+    imports_by_index = [None] * len(candidates)
+    misses = []
+    if selected is None:
+        with _RUNTIME_IMPORT_CACHE_LOCK:
+            for idx, (rel, lean_path, _owner_id, st) in enumerate(candidates):
+                cached = _RUNTIME_IMPORT_CACHE.get((root_key, rel))
+                if cached is not None and cached[0] == _stat_identity(st):
+                    imports_by_index[idx] = cached[1]
+                else:
+                    misses.append((idx, rel, lean_path, st))
+    else:
+        misses = [(idx, rel, lean_path, st) for idx, (rel, lean_path, _owner_id, st) in enumerate(candidates)]
+
+    def _read_one(item):
+        idx, rel, lean_path, st = item
+        try:
+            return idx, rel, st, parse_lean_imports_file(lean_path)
+        except (OSError, ValueError):
+            return idx, rel, st, None
+
+    if len(misses) >= 32:
+        workers = min(8, max(2, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            miss_results = list(pool.map(_read_one, misses))
+    else:
+        miss_results = [_read_one(item) for item in misses]
+
+    now_ns = time.time_ns()
+    new_cache_entries = []
+    for idx, rel, st, imports in miss_results:
+        if imports is not None:
+            imports_by_index[idx] = imports
+            if selected is None and _is_non_racy(st, now_ns):
+                new_cache_entries.append(((root_key, rel), (_stat_identity(st), _relevant_runtime_imports(imports))))
+    if new_cache_entries:
+        with _RUNTIME_IMPORT_CACHE_LOCK:
+            if len(_RUNTIME_IMPORT_CACHE) + len(new_cache_entries) > _RUNTIME_IMPORT_CACHE_LIMIT:
+                _RUNTIME_IMPORT_CACHE.clear()
+            for key, entry in new_cache_entries:
+                _RUNTIME_IMPORT_CACHE[key] = entry
 
     touched = {}
-    for rel, lean_path in iter_items:
-        try:
-            if not lean_path.is_file() or lean_path.stat().st_size > MAX_BLOB_BYTES:
-                continue
-            if not rel.startswith("lean/") or not rel.endswith(".lean"):
-                continue
-            mod_name = rel[5:-5].replace("/", ".")
-            owner_id = _resolve_module_owner(mod_name, by_module)
-            if owner_id is None:
-                continue
-            imports = parse_lean_imports_file(lean_path)
-        except (OSError, ValueError):
-            continue
-
+    for idx, (_rel, _lean_path, owner_id, _st) in enumerate(candidates):
+        imports = imports_by_index[idx]
         if not imports:
             continue
 

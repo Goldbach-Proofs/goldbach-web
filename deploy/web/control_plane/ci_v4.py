@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from . import policy
+from .. import http_pool
 
 LOG = logging.getLogger("goldbach.control_plane.ci_v4")
 
@@ -40,8 +41,15 @@ DEFAULT_CI_DISPATCH_MODE: Literal["v4"] = "v4"
 DEFAULT_CI_V4_URL = "http://127.0.0.1:8780"
 WEBHOOK_MAX_SKEW_S = 300
 DEFAULT_LOG_TAIL_BYTES = 32768
+DEFAULT_RECONCILE_INTERVAL_S = 300.0
+DEFAULT_RECONCILE_STALE_AFTER_S = 1800
+DEFAULT_RECONCILE_MISSING_AFTER_S = 7200
+DEFAULT_RECONCILE_BATCH_LIMIT = 16
+DEFAULT_SUBMISSION_GC_INTERVAL_S = 1800.0
+DEFAULT_SUBMISSION_GC_BATCH_LIMIT = 500
 _LOG_TIMEOUT_S = 2.5
 _LOG_CONCURRENCY = 4
+_BUNDLE_SUBMIT_TIMEOUT_S = 300.0
 _PROGRESS_ORDER = {
     "queued": 0, "running": 0, "fetching_bundle": 1, "fetching_cache": 2,
     "compiling_deps": 3, "compiling": 4, "compiled": 5, "replaying": 6,
@@ -98,6 +106,55 @@ def effective_ci_dispatch_mode() -> Literal["v4"]:
     return "v4"
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
+
+
+def get_ci_v4_reconcile_interval_s() -> float:
+    return max(0.0, _env_float("GOLDBACH_CI_V4_RECONCILE_INTERVAL_SECONDS", DEFAULT_RECONCILE_INTERVAL_S))
+
+
+def get_ci_v4_reconcile_stale_after_s() -> int:
+    return _env_int("GOLDBACH_CI_V4_RECONCILE_STALE_AFTER_SECONDS", DEFAULT_RECONCILE_STALE_AFTER_S, minimum=60)
+
+
+def get_ci_v4_reconcile_missing_after_s() -> int:
+    return _env_int("GOLDBACH_CI_V4_RECONCILE_MISSING_AFTER_SECONDS", DEFAULT_RECONCILE_MISSING_AFTER_S, minimum=300)
+
+
+def get_ci_v4_submission_gc_interval_s() -> float:
+    return max(0.0, _env_float("GOLDBACH_SUBMISSION_GC_INTERVAL_SECONDS", DEFAULT_SUBMISSION_GC_INTERVAL_S))
+
+
+def _is_ci_v4_job_not_found(exc: "CiV4HttpError") -> bool:
+    if exc.status != 404:
+        return False
+    body = exc.body
+    if isinstance(body, dict):
+        if body.get("code") == "job_not_found":
+            return True
+        detail = body.get("detail")
+        if isinstance(detail, dict) and detail.get("code") == "job_not_found":
+            return True
+    return False
+
+
 def sign_ci_v4_webhook(secret: str, raw_body: bytes, *, timestamp: int | None = None) -> tuple[str, str]:
     """Compute (X-Goldbach-CI-Timestamp, X-Goldbach-CI-Signature) headers for tests/client calls."""
     ts = int(time.time()) if timestamp is None else int(timestamp)
@@ -140,27 +197,85 @@ def _tar_info(relpath: str, size: int) -> tarfile.TarInfo:
     return info
 
 
-def submission_tar_size(files: dict[str, bytes]) -> int:
+def _file_size(data: bytes | Path) -> int:
+    return data.stat().st_size if isinstance(data, Path) else len(data)
+
+
+def submission_tar_size(files: dict[str, bytes | Path]) -> int:
     """Size of the uncompressed tar, including PAX headers and record padding."""
     block = tarfile.BLOCKSIZE
     size = 2 * block  # End-of-archive blocks.
     for relpath, data in files.items():
-        size += len(_tar_info(relpath, len(data)).tobuf())
-        size += (len(data) + block - 1) // block * block
+        file_size = _file_size(data)
+        size += len(_tar_info(relpath, file_size).tobuf())
+        size += (file_size + block - 1) // block * block
     record = tarfile.RECORDSIZE
     return (size + record - 1) // record * record
 
 
-def build_tar_gz(files: dict[str, bytes]) -> tuple[bytes, str]:
-    """Pack relative .lean paths into a deterministic .tar.gz and return (bytes, sha256_hex)."""
-    buf = io.BytesIO()
-    # Packing runs on the single dispatch thread. Pin the level across
-    # Python versions so retries are reproducible (ops/bench_ci_dispatch.py).
-    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0, compresslevel=4) as gz:
-        with tarfile.open(fileobj=gz, mode="w:") as tf:
+class SubmissionArchiveTooLarge(ValueError):
+    pass
+
+
+class _CountingWriter:
+    def __init__(self, max_bytes: int):
+        self.max_bytes = max_bytes
+        self.bytes_written = 0
+
+    def write(self, data: bytes) -> int:
+        new_total = self.bytes_written + len(data)
+        if new_total > self.max_bytes:
+            raise SubmissionArchiveTooLarge(
+                f"compressed submission archive exceeds {self.max_bytes} bytes"
+            )
+        self.bytes_written = new_total
+        return len(data)
+
+    def flush(self) -> None:
+        return None
+
+
+def _write_tar_gz(files: dict[str, bytes | Path], sink, *, compresslevel: int) -> None:
+    # The stream mode feeds large Path-backed attachments to gzip in bounded chunks.
+    with gzip.GzipFile(filename="", mode="wb", fileobj=sink, mtime=0, compresslevel=compresslevel) as gz:
+        with tarfile.open(fileobj=gz, mode="w|") as tf:
             for relpath in sorted(files):
                 data = files[relpath]
-                tf.addfile(_tar_info(relpath, len(data)), io.BytesIO(data))
+                size = _file_size(data)
+                if isinstance(data, Path):
+                    with data.open("rb") as source:
+                        tf.addfile(_tar_info(relpath, size), source)
+                else:
+                    tf.addfile(_tar_info(relpath, size), io.BytesIO(data))
+
+
+def submission_tar_gz_size(files: dict[str, bytes | Path], *, max_bytes: int) -> int:
+    """Compress deterministically without retaining the archive, stopping at the cap."""
+    sink = _CountingWriter(max_bytes)
+    try:
+        _write_tar_gz(files, sink, compresslevel=9)
+    except SubmissionArchiveTooLarge:
+        raise
+    return sink.bytes_written
+
+
+def build_tar_gz(
+    files: dict[str, bytes | Path], *, max_bytes: int = 100 * 1024 * 1024,
+) -> tuple[bytes, str]:
+    """Pack submission files as deterministic gzip-9 tar, enforcing the CI archive cap."""
+    buf = io.BytesIO()
+    class _BoundedBuffer:
+        def write(self, data: bytes) -> int:
+            if buf.tell() + len(data) > max_bytes:
+                raise SubmissionArchiveTooLarge(
+                    f"compressed submission archive exceeds {max_bytes} bytes"
+                )
+            return buf.write(data)
+
+        def flush(self) -> None:
+            return None
+
+    _write_tar_gz(files, _BoundedBuffer(), compresslevel=9)
     raw = buf.getvalue()
     return raw, hashlib.sha256(raw).hexdigest()
 
@@ -244,10 +359,11 @@ class CiV4Client:
     ) -> tuple[int, dict[str, Any]]:
         eff_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
         deadline = time.monotonic() + eff_timeout if log_limit is not None else 0
+        handlers = (http_pool.PooledHTTPHandler(), http_pool.PooledHTTPSHandler())
         opener = (
-            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            urllib.request.build_opener(urllib.request.ProxyHandler({}), *handlers)
             if _is_loopback_url(req.full_url)
-            else urllib.request.build_opener()
+            else urllib.request.build_opener(*handlers)
         )
         try:
             with opener.open(req, timeout=eff_timeout) as resp:
@@ -296,6 +412,18 @@ class CiV4Client:
         tok = self.token
         if not tok:
             raise RuntimeError("GOLDBACH_CI_V4_TOKEN is not configured")
+        verification = meta.get("verification")
+        if verification:
+            req = urllib.request.Request(
+                f"{self.base_url}/ci/v4/verification-policy",
+                headers={"Authorization": f"Bearer {tok}", "Accept": "application/json", "Cache-Control": "no-cache"},
+            )
+            status, capabilities = self._open(req, timeout_s=3)
+            identity = verification.get("baseline_id")
+            if status != 200 or not set(verification["flags"]).issubset(capabilities.get("flags", [])):
+                raise RuntimeError("CI v4 does not confirm the requested proof flags")
+            if identity and identity not in capabilities.get("baseline_ids", []):
+                raise RuntimeError("CI v4 does not confirm the requested baseline")
         files: dict[str, tuple[str, bytes, str]] = {}
         if bundle_tar_gz is not None:
             files["bundle"] = ("bundle.tar.gz", bundle_tar_gz, "application/gzip")
@@ -314,7 +442,9 @@ class CiV4Client:
                 "User-Agent": "goldbach-web-ci-v4-bridge/1.0",
             },
         )
-        return self._open(req)
+        return self._open(
+            req, timeout_s=max(self.timeout_s, _BUNDLE_SUBMIT_TIMEOUT_S) if bundle_tar_gz is not None else None,
+        )
 
     def cancel_job(self, job_id: str, reason: str = "cancelled") -> tuple[int, dict[str, Any]]:
         tok = self.token
@@ -333,6 +463,21 @@ class CiV4Client:
             },
         )
         return self._open(req)
+
+    def get_job(self, job_id: str, *, timeout_s: float = 10.0) -> tuple[int, dict[str, Any]]:
+        tok = self.token
+        if not tok:
+            raise RuntimeError("GOLDBACH_CI_V4_TOKEN is not configured")
+        req = urllib.request.Request(
+            f"{self.base_url}/ci/v4/jobs/{urllib.parse.quote(job_id, safe='')}",
+            method="GET",
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Accept": "application/json",
+                "User-Agent": "goldbach-web-ci-v4-bridge/1.0",
+            },
+        )
+        return self._open(req, timeout_s=timeout_s)
 
     def get_job_log(
         self,
@@ -358,23 +503,71 @@ class CiV4Client:
         )
         return self._open(req, timeout_s=timeout_s, log_limit=limit)
 
-    def _log_part(self, job_id: str, offset: int, limit: int, deadline: float) -> tuple[int, str] | None:
+    def _log_part_with_status(
+        self, job_id: str, offset: int, limit: int, deadline: float
+    ) -> tuple[str, tuple[int, str] | None]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return None
+            return "error", None
         try:
             status, data = self.get_job_log(job_id, offset=offset, limit=limit, timeout_s=remaining)
             if status != 200 or data.get("job_id", job_id) != job_id:
-                return None
+                return "error", None
             total = data.get("total_bytes", 0)
             content = data.get("content")
             if type(total) is not int or total < 0 or not isinstance(content, str) or len(content) > limit:
-                return None
+                return "error", None
             content.encode("utf-8")  # Reject invalid Unicode before serializing the status response.
-            return total, content
+            return "ok", (total, content)
+        except CiV4HttpError as exc:
+            LOG.debug("CI v4 log fetch skipped for %s: HTTP %d", job_id, exc.status)
+            if exc.status == 404:
+                return "empty", None
+            return "error", None
         except Exception as exc:
             LOG.debug("CI v4 log fetch skipped for %s: %s", job_id, type(exc).__name__)
-            return None
+            return "error", None
+
+    def _log_part(self, job_id: str, offset: int, limit: int, deadline: float) -> tuple[int, str] | None:
+        return self._log_part_with_status(job_id, offset, limit, deadline)[1]
+
+    def fetch_job_log_tail_with_status(
+        self,
+        job_id: str,
+        *,
+        max_bytes: int = DEFAULT_LOG_TAIL_BYTES,
+        timeout_s: float = _LOG_TIMEOUT_S,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Best-effort fetch of the last `max_bytes` of a CI v4 job log with outcome status."""
+        if not job_id:
+            return "unconfigured", None
+        if not self._log_slots.acquire(blocking=False):
+            return "busy", None
+        try:
+            deadline = time.monotonic() + min(timeout_s, _LOG_TIMEOUT_S)
+            if not self.token:
+                return "unconfigured", None
+            cap = max(1024, min(131_072, int(max_bytes)))
+            first_status, first = self._log_part_with_status(job_id, 0, cap, deadline)
+            if first is None:
+                return first_status, None
+            total_bytes, content = first
+            truncated = total_bytes > cap
+            if truncated:
+                _, tail = self._log_part_with_status(job_id, total_bytes - cap, cap, deadline)
+                if tail and tail[1]:
+                    total_bytes = max(total_bytes, tail[0])
+                    content = tail[1].split("\n", 1)[-1]
+        finally:
+            self._log_slots.release()
+        cleaned = sanitize_ci_log(content)
+        if not cleaned and total_bytes <= 0:
+            return "empty", None
+        return "ok", {
+            "ci_log": cleaned,
+            "ci_log_bytes": total_bytes or len(cleaned.encode("utf-8")),
+            "ci_log_truncated": truncated,
+        }
 
     def fetch_job_log_tail(
         self,
@@ -384,33 +577,7 @@ class CiV4Client:
         timeout_s: float = _LOG_TIMEOUT_S,
     ) -> dict[str, Any] | None:
         """Best-effort fetch of the last `max_bytes` of a CI v4 job log for status responses."""
-        if not job_id or not self._log_slots.acquire(blocking=False):
-            return None
-        try:
-            deadline = time.monotonic() + min(timeout_s, _LOG_TIMEOUT_S)
-            if not self.token:
-                return None
-            cap = max(1024, min(131_072, int(max_bytes)))
-            first = self._log_part(job_id, 0, cap, deadline)
-            if first is None:
-                return None
-            total_bytes, content = first
-            truncated = total_bytes > cap
-            if truncated:
-                tail = self._log_part(job_id, total_bytes - cap, cap, deadline)
-                if tail and tail[1]:
-                    total_bytes = max(total_bytes, tail[0])
-                    content = tail[1].split("\n", 1)[-1]
-        finally:
-            self._log_slots.release()
-        cleaned = sanitize_ci_log(content)
-        if not cleaned and total_bytes <= 0:
-            return None
-        return {
-            "ci_log": cleaned,
-            "ci_log_bytes": total_bytes or len(cleaned.encode("utf-8")),
-            "ci_log_truncated": truncated,
-        }
+        return self.fetch_job_log_tail_with_status(job_id, max_bytes=max_bytes, timeout_s=timeout_s)[1]
 
 
 ASSEMBLY_UNMERGED_DEP_MARKER = "is not merged in main branch"
@@ -457,20 +624,59 @@ class CiV4Dispatcher:
         public_origin: str = "",
         client: CiV4Client | None = None,
         on_job_rejected: Callable[[str, dict[str, Any]], None] | None = None,
+        on_event_applied: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+        on_archived_applied: Callable[[dict[str, Any]], None] | None = None,
         poll_interval_s: float = 5.0,
         cancel_retry_delays: tuple[float, ...] = DEFAULT_CANCEL_RETRY_DELAYS,
+        reconcile_interval_s: float | None = None,
+        reconcile_stale_after_s: int | None = None,
+        reconcile_missing_after_s: int | None = None,
+        submission_gc_interval_s: float | None = None,
     ):
         self.store = store
         self.public_origin = public_origin
         self.client = client or CiV4Client()
         self.on_job_rejected = on_job_rejected
+        self.on_event_applied = on_event_applied
+        self.on_archived_applied = on_archived_applied
         self.poll_interval_s = poll_interval_s
         self.cancel_retry_delays = tuple(float(d) for d in cancel_retry_delays) or (0.0,)
+        self.reconcile_interval_s = (
+            max(0.0, float(reconcile_interval_s))
+            if reconcile_interval_s is not None
+            else get_ci_v4_reconcile_interval_s()
+        )
+        self.reconcile_stale_after_s = (
+            max(1, int(reconcile_stale_after_s))
+            if reconcile_stale_after_s is not None
+            else get_ci_v4_reconcile_stale_after_s()
+        )
+        self.reconcile_missing_after_s = (
+            max(1, int(reconcile_missing_after_s))
+            if reconcile_missing_after_s is not None
+            else get_ci_v4_reconcile_missing_after_s()
+        )
+        self.submission_gc_interval_s = (
+            max(0.0, float(submission_gc_interval_s))
+            if submission_gc_interval_s is not None
+            else get_ci_v4_submission_gc_interval_s()
+        )
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._cancel_lock = threading.Lock()
         self._inflight_cancels: set[str] = set()
+        self._reconcile_cooldown: dict[str, float] = {}
+        self._next_reconcile_at = (
+            time.monotonic() + min(60.0, self.reconcile_interval_s)
+            if self.reconcile_interval_s > 0
+            else float("inf")
+        )
+        self._next_submission_gc_at = (
+            time.monotonic() + min(120.0, self.submission_gc_interval_s)
+            if self.submission_gc_interval_s > 0
+            else float("inf")
+        )
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -551,8 +757,283 @@ class CiV4Dispatcher:
                 self.dispatch_pending_once()
             except Exception:
                 LOG.exception("CI v4 dispatcher loop error")
+            if (
+                not self._stop.is_set()
+                and self.reconcile_interval_s > 0
+                and time.monotonic() >= self._next_reconcile_at
+            ):
+                try:
+                    stats = self.reconcile_stale_once()
+                    if stats.get("reconciled", 0) > 0 and stats.get("checked", 0) >= DEFAULT_RECONCILE_BATCH_LIMIT:
+                        self._next_reconcile_at = time.monotonic() + min(10.0, self.reconcile_interval_s)
+                    else:
+                        self._next_reconcile_at = time.monotonic() + self.reconcile_interval_s
+                except Exception:
+                    LOG.exception("CI v4 stale-job reconciler error")
+                    self._next_reconcile_at = time.monotonic() + self.reconcile_interval_s
+            if (
+                not self._stop.is_set()
+                and self.submission_gc_interval_s > 0
+                and time.monotonic() >= self._next_submission_gc_at
+            ):
+                try:
+                    gc_stats = self.run_submission_gc_once()
+                    if gc_stats.get("dirs_removed", 0) >= DEFAULT_SUBMISSION_GC_BATCH_LIMIT:
+                        self._next_submission_gc_at = time.monotonic() + min(30.0, self.submission_gc_interval_s)
+                    else:
+                        self._next_submission_gc_at = time.monotonic() + self.submission_gc_interval_s
+                except Exception:
+                    LOG.exception("Control-plane submission GC error")
+                    self._next_submission_gc_at = time.monotonic() + self.submission_gc_interval_s
             if not self._stop.is_set():
                 self._wake.wait(timeout=self.poll_interval_s)
+
+    def run_submission_gc_once(self, *, limit: int = DEFAULT_SUBMISSION_GC_BATCH_LIMIT) -> dict[str, int]:
+        """Reclaim disk space from terminal failed submission directories and leftover precompiled artifacts."""
+        if self._stop.is_set() or not hasattr(self.store, "prune_terminal_submission_dirs"):
+            return {"scanned": 0, "dirs_removed": 0, "olean_bytes_reclaimed": 0, "dir_bytes_reclaimed": 0}
+        stats = self.store.prune_terminal_submission_dirs(limit=limit)
+        reclaimed = int(stats.get("olean_bytes_reclaimed", 0)) + int(stats.get("dir_bytes_reclaimed", 0))
+        if stats.get("dirs_removed", 0) > 0 or reclaimed > 0:
+            LOG.info(
+                "Submission GC reclaimed %.2f MB (dirs_removed=%d, olean_bytes=%d, dir_bytes=%d, scanned=%d)",
+                reclaimed / (1024 * 1024),
+                int(stats.get("dirs_removed", 0)),
+                int(stats.get("olean_bytes_reclaimed", 0)),
+                int(stats.get("dir_bytes_reclaimed", 0)),
+                int(stats.get("scanned", 0)),
+            )
+        return stats
+
+    def _remote_ids_for_stale_item(self, item: dict[str, Any]) -> list[str]:
+        job_id = str(item["id"])
+        if item.get("kind") == "check_statement":
+            total = int(item.get("statement_count") or 0)
+            if total > 1:
+                done = item.get("subresults") or {}
+                return [f"{job_id}__s{idx}" for idx in range(total) if str(idx) not in done]
+        return [job_id]
+
+    def _apply_reconciled_event(self, event_body: dict[str, Any]) -> dict[str, Any]:
+        res = self.store.apply_ci_v4_event(event_body)
+        if self.on_event_applied is not None:
+            self.on_event_applied(event_body, res)
+        return res
+
+    def _reconcile_archive_if_present(self, remote_id: str, doc: dict[str, Any]) -> bool:
+        if str(doc.get("archive_status") or "").strip().lower() != "archived":
+            return False
+        commit_sha = str(doc.get("archive_commit_sha") or "").strip().lower()
+        module = str(doc.get("module") or "").strip()
+        if not module or not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
+            return False
+        arch_body = {
+            "event_id": f"reconcile-archive:{remote_id}:{commit_sha}",
+            "job_id": remote_id,
+            "module": module,
+            "archive_status": "archived",
+            "commit_sha": commit_sha,
+            "pr_url": str(doc.get("archive_pr_url") or "").strip(),
+        }
+        try:
+            arch_res = self.store.apply_ci_v4_archived(arch_body)
+        except Exception as exc:
+            LOG.info("CI v4 reconciler skipped archive sync for %s (%s): %s", remote_id, module, exc)
+            return False
+        if self.on_archived_applied is not None:
+            self.on_archived_applied(arch_res)
+        return bool(arch_res.get("entries") and not arch_res.get("duplicate"))
+
+    def reconcile_stale_once(
+        self,
+        *,
+        limit: int = DEFAULT_RECONCILE_BATCH_LIMIT,
+        stale_after_s: int | None = None,
+        missing_after_s: int | None = None,
+        respect_cooldown: bool = True,
+    ) -> dict[str, int]:
+        """Poll CI v4 Master for stale dispatched jobs whose webhooks may have dropped."""
+        stats = {
+            "checked": 0,
+            "reconciled": 0,
+            "archived": 0,
+            "progressed": 0,
+            "still_active": 0,
+            "missing": 0,
+            "errors": 0,
+        }
+        if self._stop.is_set() or not self.client.token:
+            return stats
+        if not hasattr(self.store, "list_stale_ci_v4_jobs"):
+            return stats
+
+        eff_limit = max(1, min(64, int(limit)))
+        eff_stale = self.reconcile_stale_after_s if stale_after_s is None else max(0, int(stale_after_s))
+        eff_missing = self.reconcile_missing_after_s if missing_after_s is None else max(0, int(missing_after_s))
+        now = int(time.time())
+        now_mono = time.monotonic()
+
+        # Prune expired per-job cooldown markers.
+        if self._reconcile_cooldown:
+            self._reconcile_cooldown = {k: v for k, v in self._reconcile_cooldown.items() if v > now_mono}
+
+        candidates = self.store.list_stale_ci_v4_jobs(
+            stale_before=now - eff_stale,
+            limit=max(eff_limit * 4, 64),
+        )
+        cooldown_s = max(60.0, self.reconcile_interval_s)
+
+        for item in candidates:
+            if self._stop.is_set() or stats["checked"] >= eff_limit:
+                break
+            job_id = str(item["id"])
+            if respect_cooldown and now_mono < self._reconcile_cooldown.get(job_id, 0.0):
+                continue
+
+            remote_ids = self._remote_ids_for_stale_item(item)
+            if not remote_ids:
+                self._reconcile_cooldown[job_id] = now_mono + cooldown_s
+                continue
+
+            kind = str(item.get("kind") or "")
+            dispatched_at = int(item.get("ci_v4_dispatched_at") or item.get("created_at") or now)
+            saw_active = False
+            saw_error = False
+
+            for remote_id in remote_ids:
+                if self._stop.is_set() or stats["checked"] >= eff_limit:
+                    break
+                stats["checked"] += 1
+                try:
+                    status_code, doc = self.client.get_job(remote_id)
+                except CiV4HttpError as exc:
+                    if _is_ci_v4_job_not_found(exc):
+                        if now - dispatched_at >= eff_missing:
+                            ev = {
+                                "event_id": f"reconcile:{remote_id}:missing:{dispatched_at}",
+                                "event_type": "completed",
+                                "job_id": remote_id,
+                                "verdict": "error",
+                                "status": "error",
+                                "error_code": "ci_job_not_found",
+                                "diagnostic": "CI v4 Master returned 404 job_not_found during stale-job reconciliation",
+                                "manifest": {},
+                                "metrics": {},
+                            }
+                            LOG.warning(
+                                "CI v4 reconciler closing missing job %s (dispatched %ds ago): 404 job_not_found",
+                                remote_id,
+                                now - dispatched_at,
+                            )
+                            res = self._apply_reconciled_event(ev)
+                            stats["missing"] += 1
+                            stats["reconciled"] += 1
+                            if not res.get("partial"):
+                                break
+                        else:
+                            saw_active = True
+                            LOG.info(
+                                "CI v4 reconciler observed 404 for %s (age %ds < %ds); deferring",
+                                remote_id,
+                                now - dispatched_at,
+                                eff_missing,
+                            )
+                        continue
+                    stats["errors"] += 1
+                    saw_error = True
+                    LOG.warning("CI v4 reconciler HTTP %d for %s; stopping pass", exc.status, remote_id)
+                    break
+                except Exception as exc:
+                    stats["errors"] += 1
+                    saw_error = True
+                    LOG.warning("CI v4 reconciler query error for %s: %s; stopping pass", remote_id, exc)
+                    break
+
+                if status_code != 200 or not isinstance(doc, dict):
+                    stats["errors"] += 1
+                    saw_error = True
+                    continue
+
+                remote_status = str(doc.get("status") or "").strip().lower()
+                remote_verdict = str(doc.get("verdict") or "").strip().lower()
+                attempt = doc.get("attempt")
+                attempt_field = {"attempt": attempt} if type(attempt) is int else {}
+                worker_id = str(doc.get("worker_id") or "").strip()
+                marker = str(doc.get("finished_at") or doc.get("phase_updated_at") or attempt or 0)
+
+                if remote_verdict in ("accepted", "rejected", "error") or remote_status in ("accepted", "rejected", "error"):
+                    verdict = remote_verdict if remote_verdict in ("accepted", "rejected", "error") else remote_status
+                    ev = {
+                        "event_id": f"reconcile:{remote_id}:{verdict}:{marker}",
+                        "event_type": "completed",
+                        "job_id": remote_id,
+                        "verdict": verdict,
+                        "status": remote_status or verdict,
+                        "diagnostic": str(doc.get("diagnostic") or ""),
+                        "error_code": str(doc.get("error_code") or ""),
+                        "manifest": doc.get("manifest") if isinstance(doc.get("manifest"), dict) else {},
+                        "metrics": doc.get("metrics") if isinstance(doc.get("metrics"), dict) else {},
+                        "worker_id": worker_id,
+                        **attempt_field,
+                    }
+                    res = self._apply_reconciled_event(ev)
+                    LOG.info(
+                        "CI v4 reconciler converged %s -> %s (duplicate=%s, ignored=%s, partial=%s)",
+                        remote_id,
+                        verdict,
+                        bool(res.get("duplicate")),
+                        bool(res.get("ignored")),
+                        bool(res.get("partial")),
+                    )
+                    if not res.get("duplicate") and not res.get("ignored"):
+                        stats["reconciled"] += 1
+                    if kind in ("verify", "assembly") and verdict == "accepted" and not res.get("ignored"):
+                        if self._reconcile_archive_if_present(remote_id, doc):
+                            stats["archived"] += 1
+                    if not res.get("partial"):
+                        break
+                elif remote_status == "cancelled":
+                    diag = str(doc.get("diagnostic") or doc.get("phase_detail") or "cancelled_on_ci").strip()
+                    ev = {
+                        "event_id": f"reconcile:{remote_id}:cancelled:{marker}",
+                        "event_type": "cancelled",
+                        "job_id": remote_id,
+                        "phase": "cancelled",
+                        "phase_detail": diag,
+                        "diagnostic": diag,
+                        "worker_id": worker_id,
+                        **attempt_field,
+                    }
+                    res = self._apply_reconciled_event(ev)
+                    if not res.get("duplicate") and not res.get("ignored"):
+                        stats["reconciled"] += 1
+                    break
+                elif remote_status in ("queued", "running"):
+                    saw_active = True
+                    stats["still_active"] += 1
+                    if remote_status == "running" and item.get("state") == "queued" and remote_id == job_id:
+                        phase = str(doc.get("phase") or "running").strip() or "running"
+                        prog_ev = {
+                            "event_id": f"reconcile:{remote_id}:running:{attempt or 0}:{phase}",
+                            "event_type": "running",
+                            "job_id": remote_id,
+                            "phase": phase,
+                            "worker_id": worker_id,
+                            **attempt_field,
+                        }
+                        prog_res = self._apply_reconciled_event(prog_ev)
+                        if not prog_res.get("duplicate") and not prog_res.get("ignored"):
+                            stats["progressed"] += 1
+                else:
+                    saw_active = True
+
+            if saw_error:
+                self._reconcile_cooldown[job_id] = now_mono + cooldown_s
+                break
+            if saw_active:
+                self._reconcile_cooldown[job_id] = now_mono + cooldown_s
+
+        return stats
 
     def dispatch_pending_once(self, *, limit: int = 16) -> int:
         if self._stop.is_set() or not self.client.token:
@@ -588,7 +1069,7 @@ class CiV4Dispatcher:
             sub_kind = str(payload.get("kind") or "prove")
             if sub_kind not in ("prove", "refute"):
                 return self._reject(item["id"], f"unsupported submission kind {sub_kind!r} on CI v4")
-            files = self.store.read_submission_files(item["target_id"])
+            files = self.store.read_submission_files(item["target_id"], as_paths=True)
             imports = payload.get("imports")
             priority = max(0, min(10, int(payload.get("priority") or 0)))
             if priority:
@@ -601,12 +1082,15 @@ class CiV4Dispatcher:
                         task_id=str(payload.get("task_id") or ""),
                         submitter=str(item.get("submitter") or "contributor"),
                         model=str(item.get("model") or ""), harness=str(item.get("harness") or ""),
-                        harness_version=str(item.get("harness_version") or ""))
+                        harness_version=str(item.get("harness_version") or ""),
+                        precompiled=bool(payload.get("precompiled", False)))
 
         statement_imports = [str(x).strip() for x in (imports or []) if str(x).strip()]
         if statement_imports:
             meta["statement_imports"] = statement_imports
-        archive, digest = build_tar_gz(files)
+        if payload.get("verification"):
+            meta["verification"] = payload["verification"]
+        archive, digest = build_tar_gz(files, max_bytes=policy.MAX_BUNDLE_ARCHIVE_BYTES)
         meta.update(module=str(payload["module"]), entry_file=str(payload["entry_file"]),
                     frozen_statement=str(payload["statement"]), statement_sha256=str(payload["statement_sha256"]),
                     bundle_sha256=digest)
@@ -661,6 +1145,7 @@ class CiV4Dispatcher:
                 "frozen_statement": text,
                 "statement_sha256": policy.sha256_text(text),
                 "statement_imports": [str(x) for x in (st.get("imports") or []) if str(x).strip()],
+                **({"verification": st["verification"]} if st.get("verification") else {}),
             }, None)
         return True
 

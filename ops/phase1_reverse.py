@@ -32,10 +32,14 @@ def split_database(target, db_path, path, name, desk, totals):
             # lacked verdicts. It may have received its first verdict since.
             schema.create_empty(
                 out, name, include_recovery=True, include_open_gap=bool(desk),
+                include_account_views=name == 'page-views' and 'account_views_daily' in c.tables(target),
+                include_client_views=name == 'page-views' and 'client_views_daily' in c.tables(target),
                 include_click_targets=name == 'link-clicks' and schema.has_click_targets(c.tables(target)),
                 include_mirrored_logos=name == 'contributor-links' and 'mirrored_cdn_logos' in c.tables(target),
                 include_desk_profiles=name == 'platform' and 'desk_profiles' in c.tables(target),
                 include_hard_flags=name == 'platform' and schema.has_hard_flags(c.tables(target)),
+                include_agent_exchange=name == 'platform' and schema.has_agent_exchange(c.tables(target)),
+                include_task_ratings=name == 'platform' and schema.has_task_ratings(c.tables(target)),
                 include_telemetry=telemetry,
             )
         else:
@@ -96,6 +100,8 @@ def export(work, state):
     summary = {}
     with c.reader(work / c.CORE) as core:
         schema.validate_points(core)
+        schema.validate_agent_exchange(core)
+        schema.validate_task_ratings(core)
         slugs = {row[0] for row in core.execute('SELECT slug FROM desks')}
         c.require('goldbach' in slugs, '主桌缺失')
         reserved = (set(schema.ALL_SOURCES) - set(schema.ALL_DESKS)) | {'verdicts', 'control-plane', 'activity'}

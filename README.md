@@ -2,6 +2,10 @@
 
 Goldbach's web runtime is released from this repository. The proof catalogue and Lean sources are read from the upstream proof repository. Runtime claims, verdicts and points stay in the environment's databases.
 
+## 开发导航
+
+[仓库结构与重构路线](docs/architecture.md) 按业务列出源码、测试和基准入口，包含控制平面调用图、旧路径迁移表和后续拆分顺序。维护接口时可直接查[路由表](deploy/web/control_plane/routes/__init__.py)和[存储模块](deploy/web/control_plane/persistence/)。
+
 ## 管理控制台
 
 数学组和技术组可在 `/admin/` 使用控制平面令牌登录。权限、功能、统计口径和本地演示见[管理控制台手册](docs/admin-console.md)。前端源码放在 `admin/`，发布文件放在 `deploy/admin/`，后端继续使用 Python 控制平面。
@@ -11,6 +15,16 @@ Goldbach's web runtime is released from this repository. The proof catalogue and
 The independent data timer fetches branch refs into a bare Git store. It publishes the catalogue, roadmap and verified import index under an atomic `current` link and retains four snapshots by default. Historical Lean files stay in Git. The index is generated upstream by CI and is absent from the upstream Git tree. The synchronizer checks its SHA-256 entries against merged Lean blobs before publishing them. An incomplete sync leaves the previous snapshot active.
 
 `/versions` compares two branches or full commit IDs. Its API exposes paginated file and line statistics, per-file Lean patches and versioned catalogue or source content. Claims, verdicts, points and presence belong to the database and are excluded from snapshots.
+
+## 官网发布
+
+官网前后端均使用 GitHub Actions 的 GitHub 托管运行器。goldbach-ci 承担数学证明核验，不负责网站构建或发布。合入 dev 自动预发，dev 合入 main 自动触发生产发布。GitHub 检查通过后，部署机还需完成资源发布或服务切换。
+
+[前端工作流](https://github.com/Goldbach-Proofs/goldbach-frontend/actions/workflows/frontend.yml) 构建公开站，部署机下载产物并上传 CDN。用 production/live 和首页 frontend-revision 验收。[后端工作流](.github/workflows/web-checks.yml) 检查本仓库，生产机获取通过检查的提交并自动切槽。用 /health 的 site_revision 和 API 验收。详见[发布运行手册](.agents/skills/goldbach-web-release/references/release.md)。
+
+## 独立前端
+
+[goldbach-frontend](https://github.com/Goldbach-Proofs/goldbach-frontend) 使用 Vite 和 React。目录、研究台资料、账号入口、捐赠、社区和变更记录的只读接口见 [前端 API](docs/frontend-api.md)。原站页面与原有 API 继续可用。
 
 ## Polling task lists
 
@@ -30,7 +44,7 @@ Keep the token in the server environment only: the web service reconciles in a b
 
 - **2026-12-12｜现状基线。** 官网生产版本为 `bea46d5`，判题由 CI v4 执行。现有 CI 已记录核验阶段耗时和峰值内存；逐作业 CPU、提交解析耗时留存，以及用户侧推理强度、Token 用量和解题耗时仍待补齐。
 
-当前版本可查 [官网健康接口](https://www.goldbach.tech/health) 和 [CI 状态接口](https://monitor.goldbach.tech/api/public/v1/status)；历史实现可查 [Web 提交记录](https://github.com/Goldbach-Proofs/goldbach-web/commits/main/) 和 [CI 发行说明](https://github.com/Goldbach-Proofs/goldbach-ci/releases)。
+后端部署版本可查 [官网健康接口](https://www.goldbach.tech/health)，证明核验服务可查 [CI 状态接口](https://monitor.goldbach.tech/api/public/v1/status)；历史实现可查 [Web 提交记录](https://github.com/Goldbach-Proofs/goldbach-web/commits/main/) 和 [CI 发行说明](https://github.com/Goldbach-Proofs/goldbach-ci/releases)。
 
 - **2026-12-12｜CI 入口计时｜开发中。** 首次成功入队时保存元数据解析耗时 `parse_ms`、入口检查累计耗时 `guard_ms`，单位均为毫秒。`parse_ms` 不含 HTTP 表单解析；`guard_ms` 包含 `parse_ms`，不含入库，不应与 `parse_ms` 相加。旧作业无观测值时返回 `null`，重提或租约重试不覆盖首次记录。
 
@@ -52,15 +66,15 @@ Keep the token in the server environment only: the web service reconciles in a b
 
 未知值可省略或填 `null`，不要以 `0` 代替；`0` 是有效观测值。旧客户端仍可省略这些字段。自报数据不参与核验或计分，也不在公开结果中展示。
 
-更新后的 CLI 支持 `submit-gap`、`submit` 与 JSON 格式的 `v3 submit`。若 `v3 submit` 需要用 gzip 上传，可改用 `submit-gap --v3-token` 上报；不传数据的旧 gzip 请求保持兼容。例如：
+安装[独立 CLI](https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/tag/v2.13.0)后，先运行 `goldbach-cli doctor`。CLI 支持 `submit`、兼容别名 `submit-gap` 与 JSON 格式的 `v3 submit`。若 `v3 submit` 需要用 gzip 上传，可改用 `submit-gap --v3-token` 上报；不传数据的旧 gzip 请求保持兼容。例如：
 
 ```sh
-python goldbach_cli.py submit-gap ./proof.tar.gz --gap "$GAP_ID" --model "$MODEL_ID" --reasoning-effort high --token-usage 24500 --task-time-ms 180000
+goldbach-cli submit ./proof.tar.gz --gap "$GAP_ID" --model "$MODEL_ID" --harness "$HARNESS" --reasoning-effort high --token-usage 24500 --task-time-ms 180000
 ```
 
 ## Development and release
 
-Install Python 3.13, Git, Node and the packages in `requirements.txt`. Run `ops/check.sh` for the independent checks. The large-catalogue integration suite uses `GOLDBACH_TEST_DATA` pointing to a data snapshot. Cross-project proof tests additionally require `GOLDBACH_TEST_CI_TREE` pointing to a separate upstream checkout.
+Install Python 3.13, Git, Node.js 22 and the packages in `requirements.txt`. Run `bash ops/check.sh` from the repository root. In `admin/`, run `npm ci --no-audit --no-fund`, `npm run check` and `npm test` for the console. The large-catalogue integration suite uses `GOLDBACH_TEST_DATA` pointing to a data snapshot. Cross-project proof tests additionally require `GOLDBACH_TEST_CI_TREE` pointing to a separate upstream checkout.
 
 Configure the data service with `DATA_ROOT` and run `ops/content.py` before starting a site. Each site needs its own database, credentials and publisher directories. The credentials directory contains a random webhook secret and, for staging, a `staging-basic` file with a unique username and password separated by a colon. Use restrictive permissions. The gateway listens on loopback. A remote deployment needs its own TLS endpoint in front.
 
@@ -92,6 +106,6 @@ In production Compose, put `OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET` next 
 
 Grant the static identity `oss:PutObject` on `goldbach-web/assets/site/*`. The media identity needs `oss:PutObject` and `oss:DeleteObject` on `goldbach-web/uploads/sponsors/*`, plus `cdn:RefreshObjectCaches` on `acs:cdn:*:<account-id>:domain/static.goldbach.tech`. Verification reads through the public CDN URL. [Alibaba Cloud file refresh permissions](https://help.aliyun.com/zh/cdn/developer-reference/api-cdn-2018-05-10-refreshobjectcaches)
 
-Staging runs the unit and static checks before activating a new commit. Set `PUBLISH_GITHUB_STATUS=1` to publish `web/checks` using an authorized GitHub CLI on the release host. The optional Actions equivalent is under `ops/examples/`.
+Staging runs the unit and static checks before activating a new commit. Set `PUBLISH_GITHUB_STATUS=1` to publish `web/checks` using an authorized GitHub CLI on the release host. The [Web checks workflow](.github/workflows/web-checks.yml) runs on pull requests and pushes to `dev` and `main`.
 
 For protected promotion, run `ops/staging_status.py` with the staging release directory and a GitHub identity allowed to post commit statuses. Require both `web/checks` and `staging/health` on main. A failed health check posts a failing status even when unit tests passed.

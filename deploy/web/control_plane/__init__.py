@@ -32,7 +32,10 @@ def init_control_plane(
                 desks,
                 catalogue_docs=catalogue_docs,
                 verified_imports_map=verified_imports_map,
+                app_view=app_view,
             )
+        else:
+            bridge.bind_scoring_tiers(store, desks, app_view=app_view)
         cp = ControlPlane(store, public_origin=public_origin, app_view=app_view)
     except BaseException:
         store.close()
@@ -53,5 +56,6 @@ __all__ = [
     "StoreError",
     "bridge",
     "init_control_plane",
+    "should_close_unread_body",
     "policy",
 ]

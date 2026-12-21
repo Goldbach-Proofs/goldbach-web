@@ -3,7 +3,7 @@
 import sqlite3
 import time
 from urllib.parse import parse_qs, urlsplit
-from . import community_submissions, image_cdn
+from . import community_submissions, image_cdn, library
 from .metrics import read_body_chunk
 
 if __package__ and __package__.startswith("deploy."):
@@ -34,7 +34,7 @@ class AuthAndSponsorMixin:
         try:
             if self.command == "POST":
                 size = int(self.headers.get("Content-Length", "0"))
-                limit = community_submissions.FORM_LIMIT if community_post else 8192
+                limit = 196608 if path == library.PATH else community_submissions.FORM_LIMIT if community_post else 8192
                 if not 0 < size <= limit or self.headers.get_content_type() != "application/x-www-form-urlencoded":
                     return self.reply(400, b"{}")
                 self.connection.settimeout(8)
@@ -42,7 +42,7 @@ class AuthAndSponsorMixin:
                 if len(raw) != size:
                     return self.reply(400, b"{}")
                 query = raw.decode("utf-8")
-            if not community_post and len(query) > 12000:
+            if path != library.PATH and not community_post and len(query) > 12000:
                 return self.reply(400, b"{}")
             fields = parse_qs(query, keep_blank_values=True, max_num_fields=12,
                               errors="strict" if community_post else "replace")
@@ -78,7 +78,7 @@ class AuthAndSponsorMixin:
             if size > sponsors.LIMIT:
                 self.discard_upload(size)
                 return self.oauth_response(path, sponsors.upload_error(lang, kind=kind))
-            if self.headers.get("Origin") != sponsors.ORIGIN:
+            if not sponsors.same_origin_request(self.headers, sponsors.ORIGIN):
                 self.discard_upload(size)
                 return notice(403, "请从本站设置页重新提交。", "Resubmit from the site settings page.")
             if not app.ZHIHU.can_upload_sponsor(self.headers):
@@ -137,7 +137,8 @@ class AuthAndSponsorMixin:
         self.send_header(
             "Content-Security-Policy",
             f"default-src 'none'; img-src {image_sources}; style-src 'self' 'unsafe-inline'; script-src 'self'; "
-            "connect-src 'self'; form-action 'self' https://openapi.zhihu.com https://www.zhihu.com; "
+            "connect-src 'self'; form-action 'self' https://openapi.zhihu.com http://openapi.zhihu.com "
+            "https://www.zhihu.com https://*.zhihu.com; "
             "frame-ancestors 'none'; base-uri 'none'",
         )
         self.send_header("X-Content-Type-Options", "nosniff")

@@ -43,7 +43,7 @@ TWIN_PRIMES_COPY = {
 }
 
 
-def route_refutations(app, slug, tasks, lang):
+def route_refutation_notes(app, slug, tasks, lang):
     labels = {"pending": ("反证待核验", "Refutation under review"), "verified": ("已证伪", "Refuted")}
     notes = []
     desk_gaps = app.DESKS[slug].gaps
@@ -53,6 +53,11 @@ def route_refutations(app, slug, tasks, lang):
         if ref:
             badge = f' · #{int(ref["pr"])}' if ref.get("pr") else (f' · {ref["head"][:7]}' if ref.get("head") else "")
             notes.append(f'{labels[ref["status"]][lang != "zh"]}{badge}')
+    return notes
+
+
+def route_refutations(app, slug, tasks, lang):
+    notes = route_refutation_notes(app, slug, tasks, lang)
     return f'<small class="route-meta">{escape(" · ".join(notes))}</small>' if notes else ""
 
 
@@ -307,6 +312,22 @@ def twin_primes_page(app, lang):
 </main>{app.site_dock(lang, "../../")}</body></html>"""
 
 
+GOLDBACH_PROFILE = {
+    "title": {"zh": "强哥德巴赫猜想", "en": "Strong Goldbach conjecture"},
+    "question": {"zh": "每个大于 2 的偶数都是两个素数之和吗？", "en": "Is every even integer above two a sum of two primes?"},
+    "formula": "2n = p + q",
+}
+
+
+def hidden_desks(app):
+    store = getattr(getattr(app, "CONTROL_PLANE", None), "store", None)
+    return store.hidden_desk_slugs() if hasattr(store, "hidden_desk_slugs") else set()
+
+
+def twin_primes_demo(app):
+    return not getattr(app, "THREE_DB_DIR", None) and TWIN_PRIMES_SLUG not in app.PROBLEMS
+
+
 def directory_page(app, lang):
     zh = lang == "zh"
     heading = "更多猜想" if zh else "Research problems"
@@ -317,25 +338,13 @@ def directory_page(app, lang):
         if zh
         else "Mathematicians can lead a research desk, plan its roadmap and review statements. Choose a problem and give its joining prompt to your agent to start with one lemma."
     )
-    main = {
-        "title": {"zh": "强哥德巴赫猜想", "en": "Strong Goldbach conjecture"},
-        "question": {"zh": "每个大于 2 的偶数都是两个素数之和吗？", "en": "Is every even integer above two a sum of two primes?"},
-        "formula": "2n = p + q",
-    }
-    hidden_desks = set()
-    cp = getattr(app, "CONTROL_PLANE", None)
-    if cp is not None and getattr(cp, "store", None) is not None and hasattr(cp.store, "hidden_desk_slugs"):
-        try:
-            hidden_desks = cp.store.hidden_desk_slugs()
-        except Exception:
-            hidden_desks = set()
+    hidden = hidden_desks(app)
     cards = "\n".join(
         problem_card(app, slug, data, lang)
-        for slug, data in {"goldbach": main, **app.PROBLEMS}.items()
-        if slug not in hidden_desks
+        for slug, data in {"goldbach": GOLDBACH_PROFILE, **app.PROBLEMS}.items()
+        if slug not in hidden
     )
-    if (not getattr(app, "THREE_DB_DIR", None) and TWIN_PRIMES_SLUG not in app.PROBLEMS
-            and TWIN_PRIMES_SLUG not in hidden_desks):
+    if twin_primes_demo(app) and TWIN_PRIMES_SLUG not in hidden:
         title, question, *_ = TWIN_PRIMES_COPY[lang]
         cards += (
             f'<a class="problem-card" href="{TWIN_PRIMES_SLUG}/?lang={lang}">'
@@ -351,23 +360,13 @@ def directory_page(app, lang):
 <main class="shell problem-directory"><div class="platform-credit"><img src="../goldbach-icon.svg" width="38" height="38" alt=""><strong>{platform}</strong></div><h1>{heading}</h1><p>{intro}</p><a href="https://github.com/CGandGameEngineLearner/goldbach-proofs">GitHub ↗</a><div class="problem-list">{cards}</div></main>{app.site_dock(lang, "../")}</body></html>"""
 
 
-def research_changes_page(app, query_str, lang):
-    """Build the paginated research-changes HTML page, or return None on invalid `end` param."""
-    zh = lang == "zh"
-    title = "研究路线变更记录" if zh else "Research change history"
-    entries = json.loads((app.CATALOGUE_ROOT / "history.json").read_bytes()) if app.RELEASE_SHA else []
-    repo = "https://github.com/CGandGameEngineLearner/goldbach-proofs"
-    params = parse_qs(query_str)
-    raw_end = params.get("end", [str(len(entries))])[0]
-    if not re.fullmatch(r"[0-9]{1,10}", raw_end):
-        return None
-    end = min(int(raw_end), len(entries))
+def research_changes(app, raw_end=None):
+    """Project the same bounded, newest-first history for HTML and JSON."""
+    path = app.CATALOGUE_ROOT / "history.json"
+    entries = json.loads(path.read_bytes()) if app.RELEASE_SHA and path.is_file() else []
+    end = len(entries) if raw_end is None else min(int(raw_end), len(entries))
     start = max(0, end - 20)
-    nav = []
-    if end < len(entries):
-        nav.append(f'<a href="?lang={lang}&amp;end={min(end + 20, len(entries))}">{"上一页" if zh else "Previous"}</a>')
-    if start:
-        nav.append(f'<a href="?lang={lang}&amp;end={start}">{"下一页" if zh else "Next"}</a>')
+    repo = "https://github.com/CGandGameEngineLearner/goldbach-proofs"
 
     def run_url(row):
         run = int(row["run"])
@@ -377,20 +376,37 @@ def research_changes_page(app, query_str, lang):
             return f"{repo}/runs/{run}"
         return f"{repo}/actions/runs/{run}"
 
-    def history_row(row):
-        stamp = escape(row["at"])
-        if not row.get("pr") or not row.get("run"):
-            sha = row["sha"]
-            if not re.fullmatch(r"[0-9a-f]{40}", sha):
-                return ""
-            return f'<li><time>{stamp}</time> · <a href="{repo}/commit/{sha}">{sha[:12]}</a></li>'
-        return (
-            f'<li><time>{stamp}</time> · <a href="{repo}/pull/{int(row["pr"])}">'
-            f'{escape(row["title"])}</a> · {escape(row["actor"])} · '
-            f'<a href="{run_url(row)}">CI</a></li>'
-        )
+    items = []
+    for row in reversed(entries[start:end]):
+        if row.get("pr") and row.get("run"):
+            items.append({"at": row["at"], "title": row["title"], "actor": row["actor"],
+                          "url": f'{repo}/pull/{int(row["pr"])}', "run_url": run_url(row)})
+        elif re.fullmatch(r"[0-9a-f]{40}", row.get("sha", "")):
+            items.append({"at": row["at"], "title": row["sha"][:12], "url": f'{repo}/commit/{row["sha"]}'})
+    return {"items": items, "previous_end": min(end + 20, len(entries)) if end < len(entries) else None,
+            "next_end": start or None}
 
-    rows = "".join(history_row(row) for row in reversed(entries[start:end]))
+
+def research_changes_page(app, query_str, lang):
+    zh = lang == "zh"
+    title = "研究路线变更记录" if zh else "Research change history"
+    raw_end = parse_qs(query_str).get("end", [None])[0]
+    if raw_end is not None and not re.fullmatch(r"[0-9]{1,10}", raw_end):
+        return None
+    history = research_changes(app, raw_end)
+    nav = []
+    if history["previous_end"] is not None:
+        nav.append(f'<a href="?lang={lang}&amp;end={history["previous_end"]}">{"上一页" if zh else "Previous"}</a>')
+    if history["next_end"] is not None:
+        nav.append(f'<a href="?lang={lang}&amp;end={history["next_end"]}">{"下一页" if zh else "Next"}</a>')
+
+    def history_row(row):
+        link = f'<a href="{row["url"]}">{escape(row["title"])}</a>'
+        if "run_url" in row:
+            link += f' · {escape(row["actor"])} · <a href="{row["run_url"]}">CI</a>'
+        return f'<li><time>{escape(row["at"])}</time> · {link}</li>'
+
+    rows = "".join(map(history_row, history["items"]))
     empty = "尚无自动发布记录。" if zh else "No automated releases yet."
     return (
         f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8">'

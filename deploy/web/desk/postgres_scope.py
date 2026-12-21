@@ -7,7 +7,7 @@ from threading import Lock
 from time import monotonic
 from weakref import finalize
 
-from .three_db import DeskConnection, _TABLES, _VIEWS, _physical
+from .three_db import DeskConnection, _TABLES, _VIEWS
 from .three_db_lifecycle import KIND, LifecycleError, _paths
 
 

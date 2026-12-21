@@ -123,8 +123,15 @@ def expected_counts(records, *, points):
         counts[CORE] += 1
     if schema.has_hard_flags(records["platform"]["tables"]):
         counts[CORE] += len(schema.HARD_FLAG_TABLES)
+    if schema.has_agent_exchange(records["platform"]["tables"]):
+        counts[CORE] += len(schema.AGENT_EXCHANGE_TABLES)
+    if schema.has_task_ratings(records["platform"]["tables"]):
+        counts[CORE] += len(schema.TASK_RATING_TABLES)
     if schema.has_click_targets(records["link-clicks"]["tables"]):
         counts[ACTIVITY] += len(schema.CLICK_TARGETS)
+    for table in ("account_views_daily", "client_views_daily"):
+        if table in records["page-views"]["tables"]:
+            counts[ACTIVITY] += 1
     return counts
 
 
@@ -163,6 +170,8 @@ def import_one(target, path, name, info):
         if not desk:
             targets = name == "link-clicks" and schema.has_click_targets(tables(source))
             schema.create_empty(target, name, include_click_targets=targets,
+                                include_account_views="account_views_daily" in info["tables"],
+                                include_client_views="client_views_daily" in info["tables"],
                                 include_mirrored_logos="mirrored_cdn_logos" in info["tables"])
         target.execute("ATTACH DATABASE ? AS old", (uri(path),))
         with target:
@@ -199,6 +208,42 @@ def migrate_points(path):
         if schema.validate_points(db):
             return False
         schema.create_points(db)
+        return True
+
+
+def migrate_agent_exchange(path):
+    """Atomically install AI exchange tables onto an existing offline merged core."""
+    path = Path(path).resolve(strict=True)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        require({'desks', 'desk_sequences', 'core_outbox'} <= set(tables(db)), '不是合并核心库')
+        if schema.validate_agent_exchange(db):
+            return False
+        schema.create_agent_exchange(db)
+        return True
+
+
+def migrate_task_ratings(path):
+    """Atomically install task ratings table onto an existing offline merged core."""
+    path = Path(path).resolve(strict=True)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        require({'desks', 'desk_sequences', 'core_outbox'} <= set(tables(db)), '不是合并核心库')
+        if schema.validate_task_ratings(db):
+            return False
+        schema.create_task_ratings(db)
+        return True
+
+
+def migrate_proofmesh(path):
+    """Atomically install ProofMesh receiver tables onto an existing offline merged core."""
+    path = Path(path).resolve(strict=True)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        require({'desks', 'desk_sequences', 'core_outbox'} <= set(tables(db)), '不是合并核心库')
+        if schema.validate_proofmesh(db):
+            return False
+        schema.create_proofmesh(db)
         return True
 
 

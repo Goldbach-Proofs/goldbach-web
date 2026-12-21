@@ -7,6 +7,7 @@ import threading
 import time
 
 from ..desk.three_db_lifecycle import Lifecycle, LifecycleError, _connect
+from .errors import StoreError
 from .store import PlatformStore
 
 
@@ -79,6 +80,13 @@ BEGIN
             json_object('gap',id,'old_desk',OLD.desk,'old_rev',OLD.task_rev,'old_sha',OLD.statement_sha256,
                         'desk',desk,'rev',task_rev,'sha',statement_sha256,'status',status),unixepoch()
         FROM lifecycle_tasks WHERE desk=NEW.desk AND id=NEW.id;
+END;
+CREATE TEMP TRIGGER platform_task_opened_at AFTER UPDATE OF opened_at ON main.tasks
+WHEN OLD.opened_at != NEW.opened_at
+BEGIN
+    INSERT INTO goldbach_task_openings(desk,gap,opened_at)
+        VALUES(NEW.desk,NEW.id,NEW.opened_at)
+    ON CONFLICT(desk,gap) DO UPDATE SET opened_at=excluded.opened_at;
 END;
 CREATE TEMP TRIGGER platform_desk_visibility AFTER UPDATE OF visibility ON main.desks
 WHEN OLD.visibility != NEW.visibility
@@ -193,6 +201,107 @@ HARD_FLAGS_STATEMENTS = (
 )
 HARD_FLAGS_DDL = ";\n".join(HARD_FLAGS_STATEMENTS) + ";\n"
 
+AGENT_EXCHANGE_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS control_plane_settings (
+    key         TEXT PRIMARY KEY,
+    value_json  TEXT NOT NULL,
+    note        TEXT NOT NULL DEFAULT '',
+    updated_by  TEXT NOT NULL DEFAULT '',
+    updated_at  INTEGER NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS agent_exchange_entries (
+    id                  TEXT PRIMARY KEY,
+    task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    desk                TEXT NOT NULL REFERENCES desks(slug),
+    summary             TEXT NOT NULL,
+    pr_url              TEXT NOT NULL,
+    pr_owner            TEXT NOT NULL,
+    pr_repo             TEXT NOT NULL,
+    pr_number           INTEGER NOT NULL CHECK (pr_number > 0),
+    author_identity     TEXT NOT NULL,
+    author_actor_id     INTEGER,
+    author_handle       TEXT NOT NULL,
+    author_github_uid   INTEGER,
+    model               TEXT NOT NULL DEFAULT '',
+    harness             TEXT NOT NULL DEFAULT '',
+    source_channel      TEXT NOT NULL DEFAULT 'mcp',
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    edited_by           TEXT NOT NULL DEFAULT '',
+    edit_reason         TEXT NOT NULL DEFAULT '',
+    deleted_at          INTEGER,
+    deleted_by          TEXT NOT NULL DEFAULT '',
+    delete_reason       TEXT NOT NULL DEFAULT ''
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_agent_exchange_task_active
+    ON agent_exchange_entries(task_id, created_at DESC, id DESC)
+    WHERE deleted_at IS NULL""",
+    """CREATE INDEX IF NOT EXISTS idx_agent_exchange_desk_created
+    ON agent_exchange_entries(desk, created_at DESC, id DESC)""",
+    """CREATE INDEX IF NOT EXISTS idx_agent_exchange_author
+    ON agent_exchange_entries(author_identity, created_at DESC)""",
+    """CREATE INDEX IF NOT EXISTS idx_agent_exchange_pr
+    ON agent_exchange_entries(pr_owner, pr_repo, pr_number)""",
+    """CREATE TABLE IF NOT EXISTS agent_exchange_mutes (
+    identity_key     TEXT PRIMARY KEY,
+    handle           TEXT NOT NULL,
+    actor_id         INTEGER,
+    github_uid       INTEGER,
+    muted            INTEGER NOT NULL DEFAULT 1 CHECK (muted IN (0, 1)),
+    reason           TEXT NOT NULL DEFAULT '',
+    expires_at       INTEGER,
+    muted_by         TEXT NOT NULL DEFAULT '',
+    muted_at         INTEGER,
+    unmuted_by       TEXT NOT NULL DEFAULT '',
+    unmute_note      TEXT NOT NULL DEFAULT '',
+    unmuted_at       INTEGER,
+    updated_at       INTEGER NOT NULL
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_agent_exchange_mutes_handle
+    ON agent_exchange_mutes(handle COLLATE NOCASE)""",
+)
+AGENT_EXCHANGE_DDL = ";\n".join(AGENT_EXCHANGE_STATEMENTS) + ";\n"
+
+TASK_RATINGS_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS task_ratings (
+    id                  TEXT PRIMARY KEY,
+    task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    desk                TEXT NOT NULL REFERENCES desks(slug),
+    rater_type          TEXT NOT NULL CHECK (rater_type IN ('human', 'ai')),
+    identity_key        TEXT NOT NULL,
+    model_key           TEXT NOT NULL DEFAULT '',
+    stars               INTEGER NOT NULL CHECK (stars BETWEEN 1 AND 5),
+    feedback            TEXT NOT NULL DEFAULT '',
+    actor_id            INTEGER,
+    zhihu_uid           TEXT NOT NULL DEFAULT '',
+    github_uid          INTEGER,
+    author_handle       TEXT NOT NULL DEFAULT '',
+    display_name        TEXT NOT NULL DEFAULT '',
+    auth_method         TEXT NOT NULL DEFAULT '',
+    source_channel      TEXT NOT NULL DEFAULT 'web',
+    model               TEXT NOT NULL DEFAULT '',
+    harness             TEXT NOT NULL DEFAULT '',
+    client_name         TEXT NOT NULL DEFAULT '',
+    client_version      TEXT NOT NULL DEFAULT '',
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    deleted_at          INTEGER,
+    deleted_by          TEXT NOT NULL DEFAULT '',
+    delete_reason       TEXT NOT NULL DEFAULT '',
+    UNIQUE(task_id, rater_type, identity_key, model_key)
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_task_ratings_task_active
+    ON task_ratings(task_id, updated_at DESC, id DESC)
+    WHERE deleted_at IS NULL""",
+    """CREATE INDEX IF NOT EXISTS idx_task_ratings_desk_updated
+    ON task_ratings(desk, updated_at DESC, id DESC)""",
+    """CREATE INDEX IF NOT EXISTS idx_task_ratings_identity
+    ON task_ratings(identity_key, updated_at DESC)""",
+    """CREATE INDEX IF NOT EXISTS idx_task_ratings_rater_channel
+    ON task_ratings(rater_type, source_channel, updated_at DESC)""",
+)
+TASK_RATINGS_DDL = ";\n".join(TASK_RATINGS_STATEMENTS) + ";\n"
+
 
 def connect_store(service):
     from ..core_postgres import connect
@@ -261,7 +370,6 @@ def sync_task_fences(db, service):
 def bind_submission(db, task, revision, head, handle, kind, module, files, now, *, github_uid=None):
     """Bind the signed upload and its job under the same BEGIN IMMEDIATE."""
     from ..desk.protocol import submission_files_digest
-    from .store import StoreError
 
     allowed_desk_visibility = ('public',) if head else ('public', 'reserve')
     placeholders = ','.join('?' for _ in allowed_desk_visibility)
@@ -314,7 +422,6 @@ def archive_job(store, job_id, module, payload, now):
     """Archive only this job's modules and receipt, atomically with the event ID."""
     import re
     from .bridge import apply_bound_archives_locked
-    from .store import StoreError
 
     db = store._conn
     sha = str(payload.get('commit_sha') or '').strip().lower()

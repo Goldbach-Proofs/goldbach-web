@@ -1,0 +1,468 @@
+[
+  {
+    "title": "The Uniform Quantitative Binary Elliott Theorem",
+    "authors": [
+      "Zhu, Taoyu",
+      "Luo, Zhengwang"
+    ],
+    "abstract": "We prove the uniform quantitative binary Elliott theorem by combining a mean-value estimate with a moment bound for a nonbacktracking arithmetic graph. Let f and g be 1-bounded complex multiplicative functions. If either function u has a large harmonic deficit ∑ p ≤ X (1 − |u(p)|)/p, a bound for the mean of |u| gives the required decay. In the remaining large-scale case, we choose prime intervals on which both functions retain harmonic mass and dilate the correlation by products of primes. Short exponential sums control the error in centering the divisibility indicators. We expand a Hilbert–Schmidt moment of the graph operator into pairs of walks. The complex coefficient of each pair is independent of the translation, so averaging over translations before taking absolute values preserves cancellation within each pair. This gives a bound of O(XL −λ ) for the ordinary sum of f(n)g(n+h) over 1 ≤ n ≤ X in any residue class, uniformly for X ≥ 3 and 1 ≤ h ≤ L 1/100 . Here A, λ > 0 are absolute and L = min{(log X) 1/A , e M * (f; X)/40 }, where M * is the infimum of the squared pretentious distance from f to Dirichlet character twists in a window depending on X. We give a complete Lean 4 formalization of the theorem, including the prime distribution, short exponential sum and graph moment estimates used in its proof.",
+    "published_at": "2026-12-11",
+    "version": "",
+    "doi": "10.5281/zenodo.25153564",
+    "url": "https://zenodo.org/records/25153564",
+    "pdf": "https://zenodo.org/records/25153564/files/Uniform_Binary_Elliott.pdf",
+    "source": "zenodo",
+    "external_id": "25153564",
+    "initial_grade": "SSR",
+    "initial_order": 2
+  },
+  {
+    "title": "Counting collisions of n + ω(n)",
+    "authors": [
+      "Zhu, Taoyu",
+      "Luo, Zhengwang"
+    ],
+    "abstract": "Let F(X) count the pairs of positive integers m < n ≤ X satisfying m + ω(m) = n + ω(n), where ω counts distinct prime factors. Ringer's Corollary 4.6 gives F(X) ∼ X/2 for this pair count of Erdős, Pomerance and Sárközy. We derive the quantitative estimate F(X) = X/2 + O(X/(log log X) 1/40 ) from a local limit theorem uniform in the shift. Short separations sample one half of a Gaussian density. An eighth central moment of ω bounds the total contribution from all longer separations. Both the quantitative estimate and the limit for real X are formalized in Lean 4.",
+    "published_at": "2026-12-11",
+    "version": "",
+    "doi": "10.5281/zenodo.25153572",
+    "url": "https://zenodo.org/records/25153572",
+    "pdf": "https://zenodo.org/records/25153572/files/Counting_Collisions_of_n_plus_omega_n.pdf",
+    "source": "zenodo",
+    "external_id": "25153572",
+    "initial_grade": "N",
+    "initial_order": 3
+  },
+  {
+    "title": "An Explicit All-Range Reduction for the Linnik--Goldbach Problem with Eighteen Powers of Two",
+    "authors": [
+      "Zhengwang Luo",
+      "Xidan Song",
+      "Contributors from the Goldbach Open Conjecture Platform",
+      "Zhihu AI4S Community"
+    ],
+    "abstract": "We present a constructive reduction for representing every even integer as two primes and at most eighteen positive powers of two. A parameterized binary bridge extends a Goldbach verification through $B$ to exact $r$-power representations through $B+(2^{r+1}-2)2^E$, whenever $1\\leq r\\leq E$ and $2^E\\leq B-4$. For $B=4\\cdot10^{18}$, $E=61$, and $r=18$, the resulting endpoint is $H_{18}=1208925207928610747318272$. Above this endpoint, we use the compactly supported weight $\\sin^2(\\pi x/N)$ and a weighted reflection inequality for the representation of an integer as one prime and nine powers of two. We prove an explicit first-moment estimate under RH and reduce positivity of the eighteen-power representation count to a precisely stated second-moment bound. We also give the prime-power removal, polygonal large-value, and matrix comparison lemmas needed to interpret the accompanying numerical framework. Under GRH and the stated high-range moment bound, the published finite Goldbach verification yields exact eighteen-power representations for every even $N\\geq40$, and at-most-eighteen representations for every even $N\\geq4$.",
+    "published_at": "2026-11-28",
+    "version": "v1",
+    "url": "https://arxiv.org/abs/2611.38910",
+    "pdf": "https://arxiv.org/pdf/2611.38910",
+    "source": "arxiv",
+    "external_id": "2611.38910",
+    "initial_grade": "C",
+    "initial_order": 1
+  },
+  {
+    "title": "A formal proof of the Corrádi–Kátai conjecture under the generalized Riemann hypothesis",
+    "authors": [
+      "Yongkang Li",
+      "Yuchang Liu",
+      "Zhengwang Luo",
+      "Xidan Song"
+    ],
+    "abstract": "For the Liouville function $\\lambda$, the binary Corrádi–Kátai conjecture asserts that the reflected correlation $S_\\lambda(N)=\\sum_{1\\le n<N}\\lambda(n)\\lambda(N-n)$ is $o(N)$ as $N$ ranges over the positive integers. We describe a collaborative Lean 4 proof under the generalized Riemann hypothesis for Dirichlet $L$-functions. For every $\\varepsilon>0$, a theorem in the upstream development gives $|S_f(N)|\\ll_\\varepsilon N/(\\log N)^{1-\\varepsilon}$ for all $N\\ge3$ and both $f=\\lambda$ and $f=\\mu$, the Möbius function. The standalone archive exports the all-integer $o(N)$ theorems and the quantitative bounds for even targets. The proof combines cancellation on typical pairs with a sieve bound for exceptional pairs. We explain how doubling transfers the exceptional count to odd targets and identify where the formal proofs use the imported Dirichlet GRH theorem.",
+    "published_at": "2026-12-11",
+    "version": "v1",
+    "url": "https://hexagonmath.org/2612.01196v1",
+    "pdf": "https://hexagonmath.org/pdf/2612.01196v1",
+    "source_status": "published",
+    "doi": null,
+    "source": "hexagon",
+    "external_id": "2612.01196",
+    "resources": [
+      [
+        "Lean",
+        "https://github.com/Goldbach-Proofs/binary-goldbach-chowla"
+      ],
+      [
+        "Reproduction",
+        "https://github.com/Goldbach-Proofs/binary-goldbach-chowla/discussions/3"
+      ]
+    ],
+    "initial_grade": "SR",
+    "initial_order": 4
+  },
+  {
+    "title": "Chowla Correlations of the Möbius and Liouville Functions in F_q[T] over Finite Fields of Characteristic 2",
+    "authors": [
+      "Haoyu Wang",
+      "Changlong Du",
+      "Xidan Song"
+    ],
+    "abstract": "For every fixed power $q$ of $2$ (including $q=2$) and every tuple of pairwise distinct shifts $h_1,\\dots,h_L\\in\\mathbb{F}_q[T]$, we prove that\n$$\n\\frac{1}{q^n}\\sum_{F_1}\n\\left|\\sum_{F_0}\\prod_{j=1}^L \\mu(F_0^2+TF_1^2+h_j)\\right|\n\\ll_{q,\\mathbf{h}}\\frac{(\\log n)^2}{n^2},\n$$\nwhere $F_0$ and $F_1$ range over the Frobenius coordinates of monic polynomials of degree $n$. In particular, the ordinary Chowla average decays at the same rate. For odd degrees $n=2m+1$, averaging over monic irreducible derivatives $F_1$ of degree $m$ yields the bound $O_{q,\\mathbf{h}}((\\log m)/m)$ for the normalized absolute fibre sums.\n\nThe proof stays entirely within characteristic $2$ and avoids $\\ell$-adic cohomology: starting from the characteristic-$2$ trace formula for $\\mu$, we take three differences along a Frobenius-norm kernel to cancel the local cubic phase at simple prime divisors of the derivative, and then apply $T$-duality to interchange the two coordinates and bound the resulting Gram average. Combining square-divisor expansion with a dilated progression bound gives fibrewise Liouville cancellation of order $O_{\\mathbf{h}}(1/n)$ over $\\mathbb{F}_2[T]$ for arbitrary pairwise distinct fixed shifts. We also establish exponential even-order cancellation on derivative-bounded cosets, deducing even Rademacher moments and antipodal sign-pattern distributions, and obtain quantitative bounds for phase correlations, short intervals, arithmetic progressions, and Gowers norms. The scope of the Lean 4 formalization is summarized in Section 9.2.",
+    "published_at": "2026-12-11",
+    "version": "v1",
+    "url": "https://hexagonmath.org/2612.01205",
+    "pdf": "https://hexagonmath.org/pdf/2612.01205",
+    "source_status": "published",
+    "doi": null,
+    "source": "hexagon",
+    "external_id": "2612.01205",
+    "initial_grade": "R",
+    "initial_order": 3
+  },
+  {
+    "title": "Uniform Exponential Bounds for Chowla Correlations with Varying Shifts over Every Finite Field of Characteristic Two",
+    "authors": [
+      "Changlong Du"
+    ],
+    "abstract": "Let $\\nu$ be the Möbius or the Liouville function on $\\mathbb{F}_q[T]$. For each $k\\ge1$ there are $\\delta_k>0$ and $n_0(k)$ such that \n\\[\n\\left|q^{-n}\\sum_{\\substack{F\\ \\mathrm{monic}\\\\ \\deg F=n}}\\chi(F)\\prod_{i=1}^k\\nu(F+h_i)\\right|\\le q^{-\\delta_k n}\n\\]\nfor every power $q\\ge2$ of $2$, every $n\\ge n_0(k)$, all pairwise distinct shifts of degree below $n$, and every additive character $\\chi$. Since the threshold depends only on $k$, the same $n_0(k)$ serves all fields of characteristic two and all such shifts. For $\\nu=\\mu$ and $k=1,2$ every exponent below $1/74$ and $1/4114$, respectively, is admissible. We average over irreducible multipliers $\\pi$, weighting each by the number of ways to mark a large prime in the derivative of every $\\pi(F+h_i)$; after centring, these weights are pairwise orthogonal. One marked prime then gives a complete cubic character sum, while three additive differences remove the other local factors. As consequences we obtain exponential decay of every fixed Gowers norm and of twisted averages on affine subspaces of small codimension.",
+    "published_at": "2026-12-12",
+    "version": "v1",
+    "url": "https://hexagonmath.org/2612.01386v1",
+    "pdf": "https://hexagonmath.org/pdf/2612.01386v1",
+    "source_status": "published",
+    "doi": null,
+    "source": "hexagon",
+    "external_id": "2612.01386",
+    "initial_grade": "SR",
+    "initial_order": 1
+  },
+  {
+    "title": "Bilinear Sums up to the One-Third Range and Fixed Shifts of Primes in Characteristic Two",
+    "authors": [
+      "Changlong Du"
+    ],
+    "abstract": "Let $q$ be a fixed power of $2$, and let $0\\ne h\\in\\mathbb{F}_q[T]$. For $f=\\mu$ and for $f=\\lambda$ we prove that $\\frac{1}{\\#\\mathcal{I}_n}\\sum_{P\\in\\mathcal{I}_n} f(P+h)\\ll_{q,h} \\frac{(\\log n)^2}{n\\log\\log n}$, where $\\mathcal{I}_n$ denotes the monic irreducibles of degree $n$. This is an analogue, over every fixed finite field of characteristic two and with an explicit rate, of the recent result of Lü, Wang and Wu on $\\mu(p+2)$ for rational primes. Since $P+h$ is squarefree for a positive proportion of the primes $P$, each sign of $\\mu(P+h)$ occurs for asymptotically half of the primes $P$ with $P+h$ squarefree. We also obtain cancellation when $P+h$ has no prime divisor of degree at most $z$, for every $z\\to\\infty$ with $z=o(n)$; over $\\mathbb{F}_2$ the linear factors that do not divide $h$ divide every $P+h$ and must be omitted from this condition. The proof combines a bilinear estimate for $f(ab+h)$ that reaches $\\deg a-2\\deg b\\ge\\lfloor\\sqrt{\\deg(ab)}\\rfloor$, obtained from two derivative coordinates of $a$ and a cubic character sum, with an estimate for progressions averaged over moduli that have a prime factor of prescribed degree. No Riemann hypothesis for curves is used.",
+    "published_at": "2026-12-13",
+    "version": "v1",
+    "url": "https://hexagonmath.org/2612.01583v1",
+    "pdf": "https://hexagonmath.org/pdf/2612.01583v1",
+    "source_status": "published",
+    "doi": null,
+    "source": "hexagon",
+    "external_id": "2612.01583",
+    "initial_grade": "N",
+    "initial_order": 1
+  },
+  {
+    "title": "Uniform Twin Primes and Goldbach's Conjecture over F_q[T] in Characteristic Two",
+    "authors": [
+      "Changlong Du"
+    ],
+    "abstract": "We prove both the Hardy--Littlewood twin-prime asymptotic and the strong binary Goldbach asymptotic over $\\mathbb{F}_q[T]$ for every fixed even prime power $q = 2^a \\ge 2$. For twin primes, the asymptotic holds uniformly over all admissible nonzero shifts $h$ of degree less than $n$; for strong binary Goldbach, it counts representations $H = P + Q$ with monic irreducibles $P \\in \\mathcal{P}_n$ and $Q \\in \\mathcal{P}_{n-1}$, uniformly over all admissible monic $H \\in \\mathcal{M}_n$. The proof splits into two parts. First, for every fixed prime power $q \\ge 2$ of arbitrary parity, a Gevrey-$G^2$ smooth half-edge collar and a stratified $L^2$ estimate reduce both problems to compact signed boxes below degree $(\\frac{1}{2}-\\delta)n$, using only Weil's Riemann hypothesis for curves and one-dimensional Kloosterman bounds. Second, in characteristic two, Frobenius-kernel fibres of dimension near $n/2$ match this boundary and bound the compact box via long-axis cancellation, an odd- and even-degree low-diagonal argument, and a four-way Brun sieve.",
+    "published_at": "2026-12-14",
+    "version": "v1",
+    "url": "https://hexagonmath.org/2612.02006v1",
+    "pdf": "https://hexagonmath.org/pdf/2612.02006v1",
+    "source_status": "published",
+    "doi": null,
+    "source": "hexagon",
+    "external_id": "2612.02006",
+    "resources": [
+      [
+        "Lean",
+        "https://github.com/OurGoldbachProofs/char2-twin-primes-goldbach"
+      ],
+      [
+        "Reproduction",
+        "https://github.com/OurGoldbachProofs/char2-twin-primes-goldbach/discussions/2"
+      ],
+      [
+        "v1.0.0",
+        "https://github.com/429349613/fq-char2-superpoly-chowla/releases/tag/v1.0.0"
+      ]
+    ],
+    "initial_grade": "SSR",
+    "initial_order": 3
+  },
+  {
+    "title": "The global 1+2 Goldbach conjecture",
+    "authors": [
+      "Nero Ziyu Li",
+      "Zihao Shen"
+    ],
+    "abstract": "In 1966, Chen announced that every sufficiently large even integer is a prime plus an integer with at most two prime factors; we prove that this is true for every even integer $N\\ge 4$.",
+    "published_at": "2026-12-01",
+    "version": "v2",
+    "url": "https://arxiv.org/abs/2612.02559",
+    "pdf": "https://arxiv.org/pdf/2612.02559",
+    "source": "arxiv",
+    "external_id": "2612.02559",
+    "related": [
+      "https://zenodo.org/records/24603388"
+    ],
+    "initial_grade": "SSR",
+    "initial_order": 1
+  },
+  {
+    "title": "Exact Fon-Der-Flaass Bounds at Every Order: Attainment, Stability, and Extremal Structure",
+    "authors": [
+      "Haozun Huang"
+    ],
+    "abstract": "We determine the exact minimum size of a Fon-Der-Flaass $(3,4)$-graph at every order $N \\ge 0$. For a $\\vec{C}_4$-free oriented graph on $N$ vertices, count the triples containing an isolated vertex or a vertex of out-degree two. For $N = 3n, 3n+1, 3n+2$, respectively, their exact minimum numbers are $n(n-1)(2n-1)$, $n^2(2n-1)$, and $n^2(2n+1)$. Balanced cyclic tripartite orientations attain all three values (and are optimal among all cyclic blow-ups). The edge density is at least $4/9 - 2/(3(N-2))$ for all $N \\ge 3$, and at least $4/9 - \\varepsilon$ once $N \\ge 2 + \\lceil 2/(3\\varepsilon) \\rceil$.\n\nThe proof reduces the count to comparing a functional of the undirected shadow against a sum of out-degree penalties. The divisible case uses a maximizing bipartite core, parity repair, clone symmetrization, and Ferrers nesting. For the other two residue classes we shift the core threshold, interpolate rationally along a vertex-copying operation, and analyze the equality case at zero score. We further establish all-order nonuniqueness of extremal oriented graphs ($N \\ge 4$) and extremal $3$-graphs (every $N \\ge 9$, including $N = 10$), characterize $\\vec{C}_4$-free extremizers on balanced tripartite shadows via Ferrers nesting, prove an explicit quadratic local stability and shadow rigidity theorem around balanced tripartitions, and give a dense-regime defect identity. For complete multipartite shadows ($N \\ge 7$), we prove that precisely eight of the ten algebraically admissible tripartite offset patterns are realizable while the remaining two incur exact minimum losses of one and two triples, and that every clean complete multipartite extremizer admits a balanced complete tripartite clean representation preserving the exact labelled triple set, constructed via at most two single-vertex transfer moves (sharp for these moves on a clean extremizer of $K_{4,2,1}$ at $N = 7$). The exact bounds, structural theorems, realizability results, balanced-representation theorem, and order-seven obstruction witness are formalized in Lean 4 and verified with --trust=0 using only the three standard axioms.",
+    "published_at": "2026-12-17",
+    "version": "v1",
+    "url": "https://hexagonmath.org/2612.03388",
+    "pdf": "https://hexagonmath.org/pdf/2612.03388",
+    "source_status": "published",
+    "doi": null,
+    "source": "hexagon",
+    "external_id": "2612.03388",
+    "related": [
+      "https://zenodo.org/records/25372749",
+      "https://github.com/u5n/fon-der-flaass-conjecture"
+    ],
+    "initial_grade": "R",
+    "initial_order": 2
+  },
+  {
+    "title": "An explicit threshold for (1+1.70) in Goldbach's problem and a bound for all even integers",
+    "authors": [
+      "Zihao Guo",
+      "Nero Ziyu Li",
+      "Zhengwang Luo",
+      "Zihao Shen",
+      "Ziang Yan"
+    ],
+    "abstract": "In the Li--Liu formulation \\cite{liliu}, an even integer \\(N\\) satisfies \\(1+\\alpha\\) if it can be written as \\(N=p+rq\\), where \\(p\\) and \\(q\\) are primes, \\(r\\) is either \\(1\\) or a prime, and \\(r\\le q^{\\alpha-1}\\). For all sufficiently large even integers, we lower the best known unconditional exponent to \\(1.699998\\). For this exponent, we give \\(N_0=E_7(14000)\\), the first explicit threshold known to us for a specified \\(\\alpha<2\\). Building on the global Chen theorem \\cite{lishen}, we show that every even integer \\(N\\ge4\\) satisfies \\(1+1.9996\\), an explicit uniform exponent below \\(2\\) appearing to be new.",
+    "published_at": "2026-12-02",
+    "version": "v1",
+    "url": "https://arxiv.org/abs/2612.04463",
+    "pdf": "https://arxiv.org/pdf/2612.04463",
+    "source": "arxiv",
+    "external_id": "2612.04463",
+    "initial_grade": "R",
+    "initial_order": 1
+  },
+  {
+    "title": "The (1 + 1.745928) Bound in Goldbach's Problem via a Quadratic Refinement of Chen's Weight",
+    "authors": [
+      "Jianzhao Wang",
+      "Taoyu Zhu",
+      "Xidan Song"
+    ],
+    "abstract": "For every sufficiently large even integer \\(N\\), at least \\(1.98819H_N\\) primes \\(p<N\\) leave a remainder \\(N-p\\ge2\\) with at most two prime factors counted with multiplicity. At least \\((1/400000)H_N\\) prime summands admit \\(N=p+rq\\), with \\(q\\) prime, \\(r=1\\) or prime, and \\(r\\le q^{0.745928}\\). Here \\(H_N=C(N)N/(\\log N)^2\\) with the Chen singular factor \\(C(N)\\). The weight adds \\(\\binom{v_2}{2}\\), where \\(v_2\\) counts prime factors with exponents \\(\\log_N\\ell\\) in \\([31/200,25/128)\\). Directed rational bounds give \\(L>5.20025515\\) for the signed sieve contribution and \\(J<0.473563690\\) for the correction mass, computed by an Eulerian-number convolution. A four-mark Buchstab expansion gives a prime-product upper coefficient \\(K=6.78273257\\). The two count bounds follow from \\(L-KJ\\) and \\(L-K(J+\\log(1/b))\\) at \\(b=0.745928\\). The main theorem is formally verified in Lean 4 relative to well-established mathematical results.",
+    "published_at": "2026-12-03",
+    "version": "v1",
+    "url": "https://arxiv.org/abs/2612.04863",
+    "pdf": "https://arxiv.org/pdf/2612.04863",
+    "source": "arxiv",
+    "external_id": "2612.04863",
+    "initial_grade": "N",
+    "initial_order": 2
+  },
+  {
+    "title": "The integer Skolem problem and effective zero sets of linear recurrences in Lean 4",
+    "authors": [
+      "OurGoldbachProofs",
+      "@a-cold-bird",
+      "@quietsmile"
+    ],
+    "abstract": "The Lean development covers zero detection and a computable description of all zero indices for integer linear recurrences of arbitrary order. Earlier work also addresses the integer case. The complexity claim in the manuscript is outside this formalization.",
+    "abstract_zh": "对任意阶整数线性递推数列，研究如何判定零项是否存在，并有效描述全部零项的位置。形式化覆盖整数版 Skolem 问题和有效 Skolem–Mahler–Lech 定理。已有更早公开的整数版证明，手稿中的复杂度结论不在此次形式化范围内。",
+    "published_at": "2026-12-14",
+    "url": "https://github.com/OurGoldbachProofs/integer-skolem-lean",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/integer-skolem-lean",
+    "resources": [],
+    "kind": "research",
+    "initial_grade": "SSR",
+    "initial_order": 4
+  },
+  {
+    "title": "Uniform Quantitative Binary Elliott Correlations and Unconditional All-Scales Erdős–Pomerance–Sárközy Asymptotics",
+    "authors": [
+      "Anon."
+    ],
+    "abstract": "The manuscript derives all-scale asymptotic formulas for three adjacent-integer equalities involving the number of prime factors with multiplicity, the number of distinct prime factors and the divisor count. The repository includes the Lean development.",
+    "abstract_zh": "利用定量二元 Elliott 估计，给出相邻整数的素因子总数、不同素因子个数和约数个数分别相等的三项全尺度渐近公式。附 Lean 证明与主定理审计入口。",
+    "published_at": "2026-12-11",
+    "url": "https://github.com/Visio-Vanitas/all-scales-eps-elliott",
+    "source": "github",
+    "external_id": "visio-vanitas/all-scales-eps-elliott",
+    "resources": [
+      [
+        "Discussion",
+        "https://github.com/OurGoldbachProofs/anon-manuscript/discussions/1"
+      ]
+    ],
+    "kind": "research",
+    "pdf": "https://github.com/Visio-Vanitas/all-scales-eps-elliott/blob/HEAD/paper/main.pdf",
+    "initial_grade": "SR",
+    "initial_order": 2
+  },
+  {
+    "title": "Uniform two-point Liouville correlations",
+    "authors": [
+      "@gfhdhytghd",
+      "OurGoldbachProofs"
+    ],
+    "abstract": "The two-point Liouville correlation estimate is uniform for all shifts from 1 through N, including shifts that vary with N. It does not cover arbitrary higher correlations.",
+    "abstract_zh": "二点 Chowla 问题的 Liouville 版本。相关和的消去估计对从 1 到 N 的全部移位一致成立，允许移位随 N 变化。结论限于二点相关。",
+    "published_at": "2026-12-14",
+    "url": "https://github.com/OurGoldbachProofs/liouville-uniform-shifts",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/liouville-uniform-shifts",
+    "resources": [],
+    "kind": "research",
+    "initial_grade": "SR",
+    "initial_order": 3
+  },
+  {
+    "title": "Smooth integers in every interval of square-root length",
+    "authors": [
+      "Xuan Tang",
+      "Hanxiao Zhang"
+    ],
+    "abstract": "For each fixed positive exponent, every sufficiently late interval of square-root length contains an integer whose prime factors are bounded by the corresponding power of the left endpoint. The Lean argument uses a uniform count on shorter intervals and a formalization of Dirichlet GRH.",
+    "abstract_zh": "Granville 问题 4.4。对任意固定的正数 $\\alpha$，当 $x$ 充分大时，每个区间 $(x,x+\\sqrt{x}]$ 都包含素因子不超过 $x^\\alpha$ 的整数。仓库收录手稿、缩窗计数论证和使用 Dirichlet GRH 形式化的 Lean 证明。",
+    "published_at": "2026-12-12",
+    "url": "https://github.com/Goldbach-Proofs/granville-smooth-intervals",
+    "source": "github",
+    "external_id": "goldbach-proofs/granville-smooth-intervals",
+    "resources": [
+      [
+        "Zenodo",
+        "https://zenodo.org/records/25123063"
+      ]
+    ],
+    "kind": "research",
+    "initial_grade": "SR",
+    "initial_order": 5
+  },
+  {
+    "title": "Erdős problem: The order of consecutive prime gaps",
+    "authors": [
+      "Ziyu Neroli"
+    ],
+    "abstract": "All six strict orderings of three consecutive prime gaps occur with positive lower density among primes. In particular, three strictly increasing gaps occur infinitely often.",
+    "abstract_zh": "连续四个素数形成的三个相邻间隔共有六种严格排列次序。论文给出每一种排列出现的正下密度结论，特别地，严格递增的三连间隔出现无穷多次。",
+    "published_at": "2026-12-13",
+    "url": "https://github.com/OurGoldbachProofs/Our-Proof-Nero/tree/main/Erd%C5%91s%20Problem%EF%BC%9A%20The%20order%20of%20consecutive%20prime%20gaps",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/our-proof-nero/tree/main/erd%c5%91s%20problem%ef%bc%9a%20the%20order%20of%20consecutive%20prime%20gaps",
+    "resources": [],
+    "kind": "research",
+    "pdf": "https://raw.githubusercontent.com/OurGoldbachProofs/Our-Proof-Nero/main/Erd%C5%91s%20Problem%EF%BC%9A%20The%20order%20of%20consecutive%20prime%20gaps/paper.pdf",
+    "initial_grade": "SR",
+    "initial_order": 6
+  },
+  {
+    "title": "The Bays conjecture",
+    "authors": [
+      "Ziyu Neroli"
+    ],
+    "abstract": "The paper addresses non-density for the complex multiplicative group in every positive dimension. It uses Baker’s theorem to eliminate periods and a polynomial relation to reduce the number of coordinates.",
+    "abstract_zh": "证明 Bays 猜想中关于复乘法群的非稠密性断言，覆盖任意正维数。证明利用 Baker 定理消去指数映射的周期，再借助多项式关系降低坐标数。",
+    "published_at": "2026-12-14",
+    "url": "https://github.com/OurGoldbachProofs/Our-Proof-Nero/tree/main/The%20Bays%20conjecture",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/our-proof-nero/tree/main/the%20bays%20conjecture",
+    "resources": [],
+    "kind": "research",
+    "pdf": "https://raw.githubusercontent.com/OurGoldbachProofs/Our-Proof-Nero/main/The%20Bays%20conjecture/paper.pdf",
+    "initial_grade": "R",
+    "initial_order": 4
+  },
+  {
+    "title": "The Goel conjecture on orbit intersections",
+    "authors": [
+      "Ziyu Neroli"
+    ],
+    "abstract": "The orbit-intersection part of Goel’s Conjecture 6.3 is addressed for morphisms of abelian varieties over number fields, with independent iteration times. A separate scalar assertion has a counterexample under the conditions in the paper.",
+    "abstract_zh": "给出数域上阿贝尔簇的两条前向轨道是否相交的判定算法，允许两个迭代次数独立变化。工作覆盖 Goel 猜想 6.3 的轨道相交断言，并在文中指定条件下给出附加标量断言的反例。",
+    "published_at": "2026-12-14",
+    "url": "https://github.com/OurGoldbachProofs/Our-Proof-Nero/tree/main/The%20Goel%20conjecture%20on%20orbit%20intersections",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/our-proof-nero/tree/main/the%20goel%20conjecture%20on%20orbit%20intersections",
+    "resources": [],
+    "kind": "research",
+    "pdf": "https://raw.githubusercontent.com/OurGoldbachProofs/Our-Proof-Nero/main/The%20Goel%20conjecture%20on%20orbit%20intersections/paper.pdf",
+    "initial_grade": "R",
+    "initial_order": 5
+  },
+  {
+    "title": "Kellner’s Bernoulli polynomial denominator conjecture (OEIS A195441) in Lean 4",
+    "authors": [
+      "OurGoldbachProofs",
+      "@zhupengshao-star"
+    ],
+    "abstract": "The Lean proof classifies the nine positive integer solutions of the denominator equation in Kellner’s conjecture.",
+    "abstract_zh": "对伯努利多项式分母与根基函数的关系进行 Lean 形式化，确定方程 $D_n=\\operatorname{rad}(n+1)$ 的全部九个正整数解。",
+    "published_at": "2026-12-14",
+    "url": "https://github.com/OurGoldbachProofs/kellner-bernoulli-denominators",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/kellner-bernoulli-denominators",
+    "resources": [
+      [
+        "Zenodo",
+        "https://zenodo.org/records/25181724"
+      ]
+    ],
+    "kind": "research",
+    "initial_grade": "N",
+    "initial_order": 4
+  },
+  {
+    "title": "Permutations with large adjacent differences (OEIS A179967) in Lean 4",
+    "authors": [
+      "OurGoldbachProofs",
+      "@kingsznhone"
+    ],
+    "abstract": "The formalization gives a formula for n greater than five and an ordinary generating function starting at zero for the permutation counts in OEIS A179967.",
+    "abstract_zh": "处理 Manyama 关于 OEIS A179967 的两项排列计数猜想，给出 $n>5$ 时的通项和从 $n=0$ 开始的普通生成函数。",
+    "published_at": "2026-12-14",
+    "url": "https://github.com/OurGoldbachProofs/oeis-a179967",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/oeis-a179967",
+    "resources": [
+      [
+        "Zenodo",
+        "https://zenodo.org/records/25181631"
+      ]
+    ],
+    "kind": "research",
+    "initial_grade": "C",
+    "initial_order": 2
+  },
+  {
+    "title": "Erdős Problem #811: Rainbow six-cycles",
+    "authors": [
+      "@woainiaki13",
+      "OurGoldbachProofs"
+    ],
+    "abstract": "For sufficiently large n, a six-colouring of the complete graph on 6n+1 vertices with n edges of each colour incident to every vertex contains a rainbow six-cycle. This addresses the six-cycle case only.",
+    "abstract_zh": "对充分大的 $n$，若完全图 $K_{6n+1}$ 的每个顶点恰好关联每种颜色的 $n$ 条边，则存在六条边颜色互异的六环。这里只涉及彩虹六环情形，未给出所有图的分类。",
+    "published_at": "2026-12-14",
+    "url": "https://github.com/OurGoldbachProofs/erdos-811-rainbow-cycle",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/erdos-811-rainbow-cycle",
+    "resources": [],
+    "kind": "research",
+    "initial_grade": "N",
+    "initial_order": 5
+  },
+  {
+    "title": "Erdős Problem #953: A square-root area lower bound for planar sets avoiding integer distances",
+    "authors": [
+      "ProofMesh contributors"
+    ],
+    "abstract": "The Lean proof constructs a measurable set in each sufficiently large disk avoiding integer distances, with area at least a constant times the square root of its radius. This matches Chojecki’s independent upper bound up to a constant factor.",
+    "abstract_zh": "对所有充分大的半径 $R$，在开圆盘内构造面积至少为 $c\\sqrt R$ 的可测集，其中任意两点之间的距离都不是正整数。Lean 证明覆盖下界，与 Chojecki 独立给出的上界在常数因子内匹配。",
+    "published_at": "2026-12-12",
+    "url": "https://github.com/OurGoldbachProofs/erdos-p953",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/erdos-p953",
+    "resources": [],
+    "kind": "research",
+    "initial_grade": "R",
+    "initial_order": 7
+  },
+  {
+    "title": "Uniqueness of nonnegative global ground states for the Thomas–Fermi–Choquard model",
+    "authors": [
+      "@zhilizeng6648",
+      "OurGoldbachProofs"
+    ],
+    "abstract": "For the original Thomas–Fermi–Choquard model, any two nonnegative global ground states with the same admissible parameters agree almost everywhere after translation.",
+    "abstract_zh": "原始 Thomas–Fermi–Choquard 模型中，固定任意一组允许参数，两个非负全局基态经平移后几乎处处相等。结论限定于原模型与非负全局基态。",
+    "published_at": "2026-12-13",
+    "url": "https://github.com/OurGoldbachProofs/thomas-fermi-choquard-uniqueness",
+    "source": "github",
+    "external_id": "ourgoldbachproofs/thomas-fermi-choquard-uniqueness",
+    "resources": [],
+    "kind": "research",
+    "initial_grade": "R",
+    "initial_order": 6
+  }
+]

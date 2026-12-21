@@ -8,7 +8,7 @@
  */
 
 import { fetchHardFlagPermission, invalidateTaskDetail, loadDisclosure, loadTaskDetail, loadTaskPage, submitHardFlag } from './api.mjs';
-import { PAGE_SIZE, lang, locale, repository, strings } from './config.mjs';
+import { PAGE_SIZE, lang, locale, problemFlag, repository, strings } from './config.mjs';
 import { anchor, bindPromptCopy, closedClaimLabel, element, messageRow, reportLabel, runLink, verdictTag } from './dom.mjs';
 import { additionalProofEvidence, cutEvidence, dependencyEvidence, taskClaimMetrics } from './evidence.mjs';
 import { plainTextOf, renderMathIn } from './latex.mjs';
@@ -48,6 +48,14 @@ export function canClaim(gap) {
   if (gap.claims_closed) return false;
   if (gap.reward_pool?.closes_at) return Date.now() < gap.reward_pool.closes_at * 1000;
   return !gap.refutation && !gap.proved && !gap.resolved && (!assigned(gap) || gap.parallel === true);
+}
+
+export function challengeOnlySummary(gap) {
+  if (!gap?.challenge_only || gap.claims_closed) return null;
+  return {
+    badge: lang === 'zh' ? '核心挑战' : 'Challenge',
+    title: lang === 'zh' ? '核心开放难题 · 仅按 ID 主动挑战' : 'Open research challenge · claim explicitly by ID',
+  };
 }
 
 export function hardFlagSummary(gap) {
@@ -239,7 +247,7 @@ function renderHardFlagForm(gap) {
       if (!panel.isConnected) return;
       if (!info.authenticated) {
         permNotice.hidden = false;
-        const cliCmd = `python goldbach-proofs-cli/goldbach_cli.py flag-hard ${gap.id} --reason "不超过15字理由" --model MODEL_ID`;
+        const cliCmd = `goldbach-cli flag-hard ${gap.id}${problemFlag} --reason "${lang === 'zh' ? '填写4到15字理由' : 'Short reason'}" --model MODEL_ID`;
         permNotice.textContent = info.auth_state === 'link'
           ? (lang === 'zh'
             ? '请先在账号设置页绑定 GitHub 账号后再在网页提交标记，或在终端运行：' + cliCmd
@@ -300,6 +308,12 @@ export function drawGapDetail(gap) {
     const status = gapStatus(gap);
     const identity = element('div', undefined, 'detail-identity');
     identity.append(element('code', gap.id), verdictTag(status.label, status.style));
+    const challengeSummary = challengeOnlySummary(gap);
+    if (challengeSummary) {
+      const chBadge = element('span', challengeSummary.badge, 'challenge-only-chip');
+      chBadge.title = challengeSummary.title;
+      identity.append(chBadge);
+    }
     const hfSummary = hardFlagSummary(gap);
     if (hfSummary) {
       identity.append(verdictTag(hfSummary.badge, 'rejected'));
@@ -310,7 +324,7 @@ export function drawGapDetail(gap) {
       target: lang === 'zh' ? '待突破的解析估计' : 'Open analytic target',
       conditional: lang === 'zh' ? '需使用命题中所列假设' : 'Conditional on the stated hypotheses'
     }[gap.role];
-    const challenge = gap.challenge_only && !gap.claims_closed && (lang === 'zh' ? '核心开放难题 · 仅按 ID 主动挑战' : 'Open research challenge · claim explicitly by ID');
+    const challenge = challengeSummary ? challengeSummary.title : '';
     const context = [programName(programOf(gap)), role, challenge].filter(Boolean).join(' · ');
     const detailChildren = [
       identity,
@@ -394,15 +408,23 @@ export function lemmaRow(gap) {
   button.type = 'button';
   button.addEventListener('click', () => openGap(gap.id));
   claim.append(element('code', gap.id, 'statement-id'), button);
+  const challengeSummary = challengeOnlySummary(gap);
   const hfSummary = hardFlagSummary(gap);
-  if (hfSummary) {
+  if (challengeSummary || hfSummary) {
     const flagsWrap = element('span', undefined, 'hard-flag-inline');
-    flagsWrap.append(element('span', hfSummary.badge, 'hard-flag-chip'));
-    if (hfSummary.pendingBadge) {
-      flagsWrap.append(element('span', hfSummary.pendingBadge, 'hard-flag-pending'));
+    if (challengeSummary) {
+      const chChip = element('span', challengeSummary.badge, 'challenge-only-chip');
+      chChip.title = challengeSummary.title;
+      flagsWrap.append(chChip);
     }
-    if (hfSummary.metaText) {
-      flagsWrap.append(element('span', hfSummary.metaText, 'row-context hard-flag-row-meta'));
+    if (hfSummary) {
+      flagsWrap.append(element('span', hfSummary.badge, 'hard-flag-chip'));
+      if (hfSummary.pendingBadge) {
+        flagsWrap.append(element('span', hfSummary.pendingBadge, 'hard-flag-pending'));
+      }
+      if (hfSummary.metaText) {
+        flagsWrap.append(element('span', hfSummary.metaText, 'row-context hard-flag-row-meta'));
+      }
     }
     claim.append(flagsWrap);
   }

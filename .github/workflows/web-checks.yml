@@ -11,7 +11,7 @@ jobs:
   web:
     name: web/checks
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     services:
       postgres:
         image: postgres:17

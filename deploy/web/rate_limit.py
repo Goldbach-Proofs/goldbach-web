@@ -72,6 +72,7 @@ _AUTH_PROTECTED_PREFIXES = (
     "/api/v1/",
     "/api/verdict",
     "/api/desk/",
+    "/api/internal/",
     "/internal/",
 )
 _KNOWN_MIRROR_APEX = {
@@ -188,6 +189,13 @@ def default_policies():
             "desk_unauth",
             capacity=25.0,
             refill_rate=2.0,
+        ),
+        # ProofMesh internal receiver endpoints (X5): signature-only callers,
+        # so keep the bucket tight enough to blunt 401-brute-force traffic.
+        "proofmesh_internal": TokenBucketPolicy(
+            "proofmesh_internal",
+            capacity=60.0,
+            refill_rate=4.0,
         ),
         # Control-plane writes (/api/v1/* excluding CI v4 webhooks and bootstrap).
         "control_plane_write": TokenBucketPolicy(

@@ -153,17 +153,55 @@ def candidate(state, root, doc, *, preview=False, backend=None):
             shutil.rmtree(stage)
 
 
+def _pg_seal(root, doc):
+    target = pg_core.core_postgres.binding(root / 'work/goldbach.sqlite3')
+    seal = (doc.get('held_hashes') or {}).get('postgres')
+    if target is None and seal is None:
+        return None
+    require(target is not None and isinstance(seal, str) and ':' in seal, 'PostgreSQL 停写回执不完整')
+    schema, high = seal.split(':', 1)
+    require(schema == target[0] and high.isdigit(), 'PostgreSQL 停写回执与工作区不匹配')
+    return schema, int(high)
+
+
 def revert(state, env):
+    binding = writer.writer_path(state, env)
     with writer.maintenance(state, env) as (root, doc):
         require(doc.get('origin_batch') and (root / 'previous.json').is_file(), '当前批次没有可撤销的前一版')
-        require(doc['held_hashes'] == {k: doc['hashes']['work/' + k] for k in writer.DATA_FILES},
-                '本批次已产生写入，禁止撤回到旧批次')
+        cur_pg = _pg_seal(root, doc)
+        expected_sqlite = {k: doc['hashes']['work/' + k] for k in writer.DATA_FILES}
+        actual_sqlite = {k: doc['held_hashes'].get(k) for k in writer.DATA_FILES}
+        require(actual_sqlite == expected_sqlite, '本批次已产生写入，禁止撤回到旧批次')
+        if cur_pg is not None:
+            require((root / 'approval.json').is_file(), '当前批次缺少初始审批回执，禁止撤回')
+            approval = json.loads((root / 'approval.json').read_bytes())
+            require(
+                approval.get('batch') == doc['batch']
+                and doc['held_hashes'] == approval.get('held_hashes'),
+                '本批次已产生写入，禁止撤回到旧批次',
+            )
+        else:
+            require(set(doc['held_hashes']) == set(writer.DATA_FILES), '本批次已产生写入，禁止撤回到旧批次')
         previous = json.loads((root / 'previous.json').read_bytes())
         require(writer.pin(previous) == writer.pin(doc) and re.fullmatch('[0-9a-f]{32}', previous['batch'])
                 and previous['enabled'] is False, '前序批次不匹配')
-        old, _ = writer.validate_writer(state, previous)
-        preflight(old)
-        writer.atomic_json(writer.writer_path(state, env), previous)
+        old, _ = writer.verify_binding_files(state, previous)
+        writer.verify_hold(old, previous)
+        prev_pg = _pg_seal(old, previous)
+        swapped = False
+        try:
+            if cur_pg or prev_pg:
+                pg_core.swap_writable(env, disable=cur_pg, enable=prev_pg)
+                swapped = True
+                pg_core.core_postgres.close_pools()
+            old, _ = writer.validate_writer(state, previous)
+            preflight(old)
+            writer.atomic_json(binding, previous)
+        except BaseException:
+            if swapped and writer.read_binding(binding, env) == doc:
+                pg_core.swap_writable(env, disable=prev_pg, enable=cur_pg)
+                pg_core.core_postgres.close_pools()
+            raise
         return {'reverted_to': previous['batch'], 'enabled': False}
 
 

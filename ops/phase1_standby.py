@@ -31,7 +31,7 @@ def unchanged_databases(work):
                 raise ValueError('Ordinary release modified a database during preview')
 
 
-def preview(state, root, doc, scratch, origin, load_app):
+def preview(state, root, doc, scratch, origin, load_app, *, asset_cache=None):
     from web.geo import china_ip_ranges
     from web.handler_get import render_homepage
 
@@ -71,7 +71,7 @@ def preview(state, root, doc, scratch, origin, load_app):
             receipt.write_text(json.dumps(dict(metadata, postgres_preview=True)))
         with unchanged_databases(work):
             with writer.timed('preview_validation'):
-                writer.validate_work(state, doc, target)
+                writer.validate_work(state, doc, target, asset_cache=asset_cache)
             with writer.timed('preview_render'):
                 scope = public_scope(work)
                 app = load_app(target, origin)
