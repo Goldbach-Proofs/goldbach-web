@@ -152,10 +152,11 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertEqual(page["total"], 4)
         self.assertEqual([(t["id"], t["readiness"]) for t in page["tasks"]],
                          [(prefix + "c", "ready"), (prefix + "b", "deps_incomplete")])
-        details = [s for s in statements if "SELECT t.* FROM json_each(" in s]
+        # Count all full-row reads, even when the projection includes desk metadata.
+        details = [s for s in statements if "SELECT t.*" in s]
         self.assertEqual(len(details), 1)
         page_ids = json.dumps([prefix + "c", prefix + "b"])
-        self.assertIn(f"json_each('{page_ids}')", details[0])
+        self.assertIn(f"FROM json_each('{page_ids}') ids CROSS JOIN tasks t", details[0])
         self.assertIn("t.id=ids.value", details[0])
         self.assertIn("d.visibility = 'public'", details[0])
         self.assertIn("t.visibility = 'public'", details[0])
