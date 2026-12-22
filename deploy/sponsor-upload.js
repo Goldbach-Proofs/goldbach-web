@@ -31,7 +31,7 @@ if (logoForm) {
         label = t('提交审核', 'Submit for review');
         button.textContent = label;
       } else {
-        status.textContent = t('暂未确认到账。若已捐助，请等约 5 分钟再查。同步有时会更久，若一直未确认，请在爱发电私信创作者核对订单。', 'Payment is pending. If you already donated, check again in about 5 minutes. Sync can take longer. If it remains pending, message the creator on Afdian to check your order.');
+        status.textContent = t('暂未确认到账。同步有时会更久，若一直未确认，请在爱发电私信创作者核对订单。', 'Payment is pending. Sync can take longer. If it remains pending, message the creator on Afdian to check your order.');
       }
     } catch {
       status.textContent = t('暂时无法确认，请稍后刷新捐助状态。', 'Unable to confirm. Check the donation status again later.');

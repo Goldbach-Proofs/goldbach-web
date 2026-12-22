@@ -64,7 +64,7 @@ FEED_LIMIT = 50
 PAGE_SIZE = 10
 PER_PAGE = 100
 MAX_PAGES = 500
-SYNC_SECONDS = 300
+SYNC_SECONDS = 60
 # Cloudflare in front of ifdian.net answers Python's default agent with error 1010 before the API runs.
 HEADERS = {
     "Content-Type": "application/json",
@@ -484,16 +484,20 @@ def sync(path, user_id, token, *, call=api_call, now=None):
     return summary
 
 
+def sync_interval():
+    try:
+        return max(60, int(os.getenv('GOLDBACH_AFDIAN_SYNC_SECONDS', str(SYNC_SECONDS))))
+    except ValueError:
+        return SYNC_SECONDS
+
+
 def start(path, stop):
     """Start the background reconciliation thread when Afdian credentials are configured."""
     user_id = os.getenv("AFDIAN_USER_ID", "").strip()
     token = os.getenv("AFDIAN_TOKEN", "").strip()
     if not enabled() or not user_id or not token:
         return None
-    try:
-        interval = max(60, int(os.getenv("GOLDBACH_AFDIAN_SYNC_SECONDS", str(SYNC_SECONDS))))
-    except ValueError:
-        interval = SYNC_SECONDS
+    interval = sync_interval()
     try:
         from web.logging_util import emit_event
     except ImportError:

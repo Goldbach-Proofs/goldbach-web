@@ -585,6 +585,9 @@ class ZhihuLinkTests(unittest.TestCase):
         page = self.request("GET", sponsors.DESK, {}, user)[2].decode()
         self.assertIn(f'action="{path}"', page)
         self.assertIn('前往爱发电捐助', page)
+        for interval, expected in [('60', '1 分钟'), ('15', '1 分钟'), ('invalid', '1 分钟'), ('120', '2 分钟')]:
+            with patch.dict(os.environ, GOLDBACH_AFDIAN_SYNC_SECONDS=interval):
+                self.assertIn('约每 ' + expected + ' 同步一次', self.request('GET', sponsors.DESK, {}, user)[2].decode())
         self.assertIn('单位全称', page)
         self.assertEqual(self.request("POST", path, {}, user)[0], 403)
         for name in ('   ', '甲'*81, 'A\nB'):

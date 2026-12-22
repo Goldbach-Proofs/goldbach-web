@@ -22,9 +22,10 @@ from urllib.parse import urlsplit
 from PIL import Image, UnidentifiedImageError
 
 if __package__:
-    from . import participant_billing as billing
+    from . import donations, participant_billing as billing
     from .web import image_cdn, logo_publication
 else:
+    import donations
     import participant_billing as billing
     from web import image_cdn, logo_publication
 
@@ -792,7 +793,11 @@ def handle(method, path, params, headers, db, row, lang, redirect):
                   'Keep this tab open. Your organization name will be prefilled on Afdian. Return here after donating to submit for review. Approved logos appear during your subscription.')
         upload += (f'<form id="participant-checkout" method="post" action="{DESK}/checkout" target="_blank" rel="noopener" hidden>{csrf}'
                    '<input type="hidden" name="name"></form>')
-        controls = (f'<p data-sync-hint><strong>{tr("爱发电订单同步有延迟，官网约每 5 分钟同步一次。", "Afdian orders sync about every 5 minutes.")}</strong> '
+        seconds = donations.sync_interval()
+        duration = (tr(f'{seconds} 秒', f'{seconds} seconds') if seconds % 60 else
+                    tr(f'{seconds // 60} 分钟', 'minute' if seconds == 60 else f'{seconds // 60} minutes'))
+        delay = tr(f'爱发电订单同步有延迟，官网约每 {duration} 同步一次。', f'Afdian orders sync about every {duration}.')
+        controls = (f'<p data-sync-hint><strong>{delay}</strong> '
                     f'{tr("捐助后请保留本页，稍后点击「刷新捐助状态」。请勿刷新整个页面或重复捐助。", "Keep this tab open after donating and click “Check donation status” later. Do not reload the page or pay again.")}</p>'
                     f'<button class="primary" disabled>{tr("前往爱发电捐助", "Donate on Afdian")} ↗</button>'
                     f'<button type="button" data-refresh>{tr("刷新捐助状态", "Check donation status")}</button>'
