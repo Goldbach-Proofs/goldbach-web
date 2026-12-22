@@ -26,11 +26,12 @@ if (logoForm) {
         paid = true;
         clearInterval(timer);
         logoForm.querySelector('[data-refresh]').hidden = true;
+        logoForm.querySelector('[data-sync-hint]')?.setAttribute('hidden', '');
         status.textContent = t('捐助已确认，请核对资料并提交审核。', 'Donation confirmed. Check your details and submit for review.');
         label = t('提交审核', 'Submit for review');
         button.textContent = label;
       } else {
-        status.textContent = t('尚未确认到账。已捐助请稍候几分钟，勿重复捐助。如仍未确认，请在爱发电私信创作者核对订单。', 'Payment is pending. If already paid, wait a few minutes or message the creator on Afdian. Do not pay twice.');
+        status.textContent = t('暂未确认到账。同步有时会更久，若一直未确认，请在爱发电私信创作者核对订单。', 'Payment is pending. Sync can take longer. If it remains pending, message the creator on Afdian to check your order.');
       }
     } catch {
       status.textContent = t('暂时无法确认，请稍后刷新捐助状态。', 'Unable to confirm. Check the donation status again later.');
