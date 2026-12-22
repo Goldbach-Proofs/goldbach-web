@@ -144,6 +144,7 @@ def _sync_from_origin(origin, db_path, *, merged):
             keep_ids = {it["id"] for it in items}
             with db:
                 db.execute("BEGIN IMMEDIATE")
+                sponsors.install_access(db)
                 sponsors.logo_publication.setup_mirrored_cdn(db)
                 db.execute("DELETE FROM mirrored_cdn_logos")
                 db.executemany("INSERT INTO mirrored_cdn_logos(logo_id,revision) VALUES(?,?)",
@@ -181,6 +182,8 @@ def _sync_from_origin(origin, db_path, *, merged):
                                WHERE id=? AND owner LIKE 'mirror:%'""",
                             (it["name"], it["website"], it["position"], it["kind"], it["revision"], it["id"]),
                         )
+                db.execute("""UPDATE sponsor_logos SET access_type=CASE kind WHEN 'participant' THEN 'legacy' ELSE 'internal' END
+                              WHERE owner LIKE 'mirror:%'""")
         return len(items), len(fetched)
     finally:
         client.close()

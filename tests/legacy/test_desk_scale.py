@@ -575,7 +575,8 @@ class DeskScaleTest(DeskServerTestCase):
         Image.new("RGBA", (480, 240), (30, 120, 210, 255)).save(buf, format="PNG")
         with closing(sqlite3.connect(self.folder / "contributor-links.sqlite3")) as conn:
             conn.execute(
-                "INSERT INTO sponsor_logos(id, owner, name, png, state, submitted, website) VALUES (7, 'u1', 'Demo Org', ?, 'approved', 1, '')",
+                "INSERT INTO sponsor_logos(id, owner, name, png, state, submitted, website, access_type) "
+                "VALUES (7, 'u1', 'Demo Org', ?, 'approved', 1, '', 'legacy')",
                 (buf.getvalue(),),
             )
             conn.commit()

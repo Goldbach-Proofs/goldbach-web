@@ -134,11 +134,12 @@ class AuthAndSponsorMixin:
         policy = "same-origin" if path != ZHIHU_PATH + "/callback" else "no-referrer"
         self.send_header("Referrer-Policy", policy)
         image_sources = "'self' " + image_cdn.ORIGIN if image_cdn.asset_url("goldbach-icon.svg") else "'self'"
+        payment = " https://ifdian.net https://afdian.com" if path == sponsors.DESK else ""
         self.send_header(
             "Content-Security-Policy",
             f"default-src 'none'; img-src {image_sources}; style-src 'self' 'unsafe-inline'; script-src 'self'; "
             "connect-src 'self'; form-action 'self' https://openapi.zhihu.com http://openapi.zhihu.com "
-            "https://www.zhihu.com https://*.zhihu.com; "
+            f"https://www.zhihu.com https://*.zhihu.com{payment}; "
             "frame-ancestors 'none'; base-uri 'none'",
         )
         self.send_header("X-Content-Type-Options", "nosniff")
