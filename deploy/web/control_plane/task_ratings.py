@@ -20,7 +20,6 @@ import secrets
 import time
 from typing import Any
 
-from .. import battle_ratings
 from . import _task_reads, policy
 from .errors import StoreError
 
@@ -750,7 +749,6 @@ def list_rating_board(
     desk: str = "",
     label: str = "",
     status: str = "all",
-    rarity: str = "all",
     q: str = "",
     sort: str = "order",
     limit: int = 24,
@@ -770,19 +768,11 @@ def list_rating_board(
     clean_status = str(status or "all").strip().lower()
     if clean_status not in ("all", "open", "proved", "refuted", "closed"):
         raise StoreError("invalid_status", f"invalid status filter {status!r}", status=400)
-    try:
-        clean_rarity = battle_ratings.normalize_rarity_filter(rarity)
-    except ValueError as exc:
-        raise StoreError(
-            "invalid_rarity",
-            f"invalid rarity filter {rarity!r}; allowed: all, {', '.join(battle_ratings.RARITY_ORDER)}",
-            status=400,
-        ) from exc
     clean_sort = str(sort or "order").strip().lower()
-    if clean_sort not in ("order", "rating_desc", "rating_asc", "count_desc", "recent", "power_desc", "power_asc"):
+    if clean_sort not in ("order", "rating_desc", "rating_asc", "count_desc", "recent"):
         raise StoreError(
             "invalid_sort",
-            f"invalid sort {sort!r}; allowed: order, rating_desc, rating_asc, count_desc, recent, power_desc, power_asc",
+            f"invalid sort {sort!r}; allowed: order, rating_desc, rating_asc, count_desc, recent",
             status=400,
         )
     clean_q = str(q or "").strip().lower()
@@ -813,16 +803,15 @@ def list_rating_board(
         if clean_desk and clean_desk != "all":
             where.append("t.desk = ?")
             params.append(clean_desk)
+        if clean_status != "all":
+            where.append("t.status = ?")
+            params.append(clean_status)
 
-        # Fetch all public tasks in the target desk(s) before applying status
-        # filtering so cross-route degrees and reverse-dependency impact stay
-        # invariant across status tabs.
         task_rows = db.execute(
             f"""
             SELECT
                 t.id, t.desk, t.route_id, t.status, t.origin,
                 t.points_base, t.opened_at, t.updated_at, t.metadata_json,
-                t.depends_on_json, t.resolved_module, t.canonical_submission_id,
                 t.author_handle, t.created_at,
                 d.title_zh AS desk_title_zh, d.title_en AS desk_title_en
             FROM tasks t
@@ -836,33 +825,6 @@ def list_rating_board(
             """,
             params,
         ).fetchall()
-
-        routes_by_desk: dict[str, list[dict[str, Any]]] = {}
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='routes'").fetchone():
-            rt_sql = "SELECT desk, id, feeds_json FROM routes"
-            rt_params: list[Any] = []
-            if clean_desk and clean_desk != "all":
-                rt_sql += " WHERE desk = ?"
-                rt_params.append(clean_desk)
-            for rr in db.execute(rt_sql, rt_params).fetchall():
-                try:
-                    feeds = json.loads(rr["feeds_json"] or "[]")
-                    if not isinstance(feeds, list):
-                        feeds = []
-                except (TypeError, ValueError):
-                    feeds = []
-                routes_by_desk.setdefault(str(rr["desk"]), []).append(
-                    {"id": str(rr["id"]), "feeds": feeds}
-                )
-
-        approved_hard_flags: set[str] = set()
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_hard_flags'").fetchone():
-            hf_sql = "SELECT task_id FROM task_hard_flags WHERE status = 'approved'"
-            hf_params: list[Any] = []
-            if clean_desk and clean_desk != "all":
-                hf_sql += " AND desk = ?"
-                hf_params.append(clean_desk)
-            approved_hard_flags = {str(r[0]) for r in db.execute(hf_sql, hf_params).fetchall()}
 
         summaries = summaries_on_conn(
             db,
@@ -888,64 +850,19 @@ def list_rating_board(
 
     now = int(time.time())
     label_counts = {k: 0 for k in LABEL_DEFINITIONS}
-    rarity_counts = {tier: 0 for tier in battle_ratings.RARITY_ORDER}
     total_ratings = 0
     human_ratings = 0
     ai_ratings = 0
     rated_tasks = 0
     star_sum_total = 0
 
-    # Precompute cross-route connectivity and reverse dependencies across all
-    # public tasks per desk before applying status/search/label/rarity filters.
-    desk_buckets: dict[str, list[dict[str, Any]]] = {}
-    parsed_rows: list[tuple[Any, dict[str, Any], str, str, str, str, dict[str, Any]]] = []
-    for row in task_rows:
+    items: list[dict[str, Any]] = []
+    for seq_index, row in enumerate(task_rows, start=1):
         tid = str(row["id"])
         meta = _parse_task_metadata(row["metadata_json"])
         source = _extract_task_source(meta)
         plain_zh, plain_en = _extract_task_plain(meta)
         route_id = str(row["route_id"] or "")
-        desk_slug = str(row["desk"])
-        summary = summaries.get(tid) or empty_rating_summary(config=cfg)
-        try:
-            deps = json.loads(row["depends_on_json"] or "[]")
-            if not isinstance(deps, list):
-                deps = []
-        except (TypeError, ValueError):
-            deps = []
-        br_input = {
-            "id": tid,
-            "desk": desk_slug,
-            "route_id": route_id,
-            "track": str(meta.get("track") or ("" if (desk_slug == "goldbach" and route_id in ("", "default") and str(row["origin"] or "") == "seed") else (route_id or "default"))),
-            "program": str(meta.get("program") or ""),
-            "role": _extract_task_role(meta),
-            "status": str(row["status"] or "open"),
-            "plain_zh": plain_zh,
-            "plain_en": plain_en,
-            "depends_on": deps,
-            "challenge_only": _extract_task_challenge_only(meta),
-            "hard_flag": tid in approved_hard_flags,
-            "rating_summary": summary,
-            "resolved_module": row["resolved_module"],
-            "canonical_submission_id": row["canonical_submission_id"],
-        }
-        desk_buckets.setdefault(desk_slug, []).append(br_input)
-        parsed_rows.append((row, meta, source, plain_zh, plain_en, route_id, br_input))
-
-    for d_slug, d_items in desk_buckets.items():
-        battle_ratings.attach_desk_battle_ratings(
-            d_items, desk_slug=d_slug, tracks=routes_by_desk.get(d_slug)
-        )
-
-    items: list[dict[str, Any]] = []
-    seq_index = 0
-    for row, meta, source, plain_zh, plain_en, route_id, br_input in parsed_rows:
-        row_status = str(row["status"] or "open")
-        if clean_status != "all" and row_status != clean_status:
-            continue
-        seq_index += 1
-        tid = str(row["id"])
         if clean_q:
             haystack = " ".join(
                 (tid, plain_zh, plain_en, route_id, str(row["desk"]), source)
@@ -953,10 +870,8 @@ def list_rating_board(
             if clean_q not in haystack:
                 continue
 
-        summary = br_input["rating_summary"]
-        br = br_input["battle_rating"]
+        summary = summaries.get(tid) or empty_rating_summary(config=cfg)
         label_counts[summary["label_key"]] += 1
-        rarity_counts[br["rarity"]] += 1
         rc = int(summary["rating_count"])
         if rc > 0:
             rated_tasks += 1
@@ -968,9 +883,8 @@ def list_rating_board(
 
         if clean_label and clean_label != "all" and summary["label_key"] != clean_label:
             continue
-        if clean_rarity != "all" and br["rarity"] != clean_rarity:
-            continue
 
+        row_status = str(row["status"] or "open")
         opened_at = int(row["opened_at"] or now)
         effective_now = now if row_status == "open" else int(row["updated_at"] or opened_at)
         dynamic_points = max(1, int(row["points_base"] or 1)) + max(0, effective_now - opened_at) // _task_reads.POINT_STEP_SECONDS
@@ -992,7 +906,6 @@ def list_rating_board(
                 "challenge_only": _extract_task_challenge_only(meta),
                 "source": source,
                 "rating_summary": summary,
-                "battle_rating": br,
                 "my_rating": my_by_task.get(tid),
             }
         )
@@ -1031,20 +944,6 @@ def list_rating_board(
                 it["order_index"],
             )
         )
-    elif clean_sort == "power_desc":
-        items.sort(
-            key=lambda it: (
-                -int((it.get("battle_rating") or {}).get("power") or 0),
-                it["order_index"],
-            )
-        )
-    elif clean_sort == "power_asc":
-        items.sort(
-            key=lambda it: (
-                int((it.get("battle_rating") or {}).get("power") or 0),
-                it["order_index"],
-            )
-        )
 
     total_filtered = len(items)
     page_items = items[safe_offset : safe_offset + safe_limit]
@@ -1062,7 +961,6 @@ def list_rating_board(
             "ai_ratings": ai_ratings,
             "overall_avg_stars": round(star_sum_total / total_ratings, 2) if total_ratings > 0 else None,
             "label_counts": label_counts,
-            "rarity_counts": rarity_counts,
         },
         "label_config": cfg,
         "desks": desks,

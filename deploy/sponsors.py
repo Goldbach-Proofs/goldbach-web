@@ -792,7 +792,9 @@ def handle(method, path, params, headers, db, row, lang, redirect):
                   'Keep this tab open. Your organization name will be prefilled on Afdian. Return here after donating to submit for review. Approved logos appear during your subscription.')
         upload += (f'<form id="participant-checkout" method="post" action="{DESK}/checkout" target="_blank" rel="noopener" hidden>{csrf}'
                    '<input type="hidden" name="name"></form>')
-        controls = (f'<button class="primary" disabled>{tr("前往爱发电捐助", "Donate on Afdian")} ↗</button>'
+        controls = (f'<p data-sync-hint><strong>{tr("爱发电订单同步有延迟，官网约每 5 分钟同步一次。", "Afdian orders sync about every 5 minutes.")}</strong> '
+                    f'{tr("捐助后请保留本页，稍后点击「刷新捐助状态」。请勿刷新整个页面或重复捐助。", "Keep this tab open after donating and click “Check donation status” later. Do not reload the page or pay again.")}</p>'
+                    f'<button class="primary" disabled>{tr("前往爱发电捐助", "Donate on Afdian")} ↗</button>'
                     f'<button type="button" data-refresh>{tr("刷新捐助状态", "Check donation status")}</button>'
                     f'<p role="status" class="hint"></p><noscript>{tr("请启用 JavaScript 后继续。", "Enable JavaScript to continue.")}</noscript>')
     upload += (
