@@ -148,6 +148,8 @@ class ZhihuOAuth:
                         db.execute("SELECT logo_id,revision FROM mirrored_cdn_logos LIMIT 0")
                     else:
                         sponsors.logo_publication.setup_mirrored_cdn(db)
+                        db.execute('BEGIN IMMEDIATE')
+                        sponsors.install_access(db)
             return
         with closing(self._connect(timeout=30, write=True)) as db:
             db.execute("PRAGMA journal_mode=WAL")

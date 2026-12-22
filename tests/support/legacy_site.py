@@ -34,7 +34,8 @@ class DeskServerTestCase(unittest.TestCase):
         (folder / "webhook").write_bytes(self.secret)
         (folder / "china-apnic.txt").write_bytes(b"")
         for source in ("deploy/server.py", "deploy/site.js", "deploy/site.css", "deploy/desk.py", "deploy/reductions.py", "deploy/model-aliases.json", "deploy/agent-icons.svg", "deploy/landau.py", "deploy/presence.py", "deploy/qr.py", "deploy/join.txt", "deploy/join-zh.txt",
-                       "deploy/zhihu_oauth.py", "deploy/sponsors.py", "deploy/donations.py", "deploy/donations.css",
+                       "deploy/zhihu_oauth.py", "deploy/sponsors.py", "deploy/participant_billing.py",
+                       "deploy/donations.py", "deploy/donations.css",
                        "deploy/github_identity.py", "deploy/zh.html", "deploy/en.html",
                        "research/gaps.json", "research/problems.json"):
             shutil.copy(CATALOGUE / Path(source).name if source.startswith("research/") else ROOT / source, folder)
