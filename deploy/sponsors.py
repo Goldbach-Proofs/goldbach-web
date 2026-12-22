@@ -22,8 +22,10 @@ from urllib.parse import urlsplit
 from PIL import Image, UnidentifiedImageError
 
 if __package__:
+    from . import participant_billing as billing
     from .web import image_cdn, logo_publication
 else:
+    import participant_billing as billing
     from web import image_cdn, logo_publication
 
 DESK = "/auth/zhihu/sponsors"
@@ -63,15 +65,14 @@ def same_origin_request(headers, expected_origin=ORIGIN):
     )
 FILE_LIMIT = 4 * 1024 * 1024
 LIMIT = FILE_LIMIT + 16 * 1024
-# Participating and sponsoring organizations share one desk, one review queue and one logo pipeline;
-# the section only decides which wall a logo appears on.
+# Both sections use the same logo pipeline, with separate admission rules.
 KINDS = {
     "participant": {
         "step": "sponsors",
         "state": "s",
         "wall": "supporting-orgs",
         "heading": ("参与单位", "Supporting organizations"),
-        "link": ("登记挂上参与单位logo", "Submit an organization logo"),
+        "link": ("登记挂上参与单位 Logo", "Submit an organization logo"),
         "title": ("参与单位 Logo", "Organization logos"),
         "page": ("设置", "Settings"),
     },
@@ -80,9 +81,9 @@ KINDS = {
         "state": "u",
         "wall": "sponsor-orgs",
         "heading": ("赞助单位", "Sponsoring organizations"),
-        "link": ("申请成为赞助单位", "Apply to become a sponsor"),
-        "title": ("申请成为赞助单位", "Apply to become a sponsor"),
-        "page": ("申请成为赞助单位", "Apply to become a sponsor"),
+        "link": ("管理员入口", "Administrator access"),
+        "title": ("赞助单位管理", "Manage sponsors"),
+        "page": ("赞助单位管理", "Manage sponsors"),
     },
 }
 # Sign-in round trips that come back to this desk: step name -> (state prefix, desk URL).
@@ -96,6 +97,25 @@ AFDIAN_LOGO = (
 )
 ZHIHU_PROFILE_URL = re.compile(r"https://www\.zhihu\.com/people/[\w-]{1,120}")
 ZHIHU_AVATAR_URL = re.compile(r"https://(?:[a-zA-Z0-9-]+\.)*zhimg\.com/[^\s\\]{1,1900}")
+
+
+def eligible(db):
+    now = "EXTRACT(EPOCH FROM CURRENT_TIMESTAMP)" if hasattr(db, "pg") else "unixepoch()"
+    return f"""((kind='sponsor' AND access_type='internal') OR
+        (kind='participant' AND (access_type='legacy' OR (access_type='subscription' AND EXISTS (
+            SELECT 1 FROM participant_subscriptions sub WHERE sub.owner=sponsor_logos.owner
+            AND sub.expires_at > {now})))))"""
+
+
+def install_access(db):
+    """Run once under the writer lock. Never promote later approvals to legacy."""
+    billing.setup(db)
+    if any(row[1] == 'access_type' for row in db.execute('PRAGMA table_info(sponsor_logos)')):
+        return
+    db.execute("ALTER TABLE sponsor_logos ADD COLUMN access_type TEXT NOT NULL DEFAULT 'subscription'")
+    db.execute("""UPDATE sponsor_logos SET access_type=CASE kind WHEN 'participant' THEN 'legacy' ELSE 'internal' END
+                  WHERE state='approved' AND participant_duplicate=0""")
+    db.execute("UPDATE sponsor_logos SET state='archived' WHERE state='pending'")
 
 
 def setup(db):
@@ -137,6 +157,7 @@ def setup(db):
                       WHERE kind='participant' AND participant_duplicate=0""")
         # An older table only gains the column above, so the kind index waits for the migration.
         db.execute("CREATE INDEX IF NOT EXISTS sponsor_kind ON sponsor_logos(kind,state,id)")
+        install_access(db)
         logo_publication.setup(db)
 
 
@@ -312,7 +333,7 @@ def _credits(db, prefix):
     if db is not None:
         row = db.execute(
             f"SELECT id, revision, website, owner, {logo_publication.published_column()} FROM sponsor_logos "
-            f"WHERE state='approved' AND participant_duplicate=0 AND name='知乎科学' "
+            f"WHERE state='approved' AND participant_duplicate=0 AND {eligible(db)} AND name='知乎科学' "
             f"ORDER BY {DISPLAY_ORDER} LIMIT 1"
         ).fetchone()
         if row:
@@ -383,7 +404,7 @@ def public_logos(path, prefix):
 
 def _logos(db, prefix):
     rows = db.execute(f"SELECT id,name,website,kind,revision,owner,{logo_publication.published_column()} FROM sponsor_logos "
-                          f"WHERE state='approved' AND participant_duplicate=0 ORDER BY {DISPLAY_ORDER}").fetchall()
+                          f"WHERE state='approved' AND participant_duplicate=0 AND {eligible(db)} ORDER BY {DISPLAY_ORDER}").fetchall()
     return [
         {"id": ident, "name": name, "website": website, "kind": kind or "participant",
          "logo_url": logo_publication.display_url(ident, revision, prefix, published, owner)}
@@ -449,7 +470,7 @@ def public_logo(path, ident):
 
 def public_logo_record(path, ident, revision=None):
     with closing(connect_service(path)) as db:
-        row = db.execute("SELECT png, name FROM sponsor_logos WHERE id=? AND state='approved' "
+        row = db.execute(f"SELECT png, name FROM sponsor_logos WHERE id=? AND state='approved' AND {eligible(db)} "
                          "AND participant_duplicate=0 AND (? IS NULL OR revision=?)", (ident, revision, revision)).fetchone()
     return (row[0], row[1]) if row else None
 
@@ -564,7 +585,7 @@ def submitter_line(owner, name, url, avatar, tr, fallback=("", "", "")):
 def handle(method, path, params, headers, db, row, lang, redirect):
     def tr(zh, en):
         return en if lang == "en" else zh
-    # The wall link a visitor followed preselects a section; the form and the review rows carry the final choice.
+    # The section is fixed when the logo is submitted.
     entry = kind_param(params.get("kind", ""))
     if path == DESK + "/upload" and params.get("kind", "participant") not in KINDS:
         return upload_notice(400, lang, tr("无效操作。", "Invalid action."))
@@ -583,18 +604,27 @@ def handle(method, path, params, headers, db, row, lang, redirect):
             heading = tr("知乎登录", "Zhihu sign in") if home_entry else title
             intro = (tr("使用知乎账号登录主站，用于题目评分、提交单位 Logo 或绑定贡献榜署名。",
                         "Sign in with your Zhihu account to rate tasks, submit logos, or link leaderboard attribution.")
-                     if home_entry else tr("使用知乎账号投稿或登录审核。", "Sign in with Zhihu to submit or review logos."))
+                      if home_entry else tr("仅限管理员使用知乎账号登录。", "Sign in with an administrator's Zhihu account.")
+                      if entry == "sponsor" else tr("使用知乎账号登录后，订阅指定方案即可提交参与单位资料。", "Sign in with Zhihu and subscribe to the designated plan to submit an organization."))
             return settings_page(200, lang, heading, f'<section class="card signin"><p>{intro}</p>'
                         f'<form action="/auth/zhihu/start" method="post">{csrf}<input type="hidden" name="next" value="{dest}">'
                         f'<button class="primary">{tr("使用知乎登录","Sign in with Zhihu")}</button></form></section>')
         return msg(403, tr("请先登录知乎。","Please sign in with Zhihu."))
     admin = db.execute("SELECT 1 FROM site_admins WHERE subject=?", (uid,)).fetchone()
+    if entry == "sponsor" and not admin:
+        return msg(403, tr("此入口仅限管理员访问。", "Administrator access required."))
     if method == "POST":
         if not same_origin_request(headers, ORIGIN) or not hmac.compare_digest(str(params.get("csrf","")).encode(),row["csrf"].encode()):
             return msg(403, tr("请刷新后重试。","Refresh and try again."))
         if path == DESK+"/logout":
             db.execute("DELETE FROM sessions WHERE sid=?", (row["sid"],))
             return redirect("/?lang="+lang)
+        if path == DESK + "/checkout":
+            if entry != "participant" or billing.expires_at(db, uid) or db.execute(
+                    "SELECT 1 FROM sponsor_logos WHERE owner=? AND kind='participant' AND access_type='legacy' AND participant_duplicate=0",
+                    (uid,)).fetchone():
+                return redirect(desk_link(entry, lang))
+            return redirect(billing.checkout_url(db, uid))
         if path == DESK+"/upload":
             editing = "id" in params
             if editing and (entry != "participant" or not re.fullmatch(r"[1-9][0-9]{0,15}", params["id"])):
@@ -627,8 +657,12 @@ def handle(method, path, params, headers, db, row, lang, redirect):
             profile = session_profile(row)
             db.execute("BEGIN IMMEDIATE")
             if entry == "participant":
-                current = db.execute("""SELECT id,revision,name,website,png FROM sponsor_logos
+                current = db.execute("""SELECT id,revision,name,website,png,access_type,state FROM sponsor_logos
                                         WHERE owner=? AND kind='participant' AND participant_duplicate=0""", (uid,)).fetchone()
+                legacy_edit = editing and current and current["access_type"] == "legacy" and params["id"] == str(current["id"])
+                if not legacy_edit and billing.expires_at(db, uid) <= time.time():
+                    return msg(403, tr("请先订阅爱发电「登记挂上参与单位 Logo」方案，确认到账后再提交。",
+                                       "An active Afdian participating organization subscription is required to submit."))
                 if editing:
                     if not current or params["id"] != str(current["id"]):
                         return msg(404, tr("找不到你要编辑的参与单位。", "Your participating organization could not be found."))
@@ -636,7 +670,7 @@ def handle(method, path, params, headers, db, row, lang, redirect):
                         return msg(409, tr("单位资料已更新，请刷新后重试。", "The organization details changed. Refresh and retry."))
                     if not png and not current["png"]:
                         return msg(400, tr("请重新上传单位 Logo。", "Upload an organization logo to resubmit."))
-                    if (name != current["name"] or website != current["website"]
+                    if (current["state"] == "archived" or name != current["name"] or website != current["website"]
                             or (png is not None and png != current["png"])):
                         db.execute("""UPDATE sponsor_logos SET name=?, website=?, png=COALESCE(?,png),
                                       state='pending', reviewer=NULL, reviewed=NULL, submitted=?, revision=revision+1
@@ -645,55 +679,32 @@ def handle(method, path, params, headers, db, row, lang, redirect):
                     return redirect(desk_link(entry, lang))
                 if current:
                     return msg(409, tr("你已申请过一个参与单位，请返回设置编辑。", "You already have a participating organization. Return to settings to edit it."))
-            else:
-                sponsor_count = db.execute("""SELECT count(*) FROM sponsor_logos WHERE owner=? AND kind='sponsor'
-                                              AND (state='pending' OR submitted>?)""", (uid, now - 86400)).fetchone()[0]
-                if sponsor_count >= 3:
-                    return msg(429, tr("待审或最近 24 小时提交的赞助单位申请已达三份。",
-                                       "You already have three sponsoring organization applications pending or submitted in the last 24 hours."))
             ident = logo_publication.next_logo_id(db)
-            db.execute("INSERT INTO sponsor_logos(id,owner,name,png,submitted,website,owner_name,owner_url,owner_avatar,kind)"
-                       " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                       (ident, uid, name, png, now, website, profile["name"], profile["profile_url"], profile["avatar_url"], entry))
+            db.execute("INSERT INTO sponsor_logos(id,owner,name,png,submitted,website,owner_name,owner_url,owner_avatar,kind,access_type)"
+                       " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                       (ident, uid, name, png, now, website, profile["name"], profile["profile_url"], profile["avatar_url"], entry,
+                        "internal" if entry == "sponsor" else "subscription"))
         elif path == DESK+"/review":
             if not admin:
                 return msg(403, tr("需要管理员权限。","Administrator access required."))
             decision = params.get("decision")
-            if decision not in ("approved","rejected","withdrawn","move"):
+            if decision not in ("approved","rejected","withdrawn"):
                 return msg(400, tr("无效操作。","Invalid action."))
             target = params.get("kind", "")
-            if (target and target not in KINDS) or (decision == "move" and not target):
-                return msg(400, tr("无效操作。","Invalid action."))
             now = int(time.time())
             db.execute("BEGIN IMMEDIATE")
-            item = db.execute("SELECT id,owner,kind,revision FROM sponsor_logos WHERE id=? AND participant_duplicate=0",
+            item = db.execute(f"SELECT kind,revision FROM sponsor_logos WHERE id=? AND participant_duplicate=0 AND ({eligible(db)})",
                               (params.get("id"),)).fetchone()
             if not item or params.get("revision", "0") != str(item["revision"]):
                 return msg(409, tr("单位资料已变更，请刷新后审核。", "The submission changed. Refresh before reviewing."))
-            reclassifying = decision in ("move", "approved") and target and target != item["kind"]
-            if reclassifying and target == "participant" and db.execute(
-                    "SELECT 1 FROM sponsor_logos WHERE owner=? AND kind='participant' AND participant_duplicate=0",
-                    (item["owner"],)).fetchone():
-                return msg(409, tr("该账号已有参与单位。", "This account already has a participating organization."))
-            if decision == "move":
-                changed = db.execute(
-                    "UPDATE sponsor_logos SET kind=?,reviewer=?,reviewed=?,revision=revision+1 "
-                    "WHERE id=? AND state IN ('pending','approved') AND kind<>?",
-                    (target,uid,now,params.get("id"),target)).rowcount
-                if not changed:
-                    return msg(409, tr("分区未变更或状态已变化，请刷新。","The section is unchanged or the state changed. Refresh the page."))
-            else:
-                expected = "approved" if decision == "withdrawn" else "pending"
-                # Approving can also place the logo on the section chosen in the review row.
-                place = target if decision == "approved" and target else None
-                changed = db.execute("""UPDATE sponsor_logos SET state=?,reviewer=?,reviewed=?,kind=COALESCE(?,kind),revision=revision+1,
-                    png=CASE WHEN ?='approved' THEN png ELSE NULL END WHERE id=? AND state=?""",
-                    (decision,uid,now,place,decision,params.get("id"),expected)).rowcount
-                if not changed:
-                    return msg(409, tr("状态已变更，请刷新。","State changed. Refresh the page."))
-            if reclassifying and item["kind"] == "participant":
-                db.execute("""UPDATE sponsor_logos SET participant_duplicate=0 WHERE id=(
-                    SELECT MAX(id) FROM sponsor_logos WHERE owner=? AND kind='participant')""", (item["owner"],))
+            if target and target != item["kind"]:
+                return msg(400, tr("审核时不能更改分区。", "Review cannot change the section."))
+            expected = "approved" if decision == "withdrawn" else "pending"
+            changed = db.execute(f"""UPDATE sponsor_logos SET state=?,reviewer=?,reviewed=?,revision=revision+1,
+                png=CASE WHEN ?='approved' THEN png ELSE NULL END WHERE id=? AND state=? AND revision=? AND ({eligible(db)})""",
+                (decision,uid,now,decision,params.get("id"),expected,item["revision"])).rowcount
+            if not changed:
+                return msg(409, tr("状态已变更，请刷新。","State changed. Refresh the page."))
         elif path == DESK + "/order":
             if not admin:
                 return msg(403, tr("需要管理员权限。", "Administrator access required."))
@@ -704,7 +715,7 @@ def handle(method, path, params, headers, db, row, lang, redirect):
             order = params.get("order", "").split(",")
             db.execute("BEGIN IMMEDIATE")
             current = [str(item[0]) for item in db.execute(
-                f"SELECT id FROM sponsor_logos WHERE state='approved' AND kind=? AND participant_duplicate=0 ORDER BY {DISPLAY_ORDER}", (kind,))]
+                f"SELECT id FROM sponsor_logos WHERE state='approved' AND kind=? AND participant_duplicate=0 AND ({eligible(db)}) ORDER BY {DISPLAY_ORDER}", (kind,))]
             if original != current:
                 return msg(409, tr("展示列表已变更，请返回「已展示」重新排序。", "The display list changed. Reorder it from the Approved tab."))
             if len(order) != len(current) or set(order) != set(current):
@@ -716,7 +727,8 @@ def handle(method, path, params, headers, db, row, lang, redirect):
         return redirect(desk_link(entry, lang))
     preview = re.fullmatch(re.escape(DESK)+r"/preview/([1-9][0-9]{0,15})",path)
     if preview:
-        image = db.execute("SELECT png FROM sponsor_logos WHERE id=? AND (owner=? OR ?) AND participant_duplicate=0 AND png IS NOT NULL",
+        image = db.execute(f"""SELECT png FROM sponsor_logos WHERE id=? AND participant_duplicate=0 AND png IS NOT NULL
+                              AND ((owner=? AND kind='participant') OR (? AND state!='archived' AND ({eligible(db)})))""",
                            (preview[1],uid,bool(admin))).fetchone()
         if not image:
             return msg(404,"404")
@@ -730,11 +742,13 @@ def handle(method, path, params, headers, db, row, lang, redirect):
         return msg(404, "404")
     current = None
     if entry == "participant":
-        current = db.execute("SELECT id,name,website,png IS NOT NULL,state,revision FROM sponsor_logos "
+        current = db.execute("SELECT id,name,website,png IS NOT NULL,state,revision,access_type FROM sponsor_logos "
                              "WHERE owner=? AND kind='participant' AND participant_duplicate=0", (uid,)).fetchone()
+    can_submit = (entry == "sponsor" or (current and current["access_type"] == "legacy")
+                  or billing.expires_at(db, uid) > time.time())
     upload_heading = tr("编辑参与单位", "Edit participating organization") if current else tr("提交单位 Logo", "Submit a logo")
     section_links = "".join(f'<a href="{escape(desk_link(key, lang))}"{(" aria-current=page" if key == entry else "")}>'
-                            f'{tr(*meta["heading"])}</a>' for key, meta in KINDS.items())
+                            f'{tr(*meta["heading"])}</a>' for key, meta in KINDS.items() if admin or key == "participant")
     name = website = edit_fields = preview = ""
     logo_label = "Logo"
     logo_required = " required"
@@ -742,10 +756,11 @@ def handle(method, path, params, headers, db, row, lang, redirect):
     if entry == "participant":
         hint = tr("每个知乎账号可申请一个参与单位。", "Each Zhihu account can register one participating organization.")
     else:
-        hint = tr("每个账号待审或最近 24 小时提交的赞助单位申请合计最多三份。",
-                  "Each account can have up to three sponsoring organization applications pending or submitted in the last 24 hours.")
-    if current:
-        ident, name, website, has_logo, state, revision = current
+        upload_heading = tr("录入赞助单位", "Add a sponsoring organization")
+        hint = tr("仅管理员可录入赞助单位，内部审核通过后展示。",
+                  "Only administrators can add sponsors. Publication requires internal approval.")
+    if current and can_submit:
+        ident, name, website, has_logo, state, revision, _ = current
         edit_fields = (f'<input type="hidden" name="id" value="{ident}">'
                        f'<input type="hidden" name="revision" value="{revision}">')
         submit_label = tr("保存并提交审核", "Save and submit for review")
@@ -757,8 +772,18 @@ def handle(method, path, params, headers, db, row, lang, redirect):
         if state == "approved":
             hint = tr("修改后，单位将暂时从首页撤下，重新审核通过后展示。",
                       "After an edit, your organization will be hidden from the homepage until approved again.")
+        elif state == "archived":
+            hint = tr("已保留原有资料，请确认后重新提交审核。", "Review your saved details and resubmit for approval.")
     upload = (f'<section class="card upload"><h2>{upload_heading}</h2>'
-            f'<nav class="filters" aria-label="{tr("投稿分区","Submission section")}">{section_links}</nav>'
+              f'<nav class="filters" aria-label="{tr("投稿分区","Submission section")}">{section_links}</nav>')
+    if not can_submit:
+        upload += (f'<p>{tr("请先订阅爱发电「登记挂上参与单位 Logo」方案。付款确认后可提交资料，审核通过后展示。", "Subscribe to the Afdian plan 登记挂上参与单位 Logo to submit. Publication requires approval.")}</p>'
+                   f'<p class="hint">{tr("请使用下方专属链接并保留预填留言。支付后如未立即更新，请稍后刷新，勿重复付款。", "Use your personal link below and keep the prefilled message. If confirmation is delayed, refresh later instead of paying again.")}</p>'
+                   f'<form method="post" action="{DESK}/checkout" target="_blank" rel="noopener noreferrer">{csrf}'
+                   f'<button class="primary">{tr("前往爱发电订阅", "Subscribe on Afdian")} ↗</button></form>'
+                   f'<a href="{escape(desk_link(entry, lang))}">{tr("刷新订阅状态", "Refresh subscription status")}</a></section>')
+    else:
+        upload += (
             f'<form id="logo-upload" data-max-bytes="{FILE_LIMIT}" data-desk="{escape(desk_link(entry, lang))}" method="post" '
             f'action="{DESK}/upload?lang={lang}&amp;kind={entry}" enctype="multipart/form-data">{csrf}{edit_fields}'
             f'<input type="hidden" name="kind" value="{entry}">'
@@ -769,11 +794,10 @@ def handle(method, path, params, headers, db, row, lang, redirect):
             f'<p class="hint">{tr("PNG、JPEG 或 WebP，最大 4 MiB、800 万像素，单边最多 4096 像素。仅上传获授权的标识，审核通过后公开。","PNG, JPEG or WebP, up to 4 MiB, 8 MP and 4096 px per side. Submit authorized artwork for public display after review.")}</p>'
             f'<p class="hint">{hint}</p>'
             f'<p class="upload-feedback" role="alert" hidden></p>'
-            + tip_notice(lang) +
             f'<button class="primary">{submit_label}</button></form></section>')
     labels = {"pending":tr("待审核","Pending"),"approved":tr("已展示","Approved"),"rejected":tr("已拒绝","Rejected"),"withdrawn":tr("已撤下","Withdrawn")}
     items = db.execute(f"""SELECT id,name,state,website,owner,owner_name,owner_url,owner_avatar,kind,revision FROM sponsor_logos
-        WHERE (owner=? OR ?) AND participant_duplicate=0
+        WHERE ((owner=? AND kind='participant') OR ?) AND participant_duplicate=0 AND state!='archived' AND ({eligible(db)})
         ORDER BY (state='pending') DESC, CASE WHEN state='approved' THEN 0 ELSE 1 END, kind, {DISPLAY_ORDER}""",
                        (uid,bool(admin))).fetchall()
     profiles = (submitter_profiles(db, {item[4] for item in items if not item[5] and not item[6]})
@@ -793,7 +817,7 @@ def handle(method, path, params, headers, db, row, lang, redirect):
     sections = "".join(f'<a href="{DESK}?view={selected}{"&amp;kind=" + key if key else ""}"'
                        f'{(" aria-current=page" if key == partition else "")}>'
                        f'{tr(*KINDS[key]["heading"]) if key else tr("全部分区","All sections")}</a>'
-                       for key in ("", *KINDS))
+                       for key in ("", *KINDS) if admin or key == "participant")
     heading = tr("管理员审核","Administrator review") if admin else tr("我的投稿","My submissions")
     section_label = tr("分区","Section")
     queue = [f'<section class="card queue"><h2>{heading}</h2><nav class="filters" aria-label="{heading}">{tabs}</nav>'
@@ -813,8 +837,7 @@ def handle(method, path, params, headers, db, row, lang, redirect):
                      '<div id="sponsor-sort-list">')
     if not shown:
         queue.append(f'<p class="empty">{tr("暂无符合条件的投稿。","No submissions in this view.")}</p>')
-    actions = {"approved":tr("通过","Approve"),"rejected":tr("拒绝","Reject"),"withdrawn":tr("撤下","Withdraw"),
-               "move":tr("更改分区","Change section")}
+    actions = {"approved":tr("通过","Approve"),"rejected":tr("拒绝","Reject"),"withdrawn":tr("撤下","Withdraw")}
     for i, name, state, website, owner, owner_name, owner_url, owner_avatar, row_kind, revision in shown:
         item_kind = kind_param(row_kind)
         queue.append(f'<article class="submission" data-sponsor-id="{i}">' if sorting else '<article class="submission">')
@@ -831,13 +854,11 @@ def handle(method, path, params, headers, db, row, lang, redirect):
                      f'<span class="status {state}">{labels[state]}</span>'
                      f'<span class="partition">{tr(*KINDS[item_kind]["heading"])}</span>{link}{submitter}</div>')
         if admin and state in ("pending","approved"):
-            buttons = ("approved","rejected") if state == "pending" else ("withdrawn","move")
-            choices = "".join(f'<option value="{key}"{" selected" if key == item_kind else ""}>{tr(*meta["heading"])}</option>'
-                              for key, meta in KINDS.items())
+            buttons = ("approved","rejected") if state == "pending" else ("withdrawn",)
             queue.append(f'<form class="review" method="post" action="{DESK}/review">{csrf}'
                          f'<input type="hidden" name="id" value="{i}">'
                          f'<input type="hidden" name="revision" value="{revision}">'
-                         f'<label>{section_label} <select name="kind">{choices}</select></label>')
+                         f'<input type="hidden" name="kind" value="{item_kind}">')
             for value in buttons:
                 style = "primary" if value == "approved" else "danger"
                 queue.append(f'<button class="{style}" name="decision" value="{value}">{actions[value]}</button>')
