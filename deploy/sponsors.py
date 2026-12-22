@@ -494,7 +494,7 @@ def settings_page(status, lang, title, content):
     html = f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#f5f2e9"><script src="/theme.js"></script>
-<title>{title} · {back}</title><link rel="stylesheet" href="{STYLE}"><script src="{SCRIPT}?v=donate2" defer></script>
+<title>{title} · {back}</title><link rel="stylesheet" href="{STYLE}"><script src="{DESK}/form-script" defer></script>
 <link rel="icon" href="{icon}"></head><body>
 <header><div class="shell masthead"><a href="/?lang={lang}">
 <img src="{icon}" width="40" height="40" alt=""><span>{back}</span></a>{toggle_btn}</div></header>
