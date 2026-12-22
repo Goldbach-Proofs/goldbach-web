@@ -22,7 +22,7 @@ def setup(db):
         ON participant_payments(afdian_user_id, created_at, out_trade_no)''')
 
 
-def checkout_url(db, uid):
+def checkout_url(db, uid, name):
     """Keep a stable reference across refreshes and concurrent tabs."""
     if not uid:
         raise ValueError('sign-in required')
@@ -30,7 +30,7 @@ def checkout_url(db, uid):
                   ON CONFLICT(owner) DO NOTHING''', (uid, 'GB' + secrets.token_hex(15)))
     code = db.execute('SELECT code FROM participant_checkouts WHERE owner=?', (uid,)).fetchone()[0]
     return 'https://ifdian.net/order/create?' + urlencode({
-        'plan_id': PLAN_ID, 'product_type': 0, 'month': 1, 'custom_order_id': code, 'remark': code,
+        'plan_id': PLAN_ID, 'product_type': 0, 'month': 1, 'custom_order_id': code, 'remark': name,
     })
 
 
