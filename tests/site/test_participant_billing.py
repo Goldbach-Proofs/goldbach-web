@@ -22,12 +22,13 @@ class ParticipantBillingTests(unittest.TestCase):
                           plan_id=billing.PLAN_ID, total_amount='5.00', custom_order_id=self.code)
 
     def checkout(self, owner):
-        url = urlsplit(billing.checkout_url(self.db, owner))
+        url = urlsplit(billing.checkout_url(self.db, owner, '测试单位'))
         self.assertEqual(url.netloc, 'ifdian.net')
         args = parse_qs(url.query)
         self.assertEqual(args['plan_id'], ['e6132aa6fdd011f1891b525400c8052f'])
         self.assertEqual(args['product_type'], ['0'])
-        self.assertEqual(args['remark'], args['custom_order_id'])
+        self.assertEqual(args['remark'], ['测试单位'])
+        self.assertNotEqual(args['remark'], args['custom_order_id'])
         return args['custom_order_id'][0]
 
     def confirm(self, **changes):
@@ -43,7 +44,7 @@ class ParticipantBillingTests(unittest.TestCase):
         donations.store_orders(self.db, [self.order], source='webhook', confirmed=False)
         self.plan(self.deadline)
         self.assertEqual(billing.expires_at(self.db, 'alice'), 0)
-        self.confirm()
+        self.confirm(remark='测试单位')
         donations.store_sponsors(self.db, [dict(user={'user_id': self.payer}, sponsor_plans=[],
                                                current_plan=dict(plan_id='other', expire_time=self.deadline))])
         self.assertEqual(billing.expires_at(self.db, 'alice'), 0)

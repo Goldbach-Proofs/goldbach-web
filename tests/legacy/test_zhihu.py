@@ -584,14 +584,19 @@ class ZhihuLinkTests(unittest.TestCase):
         path = sponsors.DESK + "/checkout"
         page = self.request("GET", sponsors.DESK, {}, user)[2].decode()
         self.assertIn(f'action="{path}"', page)
+        self.assertIn('前往爱发电捐助', page)
+        self.assertIn('单位全称', page)
         self.assertEqual(self.request("POST", path, {}, user)[0], 403)
+        for name in ('   ', '甲'*81, 'A\nB'):
+            self.assertEqual(self.request('POST', path, {'csrf':csrf, 'name':name}, user)[0], 400)
         with closing(sqlite3.connect(self.app.db)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM participant_checkouts").fetchone()[0], 0)
-        status, headers, _ = self.request("POST", path, {"csrf": csrf}, user)
+        status, headers, _ = self.request("POST", path, {"csrf": csrf, "name": " 测试单位 & A+B "}, user)
         self.assertEqual(status, 303)
         url = urlsplit(headers["Location"])
         self.assertEqual((url.scheme, url.netloc, url.path), ("https", "ifdian.net", "/order/create"))
         query = parse_qs(url.query)
+        self.assertEqual(query['remark'], ['测试单位 & A+B'])
         self.assertEqual(query["plan_id"], ["e6132aa6fdd011f1891b525400c8052f"])
         with closing(sqlite3.connect(self.app.db)) as db:
             self.assertEqual(db.execute("SELECT owner,code FROM participant_checkouts").fetchall(),
@@ -622,11 +627,18 @@ class ZhihuLinkTests(unittest.TestCase):
         self.subscribe("456")  # Another account's subscription must not unlock this form.
         page = self.request("GET", desk, {}, user)[2].decode()
         self.assertNotIn('id="logo-upload"', page)
+        draft = page.split('id="participant-draft"')[1].split('</form>')[0]
+        for field in ('name', 'website', 'logo'):
+            self.assertLess(draft.index(f'name="{field}"'), draft.index('前往爱发电捐助'))
+        status_path = desk + '/subscription-status'
+        self.assertEqual(self.request('POST', status_path, {}, user)[0], 403)
+        self.assertEqual(self.request('POST', status_path, {'csrf': csrf}, user)[2], b'{"active": false}')
         self.assertIn("订阅", page)
         for kind in ("participant", "sponsor"):
             self.assertEqual(self.request("POST", desk + "/upload", {**fields, "kind": kind}, user)[0], 403)
         self.assertNotIn("Paid Lab", pending())
         self.subscribe("123")
+        self.assertEqual(self.request('POST', status_path, {'csrf': csrf}, user)[2], b'{"active": true}')
         with closing(sqlite3.connect(self.app.db)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM sponsor_logos").fetchone()[0], 0)
         self.assertIn(b'id="logo-upload"', self.request("GET", desk, {}, user)[2])

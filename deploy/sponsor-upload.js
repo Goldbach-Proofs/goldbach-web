@@ -1,11 +1,48 @@
-const logoForm = document.querySelector('#logo-upload');
+const logoForm = document.querySelector('#logo-upload, #participant-draft');
 if (logoForm) {
   const input = logoForm.elements.logo;
   const feedback = logoForm.querySelector('[role="alert"]');
   const button = logoForm.querySelector('button');
   const zh = document.documentElement.lang === 'zh';
-  const label = button.textContent;
+  let label = button.textContent;
   const t = (chinese, english) => zh ? chinese : english;
+  const checkout = document.querySelector('#participant-checkout');
+  let paid = !checkout;
+  let checking = false;
+  let timer;
+  let attempts = 0;
+
+  async function checkPayment() {
+    if (checking || paid) return;
+    checking = true;
+    const status = logoForm.querySelector('[role="status"]');
+    try {
+      const result = await fetch('/auth/zhihu/sponsors/subscription-status', {
+        method: 'POST', body: new URLSearchParams({csrf: logoForm.elements.csrf.value}),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!result.ok) throw new Error();
+      if ((await result.json()).active === true) {
+        paid = true;
+        clearInterval(timer);
+        logoForm.querySelector('[data-refresh]').hidden = true;
+        status.textContent = t('捐助已确认，请核对资料并提交审核。', 'Donation confirmed. Check your details and submit for review.');
+        label = t('提交审核', 'Submit for review');
+        button.textContent = label;
+      } else {
+        status.textContent = t('尚未确认到账。已捐助请稍候几分钟，勿重复捐助。如仍未确认，请在爱发电私信创作者核对订单。', 'Payment is pending. If already paid, wait a few minutes or message the creator on Afdian. Do not pay twice.');
+      }
+    } catch {
+      status.textContent = t('暂时无法确认，请稍后刷新捐助状态。', 'Unable to confirm. Check the donation status again later.');
+    } finally {
+      checking = false;
+    }
+  }
+  if (checkout) {
+    button.disabled = false;
+    logoForm.querySelector('[data-refresh]').addEventListener('click', checkPayment);
+    window.addEventListener('focus', checkPayment);
+  }
 
   function showError(message, signIn = false) {
     feedback.textContent = message;
@@ -31,6 +68,20 @@ if (logoForm) {
   logoForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     if (button.disabled || !validSize()) return;
+    if (!paid) {
+      const name = logoForm.elements.namedItem('name').value.trim();
+      if (!name) return showError(t('请填写单位全称。', 'Enter the organization name.'));
+      checkout.elements.namedItem('name').value = name;
+      checkout.requestSubmit();
+      logoForm.querySelector('[role="status"]').textContent = t('请在新页面完成捐助，再回到本页提交审核。', 'Donate in the new tab, then return here to submit for review.');
+      clearInterval(timer);
+      attempts = 0;
+      timer = setInterval(() => {
+        if (++attempts >= 24) clearInterval(timer);
+        if (!document.hidden) checkPayment();
+      }, 30000);
+      return;
+    }
     button.disabled = true;
     button.textContent = t('正在提交…', 'Submitting…');
     const fallback = t('提交未完成，请检查连接后重试。', 'Submission incomplete. Check your connection and retry.');
