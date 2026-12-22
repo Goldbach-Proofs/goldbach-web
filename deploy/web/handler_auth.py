@@ -2,6 +2,7 @@
 
 import sqlite3
 import time
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from . import community_submissions, image_cdn, library
 from .metrics import read_body_chunk
@@ -21,6 +22,10 @@ else:
 class AuthAndSponsorMixin:
     def zhihu_request(self, path, query=""):
         app = self.APP
+        if self.command == 'GET' and path == sponsors.DESK + '/form-script':
+            # Serve the exact form logic from this backend slot, independent of the public static site.
+            body = Path(sponsors.__file__).with_name('sponsor-upload.js').read_bytes()
+            return self.oauth_response(path, (200, {'Content-Type': 'text/javascript; charset=utf-8'}, body))
         if self.command == "HEAD":
             return self.reply(405, b"{}")
         if self.command == "GET" and path == sponsors.DESK + "/upload-limit":
