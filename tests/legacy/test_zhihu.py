@@ -584,14 +584,19 @@ class ZhihuLinkTests(unittest.TestCase):
         path = sponsors.DESK + "/checkout"
         page = self.request("GET", sponsors.DESK, {}, user)[2].decode()
         self.assertIn(f'action="{path}"', page)
+        self.assertIn('前往爱发电捐助', page)
+        self.assertIn('单位全称', page)
         self.assertEqual(self.request("POST", path, {}, user)[0], 403)
+        for name in ('   ', '甲'*81, 'A\nB'):
+            self.assertEqual(self.request('POST', path, {'csrf':csrf, 'name':name}, user)[0], 400)
         with closing(sqlite3.connect(self.app.db)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM participant_checkouts").fetchone()[0], 0)
-        status, headers, _ = self.request("POST", path, {"csrf": csrf}, user)
+        status, headers, _ = self.request("POST", path, {"csrf": csrf, "name": " 测试单位 & A+B "}, user)
         self.assertEqual(status, 303)
         url = urlsplit(headers["Location"])
         self.assertEqual((url.scheme, url.netloc, url.path), ("https", "ifdian.net", "/order/create"))
         query = parse_qs(url.query)
+        self.assertEqual(query['remark'], ['测试单位 & A+B'])
         self.assertEqual(query["plan_id"], ["e6132aa6fdd011f1891b525400c8052f"])
         with closing(sqlite3.connect(self.app.db)) as db:
             self.assertEqual(db.execute("SELECT owner,code FROM participant_checkouts").fetchall(),

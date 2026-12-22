@@ -624,7 +624,10 @@ def handle(method, path, params, headers, db, row, lang, redirect):
                     "SELECT 1 FROM sponsor_logos WHERE owner=? AND kind='participant' AND access_type='legacy' AND participant_duplicate=0",
                     (uid,)).fetchone():
                 return redirect(desk_link(entry, lang))
-            return redirect(billing.checkout_url(db, uid))
+            name = params.get('name', '').strip()
+            if not 1 <= len(name) <= 80 or not name.isprintable():
+                return msg(400, tr('请填写 1–80 字的单位全称。', 'Enter the full organization name (1–80 characters).'))
+            return redirect(billing.checkout_url(db, uid, name))
         if path == DESK+"/upload":
             editing = "id" in params
             if editing and (entry != "participant" or not re.fullmatch(r"[1-9][0-9]{0,15}", params["id"])):
@@ -777,10 +780,11 @@ def handle(method, path, params, headers, db, row, lang, redirect):
     upload = (f'<section class="card upload"><h2>{upload_heading}</h2>'
               f'<nav class="filters" aria-label="{tr("投稿分区","Submission section")}">{section_links}</nav>')
     if not can_submit:
-        upload += (f'<p>{tr("请先订阅爱发电「登记挂上参与单位 Logo」方案。付款确认后可提交资料，审核通过后展示。", "Subscribe to the Afdian plan 登记挂上参与单位 Logo to submit. Publication requires approval.")}</p>'
-                   f'<p class="hint">{tr("请使用下方专属链接并保留预填留言。支付后如未立即更新，请稍后刷新，勿重复付款。", "Use your personal link below and keep the prefilled message. If confirmation is delayed, refresh later instead of paying again.")}</p>'
-                   f'<form method="post" action="{DESK}/checkout" target="_blank" rel="noopener noreferrer">{csrf}'
-                   f'<button class="primary">{tr("前往爱发电订阅", "Subscribe on Afdian")} ↗</button></form>'
+        upload += (f'<p>{tr("填写单位全称后，系统会将它自动填入爱发电留言。请通过下方按钮订阅「登记挂上参与单位 Logo」方案，审核通过后在订阅有效期内展示。", "Your organization name will be prefilled in the Afdian message. Subscribe to the designated plan below. Approved logos appear while the subscription is active.")}</p>'
+                   f'<form method="post" action="{DESK}/checkout" target="_blank" rel="noopener">{csrf}'
+                   f'<label>{tr("单位全称", "Full organization name")} <input name="name" maxlength="80" required></label>'
+                   f'<button class="primary">{tr("前往爱发电捐助", "Donate on Afdian")} ↗</button></form>'
+                   f'<p class="hint">{tr("捐助后请稍候几分钟，再刷新状态并提交 Logo。若仍未确认，请通过爱发电私信创作者核对订单，请勿重复捐助。", "After donating, wait a few minutes and refresh to submit your logo. If still unconfirmed, message the creator on Afdian to check your order before paying again.")}</p>'
                    f'<a href="{escape(desk_link(entry, lang))}">{tr("刷新订阅状态", "Refresh subscription status")}</a></section>')
     else:
         upload += (

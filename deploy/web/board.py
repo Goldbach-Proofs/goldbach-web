@@ -21,7 +21,6 @@ else:
     from landau import exponent_record
     import reductions
 
-from . import battle_ratings
 from .dep_overlay import _reaches
 from .share import RANKINGS_PAGE_SIZE, _store_rankings_snapshot, attach_zhihu_profiles
 
@@ -44,17 +43,17 @@ TASK_DETAIL_FIELDS = (
     "depends_on", "unproved_deps", "readiness", "blocking_count", "reduction_progress",
     "static_reductions", "cut_imports", "cuts", "cut_origin",
     "takes_cuts", "cut_reason", "claims_closed_reason", "depth", "reductions_live", "refutation", "assembly",
-    "hard_flag", "rating_summary", "battle_rating",
+    "hard_flag", "rating_summary",
 )
 BOARD_TASK_FIELDS = (
     "plain_statement", "route_id", "route_parent", "track", "program", "role", "depends_on",
     "parallel", "challenge_only", "answer_review", "reward_pool", "claims_closed_reason",
-    "hard_flag", "rating_summary", "battle_rating",
+    "hard_flag", "rating_summary",
 )
 AVAILABLE_TASK_FIELDS = (
     "id", "answer_review", "plain_statement", "track", "role",
     "challenge_only", "takes_cuts", "cut_reason", "brief",
-    "depends_on", "unproved_deps", "reduction_progress", "hard_flag", "rating_summary", "battle_rating",
+    "depends_on", "unproved_deps", "reduction_progress", "hard_flag", "rating_summary",
 )
 
 
@@ -848,12 +847,9 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
             },
         }
     tracks_extra = {}
-    tracks_for_rating = None
     if desk is app.DESK:
         merged_tracks, tracks_rev = goldbach_tracks(app)
-        tracks_for_rating = merged_tracks
         tracks_extra = {"tracks": merged_tracks, "tracks_revision": tracks_rev}
-    battle_ratings.attach_desk_battle_ratings(gaps, desk_slug=desk.slug, tracks=tracks_for_rating)
     return {
         **extra,
         "catalogue_revision": app.RELEASE_SHA,
@@ -933,11 +929,6 @@ def task_detail(desk, gap_id):
             **summary,
             **desk.pool_summary(conn, gap),
         }
-        if "battle_rating" not in detail:
-            detail["battle_rating"] = battle_ratings.rate_task(
-                {**gap, "resolved": resolved},
-                desk_slug=desk.slug,
-            )
         extra_proofs = desk.additional_proofs_for(conn, gap_id)
         if extra_proofs:
             detail["additional_proofs"] = extra_proofs
@@ -1659,7 +1650,6 @@ def task_page(primary_desk, desk, data, query, *, cache=None):
     program = query.get("program")
     q = query.get("q", "").strip().lower()
     state = query.get("state", "all")
-    rarity = query.get("rarity", "all").strip().upper()
     focus = query.get("focus")
     limit = int(query.get("limit", "24"))
     page = int(query.get("page", "1"))
@@ -1700,8 +1690,6 @@ def task_page(primary_desk, desk, data, query, *, cache=None):
             return not gap["proved"] and (not route or not (gap.get("resolved") or gap.get("refutation")))
 
         source = [gap for gap in source if keep(gap)]
-    if rarity and rarity != "ALL":
-        source = [gap for gap in source if (gap.get("battle_rating") or {}).get("rarity") == rarity]
     if q:
         source = [
             gap for gap in source

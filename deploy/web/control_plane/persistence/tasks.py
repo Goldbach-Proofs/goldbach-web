@@ -8,7 +8,7 @@ import sqlite3
 import time
 from typing import Any
 
-from ... import battle_ratings, impact as impact_score
+from ... import impact as impact_score
 from .. import _task_batch, _task_reads, policy, task_ratings, verification
 from ..errors import StoreError
 from .schema import _conn_has_hard_flag_tables
@@ -100,23 +100,6 @@ class TaskMixin:
             "updated_at": row["updated_at"],
             "hard_flag": hard_flag,
         }
-        route_id_str = str(row["route_id"] or "")
-        track_val = str(
-            meta.get("track")
-            or (
-                ""
-                if (
-                    row["desk"] == "goldbach"
-                    and route_id_str in ("", "default")
-                    and str(row["origin"] or "") == "seed"
-                )
-                else (route_id_str or "default")
-            )
-        )
-        task_dict["battle_rating"] = battle_ratings.rate_task(
-            {**task_dict, "track": track_val},
-            desk_slug=task_dict["desk"],
-        )
         return task_dict
 
     def list_tasks(
