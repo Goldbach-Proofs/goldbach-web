@@ -39,7 +39,7 @@ TASK_SUMMARY_FIELDS = frozenset({
     "id", "track", "role", "challenge_only", "takes_cuts", "cut_reason",
     "points", "reported_users", "active_claims", "pending_verifications",
     "readiness", "blocking_count", "statement_chars", "statement_preview",
-    "hard_flag", "battle_rating",
+    "hard_flag",
 })
 TASK_CLI_UPGRADE = (
     "Install the latest wheel from https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest, run goldbach-cli doctor, then use goldbach-cli tasks --compact "
@@ -578,7 +578,7 @@ class GetRoutesMixin:
     def _get_api_board(self, desk, path, url):
         app = self.APP
         params = parse_qs(url.query, keep_blank_values=True)
-        allowed = {"route", "panel", "program", "state", "rarity", "q", "lang", "page", "limit", "focus"} if path == "/api/task-page" else set()
+        allowed = {"route", "panel", "program", "state", "q", "lang", "page", "limit", "focus"} if path == "/api/task-page" else set()
         if path == "/api/catalogue-status":
             allowed = {"view", "known_manifest"}
         if path == "/api/overview":
@@ -594,7 +594,6 @@ class GetRoutesMixin:
         if (
             query.get("lang", "en") not in {"en", "zh"}
             or query.get("state", "all") not in {"all", "open", "target", "proved", "progress", "available", "chain"}
-            or query.get("rarity", "all").lower() not in {"all", "ur", "ssr", "sr", "r", "n"}
             or not re.fullmatch(r"[1-9][0-9]{0,5}", query.get("page", "1"))
             or not re.fullmatch(r"[1-9][0-9]?", query.get("limit", "24"))
             or int(query.get("limit", "24")) > 48
