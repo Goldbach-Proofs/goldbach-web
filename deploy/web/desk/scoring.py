@@ -48,6 +48,7 @@ class ScoringMixin:
         source = ("main.goldbach_leases l LEFT JOIN main.goldbach_resolution_targets USING (desk, gap)"
                   if sitewide else "goldbach_leases l LEFT JOIN goldbach_resolution_targets USING (gap)")
         desk_column = "l.desk, " if sitewide else ""
+        desk_select = "desk, " if sitewide else ""
         desk_partition = "desk, " if sitewide else ""
         return f"""
         WITH accepted_raw AS (
@@ -66,7 +67,7 @@ class ScoringMixin:
                 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
             )
         ), qualified AS (
-            SELECT target_key, gap, handle, github_uid, model, harness, pr, head, finished_at,
+            SELECT {desk_select}target_key, gap, handle, github_uid, model, harness, pr, head, finished_at,
                    CASE WHEN position=1 THEN locked_points
                         ELSE MAX(1, CAST(locked_points AS INTEGER) / 2) END AS points,
                    position,
@@ -123,7 +124,11 @@ class ScoringMixin:
                 SELECT COALESCE(SUM(points), 0) FROM display_heartbeat_credits
                 WHERE desk = ? AND github_uid = ? AND credited_at <= ?
             """, (self.slug, github_uid, now)).fetchone()
-        return earned + heartbeat
+        from .. import impact as impact_score
+        impact_earned = impact_score.user_total(
+            raw_core(conn), github_uid, now, desk=getattr(conn, "desk_slug", None)
+        )
+        return earned + impact_earned + heartbeat
 
     def _site_credits(self, core, now, github_uid=None):
         # Rank before filtering so anonymous first solvers still count.
@@ -156,9 +161,11 @@ class ScoringMixin:
                 SELECT COALESCE(SUM(points), 0) FROM display_heartbeat_credits
                 WHERE github_uid = ? AND credited_at <= ?
             """, (github_uid, now)).fetchone()
-        return earned + heartbeat
+        from .. import impact as impact_score
+        impact_earned = impact_score.user_total(core, github_uid, now)
+        return earned + impact_earned + heartbeat
 
-    def site_rankings(self, now):
+    def _site_rankings_from_core(self, core, now):
         boards = {"all_time": {}, "hour": {}}
         names = {}
 
@@ -177,37 +184,52 @@ class ScoringMixin:
                 row["heartbeat_points"] += heartbeat
                 row["latest_accepted_at"] = max(at, row["latest_accepted_at"])
 
-        with self.transaction() as conn:
-            for uid, handle, at, num, den, proofs, cuts in self._site_credits(raw_core(conn), now):
-                add(uid, handle, at, Fraction(num, den), proofs, cuts)
-            from .. import impact as impact_score
-            impact_totals = impact_score.site_totals(raw_core(conn), now)
-            for uid, item in impact_totals.items():
-                for mode, board in boards.items():
-                    amount = item["total"] if mode == "all_time" else item["hour"]
-                    count = item["count"] if mode == "all_time" else item["hour_count"]
-                    if mode == "hour" and not count:
-                        continue
-                    row = board.get(uid)
-                    if row is None:
-                        add(uid, item["handle"], item["latest"], 0)
-                        row = board[uid]
-                    row["points"] += amount
-                    row["impact_points"] = row.get("impact_points", 0) + amount
-                    row["impact_rewards"] = row.get("impact_rewards", 0) + count
-                    row["latest_accepted_at"] = max(row["latest_accepted_at"], item["latest"])
+        for uid, handle, at, num, den, proofs, cuts in self._site_credits(core, now):
+            add(uid, handle, at, Fraction(num, den), proofs, cuts)
+        from .. import impact as impact_score
+        impact_totals = impact_score.site_totals(core, now)
+        for uid, item in impact_totals.items():
+            for mode, board in boards.items():
+                amount = item["total"] if mode == "all_time" else item["hour"]
+                count = item["count"] if mode == "all_time" else item["hour_count"]
+                if mode == "hour" and not count:
+                    continue
+                row = board.get(uid)
+                if row is None:
+                    add(uid, item["handle"], item["latest"], 0)
+                    row = board[uid]
+                row["points"] += amount
+                row["impact_points"] = row.get("impact_points", 0) + amount
+                row["impact_rewards"] = row.get("impact_rewards", 0) + count
+                row["latest_accepted_at"] = max(row["latest_accepted_at"], item["latest"])
+        return boards, names
+
+    def _finalize_site_rankings(self, boards, names, now):
+        def add_heartbeat(uid, handle, at, points):
+            names[uid] = max(names.get(uid, (at, handle)), (at, handle))
+            for mode, board in boards.items():
+                if mode == "hour" and at < now - 3600:
+                    continue
+                row = board.setdefault(uid, dict(points=0, accepted=0, cuts=0,
+                                                 heartbeat_points=0, latest_accepted_at=at))
+                row.setdefault("impact_points", 0)
+                row.setdefault("impact_rewards", 0)
+                row["points"] += points
+                row["heartbeat_points"] += points
+                row["latest_accepted_at"] = max(at, row["latest_accepted_at"])
+
         with self.three_db_lifecycle.activity_reader() as db:
             for uid, handle, at, points in db.execute("""
                 SELECT github_uid, handle, MAX(credited_at), SUM(points)
                 FROM display_heartbeat_credits WHERE credited_at <= ? AND github_uid > 0
                 GROUP BY github_uid, handle, CASE WHEN credited_at >= ? THEN 1 ELSE 0 END
             """, (now, now - 3600)):
-                add(uid, handle, at, points, heartbeat=points)
+                add_heartbeat(uid, handle, at, points)
 
         result = {}
         for mode, board in boards.items():
             rows = [dict(row, handle=names[uid][1]) for uid, row in board.items()
-            if row["points"] > 0 or row["accepted"] or row["cuts"] or row.get("impact_points", 0) > 0]
+                    if row["points"] > 0 or row["accepted"] or row["cuts"] or row.get("impact_points", 0) > 0]
             rows.sort(key=lambda r: (-r["points"], -r["accepted"], -r["latest_accepted_at"], r["handle"]))
             for row in rows:
                 row["points"] = float(row["points"])
@@ -215,6 +237,58 @@ class ScoringMixin:
                 row["impact_rewards"] = int(row.get("impact_rewards", 0))
             result[mode] = rows
         return result
+
+    def _site_agent_rankings_from_core(self, core, now):
+        rows = core.execute(f"""
+            {self.qualified_acceptances_cte(sitewide=True)}
+            , credited AS (
+                SELECT desk, model, harness, points, pr, head, 1 AS accepted, 0 AS cuts,
+                       NULL AS pool, target_key
+                FROM qualified WHERE actor_pos = 1
+                UNION ALL
+                SELECT desk, model, harness, credit, pr, head, 1, 0, reward_pool_id, NULL
+                FROM main.posted_reward_shares WHERE credited_at <= ?
+                UNION ALL
+                SELECT l.desk, l.model, l.harness, {reductions.CREDIT_POINTS}, l.pr, l.head,
+                       0, 1, NULL, NULL
+                FROM main.desk_reductions AS r
+                JOIN main.goldbach_leases AS l ON l.desk = r.desk AND l.run_id = r.run
+                WHERE l.kind = 'cut' AND l.verdict = 'ACCEPTED' AND r.reason IS NULL
+                  AND EXISTS (SELECT 1 FROM main.cut_premises AS p WHERE p.desk = r.desk AND p.run = r.run)
+                  AND l.finished_at <= ?
+            )
+            SELECT model, harness, points,
+                   CASE WHEN harness = 'other' THEN pr END AS pr,
+                   CASE WHEN harness = 'other' THEN head END AS head,
+                   accepted, cuts, pool, target_key, desk
+            FROM credited WHERE model != 'unknown' OR harness != 'unknown'
+        """, (now, now, now))
+        scoped = (
+            (model, tool, points, pr, head, accepted, cuts,
+             None if pool is None else (desk, pool),
+             None if target is None else (desk, target))
+            for model, tool, points, pr, head, accepted, cuts, pool, target, desk in rows
+        )
+        return self._agent_totals(scoped)
+
+    def site_rankings(self, now):
+        with self.transaction() as conn:
+            boards, names = self._site_rankings_from_core(raw_core(conn), now)
+        return self._finalize_site_rankings(boards, names, now)
+
+    def site_agent_rankings(self, now):
+        with self.transaction() as conn:
+            return self._site_agent_rankings_from_core(raw_core(conn), now)
+
+    def site_public_status(self, now):
+        with self.transaction() as conn:
+            core = raw_core(conn)
+            boards, names = self._site_rankings_from_core(core, now)
+            agent_rankings = self._site_agent_rankings_from_core(core, now)
+        return {
+            "rankings": self._finalize_site_rankings(boards, names, now),
+            "agent_rankings": agent_rankings,
+        }
 
     @classmethod
     def agent_rankings(cls, conn, now):

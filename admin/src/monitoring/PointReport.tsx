@@ -9,7 +9,7 @@ import { base, type Filters, HandleSearch, signed, TimeNote, Trend } from './sha
 const ledgers = {platform:'平台计分', desk:'研究桌贡献', impact:'影响分', heartbeat:'心跳积分'}
 type Ledger = keyof typeof ledgers
 const notes:Record<Ledger,string> = {
-  platform:'按完成时间统计已通过的提交和已批准的难题奖励。同步至研究桌的奖励请勿重复累加。',
+  platform:'提交按通过完成时间入账，难题奖励按批准时间入账。跨日审核会与活跃日报的提交日获分产生差额。',
   desk:'按单桌核算首解、独立解、奖池分摊、切分和调账。调账含同步的难题奖励。',
   impact:'按入账日统计已结算的引用奖励。历史待确认作者不计入已发放积分。',
   heartbeat:'仅统计展示任务产生的小时心跳奖励。',
@@ -67,6 +67,7 @@ function PointRows({range, handle, setHandle, ledger, desk, mode}:Selection) {
   const data = query.data
   if(!data) return <State {...query} retry={query.reload}/>
   return <>
+    <div className="monitor-hint">{data.days[0]?.day} 至 {data.days.at(-1)?.day} UTC · 积分按入账日统计，表内时间为北京时间。积分与模型用量、流量费用分别核算。</div>
     <div className="stats">
       <Stat label="累计发放" icon={ArrowUpRight} value={signed(data.issued)} foot={ledgers[ledger]+' · 区间正向积分'} color={1}/>
       <Stat label="累计扣减" icon={ArrowDownLeft} value={signed(data.deducted)} foot={'零分记录 '+num(data.zeros)+' 笔'} color={3}/>

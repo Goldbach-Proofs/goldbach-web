@@ -601,6 +601,66 @@ class DynamicDeskThreeDbAndReverseTests(unittest.TestCase):
             with desk.transaction() as conn:
                 self.assertEqual(desk.site_wallet_earnings(raw_core(conn), 11, 10000), data['all_time'][0]['points'])
 
+    def test_site_agent_rankings_across_desks(self):
+        from deploy.desk import Desk
+        from deploy.web.share import SiteRankings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work, snapshot, _ = self._build_three_db_fixture(Path(tmp).resolve())
+            task = json.loads((snapshot / 'gaps.json').read_bytes())['gaps'][0]
+            desk = Desk.from_three_db(work, [task], b'test-secret')
+            with closing(sqlite3.connect(work / convert.CORE)) as db, db:
+                db.execute("UPDATE desks SET visibility='public' WHERE slug='erdos'")
+                for desk_slug, gap_id in (
+                    ('goldbach', 'SHARED-GAP'),
+                    ('erdos', 'SHARED-GAP'),
+                    ('erdos', 'ERDOS-2'),
+                    ('erdos', 'ERDOS-3'),
+                    ('goldbach', 'FUTURE-1'),
+                ):
+                    db.execute("""
+                        INSERT INTO lifecycle_cut_tasks(desk, id, statement_sha256, status, task_rev)
+                        VALUES (?, ?, 'hash', 'open', 1)
+                    """, (desk_slug, gap_id))
+                    db.execute(
+                        "INSERT INTO goldbach_task_openings(desk, gap, opened_at) VALUES (?, ?, 1)",
+                        (desk_slug, gap_id),
+                    )
+                db.executemany("""
+                    INSERT INTO goldbach_leases
+                    (desk, lease_seq, token_hash, gap, task_rev, statement_sha256, handle, github_uid,
+                     ip_key, claimed_at, expires_at, absolute_expires_at,
+                     run_id, finished_at, verdict, points, model, harness, kind)
+                    VALUES (?, ?, ?, ?, 1, 'hash', ?, ?, 'net', 1, 2, 3, ?, ?, 'ACCEPTED', ?, ?, ?, 'prove')
+                """, [
+                    ('goldbach', 1, 'th1', 'SHARED-GAP', 'alice', 11, 101, 5000, 30, 'gpt-5.2', 'codex'),
+                    ('erdos', 1, 'th2', 'SHARED-GAP', 'alice', 11, 102, 6000, 50, 'gpt-5.2', 'codex'),
+                    ('erdos', 2, 'th3', 'ERDOS-2', 'bob', 12, 103, 7000, 40, 'claude-opus-4-6', 'claude-code'),
+                    ('erdos', 3, 'th4', 'ERDOS-3', 'alice', 11, 104, 8000, 10, 'gpt-5.4', 'codex'),
+                    ('goldbach', 2, 'th5', 'FUTURE-1', 'carol', 13, 105, 10001, 999, 'gemini-2.5-pro', 'gemini-cli'),
+                ])
+            agents = desk.site_agent_rankings(10000)
+            self.assertEqual(agents['proofs'], 4)
+            self.assertEqual(
+                [(row['name'], row['points'], row['accepted']) for row in agents['models']],
+                [('gpt-5.2', 80, 2), ('claude-opus-4-6', 40, 1), ('gpt-5.4', 10, 1)],
+            )
+            self.assertEqual(
+                [(row['name'], row['points'], row['accepted']) for row in agents['providers']],
+                [('OpenAI', 90, 3), ('Anthropic', 40, 1)],
+            )
+            self.assertEqual(
+                [row['name'] for row in agents['providers'][0]['models']],
+                ['gpt-5.2', 'gpt-5.4'],
+            )
+            self.assertEqual(
+                [(row['name'], row['points'], row['accepted']) for row in agents['harnesses']],
+                [('codex', 90, 3), ('claude-code', 40, 1)],
+            )
+            with patch("deploy.web.share.time.time", return_value=10000):
+                site_status = SiteRankings(desk).public_status()
+            self.assertEqual(site_status['agent_rankings']['providers'], agents['providers'])
+
     def _boot_three_db_server(self, parent: Path, work: Path, snapshot_dir: Path, mod_name: str):
         state_dir = parent / "runtime-state"
         creds_dir = parent / "creds"

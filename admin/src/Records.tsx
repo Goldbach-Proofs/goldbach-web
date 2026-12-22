@@ -38,7 +38,7 @@ export default function Records() {
   const columns = sections[kind][1]
   return <div className="stack">
     {s && donation ? <div className="stats">
-      <Stat label="工作台在线人数" icon={UsersRound} value={num(s.online_handles)} foot={'最近 '+s.window_seconds+' 秒 · 跨桌去重'}/>
+      <Stat label="工作台在线账号" icon={UsersRound} value={num(s.online_handles)} foot={'最近 '+s.window_seconds+' 秒 · 跨桌去重'}/>
       <Stat label="活跃工作台实例" icon={Monitor} color={2} value={num(s.online_instances)} foot={num(s.desks.length)+' 张已挂载研究桌'}/>
       <Stat label="爱发电订单" icon={HeartHandshake} color={1} value={num(donation.orders)} foot={num(donation.sponsors)+' 位支持者'}/>
       <Stat label="待确认订单" icon={RefreshCw} color={3} value={num(donation.pending)}

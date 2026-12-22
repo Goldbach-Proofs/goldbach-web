@@ -118,16 +118,73 @@ test('proofs and both progress articles expand the image without overflowing', a
   const data = basePayload([]);
   await card.render(canvas, data);
   const h = canvas.height;
-  data.lemmas = [{desk: '孪生素数', brief: 'Lemma'.repeat(90), points: 13}];
+  data.lemmas = [
+    {desk: '孪生素数', brief: 'Lemma'.repeat(90), points: 12345.5},
+    {desk: '强哥德巴赫猜想', brief: 'Short', points: 13},
+  ];
   data.achievements = ['2026-12-14', '2026-12-08'].map(date =>
     ({date, title: 'T'.repeat(80), detail: '新进展'.repeat(40)}));
   await card.render(canvas, data);
   assert.ok(canvas.height > h + 500);
-  for (const value of ['孪生素数', '+13', '12.14', '12.08', '12,000', '9,000', '到百万人一起做数学']) {
+  for (const value of ['我的最佳战绩', '孪生素数', '+12,345.5 分', '+13 分', '12.14', '12.08', '12,000', '9,000', '到百万人一起做数学']) {
     assert.ok(canvas.draws.some(d => d.text === value), value);
   }
+  const bigScore = canvas.draws.find(d => d.text === '+12,345.5 分');
+  assert.ok(bigScore.width <= 148);
   for (const d of canvas.draws) {
     assert.ok(d.y < canvas.height / 2);
     if (d.text === 'T') assert.ok(d.x + d.width <= 846);
+  }
+
+  const enCanvas = makeCanvas();
+  await card.render(enCanvas, {
+    ...basePayload([]),
+    lang: 'en',
+    lemmas: [{desk: 'Goldbach', brief: 'Top proof', points: 1250}],
+  });
+  assert.ok(enCanvas.draws.some(d => d.text === 'My top proofs'));
+  assert.ok(enCanvas.draws.some(d => d.text === '+1,250 pts'));
+});
+
+test('card collection strip and per-proof rarity badges render cleanly without overflow', async () => {
+  const card = loadShareCard();
+  const zhCanvas = makeCanvas();
+  await card.render(zhCanvas, {
+    ...basePayload([]),
+    lang: 'zh',
+    card_summary: {
+      counts: { UR: 1, SSR: 2, SR: 5, R: 12, N: 0 },
+      total: 20,
+      highest_rarity: 'UR',
+      highest_power: 69,
+    },
+    lemmas: [
+      { desk: '强哥德巴赫猜想', brief: '对所有偶数 4≤n≤X 计数。公开基准为 Pintz。', points: 1587, rarity: 'SSR', power: 62 },
+      { desk: 'Erdős 问题集', brief: '乘积空间算术化归链', points: 480, rarity: 'UR', power: 69 },
+    ],
+  });
+  for (const expected of ['开卡战绩', 'UR', '×1', 'SSR', '×2', 'SR', '×5', 'R', '×12', '最高 UR', '+1,587 分']) {
+    assert.ok(zhCanvas.draws.some(d => d.text === expected), expected);
+  }
+  for (const d of zhCanvas.draws) {
+    assert.ok(d.y < zhCanvas.height / 2);
+  }
+
+  const enCanvas = makeCanvas();
+  await card.render(enCanvas, {
+    ...basePayload([]),
+    lang: 'en',
+    card_summary: {
+      counts: { UR: 12, SSR: 34, SR: 56, R: 178, N: 9 },
+      total: 289,
+      highest_rarity: 'UR',
+      highest_power: 72,
+    },
+    lemmas: [
+      { desk: 'Goldbach', brief: 'Major arc bound', points: 920, rarity: 'UR', power: 72 },
+    ],
+  });
+  for (const expected of ['Card deck', 'UR', '×12', 'SSR', '×34', 'SR', '×56', 'R', '×178', 'N', '×9']) {
+    assert.ok(enCanvas.draws.some(d => d.text === expected), expected);
   }
 });

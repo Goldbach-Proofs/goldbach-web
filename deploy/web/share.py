@@ -10,9 +10,11 @@ import time
 
 if __package__ and __package__.startswith("deploy."):
     from .. import qr, reductions
+    from . import battle_ratings
 else:
     import qr
     import reductions
+    from web import battle_ratings
 
 RANKINGS_PAGE_SIZE = 12
 RANKINGS_TTL = 10
@@ -178,7 +180,10 @@ class SiteRankings:
         self.desk = desk
 
     def public_status(self):
-        return {"rankings": self.desk.site_rankings(int(time.time())), "agent_rankings": {}}
+        now = int(time.time())
+        if hasattr(self.desk, "site_public_status"):
+            return self.desk.site_public_status(now)
+        return {"rankings": self.desk.site_rankings(now), "agent_rankings": {}}
 
 
 def rankings_page(cache, zhihu, desk, mode, offset, limit):
@@ -214,8 +219,8 @@ def share_site(index, lang):
     }
 
 
-def share_recent_lemmas(desk, handle, lang, limit=3):
-    """The contributor's most recent credited acceptances and re-verified proofs, with published briefs."""
+def share_top_lemmas(desk, handle, lang, limit=3):
+    """The contributor's highest-scoring credited acceptances and re-verified proofs, with published briefs."""
     now = int(time.time())
     with desk.transaction() as conn:
         rows = conn.execute(f"""
@@ -234,7 +239,7 @@ def share_recent_lemmas(desk, handle, lang, limit=3):
                   AND lower(ap.handle) = lower(?)
             )
             SELECT gap, finished_at, points FROM combined
-            ORDER BY finished_at DESC LIMIT ?
+            ORDER BY points DESC, finished_at DESC, gap ASC LIMIT ?
         """, (now, handle, now, handle, now, now, handle, limit)).fetchall()
         lemmas = []
         for row in rows:
@@ -253,17 +258,97 @@ def share_recent_lemmas(desk, handle, lang, limit=3):
     return lemmas
 
 
+share_recent_lemmas = share_top_lemmas
+
+
+def share_credited_gaps(desk, handle):
+    """Return `(gap_ids, cut_descriptors)` for a contributor on a desk in one transaction."""
+    now = int(time.time())
+    with desk.transaction() as conn:
+        rows = conn.execute(f"""
+            {desk.qualified_acceptances_cte()},
+            combined AS (
+                SELECT gap FROM qualified WHERE actor_pos = 1 AND lower(handle)=lower(?)
+                UNION
+                SELECT gap FROM posted_reward_shares WHERE credited_at<=? AND lower(handle)=lower(?)
+                UNION
+                SELECT ap.gap
+                FROM additional_proofs AS ap
+                WHERE ap.counts_as_proof = 1 AND ap.reverified_at <= ? AND ap.original_submitted_at <= ?
+                  AND lower(ap.handle) = lower(?)
+            )
+            SELECT c.gap, ct.descriptor
+            FROM combined c
+            LEFT JOIN cut_tasks ct ON ct.id = c.gap
+            ORDER BY c.gap ASC
+        """, (now, handle, now, handle, now, now, handle)).fetchall()
+    gap_ids = []
+    cut_descriptors = {}
+    for row in rows:
+        if not row or not row[0]:
+            continue
+        gid = row[0]
+        gap_ids.append(gid)
+        if row[1] is not None:
+            cut_descriptors[gid] = reductions.cut_descriptor(row[1])
+    return gap_ids, cut_descriptors
+
+
+def share_credited_gap_ids(desk, handle):
+    """Return distinct credited gap IDs for a contributor on a desk."""
+    return share_credited_gaps(desk, handle)[0]
+
+
+def _proved_card_rating(desk, gap_id, gap_map, *, cut_descriptors=None, lemma_hint=None):
+    """Resolve the unlocked (proved) battle rating for a contributor's credited gap."""
+    gap = gap_map.get(gap_id)
+    if isinstance(gap, dict):
+        br = gap.get("battle_rating")
+        if isinstance(br, dict) and br.get("rarity") in battle_ratings.VALID_RARITIES:
+            return battle_ratings.to_proved_rating(br, gap)
+        return battle_ratings.rate_task(
+            gap,
+            desk_slug=getattr(desk, "slug", ""),
+            force_status="proved",
+        )
+
+    descriptor = None
+    desk_gaps = getattr(desk, "gaps", None)
+    if isinstance(desk_gaps, dict):
+        descriptor = desk_gaps.get(gap_id)
+    if descriptor is None and isinstance(cut_descriptors, dict):
+        descriptor = cut_descriptors.get(gap_id)
+    if descriptor is None:
+        if isinstance(lemma_hint, dict):
+            descriptor = {"id": gap_id, "brief": lemma_hint.get("brief", "")}
+        else:
+            descriptor = {"id": gap_id}
+    return battle_ratings.rate_task(
+        descriptor,
+        desk_slug=getattr(desk, "slug", ""),
+        force_status="proved",
+    )
+
+
 def share_card_payload(cache, public, snapshot, identity, lang):
     """Aggregate complete public leaderboards, never the paginated preview rows."""
     handle = identity["handle"].lower()
     totals = {}
     overview = {"desks": len(public), "published": 0, "accepted": 0}
-    recent = []
+    top = []
+    unlocked_cards = []
     for desk, title in public:
-        counts = snapshot(desk)["counts"]
+        snap = snapshot(desk)
+        counts = snap["counts"]
         for key in ("published", "accepted"):
             overview[key] += counts[key]
+        gap_map = {
+            g["id"]: g
+            for g in (snap.get("gaps") or ())
+            if isinstance(g, dict) and "id" in g
+        }
         rankings, _ = rankings_snapshot(cache, desk)
+        desk_collected = False
         for row in rankings["all_time"]:
             key = row["handle"].lower()
             total = totals.setdefault(key, {"points": 0, "accepted": 0, "latest": 0, "desks": 0})
@@ -271,8 +356,51 @@ def share_card_payload(cache, public, snapshot, identity, lang):
             total["accepted"] += row["accepted"]
             total["latest"] = max(total["latest"], row["latest_accepted_at"] or 0)
             total["desks"] += 1
-            if key == handle and row["accepted"]:
-                recent.extend(dict(item, desk=title) for item in share_recent_lemmas(desk, handle, lang))
+            if key == handle and row["accepted"] and not desk_collected:
+                desk_collected = True
+                desk_top = share_top_lemmas(desk, handle, lang)
+                has_real_desk = callable(getattr(desk, "transaction", None))
+                credited_ids, cut_descriptors = (
+                    share_credited_gaps(desk, handle) if has_real_desk else ([], {})
+                )
+                for item in desk_top:
+                    enriched = dict(item, desk=title)
+                    raw_br = item.get("battle_rating")
+                    if isinstance(raw_br, dict) and raw_br.get("rarity") in battle_ratings.VALID_RARITIES:
+                        br = {
+                            **raw_br,
+                            "rarity": raw_br["rarity"],
+                            "power": battle_ratings._safe_int(raw_br.get("power"), 0),
+                        }
+                    elif item.get("rarity") in battle_ratings.VALID_RARITIES:
+                        br = {
+                            "rarity": item["rarity"],
+                            "power": battle_ratings._safe_int(item.get("power"), 0),
+                        }
+                    elif has_real_desk or item.get("id") in gap_map:
+                        br = _proved_card_rating(
+                            desk,
+                            item["id"],
+                            gap_map,
+                            cut_descriptors=cut_descriptors,
+                            lemma_hint=item,
+                        )
+                    else:
+                        br = None
+                    if br is not None:
+                        enriched["rarity"] = br["rarity"]
+                        enriched["power"] = br["power"]
+                        enriched["battle_rating"] = br
+                        if not has_real_desk:
+                            unlocked_cards.append(br)
+                    top.append(enriched)
+                if has_real_desk:
+                    for gid in credited_ids:
+                        unlocked_cards.append(
+                            _proved_card_rating(
+                                desk, gid, gap_map, cut_descriptors=cut_descriptors
+                            )
+                        )
 
     order = sorted(totals, key=lambda key: (-totals[key]["points"], -totals[key]["accepted"],
                                            -totals[key]["latest"], key))
@@ -297,7 +425,16 @@ def share_card_payload(cache, public, snapshot, identity, lang):
         ],
         "desk_count": mine["desks"],
         "overview": overview,
-        "lemmas": sorted(recent, key=lambda item: item["finished_at"], reverse=True)[:3],
+        "card_summary": battle_ratings.summarize_cards(unlocked_cards),
+        "lemmas": sorted(
+            top,
+            key=lambda item: (
+                -(item.get("points") or 0),
+                -(item.get("finished_at") or 0),
+                item.get("desk", ""),
+                item.get("id", ""),
+            ),
+        )[:3],
         "achievements": latest_progress(lang),
         "invite": {"url": "https://www.goldbach.tech/" + ("join-zh.txt" if zh else "join.txt")},
         "sites": [share_site(index, lang) for index in range(len(SHARE_SITES))],

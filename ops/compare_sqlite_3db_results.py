@@ -203,6 +203,12 @@ def shared_results(name, path, now):
                 SELECT day,SUM(views),COUNT(*) FILTER (WHERE length(account)>0),
                        SUM(views) FILTER (WHERE length(account)>0)
                 FROM account_views_daily GROUP BY day ORDER BY day""")
+        if name == "page-views" and "client_views_daily" in convert.tables(db):
+            result["每日客户端访问"] = query(db, """
+                SELECT day,SUM(browser),SUM(bot),SUM(other),
+                       COUNT(*) FILTER (WHERE length(visitor)>0 AND browser>0),
+                       COUNT(*) FILTER (WHERE length(visitor)>0 AND bot>0 AND browser=0 AND other=0)
+                FROM client_views_daily GROUP BY day ORDER BY day""")
         if name == "link-clicks" and schema.has_click_targets(convert.tables(db)):
             result["累计目标点击含历史键"] = query(db, """
                 SELECT key,target,total FROM link_click_targets ORDER BY key,target""")

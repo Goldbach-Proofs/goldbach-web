@@ -209,7 +209,10 @@ def seed_operations(app):
             accounts = [(day, app._storage.account_day_key(app.IP_KEY, day, name), rng.randint(1, 15))
                         for name in (*names, *(f"sample{i}" for i in range(rng.randrange(12, 36))))]
             db.executemany("INSERT INTO account_views_daily VALUES(?,?,?)", accounts)
-            db.execute("INSERT INTO account_views_daily VALUES(?,?,?)", (day, b"", pv-sum(r[2] for r in accounts)))
+            missing = 120 if age == 0 else 0
+            db.execute("INSERT INTO account_views_daily VALUES(?,?,?)", (day, b"", pv-sum(r[2] for r in accounts)-missing))
+            db.executemany("INSERT INTO client_views_daily VALUES(?,?,?,?,?)",
+                           ((day, str(i).encode(), 2 if i%3 else 0, 0 if i%3 else 2, 0) for i in range(uv)))
     with app.DESKS["goldbach"].transaction(write=True) as db:
         db.execute("""INSERT INTO point_adjustments(handle,points,reason,gap,effective_at,created_at)
                       VALUES ('algebra',-320,'fixture','L-goldbach-bound-000',?,?)""", (now-1, now-1))
@@ -232,7 +235,7 @@ def seed_traffic_snapshot(root: Path) -> None:
         ecs_tx = int(nginx_b * 1.12) if is_nic else None
         billable = ecs_tx if ecs_tx is not None else int(nginx_b * 1.08)
         vi_302 = 12 + (i % 5)
-        cdn_b = vi_302 * 491520
+        cdn_b = (vi_302 - 1) * 4 * 1024 ** 2
         hours.append({
             "ts": h_ts,
             "nginx_bytes": nginx_b,
@@ -249,6 +252,10 @@ def seed_traffic_snapshot(root: Path) -> None:
             "status": {"2xx": 2800, "3xx": 410, "4xx": 990 + i * 15, "5xx": 1 if i == 45 else 0},
             "codes": {"304": 390, "406": 210, "410": 620, "426": 3, "429": 140},
             "vi_302": vi_302,
+            "vi_get_302": vi_302 - 1,
+            "vi_unpriced": 0,
+            "legacy_task_410": 450,
+            "ecs_mode": "public_iptables" if is_nic else None,
             "vi_304": 180,
             "top_endpoint": {"path": "/api/catalogue-status (bare)", "bytes": int(nginx_b * 0.42)},
             "endpoints": [

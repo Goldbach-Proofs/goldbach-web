@@ -10,6 +10,25 @@ from tests import ROOT
 
 
 class PromptsParityTestCase(unittest.TestCase):
+    def test_ordinary_then_challenge_queries_stay_on_the_selected_desk(self):
+        for slug in ("goldbach", "antimagic-graphs"):
+            flag = "" if slug == "goldbach" else f" --problem {slug}"
+            regular = f"goldbach-cli tasks{flag} --limit 20"
+            challenge = f"{regular} --include-challenges --full-statement"
+            for lang in ("zh", "en"):
+                with self.subTest(slug=slug, lang=lang):
+                    prompt = prompts.render_home_prompt(None, slug, lang)
+                    guide = prompts.render_join_guide(None, slug, lang)
+                    for text in (prompt, guide):
+                        self.assertEqual(text.count("goldbach-cli tasks "), 2)
+                        self.assertLess(text.index(regular), text.index(challenge))
+                        self.assertLess(text.index(challenge), text.index("goldbach-cli prepare ID"))
+                        self.assertIn("challenge_only=true", text)
+                        self.assertIn("辅助引理" if lang == "zh" else "auxiliary lemma", text)
+                    self.assertNotIn("没有合适的题就停止本轮", guide)
+                    self.assertNotIn("stop the round", guide)
+                    self.assertIn("Retry-After", guide)
+
     def test_home_prompts_include_direct_workflow_and_heartbeat_bonus(self):
         for slug in ("goldbach", "quadratic-primes", "log-rank"):
             flag = "" if slug == "goldbach" else f" --problem {slug}"
@@ -36,6 +55,10 @@ class PromptsParityTestCase(unittest.TestCase):
                 self.assertNotIn("--no-kproof", text)
                 self.assertIn("goldbach-cli doctor", text)
                 self.assertIn("goldbach-cli skills show goldbach-cli", text)
+                self.assertIn("/api/v1/mcp", text)
+                self.assertIn("goldbach-cli rate / ratings", text)
+                if slug == "goldbach":
+                    self.assertIn("goldbach-cli v3 desk list --json", text)
                 self.assertIn(f"goldbach-cli submit --gap ID{flag} --dry-run", text)
                 self.assertIn(f"goldbach-cli status --gap ID{flag} --wait", text)
                 self.assertIn("status_cmd", text)
@@ -130,6 +153,12 @@ class PromptsParityTestCase(unittest.TestCase):
                     self.assertIn("goldbach-cli v3 desk launch --file desk.json --local-only", guide)
                     self.assertIn("goldbach-cli mcp --list-tools", guide)
                     self.assertIn("goldbach-cli mcp --tool goldbach_launch_desk_bundle", guide)
+                    self.assertIn("POST https://staging.goldbach.tech/api/v1/mcp", guide)
+                    self.assertIn("goldbach_submit_task_exchange", guide)
+                    self.assertIn("goldbach_rate_task", guide)
+                    self.assertIn("goldbach-cli v3 desk list --json", guide)
+                    self.assertIn(f"goldbach-cli ratings --problem {slug} --limit 20", guide)
+                    self.assertRegex(guide, r"(?m)^  goldbach-cli rate TASK_ID --stars 5 .* --dry-run$")
                     self.assertIn("https://staging.goldbach.tech/api/skills", guide)
                     self.assertIn(prompts.LEAN_INSTALL_URL, guide)
                     self.assertRegex(guide, r"(?m)^  goldbach-cli review TASK_ID .* --dry-run$")

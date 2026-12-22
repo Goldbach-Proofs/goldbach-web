@@ -461,6 +461,34 @@ class ConsoleTests(unittest.TestCase):
                       "submissions?state=bogus", "submissions?offset=cat", "submissions?limit=0"):
             request(self.router, query, self.admin, 400)
 
+    def test_admin_token_issue_and_scope_update_reject_malformed_payloads(self):
+        def post(path: str, body: dict):
+            h = FakeHandler("POST", path, body, token=self.admin)
+            self.router.handle_request(h, "POST")
+            return h.status, h.json()
+
+        for bad_body in (
+            {"handle": "alice", "scopes": "admin"},
+            {"handle": "alice", "scopes": []},
+            {"handle": "alice", "scopes": [123]},
+            {"handle": "alice", "scopes": ["submit"], "ttl_seconds": "abc"},
+            {"handle": "alice", "scopes": ["submit"], "ttl_seconds": 0},
+            {"handle": "alice", "scopes": ["submit"], "ttl_seconds": -60},
+            {"handle": "alice", "scopes": ["submit"], "ttl_seconds": True},
+            {"handle": 123, "scopes": ["submit"]},
+            {"handle": "alice", "scopes": ["submit"], "label": ["not-a-str"]},
+        ):
+            with self.subTest(bad_body=bad_body):
+                st, payload = post("/api/v1/admin/tokens", bad_body)
+                self.assertEqual(st, 400, payload)
+
+        st, created = post("/api/v1/admin/tokens", {"handle": "alice", "scopes": ["submit"], "ttl_seconds": 3600})
+        self.assertEqual(st, 201, created)
+        tok_id = created["token_id"]
+        st, bad_upd = post(f"/api/v1/admin/tokens/{tok_id}/scopes", {"scopes": [123]})
+        self.assertEqual(st, 400, bad_upd)
+        self.assertEqual(bad_upd["error"], "invalid_scopes")
+
 
 class ThreeDatabaseConsoleTests(unittest.TestCase):
     def test_workbench_uses_one_read_and_only_counts_mounted_active_pairs(self):
@@ -568,6 +596,7 @@ class PostgresConsoleTests(pg.PostgresFixture, ThreeDatabaseHTTPFixture):
         report = json.loads(raw)["audience"]
         self.assertTrue(report["linked"])
         self.assertEqual(report["pv"], 2)
+        self.assertEqual(sum(day["clients"]["observed"] for day in report["days"] if day["clients"]), 2)
         self.assertEqual(sum(day["selected"] or 0 for day in report["days"]), 1)
         self.assertNotIn(b"pv-fixture", raw)
 

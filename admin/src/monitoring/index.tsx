@@ -28,7 +28,7 @@ export default function Monitoring() {
         {tabs.map(([id,label,Icon])=><button className="ghost" key={id} aria-pressed={id===tab}
           onClick={()=>setTab(id)}><Icon/>{label}</button>)}
       </div>
-      {(tab==='activity' || tab==='points') && <div className="actions"><span className="monitor-hint">自然日 · UTC</span>
+      {(tab==='activity' || tab==='points') && <div className="actions"><span className="monitor-hint">UTC 自然日 · 北京 08:00 换日</span>
         <Segments label="统计范围" options={{'7d':'7 天','14d':'14 天','30d':'30 天'}} value={range} change={setRange}/>
       </div>}
     </div>

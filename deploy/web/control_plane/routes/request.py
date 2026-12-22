@@ -41,12 +41,15 @@ class Request:
         except ValueError as exc:
             raise StoreError("invalid_query", f"{field} must be an integer") from exc
 
-    def ensure_legacy_task(self, task_id: str) -> None:
-        if not task_id or self.store.task_exists(task_id) or not hasattr(self.app_view, "gap_desk"):
-            return
+    def ensure_legacy_task(self, task_id: str) -> bool:
+        if not task_id or self.app_view is None or not hasattr(self.app_view, "gap_desk"):
+            return False
+        if self.store.task_exists(task_id):
+            return False
         desk = self.app_view.gap_desk(task_id)
         if desk is not None:
-            bridge.ensure_legacy_cut_task_seeded(self.store, desk.slug, desk, task_id)
+            return bool(bridge.ensure_legacy_cut_task_seeded(self.store, desk.slug, desk, task_id))
+        return False
 
     def deletion_reason(self, body: dict[str, Any]) -> str:
         # Only DELETE accepts a query fallback. Older POST aliases use JSON alone.
@@ -70,6 +73,22 @@ class Request:
 
     def optional_auth(self) -> dict[str, Any] | None:
         return self.store.try_authenticate_token(self.plane._bearer_token(self.handler))
+
+    def optional_contributor_identity(self) -> tuple[str, int | None]:
+        viewer = self.optional_auth()
+        if viewer and viewer.get("handle"):
+            return str(viewer["handle"]), None
+        if not (self.handler.headers.get("X-Goldbach-Auth") or "").strip():
+            return "", None
+        try:
+            reader = self.plane._authenticate_task_reader(self.handler)
+        except StoreError:
+            return "", None
+        uid = reader.get("github_uid")
+        return str(reader.get("handle") or ""), (int(uid) if uid is not None else None)
+
+    def optional_contributor_handle(self) -> str:
+        return self.optional_contributor_identity()[0]
 
     def task_access(self, *, for_console: bool = False) -> dict[str, bool]:
         viewer = self.require_auth("publish") if for_console else self.optional_auth()

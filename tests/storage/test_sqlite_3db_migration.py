@@ -250,13 +250,14 @@ class MigrationTests(SnapshotFixture):
         # Exercise the actual dev DDL on generated tables rather than solely our copy of it.
         views, _, key, clicks = storage.init_telemetry_stores(self.state / "verdicts.sqlite3")
         for subject in ("", "first", "first", "second"):
-            storage.record_page_view(views, key, None, now=1735689600, subject=subject)
+            storage.record_page_view(views, key, None, now=1735689600, subject=subject, client_kind="browser")
         for target in ("example.org/a", "example.org/b", "example.org/a"):
             storage.record_link_click(clicks, "zhihu-outbound", target, now=1735689600)
         storage.record_link_click(clicks, "zhihu-outbound", "example.org/a", now=1735776000)
         before = self.snapshot()
         report = self.migrate()
-        self.assertEqual(report["outputs"][convert.ACTIVITY]["business_tables"], 11)
+        self.assertEqual(report["outputs"][convert.ACTIVITY]["business_tables"], 12)
+        self.assertEqual(report["sources"]["page-views"]["checks"]["client_views_daily"]["rows"], 1)
         accounts = report["sources"]["page-views"]["checks"]["account_views_daily"]
         self.assertEqual(accounts["rows"], 3)
         self.assertEqual(accounts["source_sha256"], accounts["target_sha256"])
@@ -269,13 +270,14 @@ class MigrationTests(SnapshotFixture):
 
         verified = dict(sources={}, targets={}, integrity={})
         independent.verify(self.root, self.out, verified)
-        self.assertEqual(verified["targets"][convert.ACTIVITY]["business_tables"], 11)
+        self.assertEqual(verified["targets"][convert.ACTIVITY]["business_tables"], 12)
         self.assertEqual(results.shared_results("page-views", views, 1735776000),
                          results.shared_results("page-views", self.out / convert.ACTIVITY, 1735776000))
         restored, totals = self.parent / "restored-views.sqlite3", Counter()
         with convert.reader(self.out / convert.ACTIVITY) as active:
             phase1_reverse.split_database(active, self.out / convert.ACTIVITY, restored, "page-views", None, totals)
         self.assertEqual(totals["account_views_daily"], 3)
+        self.assertEqual(totals["client_views_daily"], 1)
         self.assertEqual(results.shared_results("page-views", views, 1735776000),
                          results.shared_results("page-views", restored, 1735776000))
         original = results.shared_results("link-clicks", clicks, 1735776000)

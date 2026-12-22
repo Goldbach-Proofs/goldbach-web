@@ -6,7 +6,7 @@ from pathlib import Path
 
 CLI_REPO_URL = "https://github.com/Goldbach-Proofs/goldbach-proofs-cli"
 CLI_RELEASES_URL = f"{CLI_REPO_URL}/releases/latest"
-CLI_VERSION = "2.12.0"
+CLI_VERSION = "2.13.0"
 CLI_PACKAGE_URL = f"{CLI_REPO_URL}/releases/tag/v{CLI_VERSION}"
 CLI_WHEEL = f"goldbach_proofs_cli-{CLI_VERSION}-py3-none-any.whl"
 CLI_SKILLS_ZIP = f"goldbach-skills-{CLI_VERSION}.zip"
@@ -207,6 +207,14 @@ def build_registry_payload(*, origin: str, cli_path: Path | None = None, snapsho
                 "en": f"{origin}/join.txt",
                 "zh": f"{origin}/join-zh.txt",
             },
+        },
+        "mcp": {
+            "http_endpoint": f"{origin}/api/v1/mcp",
+            "transport": "streamable-http-jsonrpc",
+            "local_stdio_cmd": "goldbach-cli mcp",
+            "auth_headers": ["X-Goldbach-Auth", "Authorization"],
+            "capabilities": ["tasks", "agent_exchange", "task_ratings", "desk_launch"],
+            "task_ratings_board_url": f"{origin}/api/v1/task-ratings/board",
         },
         "skills": skills,
         "lean_toolkits": {

@@ -623,6 +623,16 @@ CREATE TABLE account_views_daily (
     PRIMARY KEY (day, account)
 ) WITHOUT ROWID;
 
+-- [client-views]
+CREATE TABLE client_views_daily (
+    day TEXT NOT NULL,
+    visitor BLOB NOT NULL,
+    browser INTEGER NOT NULL,
+    bot INTEGER NOT NULL,
+    other INTEGER NOT NULL,
+    PRIMARY KEY (day, visitor)
+) WITHOUT ROWID;
+
 -- [link-clicks]
 CREATE TABLE link_clicks (
     key TEXT PRIMARY KEY,

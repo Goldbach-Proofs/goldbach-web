@@ -624,10 +624,29 @@ def static_guard_files(
     entry_prefix = entry_file[:-len(".lean")] + "/" if entry_file.endswith(".lean") else ""
     total_bytes = 0
     bundle_modules: set[str] = set()
+    seen_folded: dict[str, str] = {}
+    seen_dirs: dict[str, str] = {}
     for relpath, content in files.items():
         if not isinstance(content, (bytes, bytearray, Path)):
             errors.append(f"{relpath}: content must be bytes or a Path")
             continue
+        folded = relpath.casefold()
+        existing_rel = seen_folded.get(folded)
+        if existing_rel is not None and existing_rel != relpath:
+            errors.append(f"{relpath}: case-insensitive path collision with {existing_rel!r}")
+        else:
+            seen_folded[folded] = relpath
+        parts = relpath.split("/")
+        for depth in range(1, len(parts)):
+            parent = "/".join(parts[:depth])
+            pfolded = parent.casefold()
+            existing_dir = seen_dirs.get(pfolded)
+            if existing_dir is not None and existing_dir != parent:
+                errors.append(
+                    f"{relpath}: case-insensitive directory collision between {existing_dir!r} and {parent!r}"
+                )
+            else:
+                seen_dirs[pfolded] = parent
         size = content.stat().st_size if isinstance(content, Path) else len(content)
         total_bytes += size
         if size == 0:

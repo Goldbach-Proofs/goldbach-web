@@ -8,8 +8,8 @@ import sqlite3
 import time
 from typing import Any
 
-from ... import impact as impact_score
-from .. import _task_batch, _task_reads, policy, verification
+from ... import battle_ratings, impact as impact_score
+from .. import _task_batch, _task_reads, policy, task_ratings, verification
 from ..errors import StoreError
 from .schema import _conn_has_hard_flag_tables
 from .tokens import DEFAULT_PRIORITY_QUEUE_LEVEL
@@ -100,6 +100,23 @@ class TaskMixin:
             "updated_at": row["updated_at"],
             "hard_flag": hard_flag,
         }
+        route_id_str = str(row["route_id"] or "")
+        track_val = str(
+            meta.get("track")
+            or (
+                ""
+                if (
+                    row["desk"] == "goldbach"
+                    and route_id_str in ("", "default")
+                    and str(row["origin"] or "") == "seed"
+                )
+                else (route_id_str or "default")
+            )
+        )
+        task_dict["battle_rating"] = battle_ratings.rate_task(
+            {**task_dict, "track": track_val},
+            desk_slug=task_dict["desk"],
+        )
         return task_dict
 
     def list_tasks(
@@ -108,6 +125,8 @@ class TaskMixin:
         desk: str | None = None,
         status: str | None = "open",
         ready_only: bool = False,
+        exclude_challenges: bool = False,
+        sort: str = "points_desc",
         summary: bool = False,
         query: str | None = None,
         visibility: str = "public",
@@ -118,6 +137,12 @@ class TaskMixin:
     ) -> dict[str, Any]:
         limit = max(1, min(200, int(limit)))
         offset = max(0, int(offset))
+        sort_key = (sort or "points_desc").strip().lower()
+        if sort_key not in _task_reads.VALID_SORTS:
+            raise StoreError(
+                "invalid_sort",
+                f"sort must be one of: {', '.join(_task_reads.VALID_SORTS)}",
+            )
         vis = visibility if can_view_reserve else "public"
         if vis not in ("public", "reserve", "all"):
             raise StoreError("invalid_visibility", "visibility must be public, reserve, or all")
@@ -143,7 +168,15 @@ class TaskMixin:
             params.extend([q, q, q])
         now = int(time.time())
         total, page_ids = _task_reads.ranked_ids(
-            self, clauses, params, ready_only=ready_only, now=now, offset=offset, limit=limit,
+            self,
+            clauses,
+            params,
+            ready_only=ready_only,
+            now=now,
+            offset=offset,
+            limit=limit,
+            exclude_challenges=exclude_challenges,
+            sort=sort_key,
         )
         result = {"total": total, "limit": limit, "offset": offset, "tasks": []}
         if not page_ids:
@@ -155,6 +188,7 @@ class TaskMixin:
             rows = _task_reads.task_rows(
                 db, clauses, params, page_ids=page_ids,
                 flags=not summary and _conn_has_hard_flag_tables(db), summary=summary, desk=desk,
+                exclude_challenges=exclude_challenges,
             )
         page = {row["id"]: dict(row) for row in rows}
         for task_id in page_ids:
@@ -167,6 +201,7 @@ class TaskMixin:
                     "statement_sha256": row["statement_sha256"], "updated_at": row["updated_at"],
                     "points": self._task_points(row, now),
                     "readiness": self._task_readiness(row["_readiness"]),
+                    "challenge_only": bool(row.get("_challenge_only")),
                 })
             else:
                 result["tasks"].append(self._hydrate_task(row, now=now))
@@ -185,19 +220,21 @@ class TaskMixin:
             )
             if not rows:
                 raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
-            cuts = _task_reads.reductions(db, task_id) if rows[0]["_has_cuts"] else []
-        row = dict(rows[0])
+            row = dict(rows[0])
+            cuts = _task_reads.reductions(db, task_id) if row["_has_cuts"] else []
+            has_proof = bool(row.get("resolved_module") or row["_proof_module"] is not None)
+            impact_rec = (
+                impact_score.task_impact(db, row["desk"], task_id, row["statement_sha256"])
+                if has_proof else None
+            )
         task = self._hydrate_task(row)
         task["reductions"] = cuts
         task["verified_proof"] = (
             {key: row["_proof_" + key] for key in _task_reads.PROOF_FIELDS}
             if row["_proof_module"] is not None else None
         )
-        if task.get("resolved_module") or task.get("verified_proof"):
-            with self._lock:
-                task["impact"] = impact_score.task_impact(
-                    self._conn, task["desk"], task_id, task["statement_sha256"]
-                )
+        if has_proof:
+            task["impact"] = impact_rec
         return task
 
     def _check_desk_dag_locked(self, desk: str, overrides: dict[str, set[str]], *, allow_cross_desk: bool = False) -> None:
@@ -257,6 +294,7 @@ class TaskMixin:
 
         batch_ids: set[str] = set()
         batch_mods: set[str] = set()
+        batch_files: set[str] = set()
         batch_stmts: set[str] = set()
         prepared: list[dict[str, Any]] = []
 
@@ -270,7 +308,12 @@ class TaskMixin:
             if candidate.location_error:
                 raise StoreError("invalid_task_id", candidate.location_error)
             module, file_path = candidate.module, candidate.path
-            if module.casefold() in existing_mods or module.casefold() in batch_mods or file_path.casefold() in existing_files:
+            if (
+                module.casefold() in existing_mods
+                or module.casefold() in batch_mods
+                or file_path.casefold() in existing_files
+                or file_path.casefold() in batch_files
+            ):
                 raise StoreError("duplicate_module", f"module/file collision for {tid!r} ({module})", status=409)
 
             stmt = candidate.statement
@@ -330,6 +373,7 @@ class TaskMixin:
             points_base = self._validate_task_points_base(raw.get("points_base"), is_admin=is_admin)
             batch_ids.add(tid)
             batch_mods.add(module.casefold())
+            batch_files.add(file_path.casefold())
             batch_stmts.add(stmt_sha)
             item_meta: dict[str, Any] = {
                 "plain_statement": plain_stmt,
@@ -645,6 +689,10 @@ class TaskMixin:
                 if self._has_agent_exchange_tables_locked():
                     self._conn.execute(
                         "UPDATE agent_exchange_entries SET desk = ? WHERE task_id = ?", (new_desk, task_id)
+                    )
+                if task_ratings.conn_has_table(self._conn):
+                    self._conn.execute(
+                        "UPDATE task_ratings SET desk = ? WHERE task_id = ?", (new_desk, task_id)
                     )
                 detail["old_desk"] = old_desk
                 detail["new_desk"] = new_desk

@@ -121,7 +121,7 @@ class ProofPublicationTests(unittest.TestCase):
                 result = self.store.apply_ci_v4_event(self.event)
             self.assertTrue(self.store.apply_ci_v4_event(self.event)["duplicate"])
             settle.assert_called_once()
-            self.assertEqual(set(settle.call_args.kwargs["sources"]), {self.entry})
+            self.assertEqual(set(settle.call_args.kwargs["sources"]), set(self.sources))
         self.assertEqual(result["submission_state"], "accepted")
         self.assertEqual(result["impact"], {"status": "error", "reason": "simulated credit failure"})
         self.assertNotIn("_impact_pending", result)
