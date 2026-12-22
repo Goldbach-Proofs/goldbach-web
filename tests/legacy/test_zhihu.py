@@ -7,6 +7,7 @@ import os
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
@@ -168,6 +169,12 @@ class ZhihuLinkTests(unittest.TestCase):
         self.assertEqual(self.exchange.call_count, 1)
         return self.page(rotated)
 
+    def subscribe(self, *owners):
+        with closing(sqlite3.connect(self.app.db)) as db, db:
+            db.executemany("""INSERT INTO participant_subscriptions(owner,afdian_user_id,expires_at) VALUES(?,?,?)
+                              ON CONFLICT(owner) DO UPDATE SET expires_at=excluded.expires_at""",
+                           [(owner, owner.zfill(32), int(time.time()) + 3600) for owner in owners])
+
     def review_form(self, admin, ident):
         import sponsors
         page = self.request("GET", sponsors.DESK, {}, admin)[2].decode()
@@ -185,6 +192,7 @@ class ZhihuLinkTests(unittest.TestCase):
                                     GOLDBACH_INITIAL_ADMIN_PROFILE="https://www.zhihu.com/people/site-admin"))
         cloud = self.enterContext(patch.object(flow, "oss_cdn", autospec=True))
         owner, token = self.login()
+        self.subscribe("123")
         image = io.BytesIO()
         Image.new("RGB", (28, 14), "green").save(image, "JPEG")
         fields = {"csrf": token, "name": "Test Lab", "logo": image.getvalue()}
@@ -250,6 +258,7 @@ class ZhihuLinkTests(unittest.TestCase):
         self.exchange.return_value.update(name="lifesize", avatar_url="https://picx.zhimg.com/a.jpg",
                                           profile_url="https://www.zhihu.com/people/example-author")
         user, csrf = self.login()
+        self.subscribe("123", "456", "789")
         head = self.app.account_link({"Host":"www.goldbach.tech","Cookie":user},"zh")
         self.assertIn("设置",head)
         self.assertIn("https://picx.zhimg.com/a.jpg",head)
@@ -290,18 +299,7 @@ class ZhihuLinkTests(unittest.TestCase):
         self.assertIn('href="https://www.zhihu.com/people/example-author"',pending)
         self.assertIn("UID 123",pending)
         self.assertNotIn("提交人",self.request("GET",desk,{},user)[2].decode())
-        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "0"}):
-            hidden = self.request("GET",desk,{"view":"pending"},admin)[2].decode()
-        self.assertNotIn("ifdian.net", hidden)
-        self.assertNotIn("爱发电赞助", hidden)
-        pending_with_tip = self.request("GET",desk,{"view":"pending"},admin)[2].decode()
-        self.assertIn('class="tip-button" href="https://ifdian.net/a/lifesize/plan"',pending_with_tip)
-        self.assertIn('class="tip-logo"',pending_with_tip)
-        self.assertIn("爱发电赞助（用于服务器运营成本）",pending_with_tip)
-        self.assertIn("可以请小站熬夜维护服务器的同学喝一杯瑞幸咖啡吗 谢谢喵！（赞助时请备注好单位名称，审核通过速度+10）",pending_with_tip)
-        self.assertNotIn("可选", pending_with_tip)
-        self.assertIn("前往赞助", pending_with_tip)
-        self.assertLess(pending_with_tip.index('class="tip"'),pending_with_tip.index("提交审核"))
+        self.assertNotIn("赞助时请备注好单位名称", pending)
         self.assertIn('class="status pending"',pending)
         self.assertIn('value="approved"',pending)
         self.assertIn('https://example.org/research?a=1&amp;b=2', pending)
@@ -341,7 +339,7 @@ class ZhihuLinkTests(unittest.TestCase):
         rendered = sponsors.wall(self.app.db,"zh","")
         self.assertLess(rendered.index("Second Lab"),rendered.index("Example &lt;Org&gt;"))
         self.assertIn("<h2>参与单位</h2>", rendered)
-        self.assertIn("登记挂上参与单位logo", rendered)
+        self.assertIn("登记挂上参与单位 Logo", rendered)
         colophon_without_logo = sponsors.author_colophon(self.app.db, "zh", "")
         self.assertIn("发起团队:", colophon_without_logo)
         self.assertNotIn("@lifesize", colophon_without_logo)
@@ -395,7 +393,8 @@ class ZhihuLinkTests(unittest.TestCase):
         # A signed-out visitor from the sponsor wall signs in and comes back to the sponsor section.
         status, _, signin = self.request("GET", desk, {"kind": "sponsor"})
         self.assertEqual(status, 200)
-        self.assertIn("申请成为赞助单位", signin.decode())
+        self.assertIn("管理员", signin.decode())
+        self.assertNotIn("申请成为赞助单位", signin.decode())
         self.assertIn('name="next" value="sponsor-units"', signin.decode())
         cookie, csrf = self.page()
         status, headers, _ = self.request("POST", self.home + "/start", {"csrf": csrf, "next": "sponsor-units"}, cookie)
@@ -404,91 +403,90 @@ class ZhihuLinkTests(unittest.TestCase):
         status, headers, _ = self.request("GET", self.callback, {"state": state, "authorization_code": "code"}, cookie)
         self.assertEqual((status, headers["Location"]), (303, desk + "?kind=sponsor&lang=zh"))
         user, csrf = self.page(headers["Set-Cookie"].split(";", 1)[0])
+        self.assertEqual(self.request("GET", desk, {"kind": "sponsor"}, user)[0], 403)
+        self.subscribe("123")
+        self.assertEqual(self.request("GET", desk, {"kind": "sponsor"}, user)[0], 403)
 
         png = io.BytesIO()
         Image.new("RGB", (4, 2)).save(png, "PNG")
         logo = png.getvalue()
         status, headers, _ = self.request("POST", desk + "/upload", {"csrf": csrf, "name": "Participating Lab", "logo": logo}, user)
         self.assertEqual((status, headers["Location"]), (303, desk + "?lang=zh"))
-        status, headers, _ = self.request("POST", desk + "/upload",
-                                          {"csrf": csrf, "name": "Sponsoring Co", "logo": logo, "kind": "sponsor"}, user)
-        self.assertEqual((status, headers["Location"]), (303, desk + "?kind=sponsor&lang=zh"))
+        sponsor_fields = {"csrf": csrf, "name": "Sponsoring Co", "logo": logo, "kind": "sponsor"}
+        self.assertEqual(self.request("POST", desk + "/upload", sponsor_fields, user)[0], 403)
         self.assertEqual(self.request("POST", desk + "/upload",
                                       {"csrf": csrf, "name": "Wrong Wall", "logo": logo, "kind": "other"}, user)[0], 400)
 
-        # One queue lists both sections; each application form submits to its selected section.
-        page = self.request("GET", desk, {}, user)[2].decode()
+        self.exchange.reset_mock()
+        self.exchange.return_value.update(subject="456", profile_url=owner_url)
+        admin, token = self.login()
+        status, headers, _ = self.request("POST", desk + "/upload", {**sponsor_fields, "csrf": token}, admin)
+        self.assertEqual((status, headers["Location"]), (303, desk + "?kind=sponsor&lang=zh"))
+        with closing(sqlite3.connect(self.app.db)) as db:
+            self.assertEqual(db.execute("SELECT owner,kind,access_type,state FROM sponsor_logos ORDER BY id").fetchall(),
+                             [("123", "participant", "subscription", "pending"), ("456", "sponsor", "internal", "pending")])
+        page = self.request("GET", desk, {}, admin)[2].decode()
         self.assertIn("Participating Lab", page)
         self.assertIn("Sponsoring Co", page)
         self.assertIn('<span class="partition">参与单位</span>', page)
         self.assertIn('<span class="partition">赞助单位</span>', page)
-        self.assertIn('name="kind" value="participant"', page)
-        self.assertIn("赞助时请备注好单位名称", page)
-        with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "0"}):
-            self.assertNotIn("赞助时请备注好单位名称", self.request("GET", desk, {}, user)[2].decode())
+        self.assertNotIn('value="move"', page)
+        self.assertNotIn("Sponsoring Co", self.request("GET", desk, {}, user)[2].decode())
         self.assertEqual(self.request("GET", desk + "/preview/1", {}, user)[0], 200)
-        self.assertEqual(self.request("GET", desk + "/preview/2", {}, user)[0], 200)
-        sponsor_entry = self.request("GET", desk, {"kind": "sponsor"}, user)[2].decode()
-        self.assertIn("<h1>申请成为赞助单位</h1>", sponsor_entry)
+        self.assertEqual(self.request("GET", desk + "/preview/2", {}, user)[0], 404)
+        self.assertEqual(self.request("GET", desk + "/preview/2", {}, admin)[0], 200)
+        sponsor_entry = self.request("GET", desk, {"kind": "sponsor"}, admin)[2].decode()
+        self.assertNotIn("申请成为赞助单位", sponsor_entry)
         self.assertIn('name="kind" value="sponsor"', sponsor_entry)
         self.assertIn("Sponsoring Co", sponsor_entry)
         self.assertNotIn("Participating Lab", sponsor_entry)
 
-        # The home page shows the sponsor wall under the participating one, with its own application link.
+        # The public sponsor wall links to the administrator sign-in page.
         wall = sponsors.wall(self.app.db, "zh", "")
         self.assertIn("<h2>参与单位</h2>", wall)
         self.assertIn("<h2>赞助单位</h2>", wall)
         self.assertLess(wall.index("参与单位"), wall.index("赞助单位"))
         self.assertIn(f'href="https://www.goldbach.tech{desk}?kind=sponsor&amp;lang=zh"', wall)
         self.assertNotIn("Sponsoring Co", wall)
+        self.assertIn("管理员入口", wall)
+        self.assertNotIn("申请成为赞助单位", wall)
         english = sponsors.wall(self.app.db, "en", "")
         self.assertIn("<h2>Sponsoring organizations</h2>", english)
-        self.assertIn("Apply to become a sponsor", english)
-
-        self.exchange.reset_mock()
-        self.exchange.return_value.update(subject="456", profile_url=owner_url)
-        admin, token = self.login()
+        self.assertIn("Admin", english)
+        self.assertNotIn("Apply to become a sponsor", english)
         pending = self.request("GET", desk, {"view": "pending"}, admin)[2].decode()
         self.assertIn("Participating Lab", pending)
         self.assertIn("Sponsoring Co", pending)
         self.assertIn('value="approved"', pending)
-        # The owner already has a participant; neither approval nor moving may add a second one.
+        # Both kinds require approval in their original section, even for an administrator.
         conflict = {"csrf": token, "id": "2", "kind": "participant"}
-        self.assertEqual(self.request("POST", desk + "/review", {**conflict, "decision": "approved"}, admin)[0], 409)
-        # Approving places the logo on the section chosen in the review row.
+        self.assertEqual(self.request("POST", desk + "/review", {**conflict, "decision": "approved"}, admin)[0], 400)
         self.assertEqual(self.request("POST", desk + "/review",
                                       {"csrf": token, "id": "2", "decision": "approved", "kind": "sponsor"}, admin)[0], 303)
         self.assertEqual(self.request("POST", desk + "/review",
-                                      {**self.review_form(admin, 2), "kind": "participant", "decision": "move"}, admin)[0], 409)
+                                      {**self.review_form(admin, 2), "kind": "participant", "decision": "move"}, admin)[0], 400)
         self.assertEqual(self.request("POST", desk + "/review",
-                                      {"csrf": token, "id": "1", "decision": "approved", "kind": "sponsor"}, admin)[0], 303)
+                                      {"csrf": token, "id": "1", "decision": "approved", "kind": "sponsor"}, admin)[0], 400)
+        self.assertEqual(self.request("POST", desk + "/review",
+                                      {"csrf": token, "id": "1", "decision": "approved", "kind": "participant"}, admin)[0], 303)
         participating, sponsoring = sponsors.wall(self.app.db, "zh", "").split('id="sponsor-orgs"')
-        self.assertNotIn("Participating Lab", participating)
+        self.assertIn("Participating Lab", participating)
         self.assertNotIn("Sponsoring Co", participating)
-        self.assertIn("Participating Lab", sponsoring)
+        self.assertNotIn("Participating Lab", sponsoring)
         self.assertIn("Sponsoring Co", sponsoring)
         self.assertIsNotNone(sponsors.public_logo(self.app.db, 1))
 
-        # An approved logo can be moved between sections from the same queue.
+        # An approved participant cannot be moved into the internal section either.
         old_review = self.review_form(admin, 1)
-        move = {**old_review, "decision": "move", "kind": "participant"}
-        self.assertEqual(self.request("POST", desk + "/review", move, admin)[0], 303)
-        # The sponsor review tab was opened before the transfer. Withdrawing there would destroy the stored logo.
+        move = {**old_review, "decision": "move", "kind": "sponsor"}
         before = sponsors.public_logo_record(self.app.db, 1)
-        self.assertIsNotNone(before)
-        self.assertEqual(self.request("POST", desk + "/review",
-                                      {**old_review, "decision": "withdrawn", "kind": "sponsor"}, admin)[0], 409)
+        self.assertEqual(self.request("POST", desk + "/review", move, admin)[0], 400)
         self.assertEqual(sponsors.public_logo_record(self.app.db, 1), before)
-        self.assertEqual(int(self.review_form(admin, 1)["revision"]), int(old_review["revision"]) + 1)
-        self.assertEqual(self.request("POST", desk + "/review", move, admin)[0], 409)
-        self.assertEqual(self.request("POST", desk + "/review", {**move, "kind": ""}, admin)[0], 400)
-        participating, sponsoring = sponsors.wall(self.app.db, "zh", "").split('id="sponsor-orgs"')
-        self.assertIn("Participating Lab", participating)
-        self.assertIn("Sponsoring Co", sponsoring)
+        self.assertEqual(self.review_form(admin, 1)["revision"], old_review["revision"])
 
         # Display order stays per section.
         self.assertEqual(self.request("POST", desk + "/upload",
-                                      {"csrf": csrf, "name": "Second Sponsor", "logo": logo, "kind": "sponsor"}, user)[0], 303)
+                                      {"csrf": token, "name": "Second Sponsor", "logo": logo, "kind": "sponsor"}, admin)[0], 303)
         self.assertEqual(self.request("POST", desk + "/review",
                                       {"csrf": token, "id": "3", "decision": "approved", "kind": "sponsor"}, admin)[0], 303)
         sort = {"csrf": token, "original": "2,3", "order": "3,2", "kind": "sponsor"}
@@ -514,6 +512,7 @@ class ZhihuLinkTests(unittest.TestCase):
         self.exchange.reset_mock()
         self.exchange.return_value.update(subject="456")
         admin, admin_csrf = self.login()
+        self.subscribe("123")
 
         def make_logo(color):
             image = io.BytesIO()
@@ -579,35 +578,78 @@ class ZhihuLinkTests(unittest.TestCase):
         with closing(sqlite3.connect(self.app.db)) as db:
             self.assertEqual(db.execute("SELECT id,owner,state FROM sponsor_logos").fetchall(), [(1, "123", "pending")])
 
-    def test_participant_and_sponsor_quotas_are_independent_in_both_application_orders(self):
+    def test_checkout_requires_csrf_and_does_not_submit_an_application(self):
+        import sponsors
+        user, csrf = self.login()
+        path = sponsors.DESK + "/checkout"
+        page = self.request("GET", sponsors.DESK, {}, user)[2].decode()
+        self.assertIn(f'action="{path}"', page)
+        self.assertEqual(self.request("POST", path, {}, user)[0], 403)
+        with closing(sqlite3.connect(self.app.db)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM participant_checkouts").fetchone()[0], 0)
+        status, headers, _ = self.request("POST", path, {"csrf": csrf}, user)
+        self.assertEqual(status, 303)
+        url = urlsplit(headers["Location"])
+        self.assertEqual((url.scheme, url.netloc, url.path), ("https", "ifdian.net", "/order/create"))
+        query = parse_qs(url.query)
+        self.assertEqual(query["plan_id"], ["e6132aa6fdd011f1891b525400c8052f"])
+        with closing(sqlite3.connect(self.app.db)) as db:
+            self.assertEqual(db.execute("SELECT owner,code FROM participant_checkouts").fetchall(),
+                             [("123", query["custom_order_id"][0])])
+            self.assertEqual(db.execute("SELECT count(*) FROM sponsor_logos").fetchone()[0], 0)
+        self.assertNotIn(b'id="logo-upload"', self.request("GET", sponsors.DESK, {}, user)[2])
+
+    def test_subscription_required_at_submission_review_and_publication(self):
         from PIL import Image
         import sponsors
+        self.enterContext(patch.dict(os.environ, GOLDBACH_INITIAL_ADMIN_UID="456"))
+        user, csrf = self.login()
+        self.exchange.reset_mock()
+        self.exchange.return_value.update(subject="456")
+        admin, token = self.login()
+        desk = sponsors.DESK
         image = io.BytesIO()
         Image.new("RGB", (4, 2), "teal").save(image, "PNG")
-        url = sponsors.DESK + "/upload"
-        for uid, kinds in (("123", ["participant", "sponsor", "sponsor", "sponsor"]),
-                           ("456", ["sponsor", "sponsor", "sponsor", "participant"])):
-            with self.subTest(first=kinds[0]):
-                self.exchange.reset_mock()
-                self.exchange.return_value.update(subject=uid)
-                user, csrf = self.login()
-                fields = {"csrf": csrf, "logo": image.getvalue()}
-                for index, kind in enumerate(kinds):
-                    self.assertEqual(self.request("POST", url, {**fields, "name": f"Unit {index}", "kind": kind}, user)[0], 303)
-                for kind, expected in (("sponsor", 429), ("participant", 409)):
-                    self.assertEqual(self.request("POST", url, {**fields, "name": "Extra", "kind": kind}, user)[0], expected)
+        fields = {"csrf": csrf, "name": "Paid Lab", "logo": image.getvalue()}
 
-                page = self.request("GET", sponsors.DESK, {}, user)[2].decode()
-                form = page.split('id="logo-upload"', 1)[1].split("</form>", 1)[0]
-                edit = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', form))
-                self.assertEqual(self.request("POST", url, {**edit, "name": "Updated participant"}, user)[0], 303)
-                with closing(sqlite3.connect(self.app.db)) as db:
-                    self.assertEqual(db.execute("SELECT kind,count(*) FROM sponsor_logos WHERE owner=? GROUP BY kind ORDER BY kind",
-                                                (uid,)).fetchall(), [("participant", 1), ("sponsor", 3)])
-                    self.assertEqual(db.execute("SELECT name,revision FROM sponsor_logos WHERE owner=? AND kind='participant'",
-                                                (uid,)).fetchone(), ("Updated participant", 1))
+        def pending():
+            return self.request("GET", desk, {"view": "pending"}, admin)[2].decode()
 
-    def test_sponsor_quota_counts_old_pending_and_recent_reviewed_submissions(self):
+        def expire():
+            with closing(sqlite3.connect(self.app.db)) as db, db:
+                db.execute("UPDATE participant_subscriptions SET expires_at=1 WHERE owner='123'")
+
+        self.subscribe("456")  # Another account's subscription must not unlock this form.
+        page = self.request("GET", desk, {}, user)[2].decode()
+        self.assertNotIn('id="logo-upload"', page)
+        self.assertIn("订阅", page)
+        for kind in ("participant", "sponsor"):
+            self.assertEqual(self.request("POST", desk + "/upload", {**fields, "kind": kind}, user)[0], 403)
+        self.assertNotIn("Paid Lab", pending())
+        self.subscribe("123")
+        with closing(sqlite3.connect(self.app.db)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM sponsor_logos").fetchone()[0], 0)
+        self.assertIn(b'id="logo-upload"', self.request("GET", desk, {}, user)[2])
+        self.assertEqual(self.request("POST", desk + "/upload", fields, user)[0], 303)
+        self.assertIn("Paid Lab", pending())
+        self.assertNotIn("Paid Lab", sponsors.wall(self.app.db, "zh", ""))
+        review = {**self.review_form(admin, 1), "csrf": token, "decision": "approved"}
+        expire()
+        self.assertNotIn("Paid Lab", pending())
+        self.assertEqual(self.request("POST", desk + "/review", review, admin)[0], 409)
+        self.assertEqual(self.request("POST", desk + "/upload", {**fields, "id": "1", "revision": "0"}, user)[0], 403)
+        self.subscribe("123")
+        self.assertIn("Paid Lab", pending())
+        self.assertEqual(self.request("POST", desk + "/review", review, admin)[0], 303)
+        self.assertIn("Paid Lab", sponsors.wall(self.app.db, "zh", ""))
+        expire()
+        self.assertNotIn("Paid Lab", sponsors.wall(self.app.db, "zh", ""))
+        self.assertIsNone(sponsors.public_logo(self.app.db, 1))
+        self.subscribe("123")
+        self.assertIn("Paid Lab", sponsors.wall(self.app.db, "zh", ""))
+        self.assertIsNotNone(sponsors.public_logo(self.app.db, 1))
+
+    def test_admin_can_register_multiple_sponsors_without_a_subscription(self):
         from PIL import Image
         import sponsors
         self.enterContext(patch.dict("os.environ", {"GOLDBACH_INITIAL_ADMIN_UID": "123"}))
@@ -626,14 +668,11 @@ class ZhihuLinkTests(unittest.TestCase):
 
         for name in ("First", "Second", "Third"):
             self.assertEqual(create(name), 303)
-        with closing(sqlite3.connect(self.app.db)) as db:
-            db.execute("UPDATE sponsor_logos SET submitted=1 WHERE kind='sponsor'")
-            db.commit()
-        self.assertEqual(create("Fourth"), 429)
-        approve(1)
         self.assertEqual(create("Fourth"), 303)
+        self.assertNotIn("Fourth", sponsors.wall(self.app.db, "zh", ""))
         approve(4)
-        self.assertEqual(create("Fifth"), 429)
+        self.assertIn("Fourth", sponsors.wall(self.app.db, "zh", ""))
+        self.assertNotIn("First", sponsors.wall(self.app.db, "zh", ""))
 
     def test_legacy_logos_default_to_participants_and_only_latest_id_is_current(self):
         import sponsors
@@ -656,6 +695,13 @@ class ZhihuLinkTests(unittest.TestCase):
         self.assertNotIn("Legacy Org", wall)
         self.assertNotIn("Newer Pending", wall)
         self.assertLess(wall.index("Single Approved"), wall.index('id="sponsor-orgs"'))
+        self.assertEqual(db.execute("SELECT access_type FROM sponsor_logos WHERE id IN (2,3) ORDER BY id").fetchall(),
+                         [("subscription",), ("legacy",)])
+        with db:
+            db.execute("INSERT INTO sponsor_logos(owner,name,state,submitted) VALUES ('new','Post Migration','approved',31)")
+        sponsors.setup(db)
+        self.assertNotIn("Post Migration", sponsors.wall(str(path), "zh", ""))
+        self.assertIn("Single Approved", sponsors.wall(str(path), "zh", ""))
 
     def test_previous_participant_flags_upgrade_to_highest_id_and_preserve_all_records(self):
         from PIL import Image
@@ -682,7 +728,8 @@ class ZhihuLinkTests(unittest.TestCase):
             db.commit()
             data_query = ("SELECT id,owner,name,png,state,submitted,kind,display_position "
                           "FROM sponsor_logos ORDER BY id")
-            before = db.execute(data_query).fetchall()
+            expected = [(ident, owner, name, image, "archived" if state == "pending" else state, submitted, kind, position)
+                        for ident, owner, name, image, state, submitted, kind, position in db.execute(data_query)]
             # An installation may already have flagged extras using the previous ranking and locked its primaries.
             db.executescript("""
                 ALTER TABLE sponsor_logos ADD COLUMN participant_duplicate INTEGER NOT NULL DEFAULT 0;
@@ -694,7 +741,7 @@ class ZhihuLinkTests(unittest.TestCase):
                              [(2,), (3,), (5,), (6,), (8,)])
             for _ in range(2):
                 sponsors.setup(db)
-                self.assertEqual(db.execute(data_query).fetchall(), before)
+                self.assertEqual(db.execute(data_query).fetchall(), expected)
                 kept = db.execute("SELECT id FROM sponsor_logos WHERE participant_duplicate=0 ORDER BY id").fetchall()
                 self.assertEqual(kept, [(3,), (6,), (8,), (9,), (10,), (11,)])
             with self.assertRaises(sqlite3.IntegrityError):
@@ -710,6 +757,10 @@ class ZhihuLinkTests(unittest.TestCase):
         self.enterContext(patch.dict("os.environ", {"GOLDBACH_INITIAL_ADMIN_UID": "a"}))
         self.exchange.return_value.update(subject="a")
         user, csrf = self.login()
+        page = self.request("GET", sponsors.DESK, {"view": "pending"}, user)[2].decode()
+        self.assertNotIn("Waiting", page)
+        self.assertNotIn("Sponsor Two", page)
+        self.subscribe("a")
         page = self.request("GET", sponsors.DESK, {}, user)[2].decode()
         self.assertIn('value="Waiting"', page)
         self.assertNotIn("First on Wall", page)
@@ -719,8 +770,12 @@ class ZhihuLinkTests(unittest.TestCase):
         self.assertIn(response[0], (403, 404, 409))
         self.assertEqual(self.request("GET", sponsors.DESK + "/preview/1", {}, user)[0], 404)
         move = {"csrf": csrf, "decision": "move", "kind": "sponsor"}
-        self.assertEqual(self.request("POST", sponsors.DESK + "/review", {**move, "id": "1"}, user)[0], 409)
+        self.assertEqual(self.request("POST", sponsors.DESK + "/review", {**move, "id": "1"}, user)[0], 400)
         approve = {"csrf": csrf, "decision": "approved", "kind": "participant", "id": "3"}
+        self.assertEqual(self.request("POST", sponsors.DESK + "/review", approve, user)[0], 409)
+        resubmit = {"csrf": csrf, "id": "3", "revision": "0", "name": "Waiting"}
+        self.assertEqual(self.request("POST", sponsors.DESK + "/upload", resubmit, user)[0], 303)
+        approve.update(self.review_form(user, 3))
         self.assertEqual(self.request("POST", sponsors.DESK + "/review", approve, user)[0], 303)
         self.assertIsNotNone(sponsors.public_logo(path, 3))
         self.assertIn("Waiting", sponsors.wall(path, "zh", ""))
@@ -728,15 +783,15 @@ class ZhihuLinkTests(unittest.TestCase):
         self.assertEqual(self.request("POST", sponsors.DESK + "/order", {**order, "order": "1,11"}, user)[0], 400)
         self.assertEqual(self.request("POST", sponsors.DESK + "/order", order, user)[0], 303)
         self.assertEqual(self.request("POST", sponsors.DESK + "/review",
-                                      {**move, **self.review_form(user, 3)}, user)[0], 303)
+                                      {**self.review_form(user, 3), **move}, user)[0], 400)
         page = self.request("GET", sponsors.DESK, {}, user)[2].decode()
-        self.assertIn('value="Second on Wall"', page)
-        self.assertEqual(self.request("GET", sponsors.DESK + "/preview/2", {}, user)[0], 200)
+        self.assertNotIn('value="Second on Wall"', page)
+        self.assertEqual(self.request("GET", sponsors.DESK + "/preview/2", {}, user)[0], 404)
         participating, sponsoring = sponsors.wall(path, "zh", "").split('id="sponsor-orgs"')
-        self.assertIn("Second on Wall", participating)
+        self.assertNotIn("Second on Wall", participating)
         self.assertNotIn("First on Wall", participating)
-        self.assertNotIn("Waiting", participating)
-        self.assertIn("Waiting", sponsoring)
+        self.assertIn("Waiting", participating)
+        self.assertNotIn("Waiting", sponsoring)
         self.assertIn("Sponsor One", sponsoring)
 
     def test_multipart_upload_and_error_pages_follow_the_selected_section(self):
@@ -766,6 +821,7 @@ class ZhihuLinkTests(unittest.TestCase):
     def test_explicit_language_parameter_wins_over_session_language(self):
         import sponsors
         user, _ = self.login()
+        self.subscribe("123")
         self.assertIn("提交单位 Logo", self.request("GET", sponsors.DESK, {}, user)[2].decode())
         self.assertIn("Submit a logo", self.request("GET", sponsors.DESK, {"lang": "en"}, user)[2].decode())
         self.assertIn("Submit a logo", self.request("GET", sponsors.DESK, {}, user)[2].decode())
@@ -1082,4 +1138,7 @@ class ZhihuLinkTests(unittest.TestCase):
 
         StubHandler().oauth_response("/auth/zhihu/sponsors", (200, {"Content-Type": "text/html"}, b"ok"))
         csp = sent["Content-Security-Policy"]
-        self.assertIn("form-action 'self' https://openapi.zhihu.com http://openapi.zhihu.com https://www.zhihu.com https://*.zhihu.com;", csp)
+        actions = "form-action 'self' https://openapi.zhihu.com http://openapi.zhihu.com https://www.zhihu.com https://*.zhihu.com"
+        self.assertIn(actions + " https://ifdian.net https://afdian.com;", csp)
+        StubHandler().oauth_response("/auth/zhihu", (200, {"Content-Type": "text/html"}, b"ok"))
+        self.assertIn(actions + ";", sent["Content-Security-Policy"])

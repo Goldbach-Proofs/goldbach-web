@@ -15,8 +15,10 @@ from .schema import (
     index_ddl,
     points_layout,
     papers_layout,
+    participants_layout,
     proofmesh_layout,
     read_schema,
+    sqlite_schema,
     table_ddl,
     task_ratings_layout,
 )
@@ -271,6 +273,10 @@ def migrate_proofmesh(pg, schema, web_role, *, generation):
 
 
 def pg_has_papers(pg, schema, tables):
+    return _has_extension(pg, schema, tables, 'papers')
+
+
+def _has_extension(pg, schema, tables, label):
     present = []
     for table in tables:
         relation = pg.execute(
@@ -279,11 +285,38 @@ def pg_has_papers(pg, schema, tables):
         if relation is None:
             continue
         if relation != ('r',) or pg_columns(pg, schema, table.name) != table.columns:
-            raise ValueError(f'Unreviewed PostgreSQL papers table {schema}.{table.name}')
+            raise ValueError(f'Unreviewed PostgreSQL {label} table {schema}.{table.name}')
         present.append(table.name)
     if present and len(present) != len(tables):
-        raise ValueError('Incomplete PostgreSQL papers tables')
+        raise ValueError(f'Incomplete PostgreSQL {label} tables')
     return bool(present)
+
+
+def pg_has_participants(pg, schema, tables):
+    present = _has_extension(pg, schema, tables, 'participant')
+    access = pg.execute("""SELECT data_type,is_nullable,column_default FROM information_schema.columns
+                           WHERE table_schema=%s AND table_name='sponsor_logos' AND column_name='access_type'""",
+                        (schema,)).fetchone()
+    if access is not None and (not present or access != ('text', 'NO', "'subscription'::text")):
+        raise ValueError('Invalid PostgreSQL participant access column')
+    return present, access is not None
+
+
+def add_participant_tables(pg, schema):
+    objects, tables = participants_layout()
+    present, access = pg_has_participants(pg, schema, tables)
+    if not present:
+        for table in tables:
+            pg.execute(table_ddl(table))
+        for ddl in objects['index'].values():
+            pg.execute(index_ddl(ddl))
+    if not access:
+        # Match sponsors.install_access exactly. The column is the one-time migration marker.
+        pg.execute('ALTER TABLE sponsor_logos ADD COLUMN ' + sqlite_schema.ACCESS_COLUMN)
+        pg.execute("""UPDATE sponsor_logos SET access_type=CASE kind WHEN 'participant' THEN 'legacy' ELSE 'internal' END
+                      WHERE state='approved' AND participant_duplicate=0""")
+        pg.execute("UPDATE sponsor_logos SET state='archived' WHERE state='pending'")
+    return tables
 
 
 def add_papers_tables(pg, schema):
@@ -376,13 +409,16 @@ def import_sqlite(source, pg, schema, web_role):
             CASE relkind WHEN 'v' THEN 'view' WHEN 'i' THEN 'index' ELSE 'table' END AS type
             FROM pg_catalog.pg_class WHERE relnamespace='{schema}'::regnamespace AND relkind IN ('r','v','i')""")
         create_desk_views(pg, schema, web_role)
+        # Verify the exact copy before the one-time migration archives old pending submissions.
+        counts = verify_rows(sl, pg, tables)
+        participants = add_participant_tables(pg, schema)
         pg.execute((SQL / "authority.sql").read_text())
         points = add_points_tables(pg, schema)
         exchange = add_agent_exchange_tables(pg, schema)
         ratings = add_task_ratings_tables(pg, schema)
         papers = add_papers_tables(pg, schema)
         proofmesh = add_proofmesh_tables(pg, schema)
-        names = sorted({t.name for t in (*tables, *points, *exchange, *ratings, *papers, *proofmesh)})
+        names = sorted({t.name for t in (*tables, *points, *exchange, *ratings, *papers, *proofmesh, *participants)})
         for name in names:
             fence_table(pg, name)
         grants = ','.join(map(ident, names))
@@ -393,7 +429,6 @@ def import_sqlite(source, pg, schema, web_role):
         pg.execute(f"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {ident(schema)} TO {role}")
         for name in names:
             pg.execute(f'ANALYZE {ident(name)}')
-        counts = verify_rows(sl, pg, tables)
         for name in set(names) - counts.keys():
             count, = pg.execute(f'SELECT count(*) FROM {ident(name)}').fetchone()
             if count:
@@ -455,8 +490,21 @@ def export_sqlite(template, output, pg, schema):
                     objects['index'].update(paper_objects['index'])
             elif template_has_papers:
                 raise ValueError('PostgreSQL core is missing the papers tables in the template')
+            billing_objects, billing_tables = participants_layout()
+            present, access = pg_has_participants(pg, schema, billing_tables)
+            if present != access:
+                raise ValueError('Incomplete PostgreSQL participant migration')
+            if any(t.name == billing_tables[0].name for t in tables):
+                if not present:
+                    raise ValueError('PostgreSQL core is missing the participant tables in the template')
+            elif present:
+                tables.extend(billing_tables)
+                objects['index'].update(billing_objects['index'])
             for t in tables:
                 sl.execute(t.ddl)
+                if t.name == 'sponsor_logos' and access and 'access_type' not in t.columns:
+                    sl.execute('ALTER TABLE sponsor_logos ADD COLUMN ' + sqlite_schema.ACCESS_COLUMN)
+                    t.columns.append('access_type')
                 if t.name in TELEMETRY_TABLES:
                     fields = pg_columns(pg, schema, t.name)
                     additions = TELEMETRY_COLUMNS

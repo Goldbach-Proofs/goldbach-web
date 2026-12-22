@@ -82,6 +82,10 @@ TASK_RATING_OBJECTS = frozenset({
 })
 PAPER_TABLES = frozenset({"site_papers","site_admin_profiles","site_admin_invites","site_admin_logs"})
 PAPER_OBJECTS = frozenset(("table", name) for name in PAPER_TABLES)
+PARTICIPANT_TABLES = frozenset({'participant_checkouts', 'participant_payments', 'participant_subscriptions'})
+PARTICIPANT_OBJECTS = frozenset(('table', name) for name in PARTICIPANT_TABLES) | {
+    ('index', 'participant_payment_latest')}
+ACCESS_COLUMN = "access_type TEXT NOT NULL DEFAULT 'subscription'"
 PROOFMESH_TABLES = frozenset({
     "proofmesh_signing_keys",
     "proofmesh_distribution_batches",
@@ -252,7 +256,7 @@ def _signature(kind, sql):
 
 
 def _catalog(conn, *, points_only=False, agent_exchange_only=False, task_ratings_only=False,
-             papers_only=False, proofmesh_only=False):
+             papers_only=False, proofmesh_only=False, participants_only=False):
     result = {}
     # Implicit autoindexes (SQL NULL) follow from the checked UNIQUE/PK clauses.
     for kind, name, owner, sql in conn.execute(
@@ -270,6 +274,9 @@ def _catalog(conn, *, points_only=False, agent_exchange_only=False, task_ratings
                 and owner not in TASK_RATING_TABLES and name not in TASK_RATING_TABLES):
             continue
         if papers_only and owner not in PAPER_TABLES and name not in PAPER_TABLES:
+            continue
+        if (participants_only and key not in PARTICIPANT_OBJECTS
+                and owner not in PARTICIPANT_TABLES and name not in PARTICIPANT_TABLES):
             continue
         if (proofmesh_only and key not in PROOFMESH_OBJECTS
                 and owner not in PROOFMESH_TABLES and name not in PROOFMESH_TABLES):
@@ -316,6 +323,28 @@ def validate_task_ratings(conn):
         return False
     if actual != _expected(("task-ratings",)):
         raise ValueError("题目评价表结构不符")
+    return True
+
+
+def create_participants(db):
+    if __package__.startswith('ops.'):
+        from deploy import participant_billing
+    else:
+        import participant_billing
+    participant_billing.setup(db)
+
+
+def validate_participants(conn):
+    actual = _catalog(conn, participants_only=True)
+    access = [row[2:5] for row in conn.execute('PRAGMA table_info(sponsor_logos)') if row[1] == 'access_type']
+    if access and (not actual or tuple(access[0]) != ('TEXT', 1, "'subscription'")):
+        raise ValueError('Invalid participant access column')
+    if not actual:
+        return False
+    with closing(sqlite3.connect(':memory:')) as db:
+        create_participants(db)
+        if actual != _catalog(db):
+            raise ValueError('Participant billing schema mismatch')
     return True
 
 
