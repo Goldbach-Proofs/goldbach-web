@@ -494,7 +494,7 @@ def settings_page(status, lang, title, content):
     html = f"""<!doctype html><html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#f5f2e9"><script src="/theme.js"></script>
-<title>{title} · {back}</title><link rel="stylesheet" href="{STYLE}"><script src="{SCRIPT}" defer></script>
+<title>{title} · {back}</title><link rel="stylesheet" href="{STYLE}"><script src="{SCRIPT}?v=donate2" defer></script>
 <link rel="icon" href="{icon}"></head><body>
 <header><div class="shell masthead"><a href="/?lang={lang}">
 <img src="{icon}" width="40" height="40" alt=""><span>{back}</span></a>{toggle_btn}</div></header>
@@ -605,7 +605,7 @@ def handle(method, path, params, headers, db, row, lang, redirect):
             intro = (tr("使用知乎账号登录主站，用于题目评分、提交单位 Logo 或绑定贡献榜署名。",
                         "Sign in with your Zhihu account to rate tasks, submit logos, or link leaderboard attribution.")
                       if home_entry else tr("仅限管理员使用知乎账号登录。", "Sign in with an administrator's Zhihu account.")
-                      if entry == "sponsor" else tr("使用知乎账号登录后，订阅指定方案即可提交参与单位资料。", "Sign in with Zhihu and subscribe to the designated plan to submit an organization."))
+                      if entry == "sponsor" else tr("使用知乎账号登录后填写单位资料，前往爱发电捐助指定方案，确认到账后提交审核。", "Sign in with Zhihu, fill in the organization details and donate on Afdian. Submit for review after payment is confirmed."))
             return settings_page(200, lang, heading, f'<section class="card signin"><p>{intro}</p>'
                         f'<form action="/auth/zhihu/start" method="post">{csrf}<input type="hidden" name="next" value="{dest}">'
                         f'<button class="primary">{tr("使用知乎登录","Sign in with Zhihu")}</button></form></section>')
@@ -619,6 +619,9 @@ def handle(method, path, params, headers, db, row, lang, redirect):
         if path == DESK+"/logout":
             db.execute("DELETE FROM sessions WHERE sid=?", (row["sid"],))
             return redirect("/?lang="+lang)
+        if path == DESK + '/subscription-status':
+            active = bool(billing.expires_at(db, uid))
+            return 200, {'Content-Type': 'application/json'}, json.dumps({'active': active}).encode()
         if path == DESK + "/checkout":
             if entry != "participant" or billing.expires_at(db, uid) or db.execute(
                     "SELECT 1 FROM sponsor_logos WHERE owner=? AND kind='participant' AND access_type='legacy' AND participant_duplicate=0",
@@ -779,26 +782,31 @@ def handle(method, path, params, headers, db, row, lang, redirect):
             hint = tr("已保留原有资料，请确认后重新提交审核。", "Review your saved details and resubmit for approval.")
     upload = (f'<section class="card upload"><h2>{upload_heading}</h2>'
               f'<nav class="filters" aria-label="{tr("投稿分区","Submission section")}">{section_links}</nav>')
+    form_id = 'logo-upload' if can_submit else 'participant-draft'
+    controls = f'<button class="primary">{submit_label}</button>'
     if not can_submit:
-        upload += (f'<p>{tr("填写单位全称后，系统会将它自动填入爱发电留言。请通过下方按钮订阅「登记挂上参与单位 Logo」方案，审核通过后在订阅有效期内展示。", "Your organization name will be prefilled in the Afdian message. Subscribe to the designated plan below. Approved logos appear while the subscription is active.")}</p>'
-                   f'<form method="post" action="{DESK}/checkout" target="_blank" rel="noopener">{csrf}'
-                   f'<label>{tr("单位全称", "Full organization name")} <input name="name" maxlength="80" required></label>'
-                   f'<button class="primary">{tr("前往爱发电捐助", "Donate on Afdian")} ↗</button></form>'
-                   f'<p class="hint">{tr("捐助后请稍候几分钟，再刷新状态并提交 Logo。若仍未确认，请通过爱发电私信创作者核对订单，请勿重复捐助。", "After donating, wait a few minutes and refresh to submit your logo. If still unconfirmed, message the creator on Afdian to check your order before paying again.")}</p>'
-                   f'<a href="{escape(desk_link(entry, lang))}">{tr("刷新订阅状态", "Refresh subscription status")}</a></section>')
-    else:
-        upload += (
-            f'<form id="logo-upload" data-max-bytes="{FILE_LIMIT}" data-desk="{escape(desk_link(entry, lang))}" method="post" '
+        if current:
+            edit_fields = (f'<input type="hidden" name="id" value="{current[0]}">'
+                           f'<input type="hidden" name="revision" value="{current[5]}">')
+        hint = tr('请保留本页。单位全称将自动填入爱发电留言。捐助「登记挂上参与单位 Logo」方案后，回到本页提交审核。审核通过后在订阅有效期内展示。',
+                  'Keep this tab open. Your organization name will be prefilled on Afdian. Return here after donating to submit for review. Approved logos appear during your subscription.')
+        upload += (f'<form id="participant-checkout" method="post" action="{DESK}/checkout" target="_blank" rel="noopener" hidden>{csrf}'
+                   '<input type="hidden" name="name"></form>')
+        controls = (f'<button class="primary" disabled>{tr("前往爱发电捐助", "Donate on Afdian")} ↗</button>'
+                    f'<button type="button" data-refresh>{tr("刷新捐助状态", "Check donation status")}</button>'
+                    f'<p role="status" class="hint"></p><noscript>{tr("请启用 JavaScript 后继续。", "Enable JavaScript to continue.")}</noscript>')
+    upload += (
+            f'<form id="{form_id}" data-max-bytes="{FILE_LIMIT}" data-desk="{escape(desk_link(entry, lang))}" method="post" '
             f'action="{DESK}/upload?lang={lang}&amp;kind={entry}" enctype="multipart/form-data">{csrf}{edit_fields}'
             f'<input type="hidden" name="kind" value="{entry}">'
-            f'<label>{tr("单位名称","Organization")} <input name="name" maxlength="80" value="{escape(name)}" required></label>'
+            f'<label>{tr("单位全称","Full organization name") if not can_submit else tr("单位名称","Organization")} <input name="name" maxlength="80" value="{escape(name)}" required></label>'
             f'<label>{tr("官网地址（选填）","Official website (optional)")} '
             f'<input name="website" type="url" maxlength="2048" value="{escape(website)}" placeholder="https://example.org"></label>'
             f'<label>{logo_label}{preview}<input type="file" name="logo" accept="image/png,image/jpeg,image/webp"{logo_required}></label>'
             f'<p class="hint">{tr("PNG、JPEG 或 WebP，最大 4 MiB、800 万像素，单边最多 4096 像素。仅上传获授权的标识，审核通过后公开。","PNG, JPEG or WebP, up to 4 MiB, 8 MP and 4096 px per side. Submit authorized artwork for public display after review.")}</p>'
             f'<p class="hint">{hint}</p>'
             f'<p class="upload-feedback" role="alert" hidden></p>'
-            f'<button class="primary">{submit_label}</button></form></section>')
+            f'{controls}</form></section>')
     labels = {"pending":tr("待审核","Pending"),"approved":tr("已展示","Approved"),"rejected":tr("已拒绝","Rejected"),"withdrawn":tr("已撤下","Withdrawn")}
     items = db.execute(f"""SELECT id,name,state,website,owner,owner_name,owner_url,owner_avatar,kind,revision FROM sponsor_logos
         WHERE ((owner=? AND kind='participant') OR ?) AND participant_duplicate=0 AND state!='archived' AND ({eligible(db)})

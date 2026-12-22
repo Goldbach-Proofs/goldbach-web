@@ -627,11 +627,18 @@ class ZhihuLinkTests(unittest.TestCase):
         self.subscribe("456")  # Another account's subscription must not unlock this form.
         page = self.request("GET", desk, {}, user)[2].decode()
         self.assertNotIn('id="logo-upload"', page)
+        draft = page.split('id="participant-draft"')[1].split('</form>')[0]
+        for field in ('name', 'website', 'logo'):
+            self.assertLess(draft.index(f'name="{field}"'), draft.index('前往爱发电捐助'))
+        status_path = desk + '/subscription-status'
+        self.assertEqual(self.request('POST', status_path, {}, user)[0], 403)
+        self.assertEqual(self.request('POST', status_path, {'csrf': csrf}, user)[2], b'{"active": false}')
         self.assertIn("订阅", page)
         for kind in ("participant", "sponsor"):
             self.assertEqual(self.request("POST", desk + "/upload", {**fields, "kind": kind}, user)[0], 403)
         self.assertNotIn("Paid Lab", pending())
         self.subscribe("123")
+        self.assertEqual(self.request('POST', status_path, {'csrf': csrf}, user)[2], b'{"active": true}')
         with closing(sqlite3.connect(self.app.db)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM sponsor_logos").fetchone()[0], 0)
         self.assertIn(b'id="logo-upload"', self.request("GET", desk, {}, user)[2])
