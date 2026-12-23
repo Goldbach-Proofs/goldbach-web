@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 import io
 import json
 import sqlite3
@@ -9,13 +11,15 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from tests import enable_deploy_imports
 
 enable_deploy_imports()
 
-from deploy.web.control_plane import router as cp_router, store as cp_store, task_ratings
+from deploy.web.control_plane import _rating_board, router as cp_router, store as cp_store, task_ratings
 from deploy.web.desk.protocol import contributor_pass
 from ops.postgres_core import schema as pg_schema
 from ops.sqlite_3db import schema as s3_schema
@@ -478,6 +482,84 @@ class TaskRatingsTest(unittest.TestCase):
         self.assertEqual(del_res["rating_summary"]["rating_count"], 2)
         self.assertEqual(del_res["rating_summary"]["avg_stars"], 5.0)
         self.assertEqual(del_res["rating_summary"]["label_zh"], "好评如潮")
+
+    def test_board_reuses_desk_graph_and_only_hydrates_the_page(self):
+        board = self.store.list_task_rating_board
+        with patch.object(_rating_board, "_build_desk", wraps=_rating_board._build_desk) as build:
+            first = board(desk="goldbach", limit=1)
+            self.assertEqual(build.call_count, 1)
+            first["items"][0]["battle_rating"]["dims"]["I"] = -1
+            parse = task_ratings._parse_task_metadata
+            with patch.object(task_ratings, "_parse_task_metadata", wraps=parse) as parsed:
+                self.assertEqual(board(desk="goldbach", q="no hits")["total"], 0)
+                parsed.assert_not_called()
+                second = board(desk="goldbach", q="COMMUNITY NOTE", limit=1)
+                self.assertEqual(parsed.call_count, 1)
+            self.assertEqual(second["items"][0]["order_index"], 2)
+            self.assertEqual(second["items"][0]["task_id"], "L-goldbach-r2")
+            zh = board(desk="goldbach", q="核心引理一")
+            self.assertGreater(zh["items"][0]["battle_rating"]["dims"]["I"], 0)
+            self.assertEqual(build.call_count, 1)
+        self.assertEqual(board(desk="nonexistent")["total"], 0)
+        self.assertEqual(board(q="Hidden reserve")["total"], 0)
+
+    def test_board_caches_no_feedback_and_rechecks_external_writes_and_rollback(self):
+        board = self.store.list_task_rating_board
+        for user, score in (("one", 5), ("two", 2)):
+            task_ratings.upsert_rating(
+                self.store, task_id="L-goldbach-r1", stars=score, feedback="private-" + user,
+                rater_type="human", identity_key=user, author_handle=user,
+            )
+        for user in ("one", "two"):
+            item = board(caller_identity_key=user, limit=1)["items"][0]
+            self.assertEqual(item["my_rating"]["feedback"], "private-" + user)
+            self.assertEqual(item["rating_summary"]["avg_stars"], 3.5)
+        self.assertNotIn("private-", repr(self.store._rating_board._desks))
+        self.assertIsNone(board(limit=1)["items"][0]["my_rating"])
+        self.assertEqual(board(limit=1, offset=1, caller_identity_key="one")["items"][0]["task_id"],
+                         "L-goldbach-r2")
+        with self.assertRaisesRegex(RuntimeError, "rollback"):
+            with self.store._tx():
+                self.store._conn.execute("UPDATE tasks SET visibility='reserve' WHERE id='L-goldbach-r1'")
+                self.assertEqual(board()["total"], 1)
+                raise RuntimeError("rollback")
+        self.assertEqual(board()["total"], 2)
+        with closing(sqlite3.connect(self.store.db_path)) as other, other:
+            other.execute("UPDATE tasks SET visibility='reserve' WHERE id='L-goldbach-r1'")
+        self.assertEqual(board()["total"], 1)
+        self.assertEqual(board(q="核心引理一")["total"], 0)
+        with self.store._tx():
+            self.store._conn.execute("UPDATE desks SET visibility='reserve' WHERE slug='goldbach'")
+        self.assertEqual(board()["total"], 0)
+        self.assertNotIn("goldbach", self.store._rating_board._desks)
+
+    def test_board_concurrent_misses_share_work_and_failures_release_admission(self):
+        gate = Barrier(4)
+        board = self.store.list_task_rating_board
+
+        def search(i):
+            gate.wait(timeout=5)
+            return board(desk="goldbach", q=f"lemma {i}")["total"]
+
+        with patch.object(_rating_board, "_build_desk", wraps=_rating_board._build_desk) as build:
+            with ThreadPoolExecutor(4) as pool:
+                self.assertEqual(list(pool.map(search, range(4))), [0, 1, 1, 0])
+            self.assertEqual(build.call_count, 1)
+        with patch.object(_rating_board, "_build_desk", side_effect=RuntimeError("failed")):
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                board(desk="erdos")
+        self.assertEqual(board()["total"], 2)
+
+        with ExitStack() as stack:
+            for _ in range(_rating_board._MAX_IN_FLIGHT):
+                stack.enter_context(self.store._rating_board._slots)
+            h = _FakeHandler("GET", "/api/v1/task-ratings/board")
+            with patch.object(h, "reply", wraps=h.reply) as reply:
+                self.cp.handle_request(h, "GET")
+                self.assertEqual(h.status, 429)
+                self.assertEqual(h.json_body()["error"], "rating_board_busy")
+                self.assertEqual(reply.call_args.kwargs["retry_after"], 2)
+        self.assertEqual(board()["total"], 2)
 
     def test_rating_board_dynamic_points_exact_avg_and_desk_move_sync(self):
         # Set L-goldbach-r1 opened_at far enough in the past that dynamic points exceed points_base
