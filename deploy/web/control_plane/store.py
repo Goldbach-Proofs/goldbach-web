@@ -26,6 +26,7 @@ from ..desk.protocol import task_discussion_links
 from ..desk.schema import ensure_submission_telemetry_columns
 from .. import impact as impact_score
 from . import _queue_reads, ci_v4, policy
+from ._rating_board import RatingBoard
 from ._queue_reads import _PUBLIC_SUBMISSION, _PUBLIC_SUBMISSIONS_SCAN
 from .errors import StoreError
 from .persistence.assemblies import AssemblyMixin
@@ -124,6 +125,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._pending_counts_lock = threading.Lock()
         self._pending_counts_cache: tuple[float, int, dict[str, dict[str, int]]] | None = None
         self._overview_cache: dict[str, tuple[float, tuple, dict[str, Any]]] = {}
+        self._rating_board = RatingBoard()
         self._write_epoch: int = 0
         # isolation_level=None => autocommit mode so every transaction is explicitly BEGIN IMMEDIATE / COMMIT / ROLLBACK
         if self.three_db_lifecycle is not None:
