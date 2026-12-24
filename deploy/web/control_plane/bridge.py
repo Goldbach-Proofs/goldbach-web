@@ -1269,7 +1269,8 @@ def _apply_bound_job(app, store, job_id, outcome, result=None):
                 # still recording the latest CI diagnostic idempotently.
                 release = (lease["released_at"], lease["release_reason"])
             else:
-                release = (when, reason) if outcome == "cancelled" else (None, None)
+                _require_binding(isinstance(when, int) and when > 0)
+                release = (when, reason)
             if (lease["released_at"], lease["release_reason"], lease["private_diagnostic"]) == (*release, diag):
                 return False
             updated = db.execute("""UPDATE main.goldbach_leases
@@ -1723,10 +1724,20 @@ def sync_rejected_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
                     SET run_id = CASE WHEN ? IS NOT NULL THEN COALESCE(run_id, ?) ELSE run_id END,
                         verdict = COALESCE(?, verdict),
                         finished_at = CASE WHEN ? IS NOT NULL THEN COALESCE(finished_at, ?) ELSE finished_at END,
+                        released_at = CASE
+                            WHEN ? IS NULL AND verdict IS NULL AND finished_at IS NULL
+                            THEN COALESCE(released_at, ?)
+                            ELSE released_at
+                        END,
+                        release_reason = CASE
+                            WHEN ? IS NULL AND verdict IS NULL AND finished_at IS NULL
+                            THEN COALESCE(release_reason, 'abandoned')
+                            ELSE release_reason
+                        END,
                         private_diagnostic = ?
                     WHERE pr = 0 AND head = ?
                     """,
-                    (verdict, run_id, verdict, verdict, now, diag, desk_sub_id),
+                    (verdict, run_id, verdict, verdict, now, verdict, now, verdict, diag, desk_sub_id),
                 )
                 updated_lease = cur.rowcount > 0
         if inserted_verdict or updated_lease:
