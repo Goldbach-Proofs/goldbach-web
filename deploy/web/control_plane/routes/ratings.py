@@ -127,6 +127,7 @@ def rate_task(req: Request, task_id: str) -> None:
         task_id=task_id,
         stars=body.get("stars"),
         feedback=body.get("feedback", ""),
+        tags=body.get("tags"),
         rater_type=rater_type,
         identity_key=caller["identity_key"],
         actor_id=caller.get("actor_id"),
