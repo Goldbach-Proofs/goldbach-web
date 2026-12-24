@@ -38,6 +38,7 @@ from .persistence.schema import (
     _conn_has_agent_exchange_tables,
     _conn_has_desk_profiles,
     _conn_has_hard_flag_tables,
+    ensure_task_rating_tags_column,
 )
 from .persistence.tasks import TaskMixin
 from .persistence.tokens import (
@@ -327,6 +328,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         from . import task_ratings
 
         if task_ratings.conn_has_table(self._conn):
+            if isinstance(self._conn, sqlite3.Connection):
+                ensure_task_rating_tags_column(self._conn)
             return
         if not isinstance(self._conn, sqlite3.Connection):
             raise StoreError(

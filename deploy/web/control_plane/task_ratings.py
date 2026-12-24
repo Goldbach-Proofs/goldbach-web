@@ -27,6 +27,17 @@ from .errors import StoreError
 
 TASK_RATINGS_TABLE_NAMES = ("task_ratings",)
 
+TASK_RATING_TAGS: tuple[str, ...] = (
+    "missing_premise",
+    "missing_deps",
+    "dead_end_route",
+    "heavy_compute",
+    "clear_statement",
+    "good_entry",
+)
+_TASK_RATING_TAG_SET = frozenset(TASK_RATING_TAGS)
+TASK_RATING_MAX_TAGS = 3
+
 LABEL_DEFINITIONS: dict[str, dict[str, str]] = {
     "none": {"zh": "暂无评价", "en": "No ratings yet"},
     "well_reviewed": {"zh": "评价颇多", "en": "Well Reviewed"},
@@ -62,6 +73,68 @@ def conn_has_table(conn: Any) -> bool:
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_ratings'"
     ).fetchone()
     return row is not None
+
+
+def _conn_has_tags_column(conn: Any) -> bool:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(task_ratings)").fetchall()}
+    return "tags_json" in cols
+
+
+def validate_rating_tags(raw: Any) -> list[str]:
+    """Validate optional rating quick-tags (list of strings, deduped in order, max 3)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise StoreError("invalid_tags", "tags must be a list of strings", status=400)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise StoreError("invalid_tags", "each tag must be a string", status=400)
+        tag = item.strip().lower()
+        if tag not in _TASK_RATING_TAG_SET:
+            raise StoreError(
+                "invalid_tags",
+                f"unknown rating tag {item!r}; allowed: {', '.join(TASK_RATING_TAGS)}",
+                status=400,
+            )
+        if tag not in seen:
+            seen.add(tag)
+            out.append(tag)
+    if len(out) > TASK_RATING_MAX_TAGS:
+        raise StoreError(
+            "invalid_tags",
+            f"at most {TASK_RATING_MAX_TAGS} tags allowed (got {len(out)})",
+            status=400,
+        )
+    return out
+
+
+def _parse_tags_json(raw_json: Any) -> list[str]:
+    if not raw_json:
+        return []
+    try:
+        parsed = json.loads(str(raw_json))
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in parsed:
+        if not isinstance(item, str):
+            continue
+        tag = item.strip().lower()
+        if tag in _TASK_RATING_TAG_SET and tag not in seen:
+            seen.add(tag)
+            out.append(tag)
+    return out
+
+
+def _row_tags(row: Any) -> list[str]:
+    if "tags_json" not in row.keys():
+        return []
+    return _parse_tags_json(row["tags_json"])
 
 
 def _has_settings_table(db: Any) -> bool:
@@ -282,6 +355,7 @@ def empty_rating_summary(config: dict[str, Any] | None = None) -> dict[str, Any]
         "ai_count": 0,
         "ai_avg_stars": None,
         "distribution": {"1": 0, "2": 0, "3": 0, "4": 0, "5": 0},
+        "tag_counts": {},
         "label_key": label["label_key"],
         "label_zh": label["label_zh"],
         "label_en": label["label_en"],
@@ -322,6 +396,7 @@ def _build_summary_from_bucket(
         "ai_count": a_count,
         "ai_avg_stars": a_avg,
         "distribution": {str(s): int(dist[s]) for s in range(1, 6)},
+        "tag_counts": {},
         "label_key": label["label_key"],
         "label_zh": label["label_zh"],
         "label_en": label["label_en"],
@@ -405,7 +480,29 @@ def summaries_on_conn(
         """,
         params,
     ).fetchall()
-    return _aggregate_rows_to_summaries(rows, config=cfg)
+    summaries = _aggregate_rows_to_summaries(rows, config=cfg)
+    if summaries and _conn_has_tags_column(db):
+        tag_rows = db.execute(
+            f"""
+            SELECT task_id, tags_json
+            FROM task_ratings
+            WHERE {' AND '.join(where)} AND tags_json != '[]' AND tags_json != ''
+            """,
+            params,
+        ).fetchall()
+        raw_counts: dict[str, dict[str, int]] = {}
+        for trow in tag_rows:
+            tid = str(trow["task_id"])
+            if tid not in summaries:
+                continue
+            counts = raw_counts.setdefault(tid, {})
+            for tag in _parse_tags_json(trow["tags_json"]):
+                counts[tag] = counts.get(tag, 0) + 1
+        for tid, counts in raw_counts.items():
+            summaries[tid]["tag_counts"] = {
+                tag: counts[tag] for tag in TASK_RATING_TAGS if tag in counts
+            }
+    return summaries
 
 
 def summaries_for_desk(store: Any, desk: str) -> dict[str, dict[str, Any]]:
@@ -433,6 +530,7 @@ def _format_self_rating(row: Any) -> dict[str, Any]:
         "rater_type": str(row["rater_type"]),
         "stars": int(row["stars"]),
         "feedback": str(row["feedback"] or ""),
+        "tags": _row_tags(row),
         "model": str(row["model"] or ""),
         "harness": str(row["harness"] or ""),
         "source_channel": str(row["source_channel"] or "web"),
@@ -483,6 +581,7 @@ def upsert_rating(
     task_id: str,
     stars: Any,
     feedback: Any = "",
+    tags: Any = None,
     rater_type: str,
     identity_key: str,
     actor_id: int | None = None,
@@ -512,6 +611,9 @@ def upsert_rating(
         clean_feedback = policy.validate_task_rating_feedback(feedback)
     except ValueError as exc:
         raise StoreError("invalid_feedback", str(exc), status=400) from exc
+
+    clean_tags = validate_rating_tags(tags)
+    tags_json = json.dumps(clean_tags, ensure_ascii=False, separators=(",", ":"))
 
     clean_rater_type = str(rater_type or "").strip().lower()
     if clean_rater_type not in policy.TASK_RATING_RATER_TYPES:
@@ -587,60 +689,126 @@ def upsert_rating(
         ).fetchone()
         action = "updated" if (existing is not None and existing["deleted_at"] is None) else "created"
 
-        store._conn.execute(
-            """
-            INSERT INTO task_ratings(
-                id, task_id, desk, rater_type, identity_key, model_key,
-                stars, feedback, actor_id, zhihu_uid, github_uid,
-                author_handle, display_name, auth_method, source_channel,
-                model, harness, client_name, client_version,
-                created_at, updated_at, deleted_at, deleted_by, delete_reason
+        has_tags_col = _conn_has_tags_column(store._conn)
+        if not has_tags_col and clean_tags:
+            raise StoreError(
+                "task_ratings_tags_unavailable",
+                "task_ratings.tags_json migration is required before saving tags",
+                status=503,
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', '')
-            ON CONFLICT(task_id, rater_type, identity_key, model_key) DO UPDATE SET
-                desk = excluded.desk,
-                stars = excluded.stars,
-                feedback = excluded.feedback,
-                actor_id = excluded.actor_id,
-                zhihu_uid = excluded.zhihu_uid,
-                github_uid = excluded.github_uid,
-                author_handle = excluded.author_handle,
-                display_name = excluded.display_name,
-                auth_method = excluded.auth_method,
-                source_channel = excluded.source_channel,
-                model = excluded.model,
-                harness = excluded.harness,
-                client_name = excluded.client_name,
-                client_version = excluded.client_version,
-                updated_at = excluded.updated_at,
-                deleted_at = NULL,
-                deleted_by = '',
-                delete_reason = ''
-            """,
-            (
-                new_id,
-                clean_task_id,
-                desk,
-                clean_rater_type,
-                clean_identity,
-                model_key,
-                clean_stars,
-                clean_feedback,
-                actor_id,
-                clean_zhihu,
-                github_uid,
-                clean_handle,
-                clean_display,
-                clean_auth_method,
-                clean_channel,
-                clean_model,
-                clean_harness,
-                clean_client_name,
-                clean_client_version,
-                now,
-                now,
-            ),
-        )
+
+        if has_tags_col:
+            store._conn.execute(
+                """
+                INSERT INTO task_ratings(
+                    id, task_id, desk, rater_type, identity_key, model_key,
+                    stars, feedback, tags_json, actor_id, zhihu_uid, github_uid,
+                    author_handle, display_name, auth_method, source_channel,
+                    model, harness, client_name, client_version,
+                    created_at, updated_at, deleted_at, deleted_by, delete_reason
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', '')
+                ON CONFLICT(task_id, rater_type, identity_key, model_key) DO UPDATE SET
+                    desk = excluded.desk,
+                    stars = excluded.stars,
+                    feedback = excluded.feedback,
+                    tags_json = excluded.tags_json,
+                    actor_id = excluded.actor_id,
+                    zhihu_uid = excluded.zhihu_uid,
+                    github_uid = excluded.github_uid,
+                    author_handle = excluded.author_handle,
+                    display_name = excluded.display_name,
+                    auth_method = excluded.auth_method,
+                    source_channel = excluded.source_channel,
+                    model = excluded.model,
+                    harness = excluded.harness,
+                    client_name = excluded.client_name,
+                    client_version = excluded.client_version,
+                    updated_at = excluded.updated_at,
+                    deleted_at = NULL,
+                    deleted_by = '',
+                    delete_reason = ''
+                """,
+                (
+                    new_id,
+                    clean_task_id,
+                    desk,
+                    clean_rater_type,
+                    clean_identity,
+                    model_key,
+                    clean_stars,
+                    clean_feedback,
+                    tags_json,
+                    actor_id,
+                    clean_zhihu,
+                    github_uid,
+                    clean_handle,
+                    clean_display,
+                    clean_auth_method,
+                    clean_channel,
+                    clean_model,
+                    clean_harness,
+                    clean_client_name,
+                    clean_client_version,
+                    now,
+                    now,
+                ),
+            )
+        else:
+            store._conn.execute(
+                """
+                INSERT INTO task_ratings(
+                    id, task_id, desk, rater_type, identity_key, model_key,
+                    stars, feedback, actor_id, zhihu_uid, github_uid,
+                    author_handle, display_name, auth_method, source_channel,
+                    model, harness, client_name, client_version,
+                    created_at, updated_at, deleted_at, deleted_by, delete_reason
+                )
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', '')
+                ON CONFLICT(task_id, rater_type, identity_key, model_key) DO UPDATE SET
+                    desk = excluded.desk,
+                    stars = excluded.stars,
+                    feedback = excluded.feedback,
+                    actor_id = excluded.actor_id,
+                    zhihu_uid = excluded.zhihu_uid,
+                    github_uid = excluded.github_uid,
+                    author_handle = excluded.author_handle,
+                    display_name = excluded.display_name,
+                    auth_method = excluded.auth_method,
+                    source_channel = excluded.source_channel,
+                    model = excluded.model,
+                    harness = excluded.harness,
+                    client_name = excluded.client_name,
+                    client_version = excluded.client_version,
+                    updated_at = excluded.updated_at,
+                    deleted_at = NULL,
+                    deleted_by = '',
+                    delete_reason = ''
+                """,
+                (
+                    new_id,
+                    clean_task_id,
+                    desk,
+                    clean_rater_type,
+                    clean_identity,
+                    model_key,
+                    clean_stars,
+                    clean_feedback,
+                    actor_id,
+                    clean_zhihu,
+                    github_uid,
+                    clean_handle,
+                    clean_display,
+                    clean_auth_method,
+                    clean_channel,
+                    clean_model,
+                    clean_harness,
+                    clean_client_name,
+                    clean_client_version,
+                    now,
+                    now,
+                ),
+            )
         saved_row = store._conn.execute(
             """
             SELECT *
@@ -967,6 +1135,7 @@ def list_admin_ratings(
                 "desk_title_en": str(r["desk_title_en"] or r["desk_title_zh"] or r["desk"]),
                 "stars": int(r["stars"]),
                 "feedback": str(r["feedback"] or ""),
+                "tags": _row_tags(r),
                 "rater_type": str(r["rater_type"]),
                 "identity_key": str(r["identity_key"]),
                 "actor_id": r["actor_id"],
