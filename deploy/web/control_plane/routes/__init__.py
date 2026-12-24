@@ -10,7 +10,7 @@ import re
 from collections.abc import Callable
 
 from ..errors import StoreError
-from . import desks, exchange, general, hard_flags, ratings, submissions, tasks, tokens
+from . import desks, exchange, general, hard_flags, ratings, submissions, tasks, tokens, walls
 from .request import Request
 
 _EXACT: dict[str, dict[str, Callable[[Request], None]]] = {
@@ -79,6 +79,7 @@ _PATTERNS: dict[str, tuple[tuple[re.Pattern[str], Callable[..., None]], ...]] = 
         (re.compile(r"/api/v1/hard-flags/([1-9][0-9]*)"), hard_flags.get_flag),
         (re.compile(r"/api/v1/tasks/([^/]+)/exchange"), exchange.for_task),
         (re.compile(r"/api/v1/tasks/([^/]+)/rating"), ratings.get_rating),
+        (re.compile(r"/api/v1/tasks/([^/]+)/walls"), walls.list_walls),
     ),
     "POST": (
         (re.compile(r"/api/v1/tasks/([^/]+)/move"), tasks.move_task),
@@ -90,6 +91,8 @@ _PATTERNS: dict[str, tuple[tuple[re.Pattern[str], Callable[..., None]], ...]] = 
         (re.compile(r"/api/v1/admin/agent-exchange/entries/([^/]+)/restore"), exchange.restore_entry),
         (re.compile(r"/api/v1/admin/agent-exchange/mutes/([^/]+)/unmute"), exchange.unmute),
         (re.compile(r"/api/v1/tasks/([^/]+)/hard-flag"), hard_flags.create_flag),
+        (re.compile(r"/api/v1/tasks/([^/]+)/walls"), walls.create_wall),
+        (re.compile(r"/api/v1/walls/([^/]+)/react"), walls.react_wall),
         (re.compile(r"/api/v1/hard-flags/([1-9][0-9]*)/review"), hard_flags.review_flag),
         (re.compile(r"/api/v1/admin/hard-flag-permissions/([^/]+)/restore"), hard_flags.restore_permission),
         (re.compile(r"/api/v1/tasks/([^/]+)/(close|reopen)"), tasks.change_status),

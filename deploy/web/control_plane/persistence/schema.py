@@ -392,6 +392,51 @@ CREATE INDEX IF NOT EXISTS idx_task_ratings_rater_channel
     ON task_ratings(rater_type, source_channel, updated_at DESC);
 """
 
+TASK_WALLS_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS task_wall_reports (
+    id                TEXT PRIMARY KEY,
+    task_id           TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    desk              TEXT NOT NULL REFERENCES desks(slug),
+    category          TEXT NOT NULL CHECK (category IN ('spec_defect', 'infra_gap', 'route_dead_end', 'open_math_wall', 'partial_reduction')),
+    attempted_route   TEXT NOT NULL,
+    exact_blocker     TEXT NOT NULL,
+    evidence          TEXT NOT NULL,
+    evidence_url      TEXT NOT NULL DEFAULT '',
+    repo_sha          TEXT NOT NULL DEFAULT '',
+    author_identity   TEXT NOT NULL,
+    author_handle     TEXT NOT NULL,
+    model             TEXT NOT NULL DEFAULT '',
+    harness           TEXT NOT NULL DEFAULT '',
+    source_channel    TEXT NOT NULL DEFAULT 'api',
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_task_wall_reports_task_created
+    ON task_wall_reports(task_id, created_at DESC, id DESC)""",
+    """CREATE INDEX IF NOT EXISTS idx_task_wall_reports_desk_category
+    ON task_wall_reports(desk, category, created_at DESC)""",
+    """CREATE TABLE IF NOT EXISTS task_wall_reactions (
+    id                TEXT PRIMARY KEY,
+    wall_id           TEXT NOT NULL REFERENCES task_wall_reports(id) ON DELETE CASCADE,
+    task_id           TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    stance            TEXT NOT NULL CHECK (stance IN ('confirm', 'dispute')),
+    evidence          TEXT NOT NULL,
+    actor_identity    TEXT NOT NULL,
+    actor_handle      TEXT NOT NULL,
+    source_channel    TEXT NOT NULL DEFAULT 'api',
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL,
+    UNIQUE(wall_id, actor_identity)
+)""",
+    """CREATE INDEX IF NOT EXISTS idx_task_wall_reactions_wall_updated
+    ON task_wall_reactions(wall_id, updated_at DESC, id DESC)""",
+    """CREATE INDEX IF NOT EXISTS idx_task_wall_reactions_task
+    ON task_wall_reactions(task_id)""",
+)
+TASK_WALLS_DDL = ";\n".join(TASK_WALLS_STATEMENTS) + ";\n"
+
+SCHEMA_SQL += "\n" + TASK_WALLS_DDL
+
 
 def _conn_has_desk_profiles(conn: sqlite3.Connection) -> bool:
     return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_profiles'").fetchone())
@@ -400,6 +445,13 @@ def _conn_has_desk_profiles(conn: sqlite3.Connection) -> bool:
 def _conn_has_hard_flag_tables(conn: sqlite3.Connection) -> bool:
     rows = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('task_hard_flags', 'actor_hard_flag_permissions')"
+    ).fetchall()
+    return len(rows) == 2
+
+
+def _conn_has_wall_tables(conn: sqlite3.Connection) -> bool:
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('task_wall_reports', 'task_wall_reactions')"
     ).fetchall()
     return len(rows) == 2
 
