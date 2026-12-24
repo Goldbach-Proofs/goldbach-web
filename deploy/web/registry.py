@@ -6,11 +6,11 @@ from pathlib import Path
 
 CLI_REPO_URL = "https://github.com/Goldbach-Proofs/goldbach-proofs-cli"
 CLI_RELEASES_URL = f"{CLI_REPO_URL}/releases/latest"
-CLI_VERSION = "2.13.0"
-CLI_PACKAGE_URL = f"{CLI_REPO_URL}/releases/tag/v{CLI_VERSION}"
-CLI_WHEEL = f"goldbach_proofs_cli-{CLI_VERSION}-py3-none-any.whl"
-CLI_SKILLS_ZIP = f"goldbach-skills-{CLI_VERSION}.zip"
-CLI_INSTALL = f"python -m pip install --no-index --no-deps --upgrade ./{CLI_WHEEL}"
+CLI_VERSION = "2.14.0"
+CLI_PACKAGE_URL = CLI_RELEASES_URL
+CLI_WHEEL = "goldbach_proofs_cli-*-py3-none-any.whl"
+CLI_SKILLS_ZIP = "goldbach-skills-*.zip"
+CLI_INSTALL = "python -m pip install --no-index --no-deps --find-links . --upgrade goldbach-proofs-cli"
 
 
 BUNDLED_SKILLS = (
