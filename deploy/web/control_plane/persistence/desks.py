@@ -632,13 +632,16 @@ class DeskMixin:
         if not self._conn.execute("SELECT 1 FROM desks WHERE slug=? AND visibility!=?",
                                   (slug, visibility)).fetchone():
             return
+        now = int(time.time())
         pending = self._conn.execute("""
             SELECT 1 FROM submissions WHERE desk=? AND state IN ('queued','running')
             UNION ALL SELECT 1 FROM jobs WHERE desk=? AND state IN ('queued','running')
             UNION ALL SELECT 1 FROM goldbach_leases l JOIN lifecycle_tasks t
                 ON t.desk=l.desk AND t.id=l.gap AND t.task_rev=l.task_rev
                 WHERE t.desk=? AND l.submitted_at IS NOT NULL AND l.finished_at IS NULL AND l.released_at IS NULL
-            LIMIT 1""", (slug, slug, slug)).fetchone()
+                    AND (l.received_at IS NOT NULL OR l.checking_at IS NOT NULL
+                         OR l.run_id IS NOT NULL OR l.expires_at > ?)
+            LIMIT 1""", (slug, slug, slug, now)).fetchone()
         if pending:
             raise StoreError("task_in_flight", "finish or cancel in-flight submissions first", status=409)
 
