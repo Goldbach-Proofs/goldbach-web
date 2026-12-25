@@ -7,6 +7,7 @@ records, session rows or internal task lists. Identity has its own no-store rout
 import json
 import re
 import sqlite3
+import time
 from urllib.parse import parse_qs
 
 if __package__ and __package__.startswith("deploy."):
@@ -15,7 +16,7 @@ else:
     import donations
     import sponsors
 
-from . import community, community_showcase, community_submissions, image_cdn, library, pages
+from . import community, community_showcase, community_submissions, image_cdn, library, my_proofs, pages
 from .prompts import render_home_prompt
 
 
@@ -134,7 +135,8 @@ def respond(handler, url):
     if name == "donations":
         return handler._get_api_donations(url, structured=True)
     params = parse_qs(url.query, keep_blank_values=True)
-    allowed = {"lang"} | {"research-changes": {"end"}, "community": {"before"}}.get(name, set())
+    allowed = {"lang"} | {"research-changes": {"end"}, "community": {"before"},
+                           "my-proofs": {"handle"}}.get(name, set())
     lang = params.get("lang", ["zh"])[0]
     end = params.get("end", [None])[0]
     before = params.get("before", [None])[0]
@@ -146,6 +148,18 @@ def respond(handler, url):
         if name == "account":
             account = app.ZHIHU.account_data(handler.headers, lang)
             return handler.reply(200, json.dumps(account, ensure_ascii=False).encode(), cache="private, no-store", vary="Cookie")
+        if name == "my-proofs":
+            requested = params.get("handle", [""])[0].strip()
+            if requested:
+                if not my_proofs.HANDLE_RE.fullmatch(requested):
+                    return handler.reply(400, b'{"error":"invalid_handle"}')
+                payload = my_proofs.build(app, handle=requested, state="public")
+            else:
+                state, handle = my_proofs.identity(getattr(app, "ZHIHU", None), handler.headers)
+                payload = (my_proofs.build(app, handle=handle, state=state) if handle
+                           else {"state": state, "handle": "", "fetched_at": int(time.time()),
+                                 "accepted_count": 0, "items": []})
+            return handler.reply(200, json.dumps(payload, ensure_ascii=False).encode(), cache="private, no-store", vary="Cookie")
         if name == "site":
             payload = site(app, lang, handler.headers.get("Host", ""))
         elif name == "problems":

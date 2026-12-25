@@ -127,6 +127,8 @@ def job_view(row, *, privileged: bool) -> dict[str, Any]:
         out["worker_id"] = row["worker_id"]
         out["payload"] = json.loads(row["payload_json"] or "{}")
         out["result"] = json.loads(row["result_json"]) if row["result_json"] else None
+        if isinstance(out["result"], dict):
+            out["result"].pop("_leck_audit", None)
     return out
 
 

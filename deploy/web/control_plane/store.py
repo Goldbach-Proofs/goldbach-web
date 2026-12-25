@@ -29,6 +29,7 @@ from . import _queue_reads, ci_v4, policy
 from ._rating_board import RatingBoard
 from ._queue_reads import _PUBLIC_SUBMISSION, _PUBLIC_SUBMISSIONS_SCAN
 from .errors import StoreError
+from .leck_audit import validate_event, validate_observation
 from .persistence.assemblies import AssemblyMixin
 from .persistence.desks import DeskMixin
 from .persistence.hard_flags import HardFlagMixin
@@ -60,6 +61,8 @@ atomic_write_bytes = vault.atomic_write_bytes
 LOG = logging.getLogger(__name__)
 PRECOMPILED_ARTIFACT_SUFFIXES: tuple[str, ...] = (".olean.server", ".olean.private", ".olean", ".ilean")
 DEFAULT_FAILED_SUBMISSION_GC_RETENTION_SECONDS = 86400
+LECK_RETENTION_SECONDS = 30 * 86400
+LECK_MAX_EVENT_BYTES = 512 * 1024 * 1024
 TERMINAL_FAILED_SUBMISSION_STATES = frozenset({"rejected", "superseded", "cancelled", "error"})
 
 DEFAULT_DESKS = (
@@ -1265,6 +1268,28 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def list_accepted_submissions(self, *, handle: str, limit: int = 1000,
+                                  public_only: bool = False) -> list[dict[str, Any]]:
+        """Return one handle's accepted submissions, newest first."""
+        limit = max(1, min(1000, int(limit)))
+        clauses = ["lower(handle) = lower(?)", "state = 'accepted'"]
+        if public_only:
+            clauses.append(_PUBLIC_SUBMISSION)
+        with PlatformStore._read_core(self, short=False) as db:
+            rows = db.execute(
+                f"""
+                SELECT id, desk, task_id, kind, module, handle, model, harness,
+                       harness_version, file_count, total_bytes, state,
+                       points_awarded, elapsed_ms, created_at, started_at, finished_at
+                FROM submissions
+                WHERE {' AND '.join(clauses)}
+                ORDER BY COALESCE(NULLIF(finished_at, 0), created_at) DESC, id DESC
+                LIMIT ?
+                """,
+                (handle, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def cancel_submission(self, submission_id: str, *, actor: dict[str, Any]) -> dict[str, Any]:
         with self._tx():
             row = self._conn.execute("SELECT actor_id, state FROM submissions WHERE id = ?", (submission_id,)).fetchone()
@@ -1392,6 +1417,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         *,
         body: dict[str, Any],
         now: int,
+        leck_evidence: tuple[dict[str, Any], int, str] | None = None,
     ) -> tuple[dict[str, Any], list[tuple[Path, bytes | Path]], bool]:
         verdict = str(body.get("verdict", "")).lower().strip()
         if verdict not in ("accepted", "rejected", "error"):
@@ -1598,6 +1624,21 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     )
 
             final_body = {**body, "verdict": final_verdict, "diagnostic": final_diag}
+            if leck_evidence is not None:
+                observation, attempt, event_id = leck_evidence
+                final_body["_leck_audit"] = {
+                    "schema_version": 1,
+                    "checker": observation,
+                    "admission": {
+                        "decision_key": event_id, "attempt": attempt, "revision_key": sub_id,
+                        "state": sub_state, "committed_at_epoch": now,
+                        "registered_goal_sha256": payload.get("statement_sha256") or None,
+                        "rule_version": "platform-verify-v1",
+                        "adopted": observation.get("adopted") if verdict == sub_state and sub_state in ("accepted", "rejected") else None,
+                        "reason": body.get("error_code") or None,
+                        "publication_eligible": sub_state == "accepted",
+                    },
+                }
             job_state = "completed" if final_verdict in ("accepted", "rejected") else "failed"
             self._conn.execute(
                 "UPDATE jobs SET state=?, stage=?, result_json=?, finished_at=? WHERE id=?",
@@ -2156,6 +2197,54 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             self.prune_submission_precompiled(str(job["target_id"]))
         return outcome
 
+    def record_leck_observation(self, payload: dict[str, Any]) -> dict[str, Any]:
+        encoded = validate_event(payload)
+        if encoded is None:
+            raise StoreError("invalid_webhook", "invalid Leck observation")
+        job_id = payload.get("job_id")
+        if not isinstance(job_id, str) or not 0 < len(job_id) <= 128:
+            raise StoreError("invalid_webhook", "invalid Leck observation job")
+        now = int(time.time())
+        with self._tx():
+            job = self._conn.execute("SELECT kind, target_id FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if not job or job["kind"] != "verify" or not job["target_id"]:
+                raise StoreError("unknown_job", "unknown Leck observation job", status=404)
+            if not self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leck_observation_events'").fetchone():
+                raise StoreError("observation_unavailable", "Leck observation core migration required", status=503)
+            existing = self._conn.execute(
+                "SELECT job_id, attempt, call_json FROM leck_observation_events WHERE event_id=?", (payload["event_id"],),
+            ).fetchone()
+            if existing:
+                if (existing["job_id"], existing["attempt"], existing["call_json"]) != (job_id, payload["attempt"], encoded):
+                    raise StoreError("observation_conflict", "Leck event key reused", status=409)
+                return {"ok": True}
+            used = self._conn.execute("SELECT COALESCE(SUM(length(call_json)), 0) FROM leck_observation_events").fetchone()[0]
+            if used + len(encoded) > LECK_MAX_EVENT_BYTES:
+                LOG.warning("Leck observation storage budget exhausted")
+                raise StoreError("observation_budget", "Leck observation storage budget exhausted", status=503)
+            self._conn.execute(
+                "INSERT INTO leck_observation_events(event_id, job_id, revision_id, attempt, event_kind, received_at, call_json) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING",
+                (payload["event_id"], job_id, job["target_id"], payload["attempt"], payload["kind"], now, encoded),
+            )
+        return {"ok": True}
+
+    def prune_leck_observations(self) -> None:
+        cutoff = int(time.time()) - LECK_RETENTION_SECONDS
+        with self._tx():
+            if self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leck_observation_events'").fetchone():
+                self._conn.execute("DELETE FROM leck_observation_events WHERE received_at < ?", (cutoff,))
+            if isinstance(self._conn, sqlite3.Connection):
+                remove = "json_remove(result_json, '$._leck_audit.checker')"
+                exists = "json_type(result_json, '$._leck_audit.checker') IS NOT NULL"
+            else:
+                remove = "(result_json::jsonb #- '{_leck_audit,checker}')::text"
+                exists = "result_json::jsonb #> '{_leck_audit,checker}' IS NOT NULL"
+            self._conn.execute(
+                f"UPDATE jobs SET result_json={remove} WHERE finished_at < ? AND result_json LIKE '%\"_leck_audit\"%' AND {exists}",
+                (cutoff,),
+            )
+
     def apply_ci_v4_event(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Idempotently ingest a CI v4 /events webhook callback."""
         event_id = str(payload.get("event_id") or "").strip()
@@ -2378,7 +2467,13 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                         "error_code": error_code or None,
                     }
 
-                outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
+                leck_evidence = None
+                observation = payload.get("leck_observation")
+                if job["kind"] == "verify" and observation is not None:
+                    leck_evidence = (validate_observation(observation), attempt, event_id)
+                outcome, post_commit_writes, rebuild_index = self._complete_job_locked(
+                    job, body=body, now=now, leck_evidence=leck_evidence,
+                )
                 if job["kind"] == "verify" and job["target_id"] and outcome.get("verdict") != "accepted":
                     prune_sub_id = str(job["target_id"])
 

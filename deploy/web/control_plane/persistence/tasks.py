@@ -247,6 +247,22 @@ class TaskMixin:
             task["impact"] = impact_rec
         return task
 
+    def get_public_tasks(self, task_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Hydrate several public tasks in one catalogue read."""
+        ids = list(dict.fromkeys(str(task_id) for task_id in task_ids if task_id))
+        if not ids:
+            return {}
+        with self._read_core(short=True) as db:
+            flags, ratings = self._catalogue_features(db)
+            rows = _task_reads.task_rows(
+                db, ["t.visibility='public'", "d.visibility='public'"], [],
+                page_ids=ids, flags=flags, ratings=ratings, detail=True,
+            )
+            graph = task_ratings.public_battle_rows(db, rows)
+        topologies = task_ratings.public_battle_topologies(graph)
+        now = int(time.time())
+        return {row["id"]: self._hydrate_task(dict(row), topologies, now=now) for row in rows}
+
     def _check_desk_dag_locked(self, desk: str, overrides: dict[str, set[str]], *, allow_cross_desk: bool = False) -> None:
         # Isolated vertices cannot participate in a cycle. Keep all edges
         # (including disconnected cycles), plus any potential leaf referenced

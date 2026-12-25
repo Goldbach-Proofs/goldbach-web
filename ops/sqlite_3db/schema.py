@@ -134,6 +134,27 @@ def has_task_ratings(tables):
     return bool(present)
 
 
+LECK_OBSERVATION_OBJECTS = frozenset({
+    ("table", "leck_observation_events"),
+    ("index", "idx_leck_observation_received"),
+    ("index", "idx_leck_observation_job"),
+})
+
+
+def create_leck_observation(conn):
+    for statement in _sections()["leck-observation"].split(";"):
+        if statement.strip():
+            conn.execute(statement)
+
+
+def validate_leck_observation(conn):
+    actual = {key: item for key, item in _catalog(conn).items()
+              if key in LECK_OBSERVATION_OBJECTS or item[0] == "leck_observation_events"}
+    if actual and actual != _expected(("leck-observation",)):
+        raise ValueError("Leck observation schema mismatch")
+    return bool(actual)
+
+
 def create_task_ratings(conn):
     for statement in _sections()["task-ratings"].split(";"):
         if statement.strip():

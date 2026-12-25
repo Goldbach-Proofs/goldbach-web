@@ -52,7 +52,8 @@ RECENT_DEST_MAX = 1024
 same_origin_request = sponsors.same_origin_request
 
 # Sign-in round trips may end on a page other than the management page.
-NEXT_STEPS = {"card": "/?lang={lang}#share-card", community.NEXT_STEP: community.DESTINATION}
+NEXT_STEPS = {"card": "/?lang={lang}#share-card", community.NEXT_STEP: community.DESTINATION,
+              "my-proofs": "/?view=my-proofs&lang={lang}"}
 # Device authorization failures that only a fresh device code can recover from.
 DEVICE_RESTART = {"github_device_expired", "github_device_denied", "invalid_github_device_ticket",
                   "github_account_mismatch"}
@@ -405,6 +406,7 @@ class ZhihuOAuth:
             "h": "/?lang=" + lang,
             "c": self.destination("card", lang),
             "w": self.destination(community.NEXT_STEP, lang),
+            "m": self.destination("my-proofs", lang),
         }.get(step_code, BASE)
 
     @staticmethod
@@ -680,7 +682,8 @@ class ZhihuOAuth:
                 return err(403, "请重新打开绑定页面", "Reopen the account linking page")
             if path == BASE + "/start":
                 prefix = {**{step: code + ":" for step, (code, _) in sponsors.SIGNIN_STEPS.items()},
-                          "home": "h:", "card": "c:", community.NEXT_STEP: "w:"}.get(params.get("next"), "")
+                          "home": "h:", "card": "c:", community.NEXT_STEP: "w:",
+                          "my-proofs": "m:"}.get(params.get("next"), "")
                 if row["subject"]:
                     return redirect(self.callback_destination(prefix.rstrip(":"), lang))
                 token = secrets.token_urlsafe(32)
@@ -852,8 +855,12 @@ class ZhihuOAuth:
                                  f'<label><input type="checkbox" name="public" value="yes" required> {label}</label>',
                                  tr("验证并公开署名", "Verify and publish attribution"))
         if next_step in NEXT_STEPS:
-            label = (tr("返回社区作品工作台", "Back to the community works desk") if next_step == community.NEXT_STEP
-                     else tr("生成我的分享图", "Generate my share card"))
+            if next_step == community.NEXT_STEP:
+                label = tr("返回社区作品工作台", "Back to the community works desk")
+            elif next_step == "my-proofs":
+                label = tr("返回我的成果", "Back to my proofs")
+            else:
+                label = tr("生成我的分享图", "Generate my share card")
             body += f'<p><a href="{self.destination(next_step, row["lang"])}">{label}</a></p>'
         body += f'<p><a href="/?lang={row["lang"]}#rankings">' + tr("返回贡献榜", "Back to leaderboard") + '</a></p>'
         return page(200, title, body, row["lang"])

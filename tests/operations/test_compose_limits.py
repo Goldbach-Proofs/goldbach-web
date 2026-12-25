@@ -62,6 +62,9 @@ class ComposeProdLimitTests(unittest.TestCase):
         self.assertIn("web", self.services)
         self.assertIn("assets", self.services)
 
+    def test_web_runs_the_runner_from_the_selected_release(self):
+        self.assertEqual(self.services["web"].get("entrypoint"), '["python", "-B", "/app/ops/compose/socket_server.py"]')
+
     def test_web_pids_limit_is_512(self):
         self.assertEqual(self.services["web"].get("pids_limit"), "512")
 

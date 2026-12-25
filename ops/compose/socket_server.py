@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import os
 from pathlib import Path
+import signal
 import socket
 import socketserver
 import sys
@@ -185,7 +186,7 @@ def _socket_mode():
     return mode
 
 
-def serve_slot(path, *, active_socket=Path('/routing/active.sock')):
+def serve_slot(path, *, active_socket=Path('/routing/active.sock'), stopping=lambda: False):
     socket_mode = _socket_mode()
     candidate = path.with_name(f".site-{uuid4().hex}.sock")
     route_fd = None
@@ -218,9 +219,11 @@ def serve_slot(path, *, active_socket=Path('/routing/active.sock')):
 
                     sha = os.environ["SITE_SHA"]
                     check_candidate(lambda: connect_to(candidate), sha, stylesheet=static_release.expected_stylesheet(sha))
-                candidate.chmod(socket_mode)
-                candidate.replace(path)
-                worker.join()
+                if not stopping():
+                    candidate.chmod(socket_mode)
+                    candidate.replace(path)
+                while not stopping() and worker.is_alive():
+                    worker.join(timeout=0.2)
             finally:
                 server.shutdown()
                 worker.join()
@@ -233,5 +236,16 @@ def serve_slot(path, *, active_socket=Path('/routing/active.sock')):
         candidate.unlink(missing_ok=True)
 
 
+def main():
+    terminating = False
+
+    def request_stop(_signum, _frame):
+        nonlocal terminating
+        terminating = True
+
+    signal.signal(signal.SIGTERM, request_stop)
+    serve_slot(Path("/socket/site.sock"), stopping=lambda: terminating)
+
+
 if __name__ == "__main__":
-    serve_slot(Path("/socket/site.sock"))
+    main()

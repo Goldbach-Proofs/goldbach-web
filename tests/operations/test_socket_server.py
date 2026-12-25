@@ -3,6 +3,7 @@ import io
 import os
 import socket
 import socketserver
+import subprocess
 import sys
 import tempfile
 import threading
@@ -504,6 +505,37 @@ class ConcurrencyTests(GatewayTestCase):
             with patch.dict(os.environ, {"GOLDBACH_SOCKET_MODE": bad}):
                 with self.assertRaises(ValueError, msg=f"expected rejection for {bad!r}"):
                     socket_server._socket_mode()
+
+
+@unittest.skipUnless(HAS_UNIX_STREAM_SERVER, "requires Unix sockets and POSIX signals")
+class SlotShutdownTests(unittest.TestCase):
+    def test_sigterm_stops_the_runner_cleanly(self):
+        script = """
+import pathlib
+import runpy
+import sys
+import types
+
+runtime = types.ModuleType('runtime')
+runtime.request_handler = lambda: None
+sys.modules['runtime'] = runtime
+path = pathlib.Path(sys.argv[2])
+original_path = pathlib.Path
+pathlib.Path = lambda value: path if value == '/socket/site.sock' else original_path(value)
+runpy.run_path(sys.argv[1], run_name='__main__')
+"""
+        env = dict(os.environ, WEB_ENV="local")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "site.sock"
+            with subprocess.Popen([sys.executable, "-c", script, str(MODULE), str(path)], env=env) as child:
+                try:
+                    self.assertTrue(wait_until(lambda: path.exists() or child.poll() is not None))
+                    self.assertTrue(path.is_socket(), f"runner exited before startup: {child.poll()}")
+                    child.terminate()
+                    self.assertEqual(child.wait(timeout=5), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
 
 
 if __name__ == "__main__":

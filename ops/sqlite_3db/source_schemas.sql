@@ -1,6 +1,19 @@
 -- 21 或 23 个离线源库的无数据 DDL 白名单，按来源分组，不能整文件执行。
 -- 2026-12-08 结构和 dev ef4200b 的找回票据。此处不包含目标辅助表。
 
+-- [leck-observation]
+CREATE TABLE IF NOT EXISTS leck_observation_events (
+    event_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    revision_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    event_kind TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    call_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_leck_observation_received ON leck_observation_events(received_at);
+CREATE INDEX IF NOT EXISTS idx_leck_observation_job ON leck_observation_events(job_id, attempt);
+
 -- [points]
 CREATE TABLE IF NOT EXISTS point_redemptions (
     desk TEXT NOT NULL,

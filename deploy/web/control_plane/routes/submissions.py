@@ -157,6 +157,9 @@ def _read_ci_webhook(req: Request) -> dict[str, Any]:
 
 def ci_event(req: Request) -> None:
     body = _read_ci_webhook(req)
+    if body.get("event_type") == "leck_observation":
+        req.send_json(200, req.store.record_leck_observation(body))
+        return
     res = req.store.apply_ci_v4_event(body)
     req.plane._handle_ci_v4_event_outcome(body, res, raise_on_recovery_busy=True)
     req.send_json(200, res)
