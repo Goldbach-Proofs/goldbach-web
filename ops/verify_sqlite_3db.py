@@ -308,6 +308,8 @@ def verify(root, merged, report):
                 expected[CORE].update(schema.PARTICIPANT_TABLES)
             if name == CORE and schema.validate_proofmesh(db):
                 expected[CORE].update(schema.PROOFMESH_TABLES)
+            if name == CORE and schema.validate_leck_observation(db):
+                expected[CORE].add('leck_observation_events')
             require(tables == expected[name] | AUX[name], f"{name} 业务表或辅助表清单不符")
             require(views == (VIEWS if name == CORE else set()), f"{name} 视图清单不符")
             require(sequence_map(db).keys() == (GLOBAL_IDS.keys() & tables), f"{name} 全局序列清单异常")

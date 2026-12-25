@@ -189,6 +189,18 @@ CREATE TABLE IF NOT EXISTS ci_v4_events (
     received_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS leck_observation_events (
+    event_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    revision_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    event_kind TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    call_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_leck_observation_received ON leck_observation_events(received_at);
+CREATE INDEX IF NOT EXISTS idx_leck_observation_job ON leck_observation_events(job_id, attempt);
+
 CREATE TABLE IF NOT EXISTS pending_task_drafts (
     job_id       TEXT PRIMARY KEY REFERENCES jobs(id),
     desk         TEXT NOT NULL,

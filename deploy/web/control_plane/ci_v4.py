@@ -793,6 +793,11 @@ class CiV4Dispatcher:
         if self._stop.is_set() or not hasattr(self.store, "prune_terminal_submission_dirs"):
             return {"scanned": 0, "dirs_removed": 0, "olean_bytes_reclaimed": 0, "dir_bytes_reclaimed": 0}
         stats = self.store.prune_terminal_submission_dirs(limit=limit)
+        if hasattr(self.store, "prune_leck_observations"):
+            try:
+                self.store.prune_leck_observations()
+            except Exception:
+                LOG.exception("Leck observation retention failed")
         reclaimed = int(stats.get("olean_bytes_reclaimed", 0)) + int(stats.get("dir_bytes_reclaimed", 0))
         if stats.get("dirs_removed", 0) > 0 or reclaimed > 0:
             LOG.info(

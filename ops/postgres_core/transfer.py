@@ -13,6 +13,7 @@ from .schema import (
     agent_exchange_layout,
     ident,
     index_ddl,
+    leck_observation_layout,
     points_layout,
     papers_layout,
     participants_layout,
@@ -210,6 +211,29 @@ def add_task_ratings_tables(pg, schema):
         for ddl in objects['index'].values():
             pg.execute(index_ddl(ddl))
     return tables
+
+
+def add_leck_observation_table(pg, schema):
+    objects, tables = leck_observation_layout()
+    if not _has_extension(pg, schema, tables, 'Leck observation'):
+        pg.execute(table_ddl(tables[0]))
+        for ddl in objects['index'].values():
+            pg.execute(index_ddl(ddl))
+    return tables[0]
+
+
+def migrate_leck_observation(pg, schema, web_role, *, generation):
+    with pg.transaction():
+        select_schema(pg, schema)
+        if pg.execute('SELECT nspowner = (current_user::regrole)::oid FROM pg_namespace WHERE nspname=%s',
+                      (schema,)).fetchone() != (True,):
+            from psycopg.errors import InsufficientPrivilege
+            raise InsufficientPrivilege('Leck observation migration requires the core schema owner')
+        if pg.execute('SELECT generation FROM core_authority WHERE singleton FOR UPDATE').fetchone() != (generation,):
+            raise ValueError('PostgreSQL core changed after the maintenance seal')
+        table = add_leck_observation_table(pg, schema)
+        fence_table(pg, table.name)
+        pg.execute(f'GRANT SELECT, INSERT, UPDATE, DELETE ON {ident(table.name)} TO {ident(web_role)}')
 
 
 def migrate_task_ratings(pg, schema, web_role, *, generation):
@@ -418,7 +442,8 @@ def import_sqlite(source, pg, schema, web_role):
         ratings = add_task_ratings_tables(pg, schema)
         papers = add_papers_tables(pg, schema)
         proofmesh = add_proofmesh_tables(pg, schema)
-        names = sorted({t.name for t in (*tables, *points, *exchange, *ratings, *papers, *proofmesh, *participants)})
+        leck = add_leck_observation_table(pg, schema)
+        names = sorted({t.name for t in (*tables, *points, *exchange, *ratings, *papers, *proofmesh, *participants, leck)})
         for name in names:
             fence_table(pg, name)
         grants = ','.join(map(ident, names))
@@ -474,6 +499,14 @@ def export_sqlite(template, output, pg, schema):
                     objects['index'].update(tr_objects['index'])
             elif template_has_ratings:
                 raise ValueError('PostgreSQL core is missing the task ratings tables in the template')
+            leck_objects, leck_tables = leck_observation_layout()
+            template_has_leck = any(t.name == leck_tables[0].name for t in tables)
+            if _has_extension(pg, schema, leck_tables, 'Leck observation'):
+                if not template_has_leck:
+                    tables.extend(leck_tables)
+                    objects['index'].update(leck_objects['index'])
+            elif template_has_leck:
+                raise ValueError('PostgreSQL core is missing the Leck observation table in the template')
             pm_objects, pm_tables = proofmesh_layout()
             template_has_proofmesh = any(t.name == pm_tables[0].name for t in tables)
             if pg_has_proofmesh(pg, schema, pm_tables):
