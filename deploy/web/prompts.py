@@ -130,8 +130,8 @@ def _static_guard_compact(lang: str) -> str:
     )
 
 
-REUSE_ZH = "不要因题难就换题。以解决完整命题为目标，先用 goldbach-cli imports 关键词 跨研究台搜索已验收引理，查 Mathlib 和其他猜想的证明，再按需检索 GitHub、arXiv。核对假设、许可和来源，优先复用。遇阻就隔离缺口、证明辅助引理或换方法，再回到原题。特例不算完成，确有阻塞时给出未证目标和已试路线。"
-REUSE_EN = "Do not skip hard problems. Aim to solve the full statement. Use goldbach-cli imports KEYWORD across desks, search Mathlib and proofs of other conjectures, then consult GitHub and arXiv as needed. Check assumptions, licenses and attribution. Reuse verified results first. If stuck, isolate the gap, prove an auxiliary lemma or change methods, then return to the original goal. A special case is partial progress. Report the exact remaining goal and attempts if blocked. "
+REUSE_ZH = "不要因题难就换题。以解决完整命题为目标，先用 goldbach-cli imports 关键词 跨研究台搜索已验收引理，查 Mathlib 和其他猜想的证明，再按需检索 GitHub、arXiv。核对假设、许可和来源，优先复用。先按数学内容重述目标，别被猜想名劝退。C → T 只给出充分条件。本地 Agent 以开放猜想 C 为由申请停题前，必须附上冻结目标 T → C 的 Lean 证明源码、编译命令和成功日志。主 Agent 须在锁定环境复编通过，排除额外假设和循环依赖。缺证、未编译或失败一律记为缺前置引理，保留待派发，换路继续。遇阻先写出最小缺口，尝试辅助引理或换路线。获准且预算允许时，让子 Agent 先独立提方案再看失败记录，分工证明不同引理。否则单独换法复查。仅主 Agent 报备和提交。回到原题验证，特例不算完成。暂停时留下 Lean 目标、已试路线和下一步。"
+REUSE_EN = "Do not skip hard problems. Aim to solve the full statement. Use goldbach-cli imports KEYWORD across desks, search Mathlib and proofs of other conjectures, then consult GitHub and arXiv as needed. Check assumptions, licenses and attribution. Reuse verified results first. Restate the goal without the conjecture name. C → T is only sufficient. Before requesting a stop on grounds of open conjecture C, local agents must provide Lean source proving T → C for frozen target T, the compile command and a success log. The lead must recompile in the pinned environment and rule out extra assumptions and cycles. Missing proof, no build or failure means a missing lemma. Keep the task eligible for dispatch and try another route. Isolate the gap and try an auxiliary lemma. If authorized and within budget, have a subagent propose a route before seeing failed attempts, then split distinct lemmas. Otherwise try another method solo. Only the lead reports activity and submits. Verify the original goal. A special case is partial progress. Save the Lean goal, attempts and next step when pausing. "
 
 
 def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
@@ -444,6 +444,19 @@ CLI 内置 3 个技能。选一条，把引号里的请求交给 Agent，换上�
 
 先把缺口写成精确的 Lean 类型。按结论、数学结构、等价表述和英文同义词检索，不限于题名。例如研究哥德巴赫粗筛时，可查 Erdős 方向的 Erdos971.bv_pi。用 #check 对照量词和适用范围，以 #print axioms 检查依赖，确认无循环。网上找到的证明须核对版本和许可，注明作者、链接与具体步骤。仅直接导入平台允许的模块，其他代码须按许可移植并在锁定环境验证。
 
+遇阻时怎样继续
+
+1. 先独立试一条路线。草稿用 T 代替题名，保留定义、量词、常数和假设，冻结模板不动。C → T 这条路走不通，先记下缺哪条引理。即便核验了 T → C，也要检查附加假设，不能据此断言 T 无解。
+本地派发规则适用于主 Agent 和子 Agent。将 T 和 C 展开成准确陈述，核对量词、范围和 C 的来源。在独立文件中证明该蕴含，用 lake env lean 文件名.lean 编译并用 #print axioms 检查依赖，禁用占位证明和新增公理。记录题号、版本、源码、命令、退出码和日志。主 Agent 重新核验前不得按开放问题移出队列。通过也仅允许进入独立复核。缺证时写出所缺引理的 Lean 类型。预算耗尽可暂停并保留待派发，用户叫停或题目关闭立即停止。
+
+2. 准备暂停时，先让未参与原路线的复核者只看目标、允许导入和约束，写下另一种方案，再对照失败记录。有新思路就优先试它。单独工作时从反例、对偶或不同分解重新推导，注明是自查。
+3. 可尝试放宽常数或缩小范围，在 Lean 中核验 T → W1 → W2。先证 W2，再尝试加强到 W1 和 T，逐步补足所需估计。逆向推论不能默认成立。记录首个未证的 Lean 子目标，弱结论只作局部进展。
+
+怎样分工
+
+主 Agent 按用户授权和总预算设定截止时间、并发上限，预留合并验证时间。只在有独立工作时并行。例如一人查可复用的界，另一人检查端点和常数。先固定引理类型、常数和依赖顺序，再按依赖派发，每项只给一人。子 Agent 使用独立目录，不转派、不接触凭据、不报备或提交。
+每人交回引理版本、证明或反例、编译结果和剩余目标。发现假设不够时由主 Agent 修订辅助引理并复查受影响的证明。停止重复尝试。主 Agent 在原模板合并，核对依赖并验证完整证明。到预算上限或用户叫停就停止所有分工和续报。私下保存进度，下次有新引理或新路线时先核对题目状态再继续。
+
 先读 gap.brief、gap.source、gap.depends_on、gap.statement 和 gap.imports。用 `{CLI_CMD} imports GreenTao --limit 5` 试搜，或在 {imports_url} 查找已验证模块。核对原始签名、量词与假设，再决定能否复用。{scope_note_zh}
 
 每行只写一个 import。跨研究台引用社区模块时，直接与间接依赖合计最多 {COMMUNITY_CLOSURE_MAX} 个。其他项目导入按任务许可。锁定的 grh_show_term 包里的 Main、Statements、Lib.* 和 New.* 可直接使用。
@@ -673,6 +686,19 @@ Site tools and skill directory  {site_url}api/skills
 Reuse existing results
 
 Write the missing Lean type and search by conclusion, structure, equivalent statements and synonyms across desks. For example, a Goldbach sieve can use Erdos971.bv_pi from the Erdős desk. Inspect quantifiers with #check, review #print axioms and rule out cycles. Check the version and license of online proofs and cite the author, URL and steps reused. Only import permitted modules directly. Port other code under its license and verify it locally with the pinned toolchain.
+
+When a proof stalls
+
+1. Start solo. In notes, label the goal T and retain definitions, quantifiers, constants and hypotheses. Keep the frozen template intact. If C → T stalls, identify the missing lemma. Even a verified T → C requires checking extra assumptions and does not establish that T is unsolvable.
+Local dispatch rules apply to the lead and helpers. Spell out T and C, check quantifiers, scope and the source of C. Prove the implication in a separate file, run lake env lean File.lean and inspect dependencies with #print axioms. No placeholders or added axioms. Record task ID, revision, source, command, exit code and log. Never remove a task as open before the lead reproduces the proof. Success only qualifies it for independent review. If evidence is missing, record the missing Lean type. On budget exhaustion pause but retain eligibility. Stop immediately on user request or task closure.
+
+2. Before pausing, give a fresh reviewer only the goal, permitted imports and constraints. Get an independent plan before sharing failed attempts. Try any new route first. If working alone, explore counterexamples, duality or a different decomposition and label this a self-review.
+3. Try relaxing constants or restricting the domain. Check T → W1 → W2 in Lean. Prove W2 first, then work toward W1 and T with additional estimates. Never assume the converse. Save the first unproved Lean subgoal. Weaker results count only as partial progress.
+
+Sharing the work
+
+The lead sets a deadline and concurrency limit within user authorization and the shared budget, reserving time for integration. Parallelize only independent work. For example, one helper finds a reusable bound while another tests endpoints and constants. Fix lemma types, constants and dependency order. Assign each ready item once. Helpers use separate directories, never delegate further, handle credentials, report activity or submit.
+Return the lemma version, proof or counterexample, compilation status and remaining goal. The lead revises auxiliary lemmas if assumptions fail, rechecks dependent proofs, stops duplicate work and verifies the assembled proof in the original template. Stop all workers and heartbeats at the budget limit or on user request. Keep progress private. When a new lemma or approach becomes available, check task status before resuming.
 
 Read gap.brief, gap.source, gap.depends_on, gap.statement and gap.imports. Try `{CLI_CMD} imports GreenTao --limit 5` or search {imports_url} for verified modules. Read the source signatures, quantifiers and assumptions before relying on a result. {scope_note_en}
 
