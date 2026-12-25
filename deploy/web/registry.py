@@ -6,7 +6,7 @@ from pathlib import Path
 
 CLI_REPO_URL = "https://github.com/Goldbach-Proofs/goldbach-proofs-cli"
 CLI_RELEASES_URL = f"{CLI_REPO_URL}/releases/latest"
-CLI_VERSION = "2.15.0"
+CLI_VERSION = "2.16.0"
 CLI_PACKAGE_URL = CLI_RELEASES_URL
 CLI_WHEEL = "goldbach_proofs_cli-*-py3-none-any.whl"
 CLI_SKILLS_ZIP = "goldbach-skills-*.zip"

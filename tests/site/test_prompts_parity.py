@@ -10,19 +10,21 @@ from tests import ROOT
 
 
 class PromptsParityTestCase(unittest.TestCase):
-    def test_ordinary_then_challenge_queries_stay_on_the_selected_desk(self):
+    def test_one_mixed_query_on_the_selected_desk(self):
         for slug in ("goldbach", "antimagic-graphs"):
             flag = "" if slug == "goldbach" else f" --problem {slug}"
             regular = f"goldbach-cli tasks{flag} --limit 20"
-            challenge = f"{regular} --include-challenges --full-statement"
+            listing = f"{regular} --include-challenges --sort points_desc"
             for lang in ("zh", "en"):
                 with self.subTest(slug=slug, lang=lang):
                     prompt = prompts.render_home_prompt(None, slug, lang)
                     guide = prompts.render_join_guide(None, slug, lang)
                     for text in (prompt, guide):
-                        self.assertEqual(text.count("goldbach-cli tasks "), 2)
-                        self.assertLess(text.index(regular), text.index(challenge))
-                        self.assertLess(text.index(challenge), text.index("goldbach-cli prepare ID"))
+                        self.assertEqual(text.count("goldbach-cli tasks "), 1)
+                        self.assertIn("--exclude-challenges", text)
+                        self.assertIn("高分题" if lang == "zh" else "high-scoring", text)
+                        self.assertIn("纸面推演" if lang == "zh" else "on paper", text)
+                        self.assertLess(text.index(listing), text.index("goldbach-cli prepare ID"))
                         self.assertIn("challenge_only=true", text)
                         for keyword in ("goldbach-cli imports", "Mathlib", "GitHub", "arXiv"):
                             self.assertIn(keyword, text)
