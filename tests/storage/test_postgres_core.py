@@ -21,6 +21,20 @@ TELEMETRY_DDL = ("reasoning_effort TEXT", "token_usage BIGINT", "task_time_ms BI
 
 
 class TelemetrySchemaTests(unittest.TestCase):
+    def test_sealed_schema_preserves_reviewed_task_rating_tags(self):
+        from ops.sqlite_3db import schema
+
+        with closing(sqlite3.connect(":memory:")) as sl:
+            sl.executescript(LEGACY_DDL.read_text(encoding="utf-8"))
+            schema.create_task_ratings(sl)
+            self.assertTrue(schema.validate_task_ratings(sl))
+            sl.execute("ALTER TABLE task_ratings ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'")
+            _, tables = read_schema(sl)
+            self.assertEqual(next(t for t in tables if t.name == "task_ratings").columns[-1], "tags_json")
+            sl.execute("ALTER TABLE task_ratings ADD COLUMN unreviewed TEXT")
+            with self.assertRaisesRegex(ValueError, "Unsupported Goldbach schema"):
+                read_schema(sl)
+
     def test_sealed_schema_accepts_fresh_lease_layout_and_telemetry_before_priority(self):
         ddl = LEGACY_DDL.read_text(encoding="utf-8").replace(
             "direct_submission INTEGER NOT NULL DEFAULT 0, task_rev INTEGER CHECK(task_rev>=1),",
@@ -207,6 +221,25 @@ class PostgresTelemetryTests(unittest.TestCase):
             self.pg.execute(f"SET LOCAL ROLE {ident(self.role)}")
             self.pg.execute("SET LOCAL goldbach.desk TO 'other'")
             self.assertEqual(self.pg.execute(f"SELECT rowid FROM {scope}.goldbach_leases").fetchall(), [])
+
+    def test_exports_existing_task_rating_tags_with_older_template(self):
+        schema, _ = self.import_core(self.template)
+        ratings = f"{schema}.task_ratings"
+        self.pg.execute(f"ALTER TABLE {ratings} ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'")
+        task_id, desk = self.pg.execute(f"SELECT id, desk FROM {schema}.tasks ORDER BY id LIMIT 1").fetchone()
+        tags = '["missing_premise"]'
+        self.pg.execute(
+            f"INSERT INTO {ratings} (id,task_id,desk,rater_type,identity_key,stars,created_at,updated_at,tags_json) "
+            "VALUES ('rating-tags',%s,%s,'human','rating-tags',2,1,1,%s)",
+            (task_id, desk, tags),
+        )
+        output = self.template.with_name("rating-tags.sqlite3")
+        counts = export_sqlite(self.template, output, self.pg, schema)
+        self.assertEqual(counts["task_ratings"], 1)
+        with closing(sqlite3.connect(output)) as sl:
+            self.assertEqual(sl.execute("SELECT tags_json FROM task_ratings").fetchall(), [(tags,)])
+        imported, _ = self.import_core(output)
+        self.assertEqual(self.pg.execute(f"SELECT tags_json FROM {imported}.task_ratings").fetchall(), [(tags,)])
 
     def test_owner_points_migration_fences_writes_and_exports_with_old_template(self):
         import psycopg
