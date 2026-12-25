@@ -27,7 +27,7 @@ from ..desk.schema import ensure_submission_telemetry_columns
 from .. import impact as impact_score
 from . import _queue_reads, ci_v4, policy
 from ._rating_board import RatingBoard
-from ._queue_reads import _PUBLIC_SUBMISSION, _PUBLIC_SUBMISSIONS_SCAN
+from ._queue_reads import _PUBLIC_LEASE, _PUBLIC_SUBMISSION, _PUBLIC_SUBMISSIONS_SCAN
 from .errors import StoreError
 from .leck_audit import validate_event, validate_observation
 from .persistence.assemblies import AssemblyMixin
@@ -1268,26 +1268,104 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def list_accepted_submissions(self, *, handle: str, limit: int = 1000,
+    def list_accepted_submissions(self, *, handle: str, limit: int = 5000,
                                   public_only: bool = False) -> list[dict[str, Any]]:
-        """Return one handle's accepted submissions, newest first."""
-        limit = max(1, min(1000, int(limit)))
-        clauses = ["lower(handle) = lower(?)", "state = 'accepted'"]
+        """Return one handle's accepted proofs across submissions and Desk leases, newest first."""
+        limit = max(1, min(5000, int(limit)))
+        sub_clauses = ["lower(submissions.handle) = lower(?)", "submissions.state = 'accepted'"]
         if public_only:
-            clauses.append(_PUBLIC_SUBMISSION)
+            sub_clauses.append(_PUBLIC_SUBMISSION)
         with PlatformStore._read_core(self, short=False) as db:
-            rows = db.execute(
-                f"""
-                SELECT id, desk, task_id, kind, module, handle, model, harness,
-                       harness_version, file_count, total_bytes, state,
-                       points_awarded, elapsed_ms, created_at, started_at, finished_at
-                FROM submissions
-                WHERE {' AND '.join(clauses)}
-                ORDER BY COALESCE(NULLIF(finished_at, 0), created_at) DESC, id DESC
-                LIMIT ?
-                """,
-                (handle, limit),
-            ).fetchall()
+            has_leases = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goldbach_leases'"
+            ).fetchone() is not None
+            if not has_leases:
+                rows = db.execute(
+                    f"""
+                    SELECT id, desk, task_id, kind, module, handle, model, harness,
+                           harness_version, file_count, total_bytes, state,
+                           points_awarded, elapsed_ms, created_at, started_at, finished_at
+                    FROM submissions
+                    WHERE {' AND '.join(sub_clauses)}
+                    ORDER BY COALESCE(NULLIF(finished_at, 0), created_at) DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (handle, limit),
+                ).fetchall()
+            else:
+                lease_clauses = [
+                    "lower(l.handle) = lower(?)",
+                    "l.verdict = 'ACCEPTED'",
+                    "l.run_id IS NOT NULL",
+                    "(s.id IS NULL OR s.state <> 'accepted')",
+                    """NOT EXISTS (
+                        SELECT 1 FROM accepted_subs a
+                        WHERE a.desk = l.desk AND l.pr = 0 AND l.head IS NOT NULL AND a.desk_head = l.head
+                    )""",
+                ]
+                if public_only:
+                    lease_clauses.append(_PUBLIC_LEASE)
+                rows = db.execute(
+                    f"""
+                    WITH accepted_subs AS (
+                        SELECT submissions.id, submissions.desk, submissions.task_id, submissions.kind,
+                               submissions.module, submissions.handle, submissions.model, submissions.harness,
+                               submissions.harness_version, submissions.file_count, submissions.total_bytes,
+                               submissions.state, submissions.points_awarded, submissions.elapsed_ms,
+                               submissions.created_at, submissions.started_at, submissions.finished_at,
+                               (SELECT json_extract(j.payload_json, '$.desk_submission_id')
+                                FROM jobs j WHERE j.target_id = submissions.id AND j.kind = 'verify' LIMIT 1) AS desk_head
+                        FROM submissions
+                        WHERE {' AND '.join(sub_clauses)}
+                    ),
+                    lease_rows AS (
+                        SELECT
+                            COALESCE(s.id, 'lease:' || l.desk || ':' || CAST(l.lease_seq AS TEXT)) AS id,
+                            l.desk AS desk,
+                            l.gap AS task_id,
+                            COALESCE(NULLIF(l.kind, ''), 'prove') AS kind,
+                            COALESCE(NULLIF(s.module, ''), NULLIF(l.target_module, ''), '') AS module,
+                            l.handle AS handle,
+                            COALESCE(NULLIF(s.model, ''), CASE WHEN l.model = 'unknown' THEN '' ELSE COALESCE(l.model, '') END) AS model,
+                            COALESCE(NULLIF(s.harness, ''), CASE WHEN l.harness = 'unknown' THEN '' ELSE COALESCE(l.harness, '') END) AS harness,
+                            COALESCE(NULLIF(s.harness_version, ''), CASE WHEN l.harness_version = 'unknown' THEN '' ELSE COALESCE(l.harness_version, '') END) AS harness_version,
+                            COALESCE(s.file_count, 0) AS file_count,
+                            COALESCE(s.total_bytes, 0) AS total_bytes,
+                            'accepted' AS state,
+                            COALESCE(NULLIF(s.points_awarded, 0), l.points, 0) AS points_awarded,
+                            COALESCE(s.elapsed_ms, 0) AS elapsed_ms,
+                            COALESCE(s.created_at, l.submitted_at, l.claimed_at, 0) AS created_at,
+                            COALESCE(s.started_at, l.checking_at, l.received_at, l.submitted_at, 0) AS started_at,
+                            COALESCE(s.finished_at, l.finished_at, l.submitted_at, l.claimed_at, 0) AS finished_at
+                        FROM goldbach_leases l
+                        LEFT JOIN jobs j ON j.id = (
+                            SELECT j2.id FROM jobs j2
+                            WHERE j2.desk = l.desk AND j2.kind = 'verify' AND l.pr = 0
+                              AND l.head IS NOT NULL
+                              AND json_extract(j2.payload_json, '$.desk_submission_id') = l.head
+                            ORDER BY j2.created_at DESC
+                            LIMIT 1
+                        )
+                        LEFT JOIN submissions s ON s.id = j.target_id
+                        WHERE {' AND '.join(lease_clauses)}
+                    ),
+                    combined AS (
+                        SELECT id, desk, task_id, kind, module, handle, model, harness,
+                               harness_version, file_count, total_bytes, state,
+                               points_awarded, elapsed_ms, created_at, started_at, finished_at
+                        FROM accepted_subs
+                        UNION ALL
+                        SELECT id, desk, task_id, kind, module, handle, model, harness,
+                               harness_version, file_count, total_bytes, state,
+                               points_awarded, elapsed_ms, created_at, started_at, finished_at
+                        FROM lease_rows
+                    )
+                    SELECT * FROM combined
+                    ORDER BY COALESCE(NULLIF(finished_at, 0), created_at) DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (handle, handle, limit),
+                ).fetchall()
         return [dict(r) for r in rows]
 
     def cancel_submission(self, submission_id: str, *, actor: dict[str, Any]) -> dict[str, Any]:

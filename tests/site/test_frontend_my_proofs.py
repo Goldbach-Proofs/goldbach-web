@@ -221,6 +221,143 @@ class RealStoreTests(unittest.TestCase):
             finally:
                 store._conn.close()
 
+    def test_three_db_accepted_query_merges_legacy_and_superseded_leases_without_duplicates(self):
+        from tests.support.sqlite import bootstrap, raw_copy
+
+        with TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            root = Path(folder)
+            work = root / "work"
+            vault = root / "vault"
+            work.mkdir()
+            raw_copy(work)
+            bootstrap(work)
+            store = PlatformStore(vault, three_db_dir=work)
+            try:
+                db = store._conn
+                with store._tx():
+                    db.execute("INSERT INTO actors(id,handle,display_name,created_at) VALUES(1,'Octocat','',0)")
+                    db.execute("INSERT INTO desks(slug,title_zh,title_en,visibility,created_at) VALUES('hidden-desk','','','public',0)")
+                    for tid, desk in (
+                        ("L-legacy", "goldbach"),
+                        ("L-bound", "goldbach"),
+                        ("L-superseded", "goldbach"),
+                        ("L-native", "goldbach"),
+                        ("L-hidden-task", "goldbach"),
+                        ("L-hidden-desk", "hidden-desk"),
+                    ):
+                        db.execute(
+                            """INSERT INTO tasks(id,desk,route_id,module,file,statement,statement_sha256,
+                               status,points_base,opened_at,depends_on_json,imports_json,metadata_json,
+                               author_handle,created_at,updated_at,visibility)
+                               VALUES(?,?,'r1',?,?, 'True',?,'open',1,0,'[]','[]','{}','author',0,0,'public')""",
+                            (tid, desk, f"Mod.{tid}", f"{tid}.lean", f"sha-{tid}"),
+                        )
+                        db.execute("INSERT OR IGNORE INTO goldbach_task_openings(desk,gap,opened_at) VALUES(?,?,0)", (desk, tid))
+
+                    # 1. Bound v3 accepted submission (exists in BOTH submissions and goldbach_leases -> must NOT duplicate)
+                    bound_head = "1" * 40
+                    db.execute(
+                        """INSERT INTO submissions(id,desk,task_id,kind,module,entry_file,actor_id,
+                           handle,model,harness,harness_version,bundle_sha256,file_count,total_bytes,
+                           files_json,state,points_awarded,elapsed_ms,created_at,started_at,finished_at)
+                           VALUES('s-bound','goldbach','L-bound','prove','Mod.L-bound','L-bound.lean',1,
+                           'Octocat','m-bound','h-bound','2.0','b1',3,456,'[]','accepted',40,1200,200,205,210)"""
+                    )
+                    db.execute(
+                        """INSERT INTO jobs(id,kind,desk,target_id,owner_actor_id,payload_json,state,
+                           stage,result_json,created_at,finished_at)
+                           VALUES('j-bound','verify','goldbach','s-bound',1,?,'completed','accepted','{}',200,210)""",
+                        (json.dumps({"desk_submission_id": bound_head}),),
+                    )
+                    db.execute(
+                        """INSERT INTO goldbach_leases(desk,lease_seq,task_rev,token_hash,gap,statement_sha256,
+                           handle,ip_key,claimed_at,expires_at,absolute_expires_at,pr,head,submitted_at,
+                           run_id,finished_at,verdict,model,harness,harness_version,points,kind,target_module)
+                           VALUES('goldbach',101,1,'tok-bound','L-bound','sha-L-bound','octocat','ip',
+                           190,500,500,0,?,200,10001,210,'ACCEPTED','m-bound','h-bound','2.0',40,'prove','Mod.L-bound')""",
+                        (bound_head,),
+                    )
+
+                    # 2. Concurrent superseded submission whose Desk lease was ACCEPTED -> included with sub metadata
+                    sup_head = "2" * 40
+                    db.execute(
+                        """INSERT INTO submissions(id,desk,task_id,kind,module,entry_file,actor_id,
+                           handle,model,harness,harness_version,bundle_sha256,file_count,total_bytes,
+                           files_json,state,points_awarded,elapsed_ms,created_at,started_at,finished_at)
+                           VALUES('s-sup','goldbach','L-superseded','prove','Mod.L-superseded','L-superseded.lean',1,
+                           'Octocat','m-sup','h-sup','2.1','b2',2,300,'[]','superseded',0,900,300,305,310)"""
+                    )
+                    db.execute(
+                        """INSERT INTO jobs(id,kind,desk,target_id,owner_actor_id,payload_json,state,
+                           stage,result_json,created_at,finished_at)
+                           VALUES('j-sup','verify','goldbach','s-sup',1,?,'completed','superseded','{}',300,310)""",
+                        (json.dumps({"desk_submission_id": sup_head}),),
+                    )
+                    db.execute(
+                        """INSERT INTO goldbach_leases(desk,lease_seq,task_rev,token_hash,gap,statement_sha256,
+                           handle,ip_key,claimed_at,expires_at,absolute_expires_at,pr,head,submitted_at,
+                           run_id,released_at,release_reason,finished_at,verdict,model,harness,harness_version,
+                           points,kind,target_module)
+                           VALUES('goldbach',102,1,'tok-sup','L-superseded','sha-L-superseded','octocat','ip',
+                           290,600,600,0,?,300,10002,308,'superseded',310,'ACCEPTED','m-sup','h-sup','2.1',
+                           25,'prove','Mod.L-superseded')""",
+                        (sup_head,),
+                    )
+
+                    # 3. Historical Desk PR/legacy lease with NO submissions row -> included with unknown normalized
+                    db.execute(
+                        """INSERT INTO goldbach_leases(desk,lease_seq,task_rev,token_hash,gap,statement_sha256,
+                           handle,ip_key,claimed_at,expires_at,absolute_expires_at,pr,head,submitted_at,
+                           run_id,finished_at,verdict,model,harness,harness_version,points,kind,target_module)
+                           VALUES('goldbach',103,1,'tok-legacy','L-legacy','sha-L-legacy','octocat','ip',
+                           100,400,400,42,'3333333333333333333333333333333333333333',110,
+                           10003,150,'ACCEPTED','unknown','antigravity','unknown',1500,'prove','Mod.L-legacy')"""
+                    )
+
+                    # 4. Native v3 bearer submission with NO goldbach_leases row -> included
+                    db.execute(
+                        """INSERT INTO submissions(id,desk,task_id,kind,module,entry_file,actor_id,
+                           handle,model,harness,harness_version,bundle_sha256,file_count,total_bytes,
+                           files_json,state,points_awarded,elapsed_ms,created_at,started_at,finished_at)
+                           VALUES('s-native','goldbach','L-native','prove','Mod.L-native','L-native.lean',1,
+                           'Octocat','m-nat','h-nat','3.0','b4',1,100,'[]','accepted',15,500,400,405,410)"""
+                    )
+
+                    # 5. Rejected lease + leases on a task/desk later hidden to reserve -> excluded on public_only=True
+                    db.execute(
+                        """INSERT INTO goldbach_leases(desk,lease_seq,task_rev,token_hash,gap,statement_sha256,
+                           handle,ip_key,claimed_at,expires_at,absolute_expires_at,pr,head,submitted_at,
+                           run_id,finished_at,verdict,points,kind,target_module)
+                           VALUES
+                           ('goldbach',104,1,'tok-rej','L-legacy','sha-L-legacy','octocat','ip',10,20,20,0,'4444444444444444444444444444444444444444',11,10004,12,'REJECTED',0,'prove','Mod.L-legacy'),
+                           ('goldbach',105,1,'tok-hid-task','L-hidden-task','sha-L-hidden-task','octocat','ip',10,20,20,0,'5555555555555555555555555555555555555555',11,10005,500,'ACCEPTED',99,'prove','Mod.L-hidden-task'),
+                           ('hidden-desk',106,1,'tok-hid-desk','L-hidden-desk','sha-L-hidden-desk','octocat','ip',10,20,20,0,'6666666666666666666666666666666666666666',11,10006,600,'ACCEPTED',88,'prove','Mod.L-hidden-desk')"""
+                    )
+                store.set_task_visibility(["L-hidden-task"], "reserve", actor_handle="admin")
+                store.set_desk_visibility("hidden-desk", "reserve", actor_handle="admin")
+
+                public_rows = store.list_accepted_submissions(handle="Octocat", public_only=True)
+                self.assertEqual(
+                    [row["id"] for row in public_rows],
+                    ["s-native", "s-sup", "s-bound", "lease:goldbach:103"],
+                )
+                by_id = {row["id"]: row for row in public_rows}
+                self.assertEqual(by_id["s-sup"]["file_count"], 2)
+                self.assertEqual(by_id["s-sup"]["points_awarded"], 25)
+                self.assertEqual(by_id["lease:goldbach:103"]["task_id"], "L-legacy")
+                self.assertEqual(by_id["lease:goldbach:103"]["points_awarded"], 1500)
+                self.assertEqual(by_id["lease:goldbach:103"]["model"], "")
+                self.assertEqual(by_id["lease:goldbach:103"]["harness"], "antigravity")
+                self.assertEqual(by_id["lease:goldbach:103"]["harness_version"], "")
+
+                all_rows = store.list_accepted_submissions(handle="Octocat", public_only=False)
+                self.assertEqual(
+                    [row["id"] for row in all_rows],
+                    ["lease:hidden-desk:106", "lease:goldbach:105", "s-native", "s-sup", "s-bound", "lease:goldbach:103"],
+                )
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

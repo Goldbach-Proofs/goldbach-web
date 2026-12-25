@@ -16,6 +16,10 @@ _PUBLIC_SUBMISSION = """EXISTS (
     SELECT 1 FROM tasks t JOIN desks d ON d.slug=t.desk JOIN desks original ON original.slug=submissions.desk
     WHERE t.id=submissions.task_id AND t.visibility='public'
       AND d.visibility='public' AND original.visibility='public')"""
+_PUBLIC_LEASE = """EXISTS (
+    SELECT 1 FROM tasks t JOIN desks d ON d.slug=t.desk JOIN desks original ON original.slug=l.desk
+    WHERE t.id=l.gap AND t.visibility='public'
+      AND d.visibility='public' AND original.visibility='public')"""
 _PUBLIC_JOB = f"""EXISTS (SELECT 1 FROM desks d WHERE d.slug=jobs.desk AND d.visibility='public')
     AND (jobs.kind!='verify' OR EXISTS (
         SELECT 1 FROM submissions WHERE submissions.id=jobs.target_id AND {_PUBLIC_SUBMISSION}))"""
