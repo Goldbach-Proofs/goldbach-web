@@ -28,6 +28,10 @@ def catalogue(db, admin=False):
         paper = {**json.loads(row["metadata_json"]), **overrides,
                  "grade": rating.get("grade", ""), "position": rating.get("position", 0),
                  "id": row["id"], "pinned": bool(row["pinned"])}
+        # An edited English abstract supersedes the imported translation.
+        # Hide stale abstract_zh so clients do not render it beside the override.
+        if overrides.get("abstract"):
+            paper.pop("abstract_zh", None)
         if admin:
             paper.update(status=row["status"], revision=row["revision"],
                          overrides=overrides, grade_reason=rating.get("reason", ""))
