@@ -1276,6 +1276,9 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         if public_only:
             clauses.append(_PUBLIC_SUBMISSION)
         with PlatformStore._read_core(self, short=False) as db:
+            # Standalone platform databases do not contain the shared Desk ledger.
+            if public_only and self.three_db_lifecycle is not None:
+                return _queue_reads.public_proof_history(db, handle, limit)
             rows = db.execute(
                 f"""
                 SELECT id, desk, task_id, kind, module, handle, model, harness,

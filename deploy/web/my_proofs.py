@@ -59,6 +59,7 @@ def _item(sub: dict[str, Any], task: dict[str, Any] | None) -> dict[str, Any]:
         "depends_on": _string_list(task.get("depends_on")),
         "author_handle": str(task.get("author_handle") or ""),
         "submission": {
+            **({"legacy": True} if sub.get("legacy") else {}),
             "id": str(sub.get("id") or ""),
             "kind": str(sub.get("kind") or "prove"),
             "model": str(sub.get("model") or ""),
@@ -91,7 +92,8 @@ def build(app: Any, *, handle: str, state: str) -> dict[str, Any]:
         raise ValueError("control plane store unavailable")
     submissions = store.list_accepted_submissions(handle=handle, public_only=True)
     tasks = store.get_public_tasks([sub["task_id"] for sub in submissions])
-    items = [_item(sub, tasks.get(sub["task_id"])) for sub in submissions]
+    # A task can leave the public catalogue between these two reads.
+    items = [_item(sub, tasks[sub["task_id"]]) for sub in submissions if sub["task_id"] in tasks]
     return {
         "state": state,
         "handle": handle,
