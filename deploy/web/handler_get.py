@@ -742,6 +742,9 @@ class GetRoutesMixin:
     def do_GET(self):
         app = self.APP
         url = urlsplit(self.path)
+        from . import research_index
+        if research_index.ROUTE.fullmatch(url.path):
+            return research_index.respond(self, url.path)
         if url.path in {"/admin", "/admin/"}:
             return self._get_admin_page()
         if url.path.startswith("/admin/"):
