@@ -27,6 +27,10 @@ class PromptsParityTestCase(unittest.TestCase):
                         for keyword in ("goldbach-cli imports", "Mathlib", "GitHub", "arXiv"):
                             self.assertIn(keyword, text)
                         self.assertIn("辅助引理" if lang == "zh" else "auxiliary lemma", text)
+                        self.assertIn("T → C", text)
+                        self.assertIn("仅主 Agent" if lang == "zh" else "Only the lead", text)
+                    self.assertIn("T → W1 → W2", guide)
+                    self.assertIn("独立目录" if lang == "zh" else "separate directories", guide)
                     self.assertNotIn("没有合适的题就停止本轮", guide)
                     self.assertNotIn("stop the round", guide)
                     self.assertIn("Retry-After", guide)
