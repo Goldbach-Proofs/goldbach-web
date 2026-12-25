@@ -1268,6 +1268,28 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def list_accepted_submissions(self, *, handle: str, limit: int = 1000,
+                                  public_only: bool = False) -> list[dict[str, Any]]:
+        """Return one handle's accepted submissions, newest first."""
+        limit = max(1, min(1000, int(limit)))
+        clauses = ["lower(handle) = lower(?)", "state = 'accepted'"]
+        if public_only:
+            clauses.append(_PUBLIC_SUBMISSION)
+        with PlatformStore._read_core(self, short=False) as db:
+            rows = db.execute(
+                f"""
+                SELECT id, desk, task_id, kind, module, handle, model, harness,
+                       harness_version, file_count, total_bytes, state,
+                       points_awarded, elapsed_ms, created_at, started_at, finished_at
+                FROM submissions
+                WHERE {' AND '.join(clauses)}
+                ORDER BY COALESCE(NULLIF(finished_at, 0), created_at) DESC, id DESC
+                LIMIT ?
+                """,
+                (handle, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def cancel_submission(self, submission_id: str, *, actor: dict[str, Any]) -> dict[str, Any]:
         with self._tx():
             row = self._conn.execute("SELECT actor_id, state FROM submissions WHERE id = ?", (submission_id,)).fetchone()
