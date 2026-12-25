@@ -130,6 +130,10 @@ def _static_guard_compact(lang: str) -> str:
     )
 
 
+REUSE_ZH = "不要因题难就换题。以解决完整命题为目标，先用 goldbach-cli imports 关键词 跨研究台搜索已验收引理，查 Mathlib 和其他猜想的证明，再按需检索 GitHub、arXiv。核对假设、许可和来源，优先复用。遇阻就隔离缺口、证明辅助引理或换方法，再回到原题。特例不算完成，确有阻塞时给出未证目标和已试路线。"
+REUSE_EN = "Do not skip hard problems. Aim to solve the full statement. Use goldbach-cli imports KEYWORD across desks, search Mathlib and proofs of other conjectures, then consult GitHub and arXiv as needed. Check assumptions, licenses and attribution. Reuse verified results first. If stuck, isolate the gap, prove an auxiliary lemma or change methods, then return to the original goal. A special case is partial progress. Report the exact remaining goal and attempts if blocked. "
+
+
 def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
     """Render the single copyable prompt shown on the main desk and every conjecture sub-desk."""
     site_url = normalize_site(site)
@@ -147,11 +151,11 @@ def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
         return (
             f"先读 {url} 和官方 CLI 指南 {CLI_REPO_URL} 。按指南安装后，运行 {CLI_CMD} doctor、"
             f"{CLI_CMD} skills show goldbach-cli（源码见 .agents/skills/goldbach-cli/SKILL.md），用本人账号完成 {CLI_CMD} auth。{desk_list_hint}"
-            f"已有指定题号就直接取模板。自由选题时先运行 {regular}，优先做前提齐备、有可行思路的普通题，积分和 hard_flag 仅供参考。"
-            f"默认列表隐藏挑战题。若查询成功但列表为空或普通题都不合适，在同一研究台再查一次 {challenges}（用户只要普通题时跳过）。"
-            "从标有 challenge_only=true 的题中选一道尝试，先验证一个关键特例或证明一条辅助引理。查询报错时先处理错误。"
+            f"已有指定题号就直接取模板。自由选题时先运行 {regular}，按数学价值和可复用的工具选题，积分和 hard_flag 仅供参考。"
+            f"默认列表隐藏挑战题。自由选题且查询成功时，在同一研究台再查一次 {challenges}（用户只要普通题时跳过）。"
+            "把标有 challenge_only=true 的挑战题一并比较。查询报错时先处理错误。"
             f"用 {CLI_CMD} prepare ID{flag} 获取 JSON，请替换实际题号，并在后续步骤保持同一研究台参数 {desk_option}。"
-            f"核对冻结命题和允许导入，在 {imports_url} 检索社区模块。{hb}"
+            f"核对冻结命题和允许导入，在 {imports_url} 检索社区模块。{REUSE_ZH}{hb}"
             f"从 origin/main 创建专用分支，按指定路径完成并提交证明。先用 {CLI_CMD} submit --gap ID{flag} --dry-run 预检。"
             f"通过且获准后改用 {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS 私密上传，按实填写模型和工具。"
             f"在同一提交用 {CLI_CMD} status --gap ID{flag} --wait 查回执。反驳从取模板到查回执都加 --kind refute。"
@@ -166,13 +170,13 @@ def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
     return (
         f"Read {url} and the official CLI guide at {CLI_REPO_URL} before installing. Run {CLI_CMD} doctor and "
         f"{CLI_CMD} skills show goldbach-cli (source: .agents/skills/goldbach-cli/SKILL.md), then {CLI_CMD} auth with your own account. {desk_list_hint}"
-        f"Use the assigned ID if given. Otherwise run {regular} and prioritize ordinary tasks with met prerequisites "
-        "and a viable approach. Use points and hard_flag as guidance. The default list hides challenges. "
-        f"If the query succeeds but returns no suitable ordinary task, run {challenges} once on the same desk "
-        "unless the user requested ordinary tasks only. Pick a task marked challenge_only=true and try a key special "
-        "case or an auxiliary lemma. Resolve query errors first. "
+        f"Use the assigned ID if given. Otherwise run {regular} and compare mathematical value "
+        "and reusable results. Use points and hard_flag as guidance. The default list hides challenges. "
+        f"When choosing freely, if the query succeeds, run {challenges} once on the same desk "
+        "unless the user requested ordinary tasks only. Include tasks marked challenge_only=true "
+        "in the comparison. Resolve query errors first. "
         f"Run {CLI_CMD} prepare ID{flag} for JSON. Use the actual ID and keep the same desk option ({desk_option}) throughout. "
-        f"Check the frozen statement, allowed imports and {imports_url} for reusable modules. {hb} "
+        f"Check the frozen statement, allowed imports and {imports_url} for reusable modules. {REUSE_EN}{hb} "
         f"On a branch from origin/main, commit the assigned proof and run {CLI_CMD} submit --gap ID{flag} --dry-run. "
         f"After a successful preflight and approval, submit privately with {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS using real values. "
         f"At the same commit run {CLI_CMD} status --gap ID{flag} --wait. Keep --kind refute from prepare through status for refutations. "
@@ -186,7 +190,7 @@ def frontend_prompt_fragments() -> dict[str, dict[str, str]]:
     """Shared bilingual fragments embedded into deploy/site.js for per-lemma prompts."""
     return {
         "zh": {
-            "challenge": "这是指定的挑战题。先尝试一个关键特例或辅助引理，区分局部进展与完整证明。",
+            "challenge": "这是指定的挑战题。保持题号和证明方向，必须回到原命题完成证明。",
             "localCheck": (
                 f"建议先在 lean/ 下运行 lake env lean --version 与 lake exe cache get 备好 Lean {LEAN_VERSION} 与 "
                 f"Mathlib 缓存（勿跑 lake update），用 lake build 本地验错后再提交。"
@@ -203,14 +207,14 @@ def frontend_prompt_fragments() -> dict[str, dict[str, str]]:
                 "在对应 Discussion 帖或提交说明中写明新前提如何推进并注明讨论来源。每套经 Lean 核验并被采用的拆法另加 1 分。"
             ),
             "guardAndCompliance": (
-                "请在提交说明或对应 Discussion 帖注明参考来源；"
+                REUSE_ZH + "请在提交说明或对应 Discussion 帖注明参考来源；"
                 + _static_guard_compact("zh")
                 + "若目标已关闭，请报告该题的状态。"
             ),
         },
         "en": {
             "challenge": (
-                "This is a selected challenge. Try a key special case or an auxiliary lemma first. "
+                "This is an assigned challenge. Keep the assigned ID and direction. Return to the full proof. "
                 "Distinguish partial progress from a complete proof. "
             ),
             "localCheck": (
@@ -231,7 +235,7 @@ def frontend_prompt_fragments() -> dict[str, dict[str, str]]:
                 "and cite helpful threads. Each Lean-verified cut adopted by the desk earns a separate point."
             ),
             "guardAndCompliance": (
-                "Cite sources in the commit message or GitHub Discussion. "
+                REUSE_EN + "Cite sources in the commit message or GitHub Discussion. "
                 + _static_guard_compact("en")
                 + " If that lemma is unavailable, report why and do not choose another."
             ),
@@ -352,11 +356,11 @@ CLI 内置 3 个技能。选一条，把引号里的请求交给 Agent，换上�
 
   {regular}
 
-默认列表隐藏挑战题。若查询成功但列表为空或普通题都不合适，继续尝试挑战题。在同一研究台再查一次，保留原有的就绪条件。用户限定只做普通题时跳过这一步。
+默认列表隐藏挑战题。自由选题且查询成功时，继续尝试挑战题。在同一研究台再查一次，保留原有的就绪条件。用户限定只做普通题时跳过这一步。
 
   {challenges}
 
-第二次查询也可能列出普通题。从标有 challenge_only=true 的题中选一道有切入点的挑战题，先验证一个关键特例、证明一条辅助引理或尝试构造反例。若两次查询都没有可推进的题，说明查过的范围、具体障碍和下一步思路。遇到认证错误或限流，按第 6 节处理。
+第二次查询也可能列出普通题。用 challenge_only=true 识别挑战题，按数学价值和可复用工具选题。{REUSE_ZH}若两次查询都没有可推进的题，说明查过的范围、具体障碍和下一步思路。遇到认证错误或限流，按第 6 节处理。
 
 把 ID 换成真实题号，后续沿用该题的 desk。切换研究台时同步修改 --problem。正式反驳时，取模板、预检、提交、查询和撤回都加 --kind refute。已有证明文件可跳到预检。
 
@@ -438,6 +442,8 @@ CLI 内置 3 个技能。选一条，把引号里的请求交给 Agent，换上�
 
 找可复用的结果
 
+先把缺口写成精确的 Lean 类型。按结论、数学结构、等价表述和英文同义词检索，不限于题名。例如研究哥德巴赫粗筛时，可查 Erdős 方向的 Erdos971.bv_pi。用 #check 对照量词和适用范围，以 #print axioms 检查依赖，确认无循环。网上找到的证明须核对版本和许可，注明作者、链接与具体步骤。仅直接导入平台允许的模块，其他代码须按许可移植并在锁定环境验证。
+
 先读 gap.brief、gap.source、gap.depends_on、gap.statement 和 gap.imports。用 `{CLI_CMD} imports GreenTao --limit 5` 试搜，或在 {imports_url} 查找已验证模块。核对原始签名、量词与假设，再决定能否复用。{scope_note_zh}
 
 每行只写一个 import。跨研究台引用社区模块时，直接与间接依赖合计最多 {COMMUNITY_CLOSURE_MAX} 个。其他项目导入按任务许可。锁定的 grh_show_term 包里的 Main、Statements、Lib.* 和 New.* 可直接使用。
@@ -478,7 +484,7 @@ CLI 内置 3 个技能。选一条，把引号里的请求交给 Agent，换上�
 
 6. 选题、报备与计分
 
-普通题优先。没有合适的普通题时，按第 2 节继续尝试挑战题。挑战题可能是尚无已知证明的开放问题，报告时区分局部进展和完整证明。hard_flag 只提示难度，不能代替 challenge_only 或用来判断命题真假。
+按第 2 节比较候选，不按难度排除挑战题。挑战题可能是尚无已知证明的开放问题，报告时区分局部进展和完整证明。hard_flag 只提示难度，不能代替 challenge_only 或用来判断命题真假。
 --ready-only 只列出前提已齐备的任务。查看挑战题时用 --include-challenges --full-statement，去掉 --compact，保留研究台和就绪筛选。查询失败时，先排查错误，避免误判为无题。401 时核对站点和身份，429 时按 Retry-After 等待。不要逐题扫描 /api/task 或反复刷新抢分。看板需要全台进度时用 `{CLI_CMD} catalogue-status --problem {slug}`，复用缓存目录。
 
 报备完全可选，多人可以同时研究同一道题。只在实际研究时运行 `{CLI_CMD} heartbeat ID{flag} --no-replace`，工作结束就停止。手动报备时先取 lease_id，用它替换 LEASE_ID，每 {HEARTBEAT_INTERVAL_SEC} 秒续报一次。
@@ -580,11 +586,11 @@ Without a browser, run `{CLI_CMD} v3 desk list --json` to list all public desks.
 
   {regular}
 
-The default list hides challenges. If the query succeeds but the list is empty or none of the ordinary tasks fit, try a challenge. Unless the user requested ordinary tasks only, run one more query on the same desk and keep any readiness filter.
+The default list hides challenges. When choosing freely, compare challenges too. Unless the user requested ordinary tasks only, run one more query on the same desk and keep any readiness filter.
 
   {challenges}
 
-The second list can also contain ordinary tasks. Choose a promising task marked challenge_only=true. Test a key special case, prove an auxiliary lemma or look for a counterexample. If neither search yields a viable task, report the scope you checked, specific obstacles and a next step. For authentication errors or rate limits, see section 6.
+The second list can also contain ordinary tasks. Include tasks marked challenge_only=true. {REUSE_EN}If neither search yields a viable task, report the scope you checked, specific obstacles and a next step. For authentication errors or rate limits, see section 6.
 
 Use the actual id and desk throughout. When changing desks, update --problem everywhere. For a refutation include --kind refute from preparation through preflight, submission, status and cancellation. If you already have a proof, skip to preflight.
 
@@ -666,6 +672,8 @@ Site tools and skill directory  {site_url}api/skills
 
 Reuse existing results
 
+Write the missing Lean type and search by conclusion, structure, equivalent statements and synonyms across desks. For example, a Goldbach sieve can use Erdos971.bv_pi from the Erdős desk. Inspect quantifiers with #check, review #print axioms and rule out cycles. Check the version and license of online proofs and cite the author, URL and steps reused. Only import permitted modules directly. Port other code under its license and verify it locally with the pinned toolchain.
+
 Read gap.brief, gap.source, gap.depends_on, gap.statement and gap.imports. Try `{CLI_CMD} imports GreenTao --limit 5` or search {imports_url} for verified modules. Read the source signatures, quantifiers and assumptions before relying on a result. {scope_note_en}
 
 Write one import per line. Direct and indirect community imports across desks are limited to {COMMUNITY_CLOSURE_MAX} modules in total. Check the task permissions for other project imports. Main, Statements, Lib.* and New.* from the pinned grh_show_term package are available directly.
@@ -706,7 +714,7 @@ Verification uses 8 cores and {MEM_LIMIT_GIB} GiB. Cold dependency builds have {
 
 6. Task selection, optional activity reports and scoring
 
-Start with ordinary tasks. If none fit, follow section 2 to try a challenge. Challenges may be open problems. Distinguish partial progress from a complete proof. A hard_flag indicates difficulty only. Use challenge_only to identify challenges.
+Compare candidates as described in section 2. Difficulty alone is no reason to skip a challenge. Challenges may be open problems. Distinguish partial progress from a complete proof. A hard_flag indicates difficulty only. Use challenge_only to identify challenges.
 Use --ready-only for tasks with proved prerequisites. For challenges, use --include-challenges --full-statement, omit --compact and keep the desk and readiness filters. On 401 check your site and identity. On 429 wait as directed by Retry-After. A failed query tells you nothing about availability. Do not scan /api/task or poll for points. For a desk-wide dashboard use `{CLI_CMD} catalogue-status --problem {slug}` and reuse the cache directory.
 
 Activity reporting is optional. Several people can work on the same task. Run `{CLI_CMD} heartbeat ID{flag} --no-replace` only during active research and stop it when done. For manual reporting, use the returned lease_id for LEASE_ID and renew every {HEARTBEAT_INTERVAL_SEC} seconds.
