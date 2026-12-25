@@ -102,12 +102,20 @@ def page(rows, item, en):
 <link rel="alternate" hreflang="zh" href="{SITE}/papers{suffix}">
 <link rel="alternate" hreflang="en" href="{SITE}/en/papers{suffix}">
 <script type="application/ld+json">{structured}</script>
-<style>body{{margin:3rem auto;padding:0 5%;max-width:52rem;color:#172e40;background:#fafbf8;font:17px/1.75 system-ui;overflow-wrap:anywhere}}
-nav,article{{border-bottom:1px solid #ccd9d8;padding:1.3rem 0}}h1,h2{{line-height:1.3}}h1{{font-size:clamp(1.7rem,5vw,2.6rem)}}h2{{font-size:1.3rem}}
-a{{color:#006961;text-underline-offset:4px}}.by{{color:#526372;font-size:.94rem}}article p{{white-space:pre-wrap}}</style></head>
+<style>
+:root{{--paper:#f6f4ed;--ink:#17231e;--body:#424943;--line:#dad9cc;--accent:#a73e24;--link:#204136}}
+@media(prefers-color-scheme:dark){{:root{{--paper:#121b16;--ink:#f4efdf;--body:#ced5c9;--line:#40524a;--accent:#e3c580;--link:#b4d7c6}}}}
+body{{margin:0 auto;padding:0 6%;max-width:54rem;color:var(--body);background:var(--paper);font:17px/1.8 system-ui;overflow-wrap:anywhere}}
+nav,article{{border-bottom:1px solid var(--line);padding:1.5rem 0}}nav,footer{{display:flex;align-items:center;gap:1rem;font-size:.94rem}}
+nav a:first-child{{margin-right:auto;font: bold 1.25rem Georgia,serif}}nav a,h2 a{{text-decoration:none}}
+main{{margin:clamp(2rem,6vw,5rem) 0}}h1,h2{{font:500 clamp(1.45rem,3vw,1.9rem)/1.28 Georgia,"Songti SC",SimSun,serif;letter-spacing:-.02em;color:var(--ink)}}
+h1{{font-size:clamp(2rem,5vw,3.55rem);margin:.6rem 0 1.3rem}}h2{{margin:1rem 0 .4rem}}
+a{{color:var(--link);text-underline-offset:4px}}a:hover{{text-decoration:underline;color:var(--accent)}}.by,small{{color:var(--accent);font-size:.9rem}}
+article p{{white-space:pre-wrap}}footer{{padding-bottom:3rem}}small{{letter-spacing:.14em}}
+</style></head>
 <body><nav><a href="/?lang={lang}">Goldbach Proofs</a>　<a href="{base}">{heading}</a>　
 <a href="{SITE}{tr('/en','')}/papers{suffix}">{tr('English','中文')}</a></nav>
-<main><h1>{escape(title)}</h1><p>{intro}</p>{body}</main>
+<main><small>GOLDBACH PROOFS　/　RESEARCH</small><h1>{escape(title)}</h1><p>{intro}</p>{body}</main>
 <footer><a href="/research/index.json">JSON</a> · <a href="/llms-full.txt">Markdown</a></footer></body></html>"""
 
 
