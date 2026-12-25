@@ -24,6 +24,8 @@ class PromptsParityTestCase(unittest.TestCase):
                         self.assertLess(text.index(regular), text.index(challenge))
                         self.assertLess(text.index(challenge), text.index("goldbach-cli prepare ID"))
                         self.assertIn("challenge_only=true", text)
+                        for keyword in ("goldbach-cli imports", "Mathlib", "GitHub", "arXiv"):
+                            self.assertIn(keyword, text)
                         self.assertIn("辅助引理" if lang == "zh" else "auxiliary lemma", text)
                     self.assertNotIn("没有合适的题就停止本轮", guide)
                     self.assertNotIn("stop the round", guide)
