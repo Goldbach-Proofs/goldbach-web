@@ -195,7 +195,8 @@ def pg_has_task_ratings(pg, schema, tables):
             'WHERE n.nspname=%s AND relname=%s', (schema, table.name)).fetchone()
         if relation is None:
             continue
-        if relation != ('r',) or pg_columns(pg, schema, table.name) != table.columns:
+        fields = pg_columns(pg, schema, table.name)
+        if relation != ('r',) or fields not in (table.columns, [*table.columns, 'tags_json']):
             raise ValueError(f'Unreviewed PostgreSQL task ratings table {schema}.{table.name}')
         present.append(table.name)
     if present and len(present) != len(tables):
@@ -535,6 +536,10 @@ def export_sqlite(template, output, pg, schema):
                 objects['index'].update(billing_objects['index'])
             for t in tables:
                 sl.execute(t.ddl)
+                if t.name == 'task_ratings' and 'tags_json' not in t.columns:
+                    if 'tags_json' in pg_columns(pg, schema, t.name):
+                        sl.execute('ALTER TABLE task_ratings ADD COLUMN ' + sqlite_schema.TASK_RATING_TAGS_COLUMN)
+                        t.columns.append('tags_json')
                 if t.name == 'sponsor_logos' and access and 'access_type' not in t.columns:
                     sl.execute('ALTER TABLE sponsor_logos ADD COLUMN ' + sqlite_schema.ACCESS_COLUMN)
                     t.columns.append('access_type')

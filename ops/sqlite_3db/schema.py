@@ -73,6 +73,7 @@ AGENT_EXCHANGE_OBJECTS = frozenset({
     ("index", "idx_agent_exchange_mutes_handle"),
 })
 TASK_RATING_TABLES = frozenset({"task_ratings"})
+TASK_RATING_TAGS_COLUMN = "tags_json TEXT NOT NULL DEFAULT '[]'"
 TASK_RATING_OBJECTS = frozenset({
     *(("table", table) for table in TASK_RATING_TABLES),
     ("index", "idx_task_ratings_task_active"),
@@ -338,11 +339,19 @@ def validate_agent_exchange(conn):
     return True
 
 
+@lru_cache(maxsize=1)
+def _expected_task_ratings_with_tags():
+    with closing(sqlite3.connect(":memory:")) as db:
+        create_task_ratings(db)
+        db.execute("ALTER TABLE task_ratings ADD COLUMN " + TASK_RATING_TAGS_COLUMN)
+        return _catalog(db)
+
+
 def validate_task_ratings(conn):
     actual = _catalog(conn, task_ratings_only=True)
     if not actual:
         return False
-    if actual != _expected(("task-ratings",)):
+    if actual not in (_expected(("task-ratings",)), _expected_task_ratings_with_tags()):
         raise ValueError("题目评价表结构不符")
     return True
 
