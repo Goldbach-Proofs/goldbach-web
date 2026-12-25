@@ -510,10 +510,25 @@ class Lifecycle:
                 return dict(closed=True, gap_status="statement_changed")
             if item.get("claims_closed") or item.get("refutation"):
                 return dict(closed=True, gap_status="refuted" if item.get("refutation") else "claims_closed")
-        if db.execute("""SELECT 1 FROM cut_tasks WHERE desk=? AND id=? AND NOT EXISTS (
-                SELECT 1 FROM cut_premises p JOIN desk_reductions r USING(desk,run)
-                WHERE p.desk=? AND p.child=? AND r.state='live')""", (desk,gap,desk,gap)).fetchone():
-            return dict(closed=True, gap_status="cut_inactive")
+        if task["is_cut"]:
+            # Match reductions.inactive_tasks on the raw, multi-desk connection.
+            # UNION visits each ancestor once, even for shared or cyclic cuts.
+            roots = db.execute("""
+                WITH RECURSIVE ancestors(id) AS (
+                    SELECT r.parent FROM cut_premises p JOIN desk_reductions r USING(desk,run)
+                    WHERE p.desk=? AND p.child=? AND r.state='live'
+                    UNION
+                    SELECT r.parent FROM ancestors a
+                    JOIN cut_premises p ON p.desk=? AND p.child=a.id
+                    JOIN desk_reductions r ON r.desk=p.desk AND r.run=p.run
+                    WHERE r.state='live'
+                )
+                SELECT id FROM ancestors a WHERE NOT EXISTS (
+                    SELECT 1 FROM cut_tasks c WHERE c.desk=? AND c.id=a.id
+                )
+            """, (desk, gap, desk, desk))
+            if not any(catalogue is None or row[0] in catalogue for row in roots):
+                return dict(closed=True, gap_status="cut_inactive")
         alias = db.execute("SELECT target FROM goldbach_resolution_targets WHERE desk=? AND gap=?",
                            (desk,gap)).fetchone()
         target = alias[0] if alias else gap

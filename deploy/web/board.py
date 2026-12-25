@@ -1550,11 +1550,26 @@ def board_overview(primary_desk, desk, data, lang=None, known_tracks=None, *, ca
     return overview
 
 
+def _catalogue_flags(gap):
+    refutation = gap.get("refutation")
+    return {
+        "proved": gap["proved"],
+        "resolved": gap["resolved"],
+        "refuted": isinstance(refutation, dict) and refutation.get("status") == "verified",
+        "claims_closed": bool(gap.get("claims_closed")),
+    }
+
+
 def _catalogue_manifest(desk, data):
     manifest = [(g["id"], g["id"] not in desk.gaps, reductions.digest(g["statement"])) for g in data["gaps"]]
     token = hashlib.sha256(json.dumps(manifest, separators=(",", ":")).encode()).hexdigest()
-    proved = [i for i, gap in enumerate(data["gaps"]) if gap["proved"]]
-    return manifest, token, proved
+    # Verdicts belong to the board snapshot and can change without changing the manifest.
+    indexes = {"proved": [], "resolved": [], "refuted": [], "claims_closed": []}
+    for i, gap in enumerate(data["gaps"]):
+        for field, value in _catalogue_flags(gap).items():
+            if value:
+                indexes[field].append(i)
+    return manifest, token, indexes
 
 
 def catalogue_status(desk, data, query, *, cache=None, for_json=False):
@@ -1565,19 +1580,21 @@ def catalogue_status(desk, data, query, *, cache=None, for_json=False):
     meta = _matching_meta(cache, desk, data)
     # A soft-expired board can coexist with a freshly hydrated desk. Membership
     # in desk.gaps determines the live generated flag, independent of the hash.
-    manifest, token, proved = _snapshot_view(meta, "catalogue", _catalogue_manifest, desk, data)
+    manifest, token, indexes = _snapshot_view(meta, "catalogue", _catalogue_manifest, desk, data)
     if any((gid not in desk.gaps) != generated for gid, generated, _ in manifest):
-        manifest, token, proved = meta["catalogue"] = _catalogue_manifest(desk, data)
+        manifest, token, indexes = meta["catalogue"] = _catalogue_manifest(desk, data)
     if query.get("view") != "compact":
         progress["gaps"] = [
-            {"id": gid, "proved": gap["proved"], "generated": generated, "statement_sha256": sha}
+            {"id": gid, **_catalogue_flags(gap), "generated": generated, "statement_sha256": sha}
             for gap, (gid, generated, sha) in zip(data["gaps"], manifest)
         ]
         return progress
     # Index positions are valid only for this exact ordered manifest, including generated cuts.
+    progress["manifest_sha256"] = token
     # The HTTP serializer only reads these rows. Keep independent, mutable lists
     # for callers that work with the Python payload directly.
-    progress.update(manifest_sha256=token, proved=proved if for_json else proved.copy())
+    for field, positions in indexes.items():
+        progress[field] = positions if for_json else positions.copy()
     if query.get("known_manifest") != token:
         progress["manifest"] = manifest if for_json else [list(row) for row in manifest]
     return progress

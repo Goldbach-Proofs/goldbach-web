@@ -2,6 +2,7 @@
 from tests import enable_deploy_imports
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+import gzip
 import json
 from pathlib import Path
 import tempfile
@@ -393,6 +394,62 @@ class BoardResponseTests(unittest.TestCase):
         for payload in (new, data, new):
             self.assertEqual(board.catalogue_status(desk, payload, query, cache=cache),
                              board.catalogue_status(desk, payload, query))
+
+    def test_catalogue_settlement_changes_without_a_new_manifest(self):
+        desk, cache = self.desk, self.cache
+        rows = [gap("proved", proved=True, resolved=True), gap("contrary", resolved=True),
+                gap("cut", claims_closed=True), gap("pending", refutation={"status": "pending"})]
+        desk.gaps = {g["id"]: g for g in rows if g["id"] != "cut"}
+        closed = rows[:3] + [gap("pending", resolved=True, claims_closed=True, refutation={"status": "verified"})]
+        initial = {"proved": [0], "resolved": [0, 1], "refuted": [], "claims_closed": [2]}
+        settled = {**initial, "resolved": [0, 1, 3], "refuted": [3], "claims_closed": [2, 3]}
+        query = {"view": "compact"}
+        for gaps, expected in ((rows, initial), (closed, settled), (rows, initial)):
+            cache.invalidate(desk, verdicts=True)
+            data = self.install(gaps)
+            compact = board.catalogue_status(desk, data, query, cache=cache)
+            full = board.catalogue_status(desk, data, {}, cache=cache, for_json=True)["gaps"]
+            self.assertTrue(full[2]["generated"])
+            for field, indexes in expected.items():
+                self.assertEqual(compact[field], indexes)
+                for i, item in enumerate(full):
+                    self.assertIs(item[field], i in indexes)
+                compact[field].append(99)
+
+            # A Python caller must not corrupt the snapshot used by the HTTP serializer.
+            query.setdefault("known_manifest", compact["manifest_sha256"])
+            warm = board.catalogue_status(desk, data, query, cache=cache, for_json=True)
+            self.assertEqual(warm["manifest_sha256"], query["known_manifest"])
+            self.assertNotIn("manifest", warm)
+            self.assertEqual({key: warm[key] for key in expected}, expected)
+
+    def test_catalogue_etags_track_refutation_only_changes(self):
+        from web.handler_get import _encoded_board
+
+        desk, cache = self.desk, self.cache
+        row = gap("a", resolved=True, claims_closed=True)
+        desk.gaps["a"] = row
+        query = {"view": "compact"}
+        initial = board.catalogue_status(desk, self.install([row]), query, cache=cache)
+        query["known_manifest"] = initial["manifest_sha256"]
+        initial.pop("manifest")
+
+        def etags(status, refuted):
+            data = self.install([{**row, "refutation": {"status": status}}])
+            payload = board.catalogue_status(desk, data, query, cache=cache, for_json=True)
+            meta = cache.snapshots[desk][2]
+            plain, plain_tag = _encoded_board(meta, "/api/catalogue-status", None, payload, compress=False)
+            zipped, gzip_tag = _encoded_board(meta, "/api/catalogue-status", None, payload, compress=True)
+            self.assertEqual(gzip.decompress(zipped), plain)
+            self.assertNotEqual(plain_tag, gzip_tag)
+            self.assertEqual(json.loads(plain), {**initial, "refuted": refuted})
+            return plain_tag, gzip_tag
+
+        pending = etags("pending", [])
+        verified = etags("verified", [0])
+        self.assertNotEqual(verified[0], pending[0])
+        self.assertNotEqual(verified[1], pending[1])
+        self.assertEqual(etags("pending", []), pending)
 
     def test_slow_manifest_build_cannot_block_or_overwrite_replacement_snapshot(self):
         desk, cache = self.desk, self.cache

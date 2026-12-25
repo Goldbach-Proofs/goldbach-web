@@ -458,9 +458,10 @@ class BattleRatingIntegrationTests(unittest.TestCase):
             task_ratings.list_rating_board(store, rarity="INVALID")
         self.assertEqual(ctx.exception.status, 400)
 
-        # Dynamic Goldbach task with route_id='default' must NOT get __core I=95
+        # A dynamic default route gets one public cross-route edge, not the core bonus.
         short_task = store.get_task("L-goldbach-cp-short")
-        self.assertEqual(short_task["battle_rating"]["dims"]["I"], 65)
+        self.assertEqual(short_task["battle_rating"]["dims"]["I"], 68)
+        self.assertEqual(short_task["battle_rating"], board_all["items"][1]["battle_rating"])
 
         # Status filter MUST keep battle_rating invariant even when dependency is in another status!
         with store._tx():
@@ -472,6 +473,54 @@ class BattleRatingIntegrationTests(unittest.TestCase):
         hard_all = next(it for it in all_after["items"] if it["task_id"] == "L-goldbach-cp-hard")
         hard_open = next(it for it in open_only["items"] if it["task_id"] == "L-goldbach-cp-hard")
         self.assertEqual(hard_all["battle_rating"], hard_open["battle_rating"])
+
+    def test_rating_parity_uses_public_desk_before_paging_or_filtering(self):
+        store = cp_store.PlatformStore(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        self.addCleanup(store.close)
+        a, b = "L-goldbach-alpha", "L-goldbach-beta"
+        with store._tx():
+            for tid, route, deps, visibility in ((a, "alpha", [], "public"), (b, "beta", [a], "reserve")):
+                store._conn.execute(
+                    """INSERT INTO tasks(id, desk, route_id, module, file, statement, statement_sha256,
+                              visibility, opened_at, depends_on_json, metadata_json, created_at, updated_at)
+                       VALUES(?, 'goldbach', ?, ?, ?, 'True', ?, ?, 1, ?, ?, 1, 1)""",
+                    (tid, route, f"Conjectures.{route}", f"{route}.lean", route, visibility,
+                     json.dumps(deps), json.dumps({"plain_statement": {"en": "x" * 234}})),
+                )
+
+        def check(impact, power, rarity, maturity=20):
+            detail = store.get_task(a, can_view_reserve=False)["battle_rating"]
+            self.assertEqual((detail["dims"]["I"], detail["power"], detail["rarity"]),
+                             (impact, power, rarity))
+            self.assertEqual(detail["dims"]["E"], maturity)
+            self.assertEqual(store.prepare_task_target(a)["task"]["battle_rating"], detail)
+            for options in ({"limit": 1}, {"query": a}, {"visibility": "all", "can_view_reserve": True}):
+                page = store.list_tasks(**options)
+                self.assertEqual(next(t for t in page["tasks"] if t["id"] == a)["battle_rating"], detail)
+            board_page = task_ratings.list_rating_board(store, status="open", q=a, rarity=rarity, limit=1)
+            self.assertEqual(board_page["items"][0]["battle_rating"], detail)
+
+        check(65, 52, "R")
+        with store._tx():
+            store._conn.execute("UPDATE tasks SET visibility='public' WHERE id=?", (b,))
+        check(68, 53, "SR")
+        with store._tx():
+            store._conn.execute("UPDATE tasks SET status='proved' WHERE id=?", (b,))
+            store._conn.execute(
+                """INSERT INTO routes(desk,id,title_zh,title_en,feeds_json,created_at,status)
+                   VALUES('goldbach','extra','','',?,1,'pending')""", (json.dumps(["alpha"]),),
+            )
+        check(68, 53, "SR")
+        with store._tx():
+            store._conn.execute("UPDATE routes SET status='approved' WHERE id='extra'")
+        check(71, 53, "SR")
+        task_ratings.upsert_rating(store, task_id=a, stars=5, rater_type="ai", identity_key="actor:1",
+                                   model="test", source_channel="cli", feedback="private")
+        check(71, 53, "SR", maturity=35)
+        with store._tx():
+            store._conn.execute("UPDATE task_ratings SET deleted_at=1 WHERE task_id=?", (a,))
+            store._conn.execute("UPDATE tasks SET visibility='reserve' WHERE id=?", (b,))
+        check(68, 53, "SR")
 
     def test_share_card_deduplicates_case_variant_handles_and_handles_mock_gap_map(self):
         # Case-variant handles in rankings["all_time"] must not double-count unlocked cards
