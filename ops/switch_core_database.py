@@ -15,6 +15,7 @@ from ops import phase1_recovery, phase1_writer
 from ops.postgres_core import workspace
 from ops.sqlite_3db.convert import (
     migrate_agent_exchange,
+    migrate_leck_observation,
     migrate_points,
     migrate_proofmesh,
     migrate_task_ratings,
@@ -27,7 +28,7 @@ def main():
     parser.add_argument("--environment", required=True, choices=("production", "staging", "local"))
     parser.add_argument("--to", required=True, choices=["sqlite","postgresql","resume-current-postgresql",
                                                         "migrate-points", "migrate-agent-exchange",
-                                                        "migrate-task-ratings", "migrate-proofmesh"])
+                                                        "migrate-task-ratings", "migrate-proofmesh", "migrate-leck-observation"])
     args = parser.parse_args()
     state = args.state_dir.resolve(strict=True)
     environment = os.environ.get("WEB_ENV")
@@ -72,6 +73,18 @@ def main():
             else:
                 with phase1_recovery.candidate(state, root, doc) as stage:
                     migrate_agent_exchange(stage / 'work/goldbach.sqlite3')
+        elif args.to == "migrate-leck-observation":
+            phase1_writer.verify_hold(root, doc)
+            if prev:
+                from ops.postgres_core.transfer import migrate_leck_observation as migrate_postgres_leck_observation
+                schema, generation = doc['held_hashes']['postgres'].split(':')
+                if prev[0] != schema:
+                    raise ValueError('Maintenance receipt mismatch')
+                with workspace.operator_connections(args.environment) as (web, owner):
+                    migrate_postgres_leck_observation(owner, schema, web.info.user, generation=int(generation))
+            else:
+                with phase1_recovery.candidate(state, root, doc) as stage:
+                    migrate_leck_observation(stage / 'work/goldbach.sqlite3')
         elif args.to == "migrate-task-ratings":
             phase1_writer.verify_hold(root, doc)
             if prev:

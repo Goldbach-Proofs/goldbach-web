@@ -85,18 +85,25 @@ class TrafficCollectorTests(unittest.TestCase):
         archive = self.root / "goldbach-bandwidth.log.1.gz"
         plain.write_bytes(self.row() * 10)
         archive.write_bytes(gzip.compress(plain.read_bytes()))
-        original = Path.stat
-        checks = 0
+        original_open = Path.open
+        original_stat = Path.stat
+        opened_plain = False
+
+        def open_log(path, *args, **kwargs):
+            nonlocal opened_plain
+            stream = original_open(path, *args, **kwargs)
+            if path == plain:
+                opened_plain = True
+            return stream
 
         def stat(path, **kwargs):
-            nonlocal checks
-            if path == archive:
-                checks += 1
-                if checks == 2:
-                    plain.unlink()
-            return original(path, **kwargs)
+            nonlocal opened_plain
+            if path == archive and opened_plain:
+                plain.unlink()
+                opened_plain = False
+            return original_stat(path, **kwargs)
 
-        with patch.object(Path, "stat", stat):
+        with patch.object(Path, "open", open_log), patch.object(Path, "stat", stat):
             self.assertEqual(self.tick(), 10)
         self.assertFalse(plain.exists())
         self.assertEqual(self.tick(), 0)

@@ -223,6 +223,17 @@ def migrate_agent_exchange(path):
         return True
 
 
+def migrate_leck_observation(path):
+    path = Path(path).resolve(strict=True)
+    with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        require({'desks', 'desk_sequences', 'core_outbox'} <= set(tables(db)), '不是合并核心库')
+        if schema.validate_leck_observation(db):
+            return False
+        schema.create_leck_observation(db)
+        return True
+
+
 def migrate_task_ratings(path):
     """Atomically install task ratings table onto an existing offline merged core."""
     path = Path(path).resolve(strict=True)

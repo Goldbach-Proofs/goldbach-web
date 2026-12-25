@@ -25,6 +25,9 @@ class ProofPublicationTests(unittest.TestCase):
         self.work = self.parent / "work"
         self.work.mkdir()
         raw_copy(self.work)
+        from ops.sqlite_3db.convert import migrate_leck_observation
+        self.assertTrue(migrate_leck_observation(self.work / "goldbach.sqlite3"))
+        self.assertFalse(migrate_leck_observation(self.work / "goldbach.sqlite3"))
         (self.work / "workspace.json").write_text(json.dumps(bootstrap(self.work)), encoding="utf-8")
         if self.configure_core:
             creds = self.parent / "credentials"
@@ -68,6 +71,71 @@ class ProofPublicationTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT state FROM jobs WHERE id=?", (self.event["job_id"],)).fetchone()[0],
                          "queued")
         self.assertFalse(any(self.store.proofs_dir.rglob("*.lean")))
+
+    def test_malformed_leck_evidence_is_dropped_without_changing_the_verdict(self):
+        self.submit(0)
+        event = dict(self.event, event_id="invalid-audit-rejection", attempt=2, verdict="rejected",
+                     error_code="goal_mismatch", leck_observation={"schema_version": 1, "calls": [], "source": "private body"})
+        self.assertEqual(self.store.apply_ci_v4_event(event)["submission_state"], "rejected")
+        data = json.loads(self.db.execute("SELECT result_json FROM jobs WHERE id=?", (event["job_id"],)).fetchone()[0])
+        self.assertEqual(data["_leck_audit"]["checker"]["status"], "invalid")
+        self.assertIsNone(data["_leck_audit"]["admission"]["adopted"])
+        self.assertNotIn("private body", str(data))
+
+    def test_leck_rejection_is_linked_only_to_the_applied_callback(self):
+        self.submit(0)
+        invocation_key = "1" * 32
+        job_id = self.event["job_id"]
+        job_payload = json.loads(self.db.execute("SELECT payload_json FROM jobs WHERE id=?", (job_id,)).fetchone()[0])
+        statement_sha256 = job_payload["statement_sha256"]
+        call = dict(invocation_key=invocation_key, path="formal", started_at_utc="2026-01-01T00:00:00+00:00",
+                    checker_version="0.5.3", worker_version="4.6.0", entry_key="2" * 64, goal_mode="goal-id",
+                    goal_binding="3" * 64, input_manifest="4" * 64, submission_files="5" * 64,
+                    checker_build="6" * 64, replay_worker_build="7" * 64, registered_goal_sha256=statement_sha256)
+        observation = {"schema_version": 1, "adopted": invocation_key, "calls": [call]}
+        event = dict(self.event, event_id="rejected", attempt=2, verdict="rejected",
+                     error_code="goal_mismatch", leck_observation=observation)
+        self.store.apply_ci_v4_event(dict(event, attempt=3, event_id="running", event_type="running"))
+        self.assertEqual(self.store.apply_ci_v4_event(event)["reason"], "stale_attempt")
+        accepted_event = dict(event, attempt=3, event_id="actual-rejection")
+        self.assertEqual(self.store.apply_ci_v4_event(accepted_event)["submission_state"], "rejected")
+        self.assertTrue(self.store.apply_ci_v4_event(accepted_event)["duplicate"])
+        data = json.loads(self.db.execute("SELECT result_json FROM jobs WHERE id=?", (job_id,)).fetchone()[0])
+        self.assertEqual(data["_leck_audit"]["checker"]["calls"], [call])
+        decision = data["_leck_audit"]["admission"]
+        self.assertEqual((decision["attempt"], decision["revision_key"], decision["adopted"]),
+                         (3, self.sub_id, invocation_key))
+        self.assertEqual(decision["registered_goal_sha256"], statement_sha256)
+        self.assertIs(decision["publication_eligible"], False)
+        self.assertNotIn("_leck_audit", self.store.get_job(job_id, viewer=self.actor)["result"])
+        self.assertIsNone(self.db.execute("SELECT 1 FROM verified_proofs WHERE submission_id=?", (self.sub_id,)).fetchone())
+        self.db.execute("UPDATE jobs SET finished_at=1 WHERE id=?", (job_id,))
+        self.store.prune_leck_observations()
+        after_retention = json.loads(self.db.execute("SELECT result_json FROM jobs WHERE id=?", (job_id,)).fetchone()[0])
+        self.assertEqual(after_retention["_leck_audit"], {"schema_version": 1, "admission": decision})
+        self.assertEqual(after_retention["verdict"], "rejected")
+
+    def test_old_shadow_events_are_idempotent_and_do_not_change_the_verdict(self):
+        self.submit(0)
+        job_id = self.event["job_id"]
+        self.store.apply_ci_v4_event(dict(self.event, attempt=3, event_id="running", event_type="running"))
+        self.store.apply_ci_v4_event(dict(self.event, attempt=3, event_id="rejected", verdict="rejected",
+                                          error_code="goal_mismatch"))
+        key = "1" * 32
+        call = dict(invocation_key=key, path="shadow", started_at_utc="2026-01-01T00:00:00+00:00",
+                    checker_version="0.5.4", worker_version="4.6.0", entry_key="2" * 64,
+                    input_manifest="4" * 64, kernel="independent")
+        started = dict(job_id=job_id, attempt=2, schema_version=1, kind="started", event_id=f"{key}:started", call=call)
+        finished = dict(started, kind="finished", event_id=f"{key}:finished", call=dict(
+            call, finished_at_utc="2026-01-01T00:00:01+00:00", exit_code=1, termination="exit", report_status="missing"))
+        for event in (finished, started, finished):
+            self.assertEqual(self.store.record_leck_observation(event), {"ok": True})
+        records = self.db.execute("SELECT revision_id, attempt, event_kind FROM leck_observation_events ORDER BY event_kind").fetchall()
+        self.assertEqual([tuple(row) for row in records], [(self.sub_id, 2, "finished"), (self.sub_id, 2, "started")])
+        self.assertEqual(self.db.execute("SELECT stage FROM jobs WHERE id=?", (job_id,)).fetchone()[0], "rejected")
+        self.db.execute("UPDATE leck_observation_events SET received_at=1")
+        self.store.prune_leck_observations()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM leck_observation_events").fetchone()[0], 0)
 
     def test_multifile_callback_batches_sql_and_preserves_each_record(self):
         files = self.submit(64)
