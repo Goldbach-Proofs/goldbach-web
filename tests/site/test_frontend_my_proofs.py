@@ -1,5 +1,6 @@
 """Exercise the aggregated /api/frontend/my-proofs projection."""
 
+from contextlib import closing
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,6 +11,7 @@ from deploy import zhihu_oauth
 from deploy.web import my_proofs
 from deploy.web.control_plane.store import PlatformStore
 from deploy.web.handler_get import GetRoutesMixin
+from tests.support.sqlite import CORE, bootstrap, database, raw_copy
 
 
 class Request(GetRoutesMixin):
@@ -96,8 +98,8 @@ class MyProofsTests(unittest.TestCase):
         self.assertEqual(headers, {"cache": "private, no-store", "vary": "Cookie"})
         self.assertEqual(data["state"], "ready")
         self.assertEqual(data["handle"], "Octocat")
-        self.assertEqual(data["accepted_count"], 2)
-        self.assertEqual([item["task_id"] for item in data["items"]], ["L-1", "L-2"])
+        self.assertEqual(data["accepted_count"], 1)
+        self.assertEqual([item["task_id"] for item in data["items"]], ["L-1"])
         first = data["items"][0]
         self.assertEqual(first["desk"], "goldbach")
         self.assertEqual(first["module"], "Goldbach/One.lean")
@@ -114,11 +116,8 @@ class MyProofsTests(unittest.TestCase):
         self.assertEqual(first["author_handle"], "author")
         self.assertNotIn("metadata_json", str(data))
         self.assertNotIn("do not expose", str(data))
-        # A submission whose task metadata is unavailable still appears with its own fields.
-        second = data["items"][1]
-        self.assertEqual(second["desk"], "goldbach")
-        self.assertEqual(second["plain"], {"zh": "", "en": ""})
-        self.assertEqual(second["submission"]["id"], "sub-2")
+        # The second task disappeared before hydration; don't expose its submission.
+        self.assertNotIn("sub-2", str(data))
         self.assertEqual(calls[0], ("list", "Octocat", True))
         self.assertEqual(calls[1], ("tasks", ("L-1", "L-2")))
 
@@ -183,6 +182,66 @@ class MyProofsTests(unittest.TestCase):
 
 
 class RealStoreTests(unittest.TestCase):
+    def test_shared_core_includes_public_legacy_proofs_and_cuts_without_mirrors(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        work = root / 'work'
+        work.mkdir()
+        raw_copy(work)
+        with database(work / CORE) as db:
+            def lease(seq, gap='g', kind='prove', desk='goldbach', handle='OctoCat',
+                      verdict='ACCEPTED', sha=None, uid=None):
+                db.execute('''INSERT INTO goldbach_leases(
+                            desk,lease_seq,token_hash,gap,statement_sha256,handle,ip_key,
+                            claimed_at,expires_at,absolute_expires_at,run_id,kind,verdict,
+                            submitted_at,finished_at,points,github_uid,private_diagnostic)
+                            VALUES(?,?,?,?,?,?,'private',1,8000,8000,?,?,?,50,?,999,?,'sensitive')''',
+                           (desk, seq, str(seq), gap, sha or 'sha-' + gap, handle,
+                            seq, kind, verdict, seq + 100, uid))
+
+            lease(21)
+            lease(22, kind='cut', uid=17)
+            lease(23, kind='cut')
+            lease(24, gap='h', desk='erdos')
+            lease(25, gap='missing')
+            lease(26, kind='refute')
+            lease(27, gap='h', desk='erdos', kind='cut', sha='old-sha')
+            lease(28, gap='h', desk='erdos', kind='cut', verdict='REJECTED')
+            lease(29, gap='h', desk='erdos', kind='cut', handle='unrelated')
+            lease(30, gap='h', desk='goldbach', handle='moved')
+            db.execute("INSERT INTO actors(id,handle,display_name,created_at) VALUES(1,'octocat','',0)")
+            db.execute('''INSERT INTO submissions(id,desk,task_id,kind,module,entry_file,actor_id,
+                          handle,model,harness,harness_version,bundle_sha256,file_count,total_bytes,
+                          files_json,state,points_awarded,elapsed_ms,created_at,finished_at)
+                          VALUES('modern','goldbach','g','prove','g','g',1,'octocat','m','h','1',
+                                 'b',1,1,'[]','accepted',7,10,100,110)''')
+        bootstrap(work)
+        store = self.enterContext(closing(PlatformStore(root / 'vault', three_db_dir=work)))
+        app = SimpleNamespace(CONTROL_PLANE=SimpleNamespace(store=store))
+        for state in ('ready', 'public'):
+            result = my_proofs.build(app, state=state, handle='OCTOCAT')
+            self.assertEqual(result['accepted_count'], 3)
+            items = result['items']
+            self.assertEqual([i['submission']['id'] for i in items],
+                             ['legacy:erdos:24', 'legacy:goldbach:23', 'modern'])
+            self.assertEqual([i['submission']['kind'] for i in items], ['prove', 'cut', 'prove'])
+            self.assertEqual([i['points_awarded'] for i in items], [0, 0, 7])
+            self.assertTrue(items[0]['submission']['legacy'])
+            self.assertNotIn('legacy', items[-1]['submission'])
+            self.assertNotIn('sensitive', str(result))
+        limited = store.list_accepted_submissions(handle='octocat', limit=1, public_only=True)
+        self.assertEqual([r['id'] for r in limited], ['legacy:erdos:24'])
+        moved = store.list_accepted_submissions(handle='moved', public_only=True)
+        self.assertEqual([r['id'] for r in moved], ['legacy:goldbach:30'])
+        for slug in ('goldbach', 'erdos'):
+            with store._tx():
+                store._conn.execute("UPDATE desks SET visibility='reserve' WHERE slug=?", (slug,))
+                self.assertEqual(store.list_accepted_submissions(handle='moved', public_only=True), [])
+                store._conn.execute("UPDATE desks SET visibility='public' WHERE slug=?", (slug,))
+        with store._tx():
+            store._conn.execute("UPDATE tasks SET visibility='reserve' WHERE id='h'")
+        self.assertEqual([r['task_id'] for r in store.list_accepted_submissions(
+            handle='octocat', public_only=True)], ['g', 'g'])
+
     def test_accepted_query_and_bulk_task_read_obey_public_visibility(self):
         with TemporaryDirectory(ignore_cleanup_errors=True) as folder:
             store = PlatformStore(Path(folder))
