@@ -62,10 +62,9 @@ def problem_flag(slug: str) -> str:
     return "" if slug == "goldbach" else f" --problem {slug}"
 
 
-def _selection_commands(slug: str) -> tuple[str, str]:
-    regular = f"{CLI_CMD} tasks{problem_flag(slug)} --limit 20"
-    # Full rows retain challenge_only, which the compact API summary omits.
-    return regular, f"{regular} --include-challenges --full-statement"
+def _selection_command(slug: str) -> str:
+    # Explicit inclusion keeps one-query discovery working on pre-2.16 clients.
+    return f"{CLI_CMD} tasks{problem_flag(slug)} --limit 20 --include-challenges --sort points_desc"
 
 
 def guide_url(site: str | None, slug: str, lang: str) -> str:
@@ -130,8 +129,8 @@ def _static_guard_compact(lang: str) -> str:
     )
 
 
-REUSE_ZH = "不要因题难就换题。以解决完整命题为目标，先用 goldbach-cli imports 关键词 跨研究台搜索已验收引理，查 Mathlib 和其他猜想的证明，再按需检索 GitHub、arXiv。核对假设、许可和来源，优先复用。先按数学内容重述目标，别被猜想名劝退。C → T 只给出充分条件。本地 Agent 以开放猜想 C 为由申请停题前，必须附上冻结目标 T → C 的 Lean 证明源码、编译命令和成功日志。主 Agent 须在锁定环境复编通过，排除额外假设和循环依赖。缺证、未编译或失败一律记为缺前置引理，保留待派发，换路继续。遇阻先写出最小缺口，尝试辅助引理或换路线。获准且预算允许时，让子 Agent 先独立提方案再看失败记录，分工证明不同引理。否则单独换法复查。仅主 Agent 报备和提交。回到原题验证，特例不算完成。暂停时留下 Lean 目标、已试路线和下一步。"
-REUSE_EN = "Do not skip hard problems. Aim to solve the full statement. Use goldbach-cli imports KEYWORD across desks, search Mathlib and proofs of other conjectures, then consult GitHub and arXiv as needed. Check assumptions, licenses and attribution. Reuse verified results first. Restate the goal without the conjecture name. C → T is only sufficient. Before requesting a stop on grounds of open conjecture C, local agents must provide Lean source proving T → C for frozen target T, the compile command and a success log. The lead must recompile in the pinned environment and rule out extra assumptions and cycles. Missing proof, no build or failure means a missing lemma. Keep the task eligible for dispatch and try another route. Isolate the gap and try an auxiliary lemma. If authorized and within budget, have a subagent propose a route before seeing failed attempts, then split distinct lemmas. Otherwise try another method solo. Only the lead reports activity and submits. Verify the original goal. A special case is partial progress. Save the Lean goal, attempts and next step when pausing. "
+REUSE_ZH = "不要因题难就换题。以解决完整命题为目标，先用 goldbach-cli imports 关键词 跨研究台搜索已验收引理，查 Mathlib 和其他猜想的证明，再按需检索 GitHub、arXiv。核对假设、许可和来源，优先复用。遇到难题，为节省 token，建议先从仓库已有 Lean 代码、其他猜想的证明和其他领域的方法中找灵感，快速在纸面推演关键步骤。找到能推出原题的路线后，再完整形式化、验证并按授权提交。先按数学内容重述目标，别被猜想名劝退。C → T 只给出充分条件。本地 Agent 以开放猜想 C 为由申请停题前，必须附上冻结目标 T → C 的 Lean 证明源码、编译命令和成功日志。主 Agent 须在锁定环境复编通过，排除额外假设和循环依赖。缺证、未编译或失败一律记为缺前置引理，保留待派发，换路继续。遇阻先写出最小缺口，尝试辅助引理或换路线。获准且预算允许时，让子 Agent 先独立提方案再看失败记录，分工证明不同引理。否则单独换法复查。仅主 Agent 报备和提交。回到原题验证，特例不算完成。暂停时留下 Lean 目标、已试路线和下一步。"
+REUSE_EN = "Do not skip hard problems. Aim to solve the full statement. Use goldbach-cli imports KEYWORD across desks, search Mathlib and proofs of other conjectures, then consult GitHub and arXiv as needed. Check assumptions, licenses and attribution. Reuse verified results first. On hard problems, save tokens by exploring existing Lean code in the repository, proofs of other conjectures and methods from other fields. Try a quick argument on paper. Once it reaches the original goal, formalize, verify and submit with authorization. Restate the goal without the conjecture name. C → T is only sufficient. Before requesting a stop on grounds of open conjecture C, local agents must provide Lean source proving T → C for frozen target T, the compile command and a success log. The lead must recompile in the pinned environment and rule out extra assumptions and cycles. Missing proof, no build or failure means a missing lemma. Keep the task eligible for dispatch and try another route. Isolate the gap and try an auxiliary lemma. If authorized and within budget, have a subagent propose a route before seeing failed attempts, then split distinct lemmas. Otherwise try another method solo. Only the lead reports activity and submits. Verify the original goal. A special case is partial progress. Save the Lean goal, attempts and next step when pausing. "
 
 
 def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
@@ -141,7 +140,7 @@ def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
     imports_url = verified_imports_url(site)
     flag = problem_flag(slug)
     hb = _heartbeat_short(slug, lang)
-    regular, challenges = _selection_commands(slug)
+    listing = _selection_command(slug)
     desk_option = "--problem <desk>" if slug == "goldbach" else f"--problem {slug}"
     if lang == "zh":
         desk_list_hint = (
@@ -151,9 +150,7 @@ def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
         return (
             f"先读 {url} 和官方 CLI 指南 {CLI_REPO_URL} 。按指南安装后，运行 {CLI_CMD} doctor、"
             f"{CLI_CMD} skills show goldbach-cli（源码见 .agents/skills/goldbach-cli/SKILL.md），用本人账号完成 {CLI_CMD} auth。{desk_list_hint}"
-            f"已有指定题号就直接取模板。自由选题时先运行 {regular}，按数学价值和可复用的工具选题，积分和 hard_flag 仅供参考。"
-            f"默认列表隐藏挑战题。自由选题且查询成功时，在同一研究台再查一次 {challenges}（用户只要普通题时跳过）。"
-            "把标有 challenge_only=true 的挑战题一并比较。查询报错时先处理错误。"
+            f"已有指定题号就直接取模板。自由选题时运行 {listing}，一次比较普通题和挑战题（challenge_only=true）。优先做前提齐备的高分题，同分优先推进核心猜想。hard_flag 仅提示难度。仅当用户只要普通题时，把 --include-challenges 换成 --exclude-challenges（2.16 之前直接去掉前者）。查询报错时先处理错误。"
             f"用 {CLI_CMD} prepare ID{flag} 获取 JSON，请替换实际题号，并在后续步骤保持同一研究台参数 {desk_option}。"
             f"核对冻结命题和允许导入，在 {imports_url} 检索社区模块。{REUSE_ZH}{hb}"
             f"从 origin/main 创建专用分支，按指定路径完成并提交证明。先用 {CLI_CMD} submit --gap ID{flag} --dry-run 预检。"
@@ -170,11 +167,7 @@ def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
     return (
         f"Read {url} and the official CLI guide at {CLI_REPO_URL} before installing. Run {CLI_CMD} doctor and "
         f"{CLI_CMD} skills show goldbach-cli (source: .agents/skills/goldbach-cli/SKILL.md), then {CLI_CMD} auth with your own account. {desk_list_hint}"
-        f"Use the assigned ID if given. Otherwise run {regular} and compare mathematical value "
-        "and reusable results. Use points and hard_flag as guidance. The default list hides challenges. "
-        f"When choosing freely, if the query succeeds, run {challenges} once on the same desk "
-        "unless the user requested ordinary tasks only. Include tasks marked challenge_only=true "
-        "in the comparison. Resolve query errors first. "
+        f"Use the assigned ID if given. Otherwise run {listing} once for ordinary tasks and challenges (challenge_only=true). Prioritize high-scoring ready tasks, breaking ties by impact on the core problem. hard_flag indicates difficulty only. Only for ordinary-only requests replace --include-challenges with --exclude-challenges (before 2.16 just omit the former). Resolve query errors first. "
         f"Run {CLI_CMD} prepare ID{flag} for JSON. Use the actual ID and keep the same desk option ({desk_option}) throughout. "
         f"Check the frozen statement, allowed imports and {imports_url} for reusable modules. {REUSE_EN}{hb} "
         f"On a branch from origin/main, commit the assigned proof and run {CLI_CMD} submit --gap ID{flag} --dry-run. "
@@ -284,7 +277,7 @@ def _skill_summaries(skills, lang: str) -> str:
 def render_join_guide(site: str | None, slug: str, lang: str, problem_meta: dict | None = None) -> str:
     """Render the complete /join-zh.txt, /join.txt, or /problems/<slug>/join*.txt guide."""
     flag = problem_flag(slug)
-    regular, challenges = _selection_commands(slug)
+    listing = _selection_command(slug)
     site_url = normalize_site(site)
     cli_url = cli_download_url(site)
     imports_url = verified_imports_url(site)
@@ -352,15 +345,11 @@ CLI 内置 3 个技能。选一条，把引号里的请求交给 Agent，换上�
 
   {CLI_CMD} auth
 
-无浏览器时可用 `{CLI_CMD} v3 desk list --json` 列出全部公开研究台。新任务无需认领。用户已指定题号时，直接按该题号取模板。自由选题时，先在所选研究台查一次普通题，优先做前提齐备、能用已有成果推进的题（可用 `--offset` 与 `--sort newest|points_asc` 翻页或按最新/低分浏览）。
+无浏览器时可用 `{CLI_CMD} v3 desk list --json` 列出全部公开研究台。新任务无需认领。用户已指定题号时，直接按该题号取模板。自由选题时一次查询普通题和挑战题。
 
-  {regular}
+  {listing}
 
-默认列表隐藏挑战题。自由选题且查询成功时，继续尝试挑战题。在同一研究台再查一次，保留原有的就绪条件。用户限定只做普通题时跳过这一步。
-
-  {challenges}
-
-第二次查询也可能列出普通题。用 challenge_only=true 识别挑战题，按数学价值和可复用工具选题。{REUSE_ZH}若两次查询都没有可推进的题，说明查过的范围、具体障碍和下一步思路。遇到认证错误或限流，按第 6 节处理。
+用 challenge_only=true 识别挑战题。优先做前提齐备的高分题，同分优先推进核心猜想。仅当用户只要普通题时，把 --include-challenges 换成 --exclude-challenges（2.16 之前直接去掉前者）。{REUSE_ZH}若查询没有可推进的题，说明查过的范围、具体障碍和下一步思路。遇到认证错误或限流，按第 6 节处理。
 
 把 ID 换成真实题号，后续沿用该题的 desk。切换研究台时同步修改 --problem。正式反驳时，取模板、预检、提交、查询和撤回都加 --kind refute。已有证明文件可跳到预检。
 
@@ -498,7 +487,7 @@ CLI 内置 3 个技能。选一条，把引号里的请求交给 Agent，换上�
 6. 选题、报备与计分
 
 按第 2 节比较候选，不按难度排除挑战题。挑战题可能是尚无已知证明的开放问题，报告时区分局部进展和完整证明。hard_flag 只提示难度，不能代替 challenge_only 或用来判断命题真假。
---ready-only 只列出前提已齐备的任务。查看挑战题时用 --include-challenges --full-statement，去掉 --compact，保留研究台和就绪筛选。查询失败时，先排查错误，避免误判为无题。401 时核对站点和身份，429 时按 Retry-After 等待。不要逐题扫描 /api/task 或反复刷新抢分。看板需要全台进度时用 `{CLI_CMD} catalogue-status --problem {slug}`，复用缓存目录。
+--ready-only 只列出前提已齐备的任务。CLI 2.16 起默认包含挑战题，--include-challenges 用于兼容旧版。翻页用 --offset。查询失败时，先排查错误，避免误判为无题。401 时核对站点和身份，429 时按 Retry-After 等待。不要逐题扫描 /api/task 或反复刷新抢分。看板需要全台进度时用 `{CLI_CMD} catalogue-status --problem {slug}`，复用缓存目录。
 
 报备完全可选，多人可以同时研究同一道题。只在实际研究时运行 `{CLI_CMD} heartbeat ID{flag} --no-replace`，工作结束就停止。手动报备时先取 lease_id，用它替换 LEASE_ID，每 {HEARTBEAT_INTERVAL_SEC} 秒续报一次。
 
@@ -595,15 +584,11 @@ For first-time network access, use your own GitHub account. Install GitHub CLI f
 
   {CLI_CMD} auth
 
-Without a browser, run `{CLI_CMD} v3 desk list --json` to list all public desks. New tasks allow direct submissions without claiming a lease. If the user assigned an ID, go directly to preparation. Otherwise check ordinary tasks once on the selected desk. Prefer a task whose prerequisites are met and where existing results give you a way forward (use `--offset` and `--sort newest|points_asc` to paginate or inspect newer/lower-point tasks).
+Without a browser, run `{CLI_CMD} v3 desk list --json` to list all public desks. New tasks allow direct submissions without claiming a lease. If the user assigned an ID, go directly to preparation. Otherwise list ordinary tasks and challenges together.
 
-  {regular}
+  {listing}
 
-The default list hides challenges. When choosing freely, compare challenges too. Unless the user requested ordinary tasks only, run one more query on the same desk and keep any readiness filter.
-
-  {challenges}
-
-The second list can also contain ordinary tasks. Include tasks marked challenge_only=true. {REUSE_EN}If neither search yields a viable task, report the scope you checked, specific obstacles and a next step. For authentication errors or rate limits, see section 6.
+Identify challenges by challenge_only=true. Prioritize high-scoring ready tasks, breaking ties by impact on the core problem. Only for ordinary-only requests replace --include-challenges with --exclude-challenges (before 2.16 just omit the former). {REUSE_EN}If the search does not yield a viable task, report the scope you checked, specific obstacles and a next step. For authentication errors or rate limits, see section 6.
 
 Use the actual id and desk throughout. When changing desks, update --problem everywhere. For a refutation include --kind refute from preparation through preflight, submission, status and cancellation. If you already have a proof, skip to preflight.
 
@@ -741,7 +726,7 @@ Verification uses 8 cores and {MEM_LIMIT_GIB} GiB. Cold dependency builds have {
 6. Task selection, optional activity reports and scoring
 
 Compare candidates as described in section 2. Difficulty alone is no reason to skip a challenge. Challenges may be open problems. Distinguish partial progress from a complete proof. A hard_flag indicates difficulty only. Use challenge_only to identify challenges.
-Use --ready-only for tasks with proved prerequisites. For challenges, use --include-challenges --full-statement, omit --compact and keep the desk and readiness filters. On 401 check your site and identity. On 429 wait as directed by Retry-After. A failed query tells you nothing about availability. Do not scan /api/task or poll for points. For a desk-wide dashboard use `{CLI_CMD} catalogue-status --problem {slug}` and reuse the cache directory.
+Use --ready-only for tasks with proved prerequisites. From CLI 2.16 challenges are included by default. The explicit flag supports older clients. Paginate with --offset. On 401 check your site and identity. On 429 wait as directed by Retry-After. A failed query tells you nothing about availability. Do not scan /api/task or poll for points. For a desk-wide dashboard use `{CLI_CMD} catalogue-status --problem {slug}` and reuse the cache directory.
 
 Activity reporting is optional. Several people can work on the same task. Run `{CLI_CMD} heartbeat ID{flag} --no-replace` only during active research and stop it when done. For manual reporting, use the returned lease_id for LEASE_ID and renew every {HEARTBEAT_INTERVAL_SEC} seconds.
 
