@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from deploy.web import core_postgres as core
-from deploy.web.control_plane import _task_reads
+from deploy.web.control_plane import _rating_board, _task_reads
 from deploy.web.control_plane.router import ControlPlane
 from deploy.web.control_plane.store import PlatformStore
 from deploy.web.core_pool import NoSpareSession, SessionPool
@@ -45,6 +45,97 @@ class ShortReaderTests(unittest.TestCase):
     def short_connection(self):
         with self.store._read_core(short=True) as db:
             return db
+
+    @requires_pg
+    def test_rating_index_only_rebuilds_changed_desks_and_observes_visibility(self):
+        store = self.start(postgres=True)
+        board = store.list_task_rating_board
+        with patch.object(_rating_board, "_build_desk", wraps=_rating_board._build_desk) as build:
+            initial = board()
+            self.assertEqual({i["task_id"] for i in initial["items"]}, {"g", "h"})
+            build.reset_mock()
+            self.assertEqual(board(q="not-present")["total"], 0)
+            self.assertEqual(board(desk="goldbach")["total"], 1)
+            build.assert_not_called()
+            # PostgreSQL row versions must catch edits without any clock tick.
+            with store._tx():
+                store._conn.execute("UPDATE tasks SET metadata_json = ? WHERE id = 'g'",
+                                    (json.dumps({"plain_zh": "new public text"}),))
+            self.assertEqual(board(q="PUBLIC TEXT")["total"], 1)
+            self.assertEqual([c.args[1] for c in build.call_args_list], ["goldbach"])
+            with store._tx():
+                store._conn.execute("UPDATE tasks SET visibility = 'reserve' WHERE id = 'g'")
+            self.assertEqual(board(q="PUBLIC TEXT")["total"], 0)
+            self.assertEqual([i["task_id"] for i in board()["items"]], ["h"])
+
+    @requires_pg
+    def test_rating_board_refreshes_non_task_inputs_and_private_feedback(self):
+        store = self.start(postgres=True)
+
+        def item():
+            return store.list_task_rating_board(desk="goldbach", caller_identity_key="reader")["items"][0]
+
+        with store._tx():
+            store._conn.execute("UPDATE tasks SET route_id='alpha' WHERE id='g'")
+        initial = item()
+        with store._tx():
+            store._conn.execute(
+                """INSERT INTO routes(desk,id,title_zh,title_en,feeds_json,created_at)
+                   VALUES('goldbach','alpha','a','a','["beta"]',1)"""
+            )
+        routed = item()
+        self.assertGreater(routed["battle_rating"]["dims"]["I"], initial["battle_rating"]["dims"]["I"])
+        with store._tx():
+            store._conn.execute(
+                """INSERT INTO task_hard_flags(task_id,desk,status,reason_short,flagger_identity,
+                                              flagger_handle,model,created_at)
+                   VALUES('g','goldbach','approved','test','reviewer','reviewer','test',1)"""
+            )
+        flagged = item()
+        self.assertGreater(flagged["battle_rating"]["dims"]["L"], routed["battle_rating"]["dims"]["L"])
+        with store._tx():
+            store._conn.execute(
+                """INSERT INTO task_ratings(id,task_id,desk,rater_type,identity_key,stars,feedback,
+                                           created_at,updated_at)
+                   VALUES('r','g','goldbach','human','reader',2,'private',1,1)"""
+            )
+        rated = item()
+        self.assertGreater(rated["battle_rating"]["dims"]["E"], flagged["battle_rating"]["dims"]["E"])
+        self.assertEqual(rated["my_rating"]["feedback"], "private")
+        with store._tx():
+            store._conn.execute("UPDATE task_ratings SET stars=5, feedback='edited' WHERE id='r'")
+        with patch.object(_rating_board, "_build_desk", side_effect=AssertionError("unexpected rebuild")):
+            edited = item()
+            self.assertEqual(edited["my_rating"]["feedback"], "edited")
+            self.assertEqual(edited["rating_summary"]["avg_stars"], 5)
+        with store._tx():
+            store._conn.execute("UPDATE task_ratings SET deleted_at=3 WHERE id='r'")
+        self.assertEqual(item()["battle_rating"], flagged["battle_rating"])
+        self.assertIsNone(item()["my_rating"])
+
+    @requires_pg
+    def test_rating_board_reader_keeps_one_snapshot_without_blocking_writes(self):
+        store = self.start(postgres=True)
+        entered, release = Event(), Event()
+        select = _rating_board._select
+
+        def pause(*args, **kwargs):
+            result = select(*args, **kwargs)
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return result
+
+        with patch.object(_rating_board, "_select", side_effect=pause):
+            read = self.worker.submit(store.list_task_rating_board, desk="goldbach")
+            try:
+                self.assertTrue(entered.wait(5))
+                with store._tx():
+                    store._conn.execute("UPDATE tasks SET metadata_json = ? WHERE id = 'g'",
+                                        (json.dumps({"plain_zh": "after refresh"}),))
+            finally:
+                release.set()
+            self.assertNotEqual(read.result(timeout=5)["items"][0]["plain_zh"], "after refresh")
+        self.assertEqual(store.list_task_rating_board(q="after refresh")["total"], 1)
 
     def test_last_slot_is_reserved_and_closed_pool_is_an_error(self):
         pool = SessionPool(1, 0, 60, 600)

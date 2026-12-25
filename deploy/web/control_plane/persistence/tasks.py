@@ -713,6 +713,7 @@ class TaskMixin:
 
     def _check_task_idle_locked(self, task_id: str) -> None:
         """Never rebind a receipt or move the destination of an in-flight callback."""
+        now = int(time.time())
         queued = self._conn.execute("""
             SELECT 1 FROM submissions WHERE task_id=? AND state IN ('queued','running')
             UNION ALL SELECT 1 FROM jobs WHERE kind='assembly' AND state IN ('queued','running')
@@ -720,7 +721,9 @@ class TaskMixin:
             UNION ALL SELECT 1 FROM goldbach_leases l JOIN tasks t ON t.desk=l.desk AND t.id=l.gap
                 WHERE t.id=? AND l.submitted_at IS NOT NULL AND l.finished_at IS NULL
                     AND l.released_at IS NULL AND l.task_rev=t.task_rev
-            LIMIT 1""", (task_id,task_id,task_id)).fetchone()
+                    AND (l.received_at IS NOT NULL OR l.checking_at IS NOT NULL
+                         OR l.run_id IS NOT NULL OR l.expires_at > ?)
+            LIMIT 1""", (task_id, task_id, task_id, now)).fetchone()
         if queued:
             raise StoreError("task_in_flight", "finish or cancel in-flight submissions first", status=409)
 

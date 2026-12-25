@@ -182,12 +182,24 @@ class BridgeTests(BridgeFixture):
         args = self.app, self.store, "j", dict(verdict="error")
         self.assertTrue(bridge.sync_rejected_to_desk(*args))
         self.assertFalse(bridge.sync_rejected_to_desk(*args))
+        self.assertIsNone(self.lease()["verdict"])
         self.assertIsNone(self.lease()["finished_at"])
+        self.assertEqual(self.lease()["released_at"], FINISHED)
+        self.assertEqual(self.lease()["release_reason"], "abandoned")
         self.assertEqual(self.lease()["private_diagnostic"], "test")
+        self.assertEqual(self.verdict_count(), 0)
+
+        self.db.execute(
+            "UPDATE goldbach_leases SET released_at=NULL, release_reason=NULL, private_diagnostic=NULL "
+            "WHERE desk='goldbach' AND token_hash='old'"
+        )
         self._set_outcome("cancelled")
         self.assertTrue(bridge.sync_cancelled_to_desk(self.app, self.store, "j"))
         self.assertFalse(bridge.sync_cancelled_to_desk(self.app, self.store, "j"))
+        self.assertIsNone(self.lease()["verdict"])
+        self.assertIsNone(self.lease()["finished_at"])
         self.assertEqual(self.lease()["released_at"], FINISHED)
+        self.assertEqual(self.lease()["release_reason"], "abandoned")
         self.assertEqual(self.verdict_count(), 0)
 
     def test_refute_needs_existing_submitted_lease(self):

@@ -107,8 +107,9 @@ class FrontendTests(unittest.TestCase):
 
     def test_public_metadata_never_reads_account_and_only_displays_approved_logos(self):
         with closing(sqlite3.connect(self.db)) as db, db:
-            db.executemany("INSERT INTO sponsor_logos (owner,name,state,submitted) VALUES (?,?,?,1)",
-                           [("internal", "Approved", "approved"), ("second", "In review", "pending")])
+            db.executemany("INSERT INTO sponsor_logos (owner,name,state,submitted,access_type) VALUES (?,?,?,1,?)",
+                           [("internal", "Approved", "approved", "legacy"), ("second", "In review", "pending", "subscription"),
+                            ("third", "Lapsed", "approved", "subscription")])
         with patch.object(self.app.ZHIHU, "account_data", side_effect=AssertionError("private read")):
             data = self.get("site?lang=en")
         self.assertEqual(data["donations"]["title"], "Community donations")
@@ -117,6 +118,8 @@ class FrontendTests(unittest.TestCase):
         self.assertEqual(data["walls"][0]["items"][0]["name"], "Approved")
         self.assertNotIn("internal", str(data))
         self.assertNotIn("In review", str(data))
+        self.assertNotIn("Lapsed", str(data))
+        self.assertIn("Admin", data["walls"][1]["link"])
         self.assertNotIn("account", data)
         self.assertTrue(any(group["kind"] == "core" for group in data["groups"]))
         self.assertNotIn("name", self.get("account?lang=en"))
