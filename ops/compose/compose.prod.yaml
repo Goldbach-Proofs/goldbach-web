@@ -34,6 +34,7 @@ services:
         condition: service_completed_successfully
     image: ${PROD_IMAGE:-goldbach-prod:runtime}
     pull_policy: never
+    entrypoint: ["python", "-B", "/app/ops/compose/socket_server.py"]
     restart: unless-stopped
     # Host network allows reaching the host loopback proxy (e.g. 127.0.0.1:7890) for github.com OAuth
     # while binding ZERO TCP ports (inbound traffic still enters solely via the bind-mounted Unix socket).
