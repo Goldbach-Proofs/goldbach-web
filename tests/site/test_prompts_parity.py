@@ -28,6 +28,8 @@ class PromptsParityTestCase(unittest.TestCase):
                             self.assertIn(keyword, text)
                         self.assertIn("辅助引理" if lang == "zh" else "auxiliary lemma", text)
                         self.assertIn("T → C", text)
+                        self.assertIn("编译命令和成功日志" if lang == "zh" else "compile command and a success log", text)
+                        self.assertIn("保留待派发" if lang == "zh" else "eligible for dispatch", text)
                         self.assertIn("仅主 Agent" if lang == "zh" else "Only the lead", text)
                     self.assertIn("T → W1 → W2", guide)
                     self.assertIn("独立目录" if lang == "zh" else "separate directories", guide)
