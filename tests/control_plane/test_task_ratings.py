@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 import io
 import json
 import sqlite3
@@ -9,13 +11,15 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from tests import enable_deploy_imports
 
 enable_deploy_imports()
 
-from deploy.web.control_plane import router as cp_router, store as cp_store, task_ratings
+from deploy.web.control_plane import _rating_board, router as cp_router, store as cp_store, task_ratings
 from deploy.web.desk.protocol import contributor_pass
 from ops.postgres_core import schema as pg_schema
 from ops.sqlite_3db import schema as s3_schema
@@ -479,6 +483,84 @@ class TaskRatingsTest(unittest.TestCase):
         self.assertEqual(del_res["rating_summary"]["avg_stars"], 5.0)
         self.assertEqual(del_res["rating_summary"]["label_zh"], "好评如潮")
 
+    def test_board_reuses_desk_graph_and_only_hydrates_the_page(self):
+        board = self.store.list_task_rating_board
+        with patch.object(_rating_board, "_build_desk", wraps=_rating_board._build_desk) as build:
+            first = board(desk="goldbach", limit=1)
+            self.assertEqual(build.call_count, 1)
+            first["items"][0]["battle_rating"]["dims"]["I"] = -1
+            parse = task_ratings._parse_task_metadata
+            with patch.object(task_ratings, "_parse_task_metadata", wraps=parse) as parsed:
+                self.assertEqual(board(desk="goldbach", q="no hits")["total"], 0)
+                parsed.assert_not_called()
+                second = board(desk="goldbach", q="COMMUNITY NOTE", limit=1)
+                self.assertEqual(parsed.call_count, 1)
+            self.assertEqual(second["items"][0]["order_index"], 2)
+            self.assertEqual(second["items"][0]["task_id"], "L-goldbach-r2")
+            zh = board(desk="goldbach", q="核心引理一")
+            self.assertGreater(zh["items"][0]["battle_rating"]["dims"]["I"], 0)
+            self.assertEqual(build.call_count, 1)
+        self.assertEqual(board(desk="nonexistent")["total"], 0)
+        self.assertEqual(board(q="Hidden reserve")["total"], 0)
+
+    def test_board_caches_no_feedback_and_rechecks_external_writes_and_rollback(self):
+        board = self.store.list_task_rating_board
+        for user, score in (("one", 5), ("two", 2)):
+            task_ratings.upsert_rating(
+                self.store, task_id="L-goldbach-r1", stars=score, feedback="private-" + user,
+                rater_type="human", identity_key=user, author_handle=user,
+            )
+        for user in ("one", "two"):
+            item = board(caller_identity_key=user, limit=1)["items"][0]
+            self.assertEqual(item["my_rating"]["feedback"], "private-" + user)
+            self.assertEqual(item["rating_summary"]["avg_stars"], 3.5)
+        self.assertNotIn("private-", repr(self.store._rating_board._desks))
+        self.assertIsNone(board(limit=1)["items"][0]["my_rating"])
+        self.assertEqual(board(limit=1, offset=1, caller_identity_key="one")["items"][0]["task_id"],
+                         "L-goldbach-r2")
+        with self.assertRaisesRegex(RuntimeError, "rollback"):
+            with self.store._tx():
+                self.store._conn.execute("UPDATE tasks SET visibility='reserve' WHERE id='L-goldbach-r1'")
+                self.assertEqual(board()["total"], 1)
+                raise RuntimeError("rollback")
+        self.assertEqual(board()["total"], 2)
+        with closing(sqlite3.connect(self.store.db_path)) as other, other:
+            other.execute("UPDATE tasks SET visibility='reserve' WHERE id='L-goldbach-r1'")
+        self.assertEqual(board()["total"], 1)
+        self.assertEqual(board(q="核心引理一")["total"], 0)
+        with self.store._tx():
+            self.store._conn.execute("UPDATE desks SET visibility='reserve' WHERE slug='goldbach'")
+        self.assertEqual(board()["total"], 0)
+        self.assertNotIn("goldbach", self.store._rating_board._desks)
+
+    def test_board_concurrent_misses_share_work_and_failures_release_admission(self):
+        gate = Barrier(4)
+        board = self.store.list_task_rating_board
+
+        def search(i):
+            gate.wait(timeout=5)
+            return board(desk="goldbach", q=f"lemma {i}")["total"]
+
+        with patch.object(_rating_board, "_build_desk", wraps=_rating_board._build_desk) as build:
+            with ThreadPoolExecutor(4) as pool:
+                self.assertEqual(list(pool.map(search, range(4))), [0, 1, 1, 0])
+            self.assertEqual(build.call_count, 1)
+        with patch.object(_rating_board, "_build_desk", side_effect=RuntimeError("failed")):
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                board(desk="erdos")
+        self.assertEqual(board()["total"], 2)
+
+        with ExitStack() as stack:
+            for _ in range(_rating_board._MAX_IN_FLIGHT):
+                stack.enter_context(self.store._rating_board._slots)
+            h = _FakeHandler("GET", "/api/v1/task-ratings/board")
+            with patch.object(h, "reply", wraps=h.reply) as reply:
+                self.cp.handle_request(h, "GET")
+                self.assertEqual(h.status, 429)
+                self.assertEqual(h.json_body()["error"], "rating_board_busy")
+                self.assertEqual(reply.call_args.kwargs["retry_after"], 2)
+        self.assertEqual(board()["total"], 2)
+
     def test_rating_board_dynamic_points_exact_avg_and_desk_move_sync(self):
         # Set L-goldbach-r1 opened_at far enough in the past that dynamic points exceed points_base
         old_open = int(time.time()) - 36000  # +200 accrued points
@@ -553,6 +635,271 @@ class TaskRatingsTest(unittest.TestCase):
         ddl = pg_schema.table_ddl(tables[0])
         self.assertIn("CREATE TABLE task_ratings", ddl)
         self.assertIn("UNIQUE(task_id, rater_type, identity_key, model_key)", ddl)
+
+    def test_rating_quick_tags_validation_aggregation_and_lifecycle(self):
+        from deploy.web.control_plane.errors import StoreError
+        from deploy.web import core_postgres
+
+        self.assertEqual(
+            task_ratings.TASK_RATING_TAGS,
+            (
+                "missing_premise",
+                "missing_deps",
+                "dead_end_route",
+                "heavy_compute",
+                "clear_statement",
+                "good_entry",
+            ),
+        )
+        self.assertEqual(task_ratings.TASK_RATING_MAX_TAGS, 3)
+
+        # Normalization + dedup preserving order
+        self.assertEqual(
+            task_ratings.validate_rating_tags(
+                ["  Good_Entry ", "clear_statement", "good_entry", "CLEAR_STATEMENT", "heavy_compute"]
+            ),
+            ["good_entry", "clear_statement", "heavy_compute"],
+        )
+        self.assertEqual(task_ratings.validate_rating_tags(None), [])
+        self.assertEqual(task_ratings.validate_rating_tags([]), [])
+
+        # Reject invalid types, unknown tags, and > 3 unique tags with 400
+        for bad in (
+            "good_entry",
+            {"good_entry": True},
+            [123],
+            ["not_a_real_tag"],
+            ["missing_premise", "missing_deps", "dead_end_route", "heavy_compute"],
+        ):
+            with self.assertRaises(StoreError) as ctx:
+                task_ratings.validate_rating_tags(bad)
+            self.assertEqual(ctx.exception.status, 400, f"expected 400 for tags={bad!r}")
+
+        # HTTP validation returns 400
+        st, body = self._req(
+            "POST",
+            "/api/v1/tasks/L-goldbach-r1/rating",
+            payload={"stars": 4, "tags": ["unknown_tag"]},
+            headers={"Cookie": "goldbach-zhihu=u1", "Origin": "https://www.goldbach.tech"},
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(body["error"], "invalid_tags")
+
+        st, body = self._req(
+            "POST",
+            "/api/v1/tasks/L-goldbach-r1/rating",
+            payload={
+                "stars": 4,
+                "tags": ["missing_premise", "missing_deps", "dead_end_route", "heavy_compute"],
+            },
+            headers={"Cookie": "goldbach-zhihu=u1", "Origin": "https://www.goldbach.tech"},
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(body["error"], "invalid_tags")
+
+        # Valid tags stored, deduped preserving order, returned in rating & rating_summary.tag_counts
+        st, body = self._req(
+            "POST",
+            "/api/v1/tasks/L-goldbach-r1/rating",
+            payload={
+                "stars": 5,
+                "tags": [" Good_Entry", "CLEAR_STATEMENT", "good_entry"],
+            },
+            headers={"Cookie": "goldbach-zhihu=u1", "Origin": "https://www.goldbach.tech"},
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(body["rating"]["tags"], ["good_entry", "clear_statement"])
+        self.assertEqual(
+            body["rating_summary"]["tag_counts"],
+            {"clear_statement": 1, "good_entry": 1},
+        )
+
+        # Second user adds overlapping tag
+        st, body2 = self._req(
+            "POST",
+            "/api/v1/tasks/L-goldbach-r1/rating",
+            payload={"stars": 3, "tags": ["heavy_compute", "good_entry"]},
+            headers={"Cookie": "goldbach-zhihu=u2", "Origin": "https://www.goldbach.tech"},
+        )
+        self.assertEqual(st, 201)
+        self.assertEqual(body2["rating"]["tags"], ["heavy_compute", "good_entry"])
+        self.assertEqual(
+            body2["rating_summary"]["tag_counts"],
+            {"heavy_compute": 1, "clear_statement": 1, "good_entry": 2},
+        )
+
+        # GET detail returns tags on my_rating and tag_counts on rating_summary
+        st, detail = self._req(
+            "GET",
+            "/api/v1/tasks/L-goldbach-r1/rating?optional=1",
+            headers={"Cookie": "goldbach-zhihu=u1"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(detail["my_rating"]["tags"], ["good_entry", "clear_statement"])
+        self.assertEqual(
+            detail["rating_summary"]["tag_counts"],
+            {"heavy_compute": 1, "clear_statement": 1, "good_entry": 2},
+        )
+
+        # Board summary includes tag_counts (and empty {} for unrated task)
+        st, board = self._req("GET", "/api/v1/task-ratings/board?desk=goldbach")
+        self.assertEqual(st, 200)
+        by_id = {item["task_id"]: item for item in board["items"]}
+        self.assertEqual(
+            by_id["L-goldbach-r1"]["rating_summary"]["tag_counts"],
+            {"heavy_compute": 1, "clear_statement": 1, "good_entry": 2},
+        )
+        self.assertEqual(by_id["L-goldbach-r2"]["rating_summary"]["tag_counts"], {})
+
+        # Admin listing includes tags on each entry
+        st, admin_res = self._req(
+            "GET",
+            "/api/v1/admin/task-ratings?task_id=L-goldbach-r1",
+            headers={"X-Goldbach-Token": self.admin_tok},
+        )
+        self.assertEqual(st, 200)
+        by_handle = {e["zhihu_uid"]: e for e in admin_res["entries"]}
+        self.assertEqual(by_handle["zh-1001"]["tags"], ["good_entry", "clear_statement"])
+        self.assertEqual(by_handle["zh-1002"]["tags"], ["heavy_compute", "good_entry"])
+
+        # Re-rating updates tags cleanly and recomputes tag_counts
+        st, upd = self._req(
+            "POST",
+            "/api/v1/tasks/L-goldbach-r1/rating",
+            payload={"stars": 2, "tags": ["missing_premise"]},
+            headers={"Cookie": "goldbach-zhihu=u1", "Origin": "https://www.goldbach.tech"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(upd["action"], "updated")
+        self.assertEqual(upd["rating"]["tags"], ["missing_premise"])
+        self.assertEqual(
+            upd["rating_summary"]["tag_counts"],
+            {"missing_premise": 1, "heavy_compute": 1, "good_entry": 1},
+        )
+
+        # Soft-deleting a rating excludes its tags from tag_counts
+        u2_id = by_handle["zh-1002"]["id"]
+        st, del_res = self._req(
+            "DELETE",
+            f"/api/v1/admin/task-ratings/{u2_id}",
+            payload={"reason": "test exclude deleted tags"},
+            headers={"X-Goldbach-Token": self.admin_tok},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(del_res["rating_summary"]["tag_counts"], {"missing_premise": 1})
+
+        # Confirm tag query translates cleanly for PostgreSQL 17
+        pg_sql = core_postgres.translate(
+            "SELECT task_id, tags_json FROM task_ratings "
+            "WHERE deleted_at IS NULL AND desk = ? AND tags_json != '[]' AND tags_json != ''",
+            "core_0123456789abcdef0123456789abcdef",
+        )
+        self.assertIn("tags_json != '[]'", pg_sql)
+        self.assertIn("desk = %s", pg_sql)
+
+    def test_rating_tags_legacy_read_and_idempotent_migration(self):
+        from deploy.web.control_plane.persistence.schema import ensure_task_rating_tags_column
+
+        legacy_dir = Path(self.tmp.name) / "legacy"
+        legacy_dir.mkdir()
+        now = int(time.time())
+        base_store = cp_store.PlatformStore(legacy_dir)
+        legacy_db = base_store.db_path
+        with base_store._tx():
+            base_store._conn.execute(
+                """
+                INSERT INTO tasks(
+                    id, desk, route_id, module, file, statement, statement_sha256,
+                    status, origin, visibility, points_base, opened_at,
+                    metadata_json, author_handle, created_at, updated_at
+                )
+                VALUES (
+                    'L-goldbach-old', 'goldbach', 'r-main', 'Conjectures.Goldbach.Old',
+                    'lean/Conjectures/Goldbach/Old.lean', 'True', 'sha-old',
+                    'open', 'seed', 'public', 10, ?, '{}', 'seed-import', ?, ?
+                )
+                """,
+                (now, now, now),
+            )
+            # Replace task_ratings with a pre-tag table lacking tags_json
+            base_store._conn.execute("DROP TABLE task_ratings")
+            base_store._conn.execute(
+                """CREATE TABLE task_ratings (
+                    id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    desk TEXT NOT NULL,
+                    rater_type TEXT NOT NULL,
+                    identity_key TEXT NOT NULL,
+                    model_key TEXT NOT NULL DEFAULT '',
+                    stars INTEGER NOT NULL,
+                    feedback TEXT NOT NULL DEFAULT '',
+                    actor_id INTEGER,
+                    zhihu_uid TEXT NOT NULL DEFAULT '',
+                    github_uid INTEGER,
+                    author_handle TEXT NOT NULL DEFAULT '',
+                    display_name TEXT NOT NULL DEFAULT '',
+                    auth_method TEXT NOT NULL DEFAULT '',
+                    source_channel TEXT NOT NULL DEFAULT 'web',
+                    model TEXT NOT NULL DEFAULT '',
+                    harness TEXT NOT NULL DEFAULT '',
+                    client_name TEXT NOT NULL DEFAULT '',
+                    client_version TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    deleted_at INTEGER,
+                    deleted_by TEXT NOT NULL DEFAULT '',
+                    delete_reason TEXT NOT NULL DEFAULT '',
+                    UNIQUE(task_id, rater_type, identity_key, model_key)
+                )"""
+            )
+            base_store._conn.execute(
+                """INSERT INTO task_ratings(
+                    id, task_id, desk, rater_type, identity_key, stars, created_at, updated_at
+                ) VALUES ('rt-old', 'L-goldbach-old', 'goldbach', 'human', 'u-old', 5, ?, ?)""",
+                (now, now),
+            )
+        base_store.close()
+
+        # Graceful read BEFORE migration: returns tag_counts: {} and tags: []
+        with closing(sqlite3.connect(legacy_db)) as conn:
+            conn.row_factory = sqlite3.Row
+            summaries = task_ratings.summaries_on_conn(conn, task_ids=["L-goldbach-old"])
+            self.assertEqual(summaries["L-goldbach-old"]["tag_counts"], {})
+            row = conn.execute("SELECT * FROM task_ratings WHERE id = 'rt-old'").fetchone()
+            self.assertEqual(task_ratings._format_self_rating(row)["tags"], [])
+
+        # Reopening PlatformStore automatically runs ensure_task_rating_tags_column
+        migrated_store = cp_store.PlatformStore(legacy_dir)
+        try:
+            with migrated_store._read_core(short=True) as db:
+                cols = {r[1] for r in db.execute("PRAGMA table_info(task_ratings)").fetchall()}
+                self.assertIn("tags_json", cols)
+                row_after = db.execute("SELECT * FROM task_ratings WHERE id = 'rt-old'").fetchone()
+                self.assertEqual(row_after["tags_json"], "[]")
+                self.assertEqual(task_ratings._format_self_rating(row_after)["tags"], [])
+                # Second call is an idempotent no-op
+                self.assertFalse(ensure_task_rating_tags_column(db))
+
+            res = task_ratings.upsert_rating(
+                migrated_store,
+                task_id="L-goldbach-old",
+                stars=4,
+                tags=["good_entry"],
+                rater_type="human",
+                identity_key="u-old",
+            )
+            self.assertEqual(res["rating"]["tags"], ["good_entry"])
+            self.assertEqual(res["rating_summary"]["tag_counts"], {"good_entry": 1})
+        finally:
+            migrated_store.close()
+
+        # Also test direct helper migration on a fresh pre-tag table (True then False)
+        with closing(sqlite3.connect(":memory:")) as mem:
+            mem.execute("CREATE TABLE task_ratings (id TEXT PRIMARY KEY, stars INTEGER NOT NULL)")
+            self.assertTrue(ensure_task_rating_tags_column(mem))
+            self.assertFalse(ensure_task_rating_tags_column(mem))
+            cols = {r[1] for r in mem.execute("PRAGMA table_info(task_ratings)").fetchall()}
+            self.assertIn("tags_json", cols)
 
 
 if __name__ == "__main__":

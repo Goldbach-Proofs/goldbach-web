@@ -23,8 +23,8 @@ class PublicationRecoveryTests(unittest.TestCase):
 
     def add(self, ident, revision, state):
         with self.db:
-            self.db.execute("""INSERT INTO sponsor_logos(id, owner, name, png, submitted, state, revision)
-                            VALUES(?,?,?,x'70',0,?,?)""", (ident, str(ident), "Lab", state, revision))
+            self.db.execute("""INSERT INTO sponsor_logos(id, owner, name, png, submitted, state, revision, access_type)
+                            VALUES(?,?,?,x'70',0,?,?,'legacy')""", (ident, str(ident), "Lab", state, revision))
 
     def sync(self):
         return flow.sync_batch(self.path, lambda *a, **k: (b"public", "image/png"))
