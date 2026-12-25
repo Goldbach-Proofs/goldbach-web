@@ -113,7 +113,7 @@ def _inputs(db, desk):
     args = (desk,) if desk else ()
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='routes'").fetchone():
         for row in db.execute(
-            "SELECT desk, id, feeds_json FROM routes WHERE 1=1" + scope + " ORDER BY desk, id", args
+            "SELECT desk, id, feeds_json FROM routes WHERE status='approved'" + scope + " ORDER BY desk, id", args
         ):
             routes.setdefault(row["desk"], []).append((row["id"], row["feeds_json"]))
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_hard_flags'").fetchone():

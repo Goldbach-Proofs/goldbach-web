@@ -181,6 +181,20 @@ class CatalogueChecks:
             page = self.store.list_tasks(limit=200)
         self.assertEqual([row["id"] for row in page["tasks"]], visible)
 
+    def test_public_battle_rating_follows_external_visibility_changes(self):
+        a, b = tid(44), tid(48)
+        self.external_write("UPDATE tasks SET depends_on_json='[]' WHERE desk='goldbach'")
+        self.external_write("UPDATE tasks SET route_id='alpha', metadata_json=? WHERE id=?",
+                            json.dumps({"plain_statement": {"en": "x" * 234}}), a)
+        self.external_write("UPDATE tasks SET route_id='beta', depends_on_json=? WHERE id=?",
+                            json.dumps([a]), b)
+        for visibility, expected in (("reserve", (52, "R")), ("public", (53, "SR")), ("reserve", (52, "R"))):
+            self.external_write("UPDATE tasks SET visibility=? WHERE id=?", visibility, b)
+            detail = self.store.get_task(a, can_view_reserve=False)["battle_rating"]
+            self.assertEqual((detail["power"], detail["rarity"]), expected)
+            page = self.store.list_tasks(query=a, limit=1)
+            self.assertEqual(page["tasks"][0]["battle_rating"], detail)
+
     def test_flags_proof_and_reduction_projection(self):
         task = self.store.get_task(tid(6))
         proof = task["verified_proof"]

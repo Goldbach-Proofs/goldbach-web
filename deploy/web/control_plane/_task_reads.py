@@ -150,7 +150,7 @@ def ranked_ids(store, clauses: list[str], params: list[Any], *, ready_only: bool
     return len(ranked), [item[2] for item in ranked[offset:offset + limit]]
 
 
-def task_rows(db, clauses: list[str], params: list[Any], *, flags: bool, summary: bool = False,
+def task_rows(db, clauses: list[str], params: list[Any], *, flags: bool, ratings: bool = False, summary: bool = False,
               desk: str | None = None, detail: bool = False, page_ids: list[str] | None = None,
               exclude_challenges: bool = False):
     """Recheck access and compute the page's latest readiness in one statement."""
@@ -181,12 +181,18 @@ def task_rows(db, clauses: list[str], params: list[Any], *, flags: bool, summary
         if desk:
             joins.append("AND f.desk=?")
             args.append(desk)
+    if ratings:
+        # Verification maturity only needs the existence of a public rating.
+        # Use the active-task index without reading any private feedback.
+        fields.append("""EXISTS (SELECT 1 FROM task_ratings r WHERE r.task_id=p.id
+                         AND r.deleted_at IS NULL AND r.stars BETWEEN 1 AND 5) AS _rated""")
     if detail:
         fields.extend(f"v.{field} AS _proof_{field}" for field in PROOF_FIELDS)
         # Avoid a separate round trip for the common case of no cuts.
         fields.append("EXISTS (SELECT 1 FROM reductions cut WHERE cut.parent_id=p.id) AS _has_cuts")
         joins.append("LEFT JOIN verified_proofs v ON v.module=p.resolved_module AND p.resolved_module!=''")
-    columns = f"{_SUMMARY}, {_challenge_only_expr(pg)} AS _challenge_only" if summary else "t.*"
+    columns = (f"{_SUMMARY}, {_challenge_only_expr(pg)} AS _challenge_only" if summary
+               else "t.*, d.visibility AS _desk_visibility")
     return db.execute(f"""
         SELECT {', '.join(fields)}
         FROM (SELECT {columns} {source} WHERE {' AND '.join(effective_clauses)}) p
