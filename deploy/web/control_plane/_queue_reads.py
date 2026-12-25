@@ -16,6 +16,43 @@ _PUBLIC_SUBMISSION = """EXISTS (
     SELECT 1 FROM tasks t JOIN desks d ON d.slug=t.desk JOIN desks original ON original.slug=submissions.desk
     WHERE t.id=submissions.task_id AND t.visibility='public'
       AND d.visibility='public' AND original.visibility='public')"""
+
+
+def public_proof_history(db, handle: str, limit: int) -> list[dict[str, Any]]:
+    """Read both generations of the shared core, never a private lease payload.
+
+    A verified control-plane submission may also have a mirrored Desk lease.
+    The Desk receipt is not a submission ID. Prefer native records for a given
+    contributor, task and kind, even if the task moved to another public desk.
+    Apply visibility before ranking and limit only after discarding mirrors.
+    """
+    rows = db.execute(f"""
+        WITH history AS (
+            SELECT id, desk, task_id, kind, module, handle, model, harness,
+                   harness_version, file_count, total_bytes, state, points_awarded,
+                   elapsed_ms, created_at, started_at, finished_at, 0 AS legacy
+            FROM submissions WHERE lower(handle)=lower(?) AND state='accepted'
+            UNION ALL
+            SELECT 'legacy:' || l.desk || ':' || CAST(l.run_id AS TEXT), l.desk, l.gap,
+                   l.kind, l.target_module, l.handle, l.model, l.harness, l.harness_version,
+                   0, 0, 'accepted', 0, 0, COALESCE(l.submitted_at, l.claimed_at),
+                   NULL, l.finished_at, 1
+            FROM goldbach_leases l JOIN tasks current_task ON current_task.id=l.gap
+                 AND current_task.statement_sha256=l.statement_sha256 AND l.statement_sha256<>''
+            WHERE lower(l.handle)=lower(?) AND l.verdict='ACCEPTED' AND l.kind IN ('prove','cut')
+              AND l.run_id IS NOT NULL AND l.finished_at IS NOT NULL
+        ), ranked AS (
+            SELECT submissions.*, ROW_NUMBER() OVER (
+                PARTITION BY task_id, kind ORDER BY legacy, finished_at DESC, id DESC
+            ) AS position
+            FROM history AS submissions WHERE {_PUBLIC_SUBMISSION}
+        )
+        SELECT * FROM ranked WHERE legacy=0 OR position=1
+        ORDER BY COALESCE(NULLIF(finished_at, 0), created_at) DESC, id DESC LIMIT ?
+    """, (handle, handle, limit)).fetchall()
+    return [dict(row) for row in rows]
+
+
 _PUBLIC_JOB = f"""EXISTS (SELECT 1 FROM desks d WHERE d.slug=jobs.desk AND d.visibility='public')
     AND (jobs.kind!='verify' OR EXISTS (
         SELECT 1 FROM submissions WHERE submissions.id=jobs.target_id AND {_PUBLIC_SUBMISSION}))"""
