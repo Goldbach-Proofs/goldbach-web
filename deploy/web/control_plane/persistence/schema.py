@@ -362,6 +362,7 @@ CREATE TABLE IF NOT EXISTS task_ratings (
     model_key           TEXT NOT NULL DEFAULT '',
     stars               INTEGER NOT NULL CHECK (stars BETWEEN 1 AND 5),
     feedback            TEXT NOT NULL DEFAULT '',
+    tags_json           TEXT NOT NULL DEFAULT '[]',
     actor_id            INTEGER,
     zhihu_uid           TEXT NOT NULL DEFAULT '',
     github_uid          INTEGER,
@@ -407,6 +408,22 @@ def _conn_has_hard_flag_tables(conn: sqlite3.Connection) -> bool:
 def _conn_has_agent_exchange_tables(conn: sqlite3.Connection) -> bool:
     from .. import agent_exchange
     return agent_exchange.conn_has_tables(conn)
+
+
+def ensure_task_rating_tags_column(conn) -> bool:
+    """Idempotently add task_ratings.tags_json on SQLite; raise on unmigrated PostgreSQL."""
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_ratings'"
+    ).fetchone()
+    if not has_table:
+        return False
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(task_ratings)").fetchall()}
+    if "tags_json" in cols:
+        return False
+    if not isinstance(conn, sqlite3.Connection):
+        raise RuntimeError("PostgreSQL core requires the task_ratings.tags_json column migration")
+    conn.execute("ALTER TABLE task_ratings ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'")
+    return True
 
 
 class SchemaMixin:
@@ -466,6 +483,7 @@ class SchemaMixin:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_visibility ON tasks(visibility, desk, status)")
         self._ensure_hard_flag_tables_locked()
         self._ensure_agent_exchange_tables_locked()
+        ensure_task_rating_tags_column(self._conn)
 
     def _ensure_ci_v4_columns_locked(self) -> None:
         job_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(jobs)").fetchall()}

@@ -272,6 +272,7 @@ TASK_RATINGS_STATEMENTS = (
     model_key           TEXT NOT NULL DEFAULT '',
     stars               INTEGER NOT NULL CHECK (stars BETWEEN 1 AND 5),
     feedback            TEXT NOT NULL DEFAULT '',
+    tags_json           TEXT NOT NULL DEFAULT '[]',
     actor_id            INTEGER,
     zhihu_uid           TEXT NOT NULL DEFAULT '',
     github_uid          INTEGER,

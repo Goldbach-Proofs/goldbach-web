@@ -246,6 +246,42 @@ class PostgresTelemetryTests(unittest.TestCase):
         self.assertEqual(self.pg.execute(f'SELECT cost FROM {imported}.point_redemptions').fetchall(), [(20,)])
         self.assertEqual(self.pg.execute(f'SELECT queued_at FROM {imported}.point_claim_priority').fetchall(), [(2,)])
 
+    def test_participant_install_export_reimport_and_fences(self):
+        from types import SimpleNamespace
+        import psycopg
+        from ops.postgres_core import install_participants
+        from ops.sqlite_3db.schema import PARTICIPANT_TABLES
+
+        schema, _ = self.import_core(self.template)
+        web = SimpleNamespace(info=SimpleNamespace(user=self.role))
+        for table in PARTICIPANT_TABLES:
+            self.pg.execute(f'DROP TABLE {schema}.{table}')
+        self.pg.execute(f'ALTER TABLE {schema}.sponsor_logos DROP COLUMN access_type')
+        self.pg.execute(f"""INSERT INTO {schema}.sponsor_logos(owner,name,submitted,state)
+                           VALUES('a','Old',1,'approved'),('b','Queued',2,'pending')""")
+        with patch.object(install_participants, '_active_schema', return_value=schema):
+            self.assertEqual(install_participants.install(web, self.pg), {'legacy': 1, 'subscription': 1})
+            with self.pg.transaction():
+                self.pg.execute(f'SET LOCAL ROLE {ident(self.role)}')
+                self.pg.execute(f"UPDATE {schema}.sponsor_logos SET state='approved' WHERE owner='b' AND state='archived'")
+                self.pg.execute(f"INSERT INTO {schema}.participant_checkouts VALUES('b','code')")
+                self.pg.execute(f"INSERT INTO {schema}.participant_payments VALUES('order','payer',100,1)")
+                self.pg.execute(f"INSERT INTO {schema}.participant_subscriptions VALUES('b','payer',4294967297)")
+            self.assertEqual(install_participants.install(web, self.pg), {'legacy': 1, 'subscription': 1})
+        self.pg.execute(f'UPDATE {schema}.core_authority SET writable=false')
+        for table in PARTICIPANT_TABLES:
+            with self.assertRaises(psycopg.errors.ReadOnlySqlTransaction), self.pg.transaction():
+                self.pg.execute(f'SET LOCAL ROLE {ident(self.role)}')
+                self.pg.execute(f'DELETE FROM {schema}.{table}')
+        output = self.template.with_name('participants.sqlite3')
+        counts = export_sqlite(self.template, output, self.pg, schema)
+        self.assertTrue(all(counts[t] == 1 for t in PARTICIPANT_TABLES))
+        imported, _ = self.import_core(output)
+        self.assertEqual(self.pg.execute(f'SELECT state,access_type FROM {imported}.sponsor_logos ORDER BY owner').fetchall(),
+                         [('approved', 'legacy'), ('approved', 'subscription')])
+        self.assertEqual(self.pg.execute(f'SELECT expires_at FROM {imported}.participant_subscriptions').fetchone(),
+                         (4294967297,))
+
     def write_telemetry(self, schema, expected):
         with self.pg.transaction():
             self.pg.execute(f"SET LOCAL ROLE {ident(self.role)}")

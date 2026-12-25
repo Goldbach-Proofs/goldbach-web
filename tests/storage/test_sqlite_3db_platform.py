@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -154,6 +155,77 @@ class CallbackRecoveryTests(synthetic.BridgeFixture):
         with self.assertRaises(StoreError):
             self.store.move_task("g", target_desk="erdos")
         self.assertEqual(self.db.execute("SELECT desk FROM tasks WHERE id='g'").fetchone()[0], "goldbach")
+
+    def test_expired_unreceived_submitted_lease_does_not_block_task_or_desk_transitions(self):
+        now = int(time.time())
+        self.db.execute("UPDATE tasks SET status='open', canonical_submission_id=NULL WHERE id='g'")
+        self.db.execute(
+            """UPDATE goldbach_leases
+               SET received_at=NULL, checking_at=NULL, run_id=NULL, verdict=NULL,
+                   finished_at=NULL, released_at=NULL, submitted_at=?, expires_at=?, absolute_expires_at=?
+               WHERE desk='goldbach' AND token_hash='old'""",
+            (now - 60, now + 3600, now + 3600),
+        )
+        # While still unexpired, a direct/private submission lease waiting for upload blocks close/visibility.
+        with self.assertRaises(StoreError) as cm:
+            self.store.set_task_closed("g", closed=True, reason="live", actor_handle="admin", is_admin=True)
+        self.assertEqual(cm.exception.code, "task_in_flight")
+        with self.assertRaises(StoreError) as cm:
+            self.store.set_task_visibility(["g"], "reserve", actor_handle="admin")
+        self.assertEqual(cm.exception.code, "task_in_flight")
+
+        # Once expired with no received upload (and no checking_at / run_id), it must not wedge admin transitions.
+        self.db.execute(
+            "UPDATE goldbach_leases SET expires_at=?, absolute_expires_at=? WHERE desk='goldbach' AND token_hash='old'",
+            (now - 10, now - 10),
+        )
+        self.store.set_task_visibility(["g"], "reserve", actor_handle="admin")
+        self.store.set_task_closed("g", closed=True, reason="orphan expired", actor_handle="admin", is_admin=True)
+        self.assertEqual(self.db.execute("SELECT status, visibility FROM tasks WHERE id='g'").fetchone()[:], ("closed", "reserve"))
+
+        # Same for desk visibility checks on another desk with an expired unreceived submitted lease.
+        self.db.execute(
+            """INSERT INTO goldbach_leases(desk, lease_seq, token_hash, gap, statement_sha256,
+                   handle, ip_key, claimed_at, expires_at, absolute_expires_at,
+                   pr, head, submitted_at, target_module, task_rev)
+               VALUES('erdos', 21, 'erdos-unrecv', 'h', 'sha-h', 'a', 'ip', ?, ?, ?,
+                   0, ?, ?, 'h', 1)""",
+            (now - 60, now + 3600, now + 3600, "e" * 40, now - 60),
+        )
+        with self.assertRaises(StoreError) as cm:
+            self.store.set_desk_visibility("erdos", "reserve", actor_handle="admin")
+        self.assertEqual(cm.exception.code, "task_in_flight")
+        self.db.execute(
+            "UPDATE goldbach_leases SET expires_at=?, absolute_expires_at=? WHERE desk='erdos' AND token_hash='erdos-unrecv'",
+            (now - 10, now - 10),
+        )
+        self.store.set_desk_visibility("erdos", "reserve", actor_handle="admin")
+        self.assertEqual(self.db.execute("SELECT visibility FROM desks WHERE slug='erdos'").fetchone()[0], "reserve")
+
+    def test_error_verdict_releases_bound_lease_so_task_becomes_idle(self):
+        self.db.execute("UPDATE tasks SET status='open', canonical_submission_id=NULL WHERE id='g'")
+        self.db.execute("UPDATE submissions SET state='error', diagnostic='[worker_exception]' WHERE id='s'")
+        self.db.execute(
+            "UPDATE jobs SET state='failed', stage='error', result_json=? WHERE id='j'",
+            (json.dumps({"verdict": "error", "diagnostic": "[worker_exception]"}),),
+        )
+        # Before bridge sync runs, the received lease still blocks close.
+        with self.assertRaises(StoreError) as cm:
+            self.store.set_task_closed("g", closed=True, reason="before sync", actor_handle="admin", is_admin=True)
+        self.assertEqual(cm.exception.code, "task_in_flight")
+
+        self.assertTrue(bridge.sync_rejected_to_desk(self.app, self.store, "j", {"verdict": "error"}))
+        lease = self.lease()
+        self.assertEqual(lease["released_at"], synthetic.FINISHED)
+        self.assertEqual(lease["release_reason"], "abandoned")
+        self.assertEqual(lease["private_diagnostic"], "[worker_exception]")
+        self.assertIsNone(lease["verdict"])
+        self.assertIsNone(lease["finished_at"])
+
+        # After error sync releases the lease, the task can be closed and moved to reserve.
+        self.store.set_task_visibility(["g"], "reserve", actor_handle="admin")
+        self.store.set_task_closed("g", closed=True, reason="after error", actor_handle="admin", is_admin=True)
+        self.assertEqual(self.db.execute("SELECT status, visibility FROM tasks WHERE id='g'").fetchone()[:], ("closed", "reserve"))
 
     def test_invalid_archive_rolls_back_event_and_retry_succeeds(self):
         self.db.execute("UPDATE verified_proofs SET archived_commit_sha=NULL, archived_at=NULL")

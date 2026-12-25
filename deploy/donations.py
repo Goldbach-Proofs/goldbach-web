@@ -31,9 +31,11 @@ from threading import Thread
 from urllib.request import Request, urlopen
 
 if __package__:
+    from . import participant_billing
     from .web import supporter_index
     from .web.three_db_guard import connect_service
 else:
+    import participant_billing
     from web import supporter_index
     from web.three_db_guard import connect_service
 
@@ -62,7 +64,7 @@ FEED_LIMIT = 50
 PAGE_SIZE = 10
 PER_PAGE = 100
 MAX_PAGES = 500
-SYNC_SECONDS = 300
+SYNC_SECONDS = 60
 # Cloudflare in front of ifdian.net answers Python's default agent with error 1010 before the API runs.
 HEADERS = {
     "Content-Type": "application/json",
@@ -172,6 +174,7 @@ def setup(db):
         );
         CREATE TABLE IF NOT EXISTS afdian_sync (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     """)
+    participant_billing.setup(db)
 
 
 # --- signature ---------------------------------------------------------------
@@ -314,6 +317,7 @@ def store_orders(db, items, *, source, confirmed, now=None):
             (order["out_trade_no"], *row, 1 if confirmed else 0, now, source),
         ).rowcount
         if confirmed:
+            participant_billing.confirmed_order(db, order, item)
             updated += db.execute(
                 """UPDATE afdian_orders SET user_id=?,plan_id=?,month=?,total_cents=?,show_cents=?,status=?,remark=?,
                    custom_order_id=?,confirmed=1
@@ -335,6 +339,7 @@ def store_sponsors(db, items):
         user_id = user.get("user_id")
         if not isinstance(user_id, str) or not _USER_ID.fullmatch(user_id):
             continue
+        participant_billing.sync_plan(db, user_id, item)
         db.execute(
             """INSERT INTO afdian_sponsors(user_id,name,first_pay_at,last_pay_at) VALUES(?,?,?,?)
                ON CONFLICT(user_id) DO UPDATE SET name=excluded.name,
@@ -451,6 +456,17 @@ def sync(path, user_id, token, *, call=api_call, now=None):
             if done:
                 break
             page += 1
+        # Resolve delayed webhooks before fetching plan deadlines in this same pass.
+        pending = pending_orders(db)
+        if pending:
+            data = call("query-order", user_id, token, {"out_trade_no": ",".join(pending)})
+            items = data.get("list")
+            if isinstance(items, list):
+                new, changed = store_orders(db, items, source="api", confirmed=True, now=now)
+                summary["inserted"] += new
+                summary["updated"] += changed
+                if merged:
+                    db.commit()
         page = 1
         while page <= MAX_PAGES:
             data = call("query-sponsor", user_id, token, {"page": page, "per_page": PER_PAGE})
@@ -463,17 +479,16 @@ def sync(path, user_id, token, *, call=api_call, now=None):
             if page >= _pages(data):
                 break
             page += 1
-        pending = pending_orders(db)
-        if pending:
-            data = call("query-order", user_id, token, {"out_trade_no": ",".join(pending)})
-            items = data.get("list")
-            if isinstance(items, list):
-                new, changed = store_orders(db, items, source="api", confirmed=True, now=now)
-                summary["inserted"] += new
-                summary["updated"] += changed
         summary["purged"] = purge_unconfirmed(db, now - 86400)
         set_sync(db, "last_sync_at", now)
     return summary
+
+
+def sync_interval():
+    try:
+        return max(60, int(os.getenv('GOLDBACH_AFDIAN_SYNC_SECONDS', str(SYNC_SECONDS))))
+    except ValueError:
+        return SYNC_SECONDS
 
 
 def start(path, stop):
@@ -482,10 +497,7 @@ def start(path, stop):
     token = os.getenv("AFDIAN_TOKEN", "").strip()
     if not enabled() or not user_id or not token:
         return None
-    try:
-        interval = max(60, int(os.getenv("GOLDBACH_AFDIAN_SYNC_SECONDS", str(SYNC_SECONDS))))
-    except ValueError:
-        interval = SYNC_SECONDS
+    interval = sync_interval()
     try:
         from web.logging_util import emit_event
     except ImportError:

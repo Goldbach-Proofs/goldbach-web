@@ -179,6 +179,10 @@ class ZhihuOAuth:
         if self.prepared and os.getenv("WEB_ENV") == "staging":
             with closing(self._connect(write=True)) as db:
                 if not hasattr(db, "pg"):
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sponsor_logos'").fetchone():
+                        with db:
+                            db.execute('BEGIN IMMEDIATE')
+                            sponsors.install_access(db)
                     paper_schema.install_sqlite(db)
 
     def public_profiles(self, handles=None):

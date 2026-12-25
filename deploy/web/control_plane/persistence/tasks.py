@@ -8,7 +8,7 @@ import sqlite3
 import time
 from typing import Any
 
-from ... import impact as impact_score
+from ... import battle_ratings, impact as impact_score
 from .. import _task_batch, _task_reads, policy, task_ratings, verification
 from ..errors import StoreError
 from .schema import _conn_has_hard_flag_tables
@@ -100,6 +100,23 @@ class TaskMixin:
             "updated_at": row["updated_at"],
             "hard_flag": hard_flag,
         }
+        route_id_str = str(row["route_id"] or "")
+        track_val = str(
+            meta.get("track")
+            or (
+                ""
+                if (
+                    row["desk"] == "goldbach"
+                    and route_id_str in ("", "default")
+                    and str(row["origin"] or "") == "seed"
+                )
+                else (route_id_str or "default")
+            )
+        )
+        task_dict["battle_rating"] = battle_ratings.rate_task(
+            {**task_dict, "track": track_val},
+            desk_slug=task_dict["desk"],
+        )
         return task_dict
 
     def list_tasks(
@@ -686,6 +703,7 @@ class TaskMixin:
 
     def _check_task_idle_locked(self, task_id: str) -> None:
         """Never rebind a receipt or move the destination of an in-flight callback."""
+        now = int(time.time())
         queued = self._conn.execute("""
             SELECT 1 FROM submissions WHERE task_id=? AND state IN ('queued','running')
             UNION ALL SELECT 1 FROM jobs WHERE kind='assembly' AND state IN ('queued','running')
@@ -693,7 +711,9 @@ class TaskMixin:
             UNION ALL SELECT 1 FROM goldbach_leases l JOIN tasks t ON t.desk=l.desk AND t.id=l.gap
                 WHERE t.id=? AND l.submitted_at IS NOT NULL AND l.finished_at IS NULL
                     AND l.released_at IS NULL AND l.task_rev=t.task_rev
-            LIMIT 1""", (task_id,task_id,task_id)).fetchone()
+                    AND (l.received_at IS NOT NULL OR l.checking_at IS NOT NULL
+                         OR l.run_id IS NOT NULL OR l.expires_at > ?)
+            LIMIT 1""", (task_id, task_id, task_id, now)).fetchone()
         if queued:
             raise StoreError("task_in_flight", "finish or cancel in-flight submissions first", status=409)
 
