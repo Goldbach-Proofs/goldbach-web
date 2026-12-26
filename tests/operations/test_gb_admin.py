@@ -347,7 +347,7 @@ class GbAdminPostgresAndHostTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out_kill.getvalue()), {"pid": 4242, "method": "pg_terminate_backend", "ok": True})
 
-    def test_host_mode_dispatches_token_to_active_container(self) -> None:
+    def test_host_mode_dispatches_token_to_operator_container(self) -> None:
         fake_site = {
             "environment": "production",
             "base": Path("/opt/goldbach-web-compose"),
@@ -362,7 +362,9 @@ class GbAdminPostgresAndHostTests(unittest.TestCase):
             "standby_running": False,
             "standby_status": "absent",
             "sha": "1" * 40,
-            "image": "goldbach-prod:runtime",
+            "image": "sha256:pinned-image",
+            "user": "1001:1001",
+            "network": "host",
             "app_path": Path("/opt/goldbach-web-compose/releases/" + "1" * 40),
             "state_path": Path("/var/lib/private/goldbach-web"),
             "credentials_path": Path("/etc/goldbach-web-compose/credentials"),
@@ -378,7 +380,13 @@ class GbAdminPostgresAndHostTests(unittest.TestCase):
             ])
         self.assertEqual(rc, 0)
         cmd = run_mock.call_args[0][0]
-        self.assertEqual(cmd[:7], ["docker", "exec", "goldbach-prod-green-web-1", "python", "-B", "/app/ops/gb_admin.py", "--in-container"])
+        self.assertEqual(cmd[:3], ["docker", "run", "--rm"])
+        self.assertNotIn(fake_site["active_container"], cmd)
+        self.assertIn("--memory=1g", cmd)
+        self.assertIn("--network=host", cmd)
+        self.assertIn(f'type=bind,src={fake_site["credentials_path"]},dst=/credentials,readonly', cmd)
+        image = cmd.index(fake_site["image"])
+        self.assertEqual(cmd[image + 1:image + 4], ["-B", "/app/ops/gb_admin.py", "--in-container"])
         self.assertIn("--operator", cmd)
         self.assertIn("kings", cmd)
         self.assertIn("--scopes", cmd)
