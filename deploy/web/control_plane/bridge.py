@@ -547,32 +547,58 @@ def bind_scoring_tiers(
 ) -> Any:
     """Wire sitewide contributor points lookup and Desk scoring-tier evaluator for all modes."""
     cache_lock = threading.Lock()
+    refresh_lock = threading.Lock()
+    stop_event = threading.Event()
     cached_state: list[Any] = [0.0, {}, {}, False]  # [expires_at_mono, by_handle, by_uid, loaded]
     refreshing: list[bool] = [False]
+    bg_threads: list[threading.Thread] = []
 
-    def _refresh_points_maps(ttl: float) -> tuple[dict[str, float], dict[int, float]]:
-        try:
+    def _refresh_points_maps(
+        ttl: float,
+        *,
+        skip_if_loaded: bool = False,
+    ) -> tuple[dict[str, float], dict[int, float]]:
+        with refresh_lock:
+            if skip_if_loaded:
+                with cache_lock:
+                    if cached_state[3]:
+                        return cached_state[1], cached_state[2]
+            if stop_event.is_set():
+                with cache_lock:
+                    return cached_state[1], cached_state[2]
             by_handle, by_uid = _query_three_db_desk_points_maps(store)
             with cache_lock:
                 cached_state[0] = (time.monotonic() + ttl) if ttl > 0.0 else 0.0
                 cached_state[1] = by_handle
                 cached_state[2] = by_uid
                 cached_state[3] = True
-                refreshing[0] = False
             return by_handle, by_uid
-        except Exception:
-            with cache_lock:
-                refreshing[0] = False
-            raise
 
     def _start_bg_refresh(ttl: float) -> None:
         def _bg() -> None:
             try:
                 _refresh_points_maps(ttl)
             except Exception:
-                LOG.warning("Background scoring-tier points refresh failed", exc_info=True)
+                if not stop_event.is_set():
+                    LOG.warning("Background scoring-tier points refresh failed", exc_info=True)
+            finally:
+                with cache_lock:
+                    refreshing[0] = False
+                    bg_threads[:] = [
+                        t for t in bg_threads if t is not threading.current_thread() and t.is_alive()
+                    ]
 
-        threading.Thread(target=_bg, name="scoring-points-refresh", daemon=True).start()
+        thread = threading.Thread(target=_bg, name="scoring-points-refresh", daemon=True)
+        with cache_lock:
+            bg_threads.append(thread)
+        thread.start()
+
+    def _stop_bg_refresh(timeout: float | None = 2.0) -> None:
+        stop_event.set()
+        with cache_lock:
+            active = [t for t in bg_threads if t.is_alive() and t is not threading.current_thread()]
+        for thread in active:
+            thread.join(timeout=timeout)
 
     def current_contributor_points(handle: str, github_uid: int | None = None) -> int:
         norm = str(handle or "").strip().lower()
@@ -589,40 +615,38 @@ def bind_scoring_tiers(
                 else:
                     start_bg = False
                     cold_miss = False
+                    owns_refresh_flag = False
                     with cache_lock:
                         now_mono = time.monotonic()
                         if cached_state[3]:
                             by_handle, by_uid = cached_state[1], cached_state[2]
-                            if now_mono >= cached_state[0] and not refreshing[0]:
+                            if now_mono >= cached_state[0] and not refreshing[0] and not stop_event.is_set():
                                 refreshing[0] = True
                                 start_bg = True
                         elif getattr(store, "_tx_thread", None) == threading.get_ident():
                             # Never hold store._lock + pg_advisory_xact_lock for a cold multi-second sitewide scan.
                             by_handle, by_uid = {}, {}
-                            if not refreshing[0]:
+                            if not refreshing[0] and not stop_event.is_set():
                                 refreshing[0] = True
                                 start_bg = True
                         else:
                             cold_miss = True
+                            if not refreshing[0]:
+                                refreshing[0] = True
+                                owns_refresh_flag = True
                     if start_bg:
                         _start_bg_refresh(ttl)
                     elif cold_miss:
-                        with cache_lock:
-                            if cached_state[3]:
-                                by_handle, by_uid = cached_state[1], cached_state[2]
-                            else:
-                                by_handle, by_uid = _query_three_db_desk_points_maps(store)
-                                cached_state[0] = time.monotonic() + ttl
-                                cached_state[1] = by_handle
-                                cached_state[2] = by_uid
-                                cached_state[3] = True
+                        # Run the cold scan under refresh_lock (never cache_lock) so concurrent
+                        # _tx_thread callers never stall behind a multi-second sitewide scan.
+                        try:
+                            by_handle, by_uid = _refresh_points_maps(ttl, skip_if_loaded=True)
+                        finally:
+                            if owns_refresh_flag:
+                                with cache_lock:
+                                    refreshing[0] = False
             else:
-                with cache_lock:
-                    by_handle, by_uid = _query_three_db_desk_points_maps(store)
-                    cached_state[0] = 0.0
-                    cached_state[1] = by_handle
-                    cached_state[2] = by_uid
-                    cached_state[3] = True
+                by_handle, by_uid = _refresh_points_maps(0.0)
             total = max(by_handle.get(norm, 0.0) if norm else 0.0, by_uid.get(uid, 0.0) if uid > 0 else 0.0)
             return max(0, int(total))
 
@@ -680,6 +704,7 @@ def bind_scoring_tiers(
 
     store.contributor_points_fn = current_contributor_points
     store.desk_scoring_tier_evaluator = evaluate_desk_scoring_tier
+    store._stop_scoring_points_refresh = _stop_bg_refresh
     for desk_obj in desks.values():
         try:
             desk_obj.scoring_tier_evaluator = evaluate_desk_scoring_tier

@@ -268,6 +268,56 @@ class SubmissionGcTests(unittest.TestCase):
         self.assertFalse(disp._gc_running)
         self.assertEqual(len(gc_threads), 1)
 
+    def test_stop_joins_inflight_async_gc_and_skips_leck_prune_on_stop(self):
+        import threading
+
+        gc_entered = threading.Event()
+        gc_release = threading.Event()
+        leck_pruned = {"called": False}
+
+        disp = CiV4Dispatcher(
+            self.store,
+            client=CiV4Client(base_url="http://127.0.0.1:1", token="tok"),
+            submission_gc_interval_s=60.0,
+        )
+
+        def fake_prune_dirs(*, limit=500, should_stop=None):
+            gc_entered.set()
+            gc_release.wait(timeout=5.0)
+            self.assertTrue(callable(should_stop) and should_stop())
+            return {"scanned": 1, "dirs_removed": 0, "olean_bytes_reclaimed": 0, "dir_bytes_reclaimed": 0}
+
+        def fake_prune_leck():
+            leck_pruned["called"] = True
+
+        self.store.prune_terminal_submission_dirs = fake_prune_dirs
+        self.store.prune_leck_observations = fake_prune_leck
+
+        disp._start_submission_gc_async()
+        self.assertTrue(gc_entered.wait(timeout=2.0))
+
+        stop_done = threading.Event()
+
+        def run_stop():
+            disp.stop(timeout=2.0)
+            stop_done.set()
+
+        stopper = threading.Thread(target=run_stop, daemon=True)
+        stopper.start()
+        time.sleep(0.05)
+        # stop() must wait for the active GC thread to finish instead of racing store.close().
+        self.assertFalse(stop_done.is_set())
+        gc_release.set()
+        self.assertTrue(stop_done.wait(timeout=2.0))
+        stopper.join(timeout=2.0)
+        self.assertFalse(disp._gc_running)
+        self.assertIsNone(disp._gc_thread)
+        self.assertFalse(leck_pruned["called"])
+
+        # After stop(), _start_submission_gc_async must not spawn new GC work.
+        disp._start_submission_gc_async()
+        self.assertFalse(disp._gc_running)
+
 
 if __name__ == "__main__":
     unittest.main()

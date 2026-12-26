@@ -139,6 +139,18 @@ class BoardCacheTests(unittest.TestCase):
         self.assertLess(cache.snapshots[dependent][0], time.monotonic())
         self.assertEqual(cache.snapshots[unrelated][0], future)
 
+        # Cross-desk refutation_targets aliases also count as external dependencies.
+        ref_alias = ReadDesk()
+        ref_alias.slug, ref_alias.gaps = "ref-alias", {"L-ra-1": gap("L-ra-1")}
+        ref_alias.refutation_targets = {"L-ra-1": "L-bsd-1"}
+        desks_with_ref = {"bsd": source, "ref-alias": ref_alias, "twin-primes": unrelated}
+        cache.snapshots[source] = (future, snapshot([]), {})
+        cache.snapshots[ref_alias] = (future, snapshot([]), {})
+        cache.snapshots[unrelated] = (future, snapshot([]), {})
+        cache.invalidate(source, verdicts=True, desks=desks_with_ref, soft=True, dependent_only=True)
+        self.assertLess(cache.snapshots[ref_alias][0], time.monotonic())
+        self.assertEqual(cache.snapshots[unrelated][0], future)
+
         # After a catalogue swap (stale desk object), dependent_only falls back to broad invalidation.
         swapped = ReadDesk()
         swapped.slug, swapped.gaps = "bsd", {"L-bsd-1": gap("L-bsd-1")}
@@ -147,6 +159,31 @@ class BoardCacheTests(unittest.TestCase):
         cache.invalidate(source, verdicts=True, desks=desks_swapped, soft=True, dependent_only=True)
         self.assertLess(cache.snapshots[swapped][0], time.monotonic())
         self.assertLess(cache.snapshots[unrelated][0], time.monotonic())
+
+    def test_server_invalidate_desk_cache_defaults_to_dependent_only(self):
+        import ast
+        server_path = Path(__file__).resolve().parents[2] / "deploy" / "server.py"
+        tree = ast.parse(server_path.read_text(encoding="utf-8"), filename=str(server_path))
+        inv_lambda = None
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "invalidate_desk_cache":
+                        inv_lambda = node.value
+                        break
+        self.assertIsInstance(inv_lambda, ast.Lambda)
+        kw_defaults = {
+            arg.arg: default
+            for arg, default in zip(inv_lambda.args.kwonlyargs, inv_lambda.args.kw_defaults, strict=True)
+        }
+        self.assertIn("dependent_only", kw_defaults)
+        self.assertIsInstance(kw_defaults["dependent_only"], ast.Constant)
+        self.assertIs(kw_defaults["dependent_only"].value, True)
+        call = inv_lambda.body
+        self.assertIsInstance(call, ast.Call)
+        passed = {kw.arg: kw.value for kw in call.keywords}
+        self.assertIsInstance(passed.get("dependent_only"), ast.Name)
+        self.assertEqual(passed["dependent_only"].id, "dependent_only")
 
     def test_stale_hit_charges_the_build_only_to_background_work(self):
         cache, desk = self.cache, self.desk
