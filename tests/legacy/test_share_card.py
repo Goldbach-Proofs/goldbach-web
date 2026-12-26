@@ -140,6 +140,78 @@ print(json.dumps({"gap": gap, "zh": share_card_payload(DESK, identity, "zh"),
             [("A", "A-big", 120), ("B", "B-tie", 40), ("A", "A-tie", 40)],
         )
 
+    def test_share_card_skips_cold_snapshots_when_overview_counts_provided_and_caches_summary(self):
+        from deploy.web import board, share
+
+        cache = board.BoardCache()
+        # Desk 1 already has a cached snapshot with meta["by_id"]; desks 2 and 3 are cold.
+        cache.snapshots[1] = (
+            time.monotonic() + 60,
+            {"counts": {"published": 10, "accepted": 5}, "gaps": []},
+            {"by_id": {"G-1": {"id": "G-1", "battle_rating": {"rarity": "SSR", "power": 64, "projected": False}}}},
+        )
+        ranking_calls = []
+        snapshot_calls = []
+        overview_calls = []
+        overview_state = {"published": 500, "accepted": 300}
+
+        def rankings(_cache, desk):
+            ranking_calls.append(desk)
+            if desk in (1, 2):
+                return {"all_time": [{"handle": "alice", "accepted": 1, "points": 10 * desk, "latest_accepted_at": desk}]}, {}
+            return {"all_time": [{"handle": "bob", "accepted": 2, "points": 50, "latest_accepted_at": 9}]}, {}
+
+        def snap(desk):
+            snapshot_calls.append(desk)
+            return {
+                "counts": {"published": 999, "accepted": 999},
+                "gaps": [{"id": f"G-{desk}", "battle_rating": {"rarity": "SR", "power": 56, "projected": False}}],
+            }
+
+        def top(desk, handle, lang):
+            return [{"id": f"G-{desk}", "points": 10 * desk, "finished_at": desk}]
+
+        def counts(public):
+            overview_calls.append(len(public))
+            return dict(overview_state)
+
+        alice = {"handle": "alice", "name": "Alice", "avatar_url": "", "github_id": 77}
+        carol = {"handle": "carol", "name": "Carol", "avatar_url": "", "github_id": 78}
+        zh_public = [(1, "甲"), (2, "乙"), (3, "丙")]
+        en_public = [(1, "Alpha"), (2, "Beta"), (3, "Gamma")]
+
+        with patch.object(share, "rankings_snapshot", rankings), patch.object(share, "share_top_lemmas", top):
+            zh_card = share.share_card_payload(cache, zh_public, snap, alice, "zh", overview_counts=counts)
+            # Desk 3 (no accepted proofs for alice) and desk 1 (already in cache.snapshots) must not call snap().
+            self.assertEqual(snapshot_calls, [2])
+            self.assertEqual(overview_calls, [3])
+            self.assertEqual(ranking_calls, [1, 2, 3])
+            self.assertEqual(zh_card["overview"], {"desks": 3, "published": 500, "accepted": 300})
+            self.assertEqual([item["desk"] for item in zh_card["lemmas"]], ["乙", "甲"])
+            self.assertEqual(zh_card["card_summary"]["counts"]["SSR"], 1)
+            self.assertEqual(zh_card["card_summary"]["counts"]["SR"], 1)
+
+            # Second request in English hits cached summary while keeping English desk titles.
+            en_card = share.share_card_payload(cache, en_public, snap, alice, "en", overview_counts=counts)
+            self.assertEqual(overview_calls, [3])
+            self.assertEqual(ranking_calls, [1, 2, 3])
+            self.assertEqual([item["desk"] for item in en_card["lemmas"]], ["Beta", "Alpha"])
+
+            # Unranked contributor with 0 accepted proofs triggers zero snapshots and zero ranking rebuilds.
+            carol_card = share.share_card_payload(cache, zh_public, snap, carol, "zh", overview_counts=counts)
+            self.assertEqual(carol_card["lemmas"], [])
+            self.assertEqual(carol_card["overview"], {"desks": 3, "published": 500, "accepted": 300})
+            self.assertEqual(overview_calls, [3])
+            self.assertEqual(ranking_calls, [1, 2, 3])
+            self.assertEqual(snapshot_calls, [2, 2])
+
+            # Verdict invalidation on any public desk refreshes summary immediately.
+            cache.verdict_gen[2] = 1
+            overview_state["accepted"] = 301
+            refreshed = share.share_card_payload(cache, zh_public, snap, carol, "zh", overview_counts=counts)
+            self.assertEqual(overview_calls, [3, 3])
+            self.assertEqual(refreshed["overview"]["accepted"], 301)
+
     def test_share_top_lemmas_orders_by_points_then_finished_at(self):
         from deploy.desk import Desk
         from deploy.web.share import share_top_lemmas

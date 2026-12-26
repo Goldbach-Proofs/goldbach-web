@@ -621,12 +621,54 @@ CONTROL_PLANE.store.stage_desk_visibility = _stage_desk_visibility
 attach_zhihu_profiles = lambda rows: _share.attach_zhihu_profiles(ZHIHU, rows)
 rankings_snapshot = lambda desk: _share.rankings_snapshot(_APP.BOARD_CACHE, desk)
 rankings_page = lambda desk, mode, offset, limit: _share.rankings_page(_APP.BOARD_CACHE, ZHIHU, desk, mode, offset, limit)
+def _share_overview_counts(public):
+    """Count public published/accepted tasks across desks in one query without building board snapshots."""
+    slugs = [item.slug for item, _ in public]
+    if not slugs:
+        return {"published": 0, "accepted": 0}
+    with CONTROL_PLANE.store._read_core(short=True) as db:
+        if hasattr(db, "pg"):
+            row = db.execute(
+                """
+                SELECT COUNT(*) AS published,
+                       COALESCE(SUM(CASE WHEN t.status = 'proved' THEN 1 ELSE 0 END), 0) AS accepted
+                FROM tasks t JOIN desks d ON d.slug = t.desk
+                WHERE t.desk = ANY(?::text[])
+                  AND t.visibility = 'public' AND d.visibility = 'public'
+                """,
+                (slugs,),
+            ).fetchone()
+        else:
+            marks = ",".join("?" for _ in slugs)
+            row = db.execute(
+                f"""
+                SELECT COUNT(*) AS published,
+                       COALESCE(SUM(CASE WHEN t.status = 'proved' THEN 1 ELSE 0 END), 0) AS accepted
+                FROM tasks t JOIN desks d ON d.slug = t.desk
+                WHERE t.desk IN ({marks})
+                  AND t.visibility = 'public' AND d.visibility = 'public'
+                """,
+                slugs,
+            ).fetchone()
+    return {
+        "published": int(row["published"] or 0),
+        "accepted": int(row["accepted"] or 0),
+    }
+
+
 def share_card_payload(desk, identity, lang):
     hidden = _pages.hidden_desks(_APP)
     profiles = {"goldbach": _pages.GOLDBACH_PROFILE, **PROBLEMS}
     public = [(item, profiles[slug]["title"][lang]) for slug, item in DESKS.items()
               if slug in profiles and slug not in hidden]
-    return _share.share_card_payload(_APP.BOARD_CACHE, public, board_snapshot, identity, lang)
+    return _share.share_card_payload(
+        _APP.BOARD_CACHE,
+        public,
+        board_snapshot,
+        identity,
+        lang,
+        overview_counts=_share_overview_counts if THREE_DB_DIR else None,
+    )
 
 
 research_status = lambda desk=DESK, *, compact=False, board=False, index=False: _board.research_status(

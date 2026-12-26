@@ -5,7 +5,7 @@ from html import unescape
 from pathlib import Path
 import re
 import sqlite3
-from threading import Thread
+from threading import Lock, Thread
 import time
 
 if __package__ and __package__.startswith("deploy."):
@@ -19,6 +19,10 @@ else:
 RANKINGS_PAGE_SIZE = 12
 RANKINGS_TTL = 10
 RANKINGS_STALE_MAX = 60
+SHARE_SUMMARY_TTL = 15
+SHARE_SUMMARY_STALE_MAX = 60
+
+_SHARE_SUMMARY_INIT_LOCK = Lock()
 
 SHARE_SITES = (
     {
@@ -330,25 +334,53 @@ def _proved_card_rating(desk, gap_id, gap_map, *, cut_descriptors=None, lemma_hi
     )
 
 
-def share_card_payload(cache, public, snapshot, identity, lang):
-    """Aggregate complete public leaderboards, never the paginated preview rows."""
-    handle = identity["handle"].lower()
+def _gap_map_from_snapshot(snap):
+    return {
+        g["id"]: g
+        for g in (snap.get("gaps") or ())
+        if isinstance(g, dict) and "id" in g
+    }
+
+
+def _desk_gap_map(cache, desk, snapshot, snap_cache):
+    if desk in snap_cache:
+        return _gap_map_from_snapshot(snap_cache[desk])
+    if cache is not None:
+        snapshots = getattr(cache, "snapshots", None)
+        if isinstance(snapshots, dict):
+            entry = snapshots.get(desk)
+            if entry is not None:
+                if len(entry) >= 3 and isinstance(entry[2], dict) and isinstance(entry[2].get("by_id"), dict):
+                    return entry[2]["by_id"]
+                if len(entry) >= 2 and isinstance(entry[1], dict):
+                    return _gap_map_from_snapshot(entry[1])
+    snap = snapshot(desk)
+    snap_cache[desk] = snap
+    return _gap_map_from_snapshot(snap)
+
+
+def _build_share_site_summary(cache, public, snapshot, overview_counts, snap_cache=None):
     totals = {}
-    overview = {"desks": len(public), "published": 0, "accepted": 0}
-    top = []
-    unlocked_cards = []
-    for desk, title in public:
-        snap = snapshot(desk)
-        counts = snap["counts"]
-        for key in ("published", "accepted"):
-            overview[key] += counts[key]
-        gap_map = {
-            g["id"]: g
-            for g in (snap.get("gaps") or ())
-            if isinstance(g, dict) and "id" in g
+    accepted_desks = {}
+    if overview_counts is not None:
+        counts = overview_counts(public)
+        overview = {
+            "desks": len(public),
+            "published": int(counts.get("published") or 0),
+            "accepted": int(counts.get("accepted") or 0),
         }
+    else:
+        overview = {"desks": len(public), "published": 0, "accepted": 0}
+    for desk, _title in public:
+        if overview_counts is None:
+            snap = snapshot(desk)
+            if snap_cache is not None:
+                snap_cache[desk] = snap
+            counts = snap["counts"]
+            for key in ("published", "accepted"):
+                overview[key] += counts[key]
         rankings, _ = rankings_snapshot(cache, desk)
-        desk_collected = False
+        desk_seen = set()
         for row in rankings["all_time"]:
             key = row["handle"].lower()
             total = totals.setdefault(key, {"points": 0, "accepted": 0, "latest": 0, "desks": 0})
@@ -356,57 +388,186 @@ def share_card_payload(cache, public, snapshot, identity, lang):
             total["accepted"] += row["accepted"]
             total["latest"] = max(total["latest"], row["latest_accepted_at"] or 0)
             total["desks"] += 1
-            if key == handle and row["accepted"] and not desk_collected:
-                desk_collected = True
-                desk_top = share_top_lemmas(desk, handle, lang)
-                has_real_desk = callable(getattr(desk, "transaction", None))
-                credited_ids, cut_descriptors = (
-                    share_credited_gaps(desk, handle) if has_real_desk else ([], {})
-                )
-                for item in desk_top:
-                    enriched = dict(item, desk=title)
-                    raw_br = item.get("battle_rating")
-                    if isinstance(raw_br, dict) and raw_br.get("rarity") in battle_ratings.VALID_RARITIES:
-                        br = {
-                            **raw_br,
-                            "rarity": raw_br["rarity"],
-                            "power": battle_ratings._safe_int(raw_br.get("power"), 0),
-                        }
-                    elif item.get("rarity") in battle_ratings.VALID_RARITIES:
-                        br = {
-                            "rarity": item["rarity"],
-                            "power": battle_ratings._safe_int(item.get("power"), 0),
-                        }
-                    elif has_real_desk or item.get("id") in gap_map:
-                        br = _proved_card_rating(
-                            desk,
-                            item["id"],
-                            gap_map,
-                            cut_descriptors=cut_descriptors,
-                            lemma_hint=item,
-                        )
-                    else:
-                        br = None
-                    if br is not None:
-                        enriched["rarity"] = br["rarity"]
-                        enriched["power"] = br["power"]
-                        enriched["battle_rating"] = br
-                        if not has_real_desk:
-                            unlocked_cards.append(br)
-                    top.append(enriched)
-                if has_real_desk:
-                    for gid in credited_ids:
-                        unlocked_cards.append(
-                            _proved_card_rating(
-                                desk, gid, gap_map, cut_descriptors=cut_descriptors
-                            )
-                        )
+            if row["accepted"] and key not in desk_seen:
+                desk_seen.add(key)
+                accepted_desks.setdefault(key, []).append(desk)
+    order = sorted(
+        totals,
+        key=lambda key: (-totals[key]["points"], -totals[key]["accepted"], -totals[key]["latest"], key),
+    )
+    ranks = {key: str(index + 1) for index, key in enumerate(order)}
+    return {
+        "overview": overview,
+        "totals": totals,
+        "ranks": ranks,
+        "accepted_desks": {key: tuple(desks) for key, desks in accepted_desks.items()},
+    }
 
-    order = sorted(totals, key=lambda key: (-totals[key]["points"], -totals[key]["accepted"],
-                                           -totals[key]["latest"], key))
+
+def _share_summary_key(cache, public, overview_counts):
+    public_key = tuple(id(desk) for desk, _ in public)
+    verdict_gen = getattr(cache, "verdict_gen", None)
+    verdict_sig = (
+        tuple(verdict_gen.get(desk, 0) for desk, _ in public)
+        if isinstance(verdict_gen, dict)
+        else ()
+    )
+    return (public_key, verdict_sig, overview_counts is not None)
+
+
+def _share_summary_lock(cache):
+    lock = getattr(cache, "_share_summary_lock", None)
+    if lock is not None:
+        return lock
+    refresh_lock = getattr(cache, "refresh_lock", None) or _SHARE_SUMMARY_INIT_LOCK
+    with refresh_lock:
+        lock = getattr(cache, "_share_summary_lock", None)
+        if lock is None:
+            lock = Lock()
+            cache._share_summary_lock = lock
+        return lock
+
+
+def _trigger_share_summary_refresh(cache, public, snapshot, overview_counts):
+    refresh_lock = getattr(cache, "refresh_lock", None) or _SHARE_SUMMARY_INIT_LOCK
+    summary_lock = _share_summary_lock(cache)
+    with refresh_lock:
+        if getattr(cache, "_share_summary_refreshing", False):
+            return
+        cache._share_summary_refreshing = True
+
+    def _refresh():
+        try:
+            with summary_lock:
+                with refresh_lock:
+                    entry = getattr(cache, "_share_summary", None)
+                    current_key = _share_summary_key(cache, public, overview_counts)
+                    if entry is not None and entry[2] == current_key and entry[0] > time.monotonic():
+                        return
+                    start_key = current_key
+                summary = _build_share_site_summary(cache, public, snapshot, overview_counts, snap_cache=None)
+                now_done = time.monotonic()
+                with refresh_lock:
+                    if _share_summary_key(cache, public, overview_counts) == start_key:
+                        cache._share_summary = (now_done + SHARE_SUMMARY_TTL, now_done, start_key, summary)
+        except sqlite3.Error:
+            pass
+        finally:
+            with refresh_lock:
+                cache._share_summary_refreshing = False
+
+    try:
+        Thread(target=_refresh, name="share-summary", daemon=True).start()
+    except RuntimeError:
+        with refresh_lock:
+            cache._share_summary_refreshing = False
+    except BaseException:
+        with refresh_lock:
+            cache._share_summary_refreshing = False
+        raise
+
+
+def _share_site_summary(cache, public, snapshot, overview_counts, snap_cache):
+    if cache is None:
+        return _build_share_site_summary(cache, public, snapshot, overview_counts, snap_cache=snap_cache)
+
+    refresh_lock = getattr(cache, "refresh_lock", None) or _SHARE_SUMMARY_INIT_LOCK
+    now = time.monotonic()
+    with refresh_lock:
+        key = _share_summary_key(cache, public, overview_counts)
+        entry = getattr(cache, "_share_summary", None)
+        if entry is not None and entry[2] == key:
+            if entry[0] > now:
+                return entry[3]
+            if now - entry[1] <= SHARE_SUMMARY_STALE_MAX:
+                stale_summary = entry[3]
+            else:
+                stale_summary = None
+        else:
+            stale_summary = None
+    if stale_summary is not None:
+        _trigger_share_summary_refresh(cache, public, snapshot, overview_counts)
+        return stale_summary
+
+    summary_lock = _share_summary_lock(cache)
+    with summary_lock:
+        now = time.monotonic()
+        with refresh_lock:
+            key = _share_summary_key(cache, public, overview_counts)
+            entry = getattr(cache, "_share_summary", None)
+            if entry is not None and entry[2] == key and entry[0] > now:
+                return entry[3]
+            start_key = key
+        summary = _build_share_site_summary(cache, public, snapshot, overview_counts, snap_cache=snap_cache)
+        now_done = time.monotonic()
+        with refresh_lock:
+            if _share_summary_key(cache, public, overview_counts) == start_key:
+                cache._share_summary = (now_done + SHARE_SUMMARY_TTL, now_done, start_key, summary)
+        return summary
+
+
+def share_card_payload(cache, public, snapshot, identity, lang, *, overview_counts=None):
+    """Aggregate complete public leaderboards, never the paginated preview rows."""
+    handle = identity["handle"].lower()
+    snap_cache = {}
+    summary = _share_site_summary(cache, public, snapshot, overview_counts, snap_cache)
+    overview = dict(summary["overview"])
+    totals = summary["totals"]
+    ranks = summary["ranks"]
+    title_by_desk = {desk: title for desk, title in public}
+    top = []
+    unlocked_cards = []
+
+    for desk in summary["accepted_desks"].get(handle, ()):
+        title = title_by_desk.get(desk, "")
+        gap_map = _desk_gap_map(cache, desk, snapshot, snap_cache)
+        desk_top = share_top_lemmas(desk, handle, lang)
+        has_real_desk = callable(getattr(desk, "transaction", None))
+        credited_ids, cut_descriptors = (
+            share_credited_gaps(desk, handle) if has_real_desk else ([], {})
+        )
+        for item in desk_top:
+            enriched = dict(item, desk=title)
+            raw_br = item.get("battle_rating")
+            if isinstance(raw_br, dict) and raw_br.get("rarity") in battle_ratings.VALID_RARITIES:
+                br = {
+                    **raw_br,
+                    "rarity": raw_br["rarity"],
+                    "power": battle_ratings._safe_int(raw_br.get("power"), 0),
+                }
+            elif item.get("rarity") in battle_ratings.VALID_RARITIES:
+                br = {
+                    "rarity": item["rarity"],
+                    "power": battle_ratings._safe_int(item.get("power"), 0),
+                }
+            elif has_real_desk or item.get("id") in gap_map:
+                br = _proved_card_rating(
+                    desk,
+                    item["id"],
+                    gap_map,
+                    cut_descriptors=cut_descriptors,
+                    lemma_hint=item,
+                )
+            else:
+                br = None
+            if br is not None:
+                enriched["rarity"] = br["rarity"]
+                enriched["power"] = br["power"]
+                enriched["battle_rating"] = br
+                if not has_real_desk:
+                    unlocked_cards.append(br)
+            top.append(enriched)
+        if has_real_desk:
+            for gid in credited_ids:
+                unlocked_cards.append(
+                    _proved_card_rating(
+                        desk, gid, gap_map, cut_descriptors=cut_descriptors
+                    )
+                )
+
     zh = lang == "zh"
     mine = totals.get(handle, {"points": 0, "accepted": 0, "desks": 0})
-    rank = str(order.index(handle) + 1) if handle in totals else ("尚未上榜" if zh else "Unranked")
+    rank = ranks.get(handle, "尚未上榜" if zh else "Unranked")
     return {
         "state": "ready",
         "lang": lang,

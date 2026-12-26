@@ -129,6 +129,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._pending_counts_lock = threading.Lock()
         self._pending_counts_cache: tuple[float, int, dict[str, dict[str, int]]] | None = None
         self._overview_cache: dict[str, tuple[float, tuple, dict[str, Any]]] = {}
+        self._battle_topology_lock = threading.Lock()
+        self._battle_topology_cache: dict[str, tuple[tuple, tuple]] = {}
         self._rating_board = RatingBoard()
         self._write_epoch: int = 0
         # isolation_level=None => autocommit mode so every transaction is explicitly BEGIN IMMEDIATE / COMMIT / ROLLBACK
@@ -204,6 +206,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._write_epoch += 1
         self._pending_counts_cache = None
         self._overview_cache = {}
+        with self._battle_topology_lock:
+            self._battle_topology_cache.clear()
 
     @contextmanager
     def _read_core(self, *, short: bool = False):

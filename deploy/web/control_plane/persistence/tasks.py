@@ -5,6 +5,7 @@ import graphlib
 import json
 import secrets
 import sqlite3
+import threading
 import time
 from typing import Any
 
@@ -124,6 +125,91 @@ class TaskMixin:
             )
         return task_dict
 
+    def _battle_topology_cache_state(self):
+        lock = getattr(self, "_battle_topology_lock", None)
+        cache = getattr(self, "_battle_topology_cache", None)
+        if lock is None or cache is None:
+            return None, None
+        return lock, cache
+
+    def _load_public_battle_graph_on_conn(self, db, rows):
+        desks = task_ratings.public_battle_desks(rows)
+        if not desks:
+            return ({}, [], {})
+        lock, cache = self._battle_topology_cache_state()
+        nested = getattr(self, "_tx_thread", None) == threading.get_ident()
+        if nested or lock is None:
+            return ({}, task_ratings.public_battle_rows_for_desks(db, desks), {})
+
+        if hasattr(db, "pg"):
+            fps = task_ratings.public_battle_fingerprints_pg(db, desks)
+            cached = {}
+            missing = []
+            with lock:
+                for desk in desks:
+                    entry = cache.get(desk)
+                    if entry is not None and entry[0] == fps[desk]:
+                        cached[desk] = entry[1]
+                    else:
+                        missing.append(desk)
+            if not missing:
+                return (cached, [], {})
+            graph = task_ratings.public_battle_rows_for_desks(db, missing)
+            # Re-check fingerprints under READ COMMITTED before marking entries
+            # cacheable so a concurrent mutation between fingerprint and row read
+            # cannot poison the shared topology cache.
+            fps_after = task_ratings.public_battle_fingerprints_pg(db, missing)
+            cacheable = {
+                desk: fps[desk]
+                for desk in missing
+                if fps_after.get(desk) == fps[desk]
+            }
+            return (cached, graph, cacheable)
+
+        if db is not getattr(self, "_conn", None):
+            # Detached SQLite readers open fresh connections where PRAGMA data_version
+            # starts at 1 every time; skip shared caching on those readers.
+            return ({}, task_ratings.public_battle_rows_for_desks(db, desks), {})
+
+        try:
+            db_ver = int(db.execute("PRAGMA data_version").fetchone()[0])
+            changes = int(getattr(db, "total_changes", 0) or 0)
+        except (IndexError, TypeError, ValueError, sqlite3.Error):
+            return ({}, task_ratings.public_battle_rows_for_desks(db, desks), {})
+        token = ("sqlite", id(db), getattr(self, "_write_epoch", 0), changes, db_ver)
+        cached = {}
+        missing = []
+        with lock:
+            for desk in desks:
+                entry = cache.get(desk)
+                if entry is not None and entry[0] == token:
+                    cached[desk] = entry[1]
+                else:
+                    missing.append(desk)
+        if not missing:
+            return (cached, [], {})
+        graph = task_ratings.public_battle_rows_for_desks(db, missing)
+        return (cached, graph, {desk: token for desk in missing})
+
+    def _resolve_public_battle_topologies(self, plan):
+        cached, graph, cacheable = plan
+        if not graph and not cacheable:
+            return cached
+        built = task_ratings.public_battle_topologies(graph)
+        topologies = dict(cached)
+        for desk in cacheable:
+            topologies.setdefault(desk, ({}, {}))
+        topologies.update(built)
+        lock, cache = self._battle_topology_cache_state()
+        if lock is not None and cacheable:
+            with lock:
+                current_epoch = getattr(self, "_write_epoch", 0)
+                for desk, token in cacheable.items():
+                    if token[0] == "sqlite" and token[2] != current_epoch:
+                        continue
+                    cache[desk] = (token, topologies[desk])
+        return topologies
+
     def list_tasks(
         self,
         *,
@@ -196,8 +282,8 @@ class TaskMixin:
                 flags=flags, ratings=ratings, summary=summary, desk=desk,
                 exclude_challenges=exclude_challenges,
             )
-            graph = [] if summary else task_ratings.public_battle_rows(db, rows)
-        topologies = task_ratings.public_battle_topologies(graph)
+            battle_plan = ({}, [], {}) if summary else self._load_public_battle_graph_on_conn(db, rows)
+        topologies = {} if summary else self._resolve_public_battle_topologies(battle_plan)
         page = {row["id"]: dict(row) for row in rows}
         for task_id in page_ids:
             row = page.get(task_id)
@@ -236,8 +322,8 @@ class TaskMixin:
                 impact_score.task_impact(db, row["desk"], task_id, row["statement_sha256"])
                 if has_proof else None
             )
-            graph = task_ratings.public_battle_rows(db, rows)
-        task = self._hydrate_task(row, task_ratings.public_battle_topologies(graph))
+            battle_plan = self._load_public_battle_graph_on_conn(db, rows)
+        task = self._hydrate_task(row, self._resolve_public_battle_topologies(battle_plan))
         task["reductions"] = cuts
         task["verified_proof"] = (
             {key: row["_proof_" + key] for key in _task_reads.PROOF_FIELDS}
@@ -258,8 +344,8 @@ class TaskMixin:
                 db, ["t.visibility='public'", "d.visibility='public'"], [],
                 page_ids=ids, flags=flags, ratings=ratings, detail=True,
             )
-            graph = task_ratings.public_battle_rows(db, rows)
-        topologies = task_ratings.public_battle_topologies(graph)
+            battle_plan = self._load_public_battle_graph_on_conn(db, rows)
+        topologies = self._resolve_public_battle_topologies(battle_plan)
         now = int(time.time())
         return {row["id"]: self._hydrate_task(dict(row), topologies, now=now) for row in rows}
 
