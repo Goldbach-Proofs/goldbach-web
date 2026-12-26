@@ -54,13 +54,17 @@ class TaskMixin:
     def _catalogue_features(self, db):
         # Standalone stores install both features in SCHEMA_SQL. Older migrated
         # cores may omit either, so probe them together on the existing reader.
-        if self.three_db_lifecycle is None:
+        if self.three_db_lifecycle is None or getattr(self, "_catalogue_features_ready", False):
             return True, True
         tables = {r[0] for r in db.execute("""
             SELECT name FROM sqlite_master WHERE type='table' AND name IN
                 ('task_hard_flags', 'actor_hard_flag_permissions', 'task_ratings')
         """)}
-        return {"task_hard_flags", "actor_hard_flag_permissions"} <= tables, "task_ratings" in tables
+        flags = {"task_hard_flags", "actor_hard_flag_permissions"} <= tables
+        ratings = "task_ratings" in tables
+        if flags and ratings:
+            self._catalogue_features_ready = True
+        return flags, ratings
 
     def _hydrate_task(self, row: dict[str, Any], topologies, *, now: int | None = None) -> dict[str, Any]:
         deps = json.loads(row["depends_on_json"] or "[]")

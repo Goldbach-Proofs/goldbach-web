@@ -656,6 +656,27 @@ class ScoringTiersModeBindingTest(unittest.TestCase):
             ev_mid = desks["goldbach"].scoring_tier_evaluator("veteran", None, 300, "prove")
             self.assertEqual(ev_mid["expected_points"], 30)
 
+    def test_scoring_tier_config_and_cp_points_cache_when_ttl_enabled(self):
+        from contextlib import closing
+        import os
+        from unittest.mock import patch
+
+        from deploy.web.control_plane.store import PlatformStore
+
+        with tempfile.TemporaryDirectory() as tmp, closing(PlatformStore(Path(tmp))) as store:
+            with patch.dict(os.environ, {"GOLDBACH_SCORING_POINTS_CACHE_TTL": "30"}):
+                ev1 = scoring_tiers.evaluate_for_store(store, handle="alice", task_raw_points=50, kind="prove")
+                self.assertTrue(ev1["enabled"])
+                with patch.object(scoring_tiers, "get_config_on_conn", side_effect=AssertionError("config cache miss")), \
+                     patch.object(store, "_cp_contributor_points_on_conn", side_effect=AssertionError("cp points cache miss")):
+                    ev2 = scoring_tiers.evaluate_for_store(store, handle="alice", task_raw_points=50, kind="prove")
+                self.assertEqual(ev2, ev1)
+                cfg = scoring_tiers.default_config()
+                cfg["enabled"] = False
+                scoring_tiers.save_settings(store, payload=cfg, actor_handle="admin", note="off")
+                ev3 = scoring_tiers.evaluate_for_store(store, handle="alice", task_raw_points=50, kind="prove")
+                self.assertFalse(ev3["enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()

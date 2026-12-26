@@ -17,6 +17,7 @@ import copy
 import json
 import math
 import sqlite3
+import threading
 import time
 from typing import Any
 
@@ -385,6 +386,30 @@ def evaluate(
     return base
 
 
+def _cached_config_for_store(store: Any) -> dict[str, Any]:
+    ttl_fn = getattr(store, "_scoring_cache_ttl", None)
+    lock = getattr(store, "_scoring_cache_lock", None)
+    nested = getattr(store, "_tx_thread", None) == threading.get_ident()
+    ttl = min(15.0, float(ttl_fn())) if (callable(ttl_fn) and lock is not None and not nested) else 0.0
+    if ttl > 0.0:
+        now_mono = time.monotonic()
+        with lock:
+            entry = getattr(store, "_scoring_tiers_cache", None)
+            if entry is not None and now_mono < entry[0]:
+                return entry[1]
+        start_epoch = getattr(store, "_write_epoch", 0)
+        with store._read_core(short=True) as db:
+            cfg, meta = get_config_on_conn(db)
+        done_mono = time.monotonic()
+        with lock:
+            if getattr(store, "_write_epoch", 0) == start_epoch:
+                store._scoring_tiers_cache = (done_mono + ttl, cfg, meta)
+        return cfg
+    with store._read_core(short=True) as db:
+        cfg, _ = get_config_on_conn(db)
+    return cfg
+
+
 def evaluate_for_store(
     store: Any,
     *,
@@ -394,7 +419,6 @@ def evaluate_for_store(
     kind: str = "prove",
 ) -> dict[str, Any]:
     """Read live config and contributor's current points from store, then evaluate."""
-    with store._read_core(short=True) as db:
-        cfg, _ = get_config_on_conn(db)
+    cfg = _cached_config_for_store(store)
     user_points = store.get_contributor_total_points(handle=handle, github_uid=github_uid)
     return evaluate(cfg, user_points=user_points, task_raw_points=task_raw_points, kind=kind)
