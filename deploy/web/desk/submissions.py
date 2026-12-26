@@ -256,7 +256,42 @@ class SubmissionsMixin:
             "reason": reason,
         }
 
-    def _handle_private_submit(self, conn, body, digest, lease, github_uid, handle, auth, fleet, now):
+    def _prefetch_scoring_tier(self, handle, github_uid):
+        """Prefetch scoring-tier config and contributor points outside any write transaction."""
+        tier_eval_fn = getattr(self, "scoring_tier_evaluator", None)
+        prefetch_fn = getattr(tier_eval_fn, "prefetch", None) if tier_eval_fn is not None else None
+        if prefetch_fn is None:
+            return None
+        try:
+            return prefetch_fn(handle, github_uid)
+        except Exception:
+            LOG.warning("Desk scoring_tier_evaluator prefetch failed", exc_info=True)
+            return None
+
+    def _eval_submission_tier(self, lease, github_uid, raw_points, prefetched_tier_eval, label):
+        if prefetched_tier_eval is not None:
+            try:
+                return prefetched_tier_eval(raw_points, lease["kind"])
+            except Exception:
+                LOG.warning("Desk prefetched scoring_tier_evaluator failed on %s", label, exc_info=True)
+                return None
+        tier_eval_fn = getattr(self, "scoring_tier_evaluator", None)
+        if tier_eval_fn is not None and not hasattr(tier_eval_fn, "prefetch"):
+            try:
+                return tier_eval_fn(
+                    lease["handle"],
+                    github_uid if github_uid is not None else lease["github_uid"],
+                    raw_points,
+                    lease["kind"],
+                )
+            except Exception:
+                LOG.warning("Desk scoring_tier_evaluator failed on %s", label, exc_info=True)
+                return None
+        return None
+
+    def _handle_private_submit(
+        self, conn, body, digest, lease, github_uid, handle, auth, fleet, now, *, prefetched_tier_eval=None
+    ):
         if auth is None and fleet is None:
             return error(401, "contributor_auth_required")
         gap = self._submission_gap(conn, lease)
@@ -315,19 +350,11 @@ class SubmissionsMixin:
             if locked is not None:
                 points = locked
         else:
-            tier_eval_fn = getattr(self, "scoring_tier_evaluator", None)
-            if tier_eval_fn is not None:
-                try:
-                    scoring_preview = tier_eval_fn(
-                        lease["handle"],
-                        github_uid if github_uid is not None else lease["github_uid"],
-                        raw_points,
-                        lease["kind"],
-                    )
-                    points = int(scoring_preview["expected_points"])
-                except Exception:
-                    LOG.warning("Desk scoring_tier_evaluator failed on private submit", exc_info=True)
-                    scoring_preview = None
+            scoring_preview = self._eval_submission_tier(
+                lease, github_uid, raw_points, prefetched_tier_eval, "private submit"
+            )
+            if scoring_preview is not None:
+                points = int(scoring_preview["expected_points"])
         expires = now + SUBMISSION_SECONDS
         conn.execute("""
             UPDATE goldbach_leases SET pr = 0, head = ?, submitted_at = ?, expires_at = ?,
@@ -374,7 +401,7 @@ class SubmissionsMixin:
                 resp["scoring_warning"] = scoring_preview["warning"]
         return 200, resp
 
-    def _handle_pr_submit(self, conn, body, digest, lease, github_uid, now):
+    def _handle_pr_submit(self, conn, body, digest, lease, github_uid, now, *, prefetched_tier_eval=None):
         pr, head = body.get("pr"), body.get("head")
         if not positive_id(pr, 9_999_999) or not isinstance(head, str) or not HEAD.fullmatch(head):
             return error(400, "invalid_pull_request")
@@ -394,20 +421,11 @@ class SubmissionsMixin:
 
         raw_points = reductions.CREDIT_POINTS if lease["kind"] == "cut" else self.points(lease["gap"], now, conn)
         points = raw_points
-        scoring_preview = None
-        tier_eval_fn = getattr(self, "scoring_tier_evaluator", None)
-        if tier_eval_fn is not None:
-            try:
-                scoring_preview = tier_eval_fn(
-                    lease["handle"],
-                    github_uid if github_uid is not None else lease["github_uid"],
-                    raw_points,
-                    lease["kind"],
-                )
-                points = int(scoring_preview["expected_points"])
-            except Exception:
-                LOG.warning("Desk scoring_tier_evaluator failed on PR submit", exc_info=True)
-                scoring_preview = None
+        scoring_preview = self._eval_submission_tier(
+            lease, github_uid, raw_points, prefetched_tier_eval, "PR submit"
+        )
+        if scoring_preview is not None:
+            points = int(scoring_preview["expected_points"])
         # A submitted proof waits for a hosted runner independently of its authoring lease.
         expires = now + SUBMISSION_SECONDS
         conn.execute("""
@@ -579,6 +597,7 @@ class SubmissionsMixin:
             return error(400, "invalid_submission")
         digest = self.token_hash(token[1])
         external_state = self._prefetch_external_for_gap(body.get("gap"))
+        prefetched_tier_eval = self._prefetch_scoring_tier(handle, uid)
         with self.transaction(write=True) as conn:
             existing = conn.execute("SELECT * FROM goldbach_leases WHERE token_hash=?", (digest,)).fetchone()
             if existing is None:
@@ -629,7 +648,10 @@ class SubmissionsMixin:
                 ):
                     return error(409, "submission_key_conflict")
                 return 200, {"submitted": True, "already_received": True, "submission_id": existing["receipt_id"] or existing["head"]}
-            status, result = self.update_lease("submit", body, authorization, now, auth=auth, connection=conn)
+            status, result = self.update_lease(
+                "submit", body, authorization, now, auth=auth, connection=conn,
+                prefetched_tier_eval=prefetched_tier_eval,
+            )
             if status != 200:
                 conn.rollback()
             else:
@@ -643,12 +665,38 @@ class SubmissionsMixin:
                 )
             return status, result
 
-    def update_lease(self, action, body, authorization, now, *, auth=None, fleet=None, connection=None):
+    def update_lease(
+        self, action, body, authorization, now, *, auth=None, fleet=None, connection=None, prefetched_tier_eval=None
+    ):
         token = TOKEN.fullmatch(authorization)
         if token is None:
             return error(401, "invalid_lease")
         digest = self.token_hash(token[1])
         write = action != "beat"
+        if (
+            connection is None
+            and action == "submit"
+            and prefetched_tier_eval is None
+            and hasattr(getattr(self, "scoring_tier_evaluator", None), "prefetch")
+        ):
+            pre_handle, pre_uid = None, None
+            if auth is not None:
+                verified = verify_contributor_pass(self.secret, auth, now)
+                if verified is not None:
+                    pre_uid, pre_handle = verified
+            if not pre_handle:
+                try:
+                    with self.transaction(write=False) as ro_conn:
+                        row = ro_conn.execute(
+                            "SELECT handle, github_uid FROM goldbach_leases WHERE token_hash = ?",
+                            (digest,),
+                        ).fetchone()
+                    if row is not None:
+                        pre_handle, pre_uid = row["handle"], row["github_uid"]
+                except Exception:
+                    LOG.warning("Desk scoring-tier pre-lookup failed", exc_info=True)
+            if pre_handle:
+                prefetched_tier_eval = self._prefetch_scoring_tier(pre_handle, pre_uid)
         with (nullcontext(connection) if connection is not None else self.transaction(write=write)) as conn:
             lease = conn.execute("SELECT * FROM goldbach_leases WHERE token_hash = ?", (digest,)).fetchone()
             if lease is None:
@@ -708,5 +756,11 @@ class SubmissionsMixin:
                     return error(409, "reward_window_closed")
 
             if "files" in body or ("source_sha256" in body and body.get("pr") in (None, 0)):
-                return self._handle_private_submit(conn, body, digest, lease, github_uid, handle, auth, fleet, now)
-            return self._handle_pr_submit(conn, body, digest, lease, github_uid, now)
+                return self._handle_private_submit(
+                    conn, body, digest, lease, github_uid, handle, auth, fleet, now,
+                    prefetched_tier_eval=prefetched_tier_eval,
+                )
+            return self._handle_pr_submit(
+                conn, body, digest, lease, github_uid, now,
+                prefetched_tier_eval=prefetched_tier_eval,
+            )

@@ -938,14 +938,30 @@ def battle_input(row, meta):
     }
 
 
-def public_battle_rows(db, rows):
-    """Read one narrow graph for the desks on this page, independent of its filters."""
-    desks = sorted({r["desk"] for r in rows if r["visibility"] == r["_desk_visibility"] == "public"})
+def public_battle_desks(rows):
+    """Return sorted public desk slugs represented by the given task rows."""
+    return sorted({r["desk"] for r in rows if r["visibility"] == r["_desk_visibility"] == "public"})
+
+
+def public_battle_rows_for_desks(db, desks):
+    """Read one narrow graph for the requested public desks, independent of page filters."""
     if not desks:
         return []
-    marks = ",".join("?" for _ in desks)
     # Only missing/unclassified route IDs need the metadata fallback for an
     # edge endpoint. Do not fetch statements or hydrate the rest of the desk.
+    if hasattr(db, "pg"):
+        return db.execute("""
+            SELECT t.desk, t.id, t.route_id, t.origin, t.depends_on_json,
+                   CASE WHEN trim(t.route_id) IN ('', 'unclassified') THEN t.metadata_json END AS meta,
+                   NULL AS feeds
+            FROM tasks t JOIN desks d ON d.slug=t.desk
+            WHERE t.desk=ANY(?::text[]) AND t.visibility='public' AND d.visibility='public'
+            UNION ALL
+            SELECT r.desk, r.id, NULL, NULL, NULL, NULL, r.feeds_json
+            FROM routes r JOIN desks d ON d.slug=r.desk
+            WHERE r.desk=ANY(?::text[]) AND d.visibility='public' AND r.status='approved'
+        """, (desks, desks)).fetchall()
+    marks = ",".join("?" for _ in desks)
     return db.execute(f"""
         SELECT t.desk, t.id, t.route_id, t.origin, t.depends_on_json,
                CASE WHEN trim(t.route_id) IN ('', 'unclassified') THEN t.metadata_json END AS meta,
@@ -957,6 +973,49 @@ def public_battle_rows(db, rows):
         FROM routes r JOIN desks d ON d.slug=r.desk
         WHERE r.desk IN ({marks}) AND d.visibility='public' AND r.status='approved'
     """, (*desks, *desks)).fetchall()
+
+
+def public_battle_rows(db, rows):
+    """Read one narrow graph for the desks on this page, independent of its filters."""
+    return public_battle_rows_for_desks(db, public_battle_desks(rows))
+
+
+def public_battle_fingerprints_pg(db, desks):
+    """Return per-desk topology fingerprints on PostgreSQL in one tiny aggregate query."""
+    if not desks:
+        return {}
+    rows = db.execute("""
+        SELECT 't' AS kind, t.desk, COUNT(*) AS cnt,
+               COALESCE(BIT_XOR(hashtextextended(
+                   concat_ws(chr(31),
+                       t.id,
+                       COALESCE(t.route_id, ''),
+                       COALESCE(t.origin, ''),
+                       COALESCE(t.depends_on_json, ''),
+                       COALESCE(CASE WHEN trim(t.route_id) IN ('', 'unclassified') THEN t.metadata_json END, '')
+                   ), 0
+               )), 0) AS fp
+        FROM tasks t JOIN desks d ON d.slug=t.desk
+        WHERE t.desk=ANY(?::text[]) AND t.visibility='public' AND d.visibility='public'
+        GROUP BY t.desk
+        UNION ALL
+        SELECT 'r' AS kind, r.desk, COUNT(*) AS cnt,
+               COALESCE(BIT_XOR(hashtextextended(
+                   concat_ws(chr(31), r.id, COALESCE(r.feeds_json, '')), 0
+               )), 0) AS fp
+        FROM routes r JOIN desks d ON d.slug=r.desk
+        WHERE r.desk=ANY(?::text[]) AND d.visibility='public' AND r.status='approved'
+        GROUP BY r.desk
+    """, (desks, desks)).fetchall()
+    tasks_fp = {}
+    routes_fp = {}
+    for row in rows:
+        bucket = tasks_fp if row["kind"] == "t" else routes_fp
+        bucket[row["desk"]] = (int(row["cnt"]), int(row["fp"]))
+    return {
+        desk: ("pg", tasks_fp.get(desk, (0, 0)), routes_fp.get(desk, (0, 0)))
+        for desk in desks
+    }
 
 
 def public_battle_topologies(graph):
