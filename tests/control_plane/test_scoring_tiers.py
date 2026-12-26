@@ -795,6 +795,87 @@ class ScoringTiersModeBindingTest(unittest.TestCase):
                 _time.sleep(0.02)
             self.assertEqual(store.contributor_points_fn("alice", 101), 22000)
 
+    def test_cold_miss_scan_does_not_block_tx_thread_on_cache_lock_and_stop_joins_bg(self):
+        import os
+        import threading
+        import time as _time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from web.control_plane import bridge
+
+        class FakeStore:
+            def __init__(self):
+                self.three_db_lifecycle = object()
+                self._conn = SimpleNamespace(pg=object())
+                self._tx_thread = None
+                self.contributor_points_fn = None
+                self.desk_scoring_tier_evaluator = None
+                self._stop_scoring_points_refresh = None
+
+        store = FakeStore()
+        query_started = threading.Event()
+        query_release = threading.Event()
+        calls = {"n": 0}
+
+        def slow_query(_store):
+            calls["n"] += 1
+            query_started.set()
+            query_release.wait(timeout=5.0)
+            return {"alice": 18000.0}, {101: 18000.0}
+
+        with patch.dict(os.environ, {"GOLDBACH_SCORING_POINTS_CACHE_TTL": "0.05"}), \
+             patch.object(bridge, "_query_three_db_desk_points_maps", side_effect=slow_query):
+            bridge.bind_scoring_tiers(store, {})
+            cold_result: list[int] = []
+
+            def run_cold():
+                cold_result.append(store.contributor_points_fn("alice", 101))
+
+            cold_thread = threading.Thread(target=run_cold, daemon=True)
+            cold_thread.start()
+            self.assertTrue(query_started.wait(timeout=2.0))
+
+            # Concurrent _tx_thread call must return immediately without waiting on the cold scan
+            # and must not trigger a duplicate query while the cold scan is already in flight.
+            store._tx_thread = threading.get_ident()
+            t0 = _time.monotonic()
+            try:
+                tx_pts = store.contributor_points_fn("alice", 101)
+            finally:
+                store._tx_thread = None
+            elapsed = _time.monotonic() - t0
+            self.assertEqual(tx_pts, 0)
+            self.assertLess(elapsed, 0.5)
+            self.assertEqual(calls["n"], 1)
+
+            query_release.set()
+            cold_thread.join(timeout=2.0)
+            self.assertEqual(cold_result, [18000])
+
+            # Now verify stop hook joins an active background refresh thread cleanly.
+            _time.sleep(0.08)
+            query_started.clear()
+            query_release.clear()
+            store._tx_thread = threading.get_ident()
+            try:
+                self.assertEqual(store.contributor_points_fn("alice", 101), 18000)
+            finally:
+                store._tx_thread = None
+            self.assertTrue(query_started.wait(timeout=2.0))
+            stop_done = threading.Event()
+
+            def run_stop():
+                store._stop_scoring_points_refresh(timeout=2.0)
+                stop_done.set()
+
+            stopper = threading.Thread(target=run_stop, daemon=True)
+            stopper.start()
+            _time.sleep(0.05)
+            self.assertFalse(stop_done.is_set())
+            query_release.set()
+            self.assertTrue(stop_done.wait(timeout=2.0))
+            stopper.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -679,8 +679,8 @@ def share_card_payload(desk, identity, lang):
 research_status = lambda desk=DESK, *, compact=False, board=False, index=False: _board.research_status(
     _APP, desk, compact=compact, board=board, index=index
 )
-invalidate_desk_cache = lambda desk, *, verdicts=False, soft=False: _APP.BOARD_CACHE.invalidate(
-    desk, verdicts=verdicts, desks=DESKS, soft=soft
+invalidate_desk_cache = lambda desk, *, verdicts=False, soft=False, dependent_only=True: _APP.BOARD_CACHE.invalidate(
+    desk, verdicts=verdicts, desks=DESKS, soft=soft, dependent_only=dependent_only
 )
 invalidate_rejection = lambda desk: _APP.BOARD_CACHE.invalidate_rejection(desk, DESKS)
 desk_claim_counts = lambda desk: _board.desk_claim_counts(_APP.BOARD_CACHE, desk)

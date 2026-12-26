@@ -2550,6 +2550,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         failed_retention_seconds: int | None = None,
         olean_retention_seconds: int = 3600,
         limit: int = 500,
+        should_stop: Callable[[], bool] | None = None,
     ) -> dict[str, int]:
         """Reclaim disk under submissions/ for confirmed terminal submissions without touching active jobs."""
         if failed_retention_seconds is None:
@@ -2582,7 +2583,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         max_removals = max(1, int(limit))
 
         for start in range(0, len(candidates), 200):
-            if stats["dirs_removed"] >= max_removals:
+            if stats["dirs_removed"] >= max_removals or (should_stop is not None and should_stop()):
                 break
             batch = candidates[start:start + 200]
             marks = ",".join("?" for _ in batch)
@@ -2605,6 +2606,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 }
 
             for row in sub_rows:
+                if should_stop is not None and should_stop():
+                    return stats
                 sub_id = str(row["id"])
                 if sub_id in active_ids:
                     continue
