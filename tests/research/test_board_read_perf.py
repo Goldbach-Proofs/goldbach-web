@@ -818,7 +818,7 @@ class BoardCacheAuditRegressionTests(unittest.TestCase):
 
         cache.invalidate_rejection(desk, desks)
         self.assertEqual(cache.verdict_gen[desk], 1)
-        self.assertEqual(cache.accepted_gen.get(desk, 0), 0)
+        self.assertEqual(cache.rejection_gen[desk], 1)
         self.assertNotIn(desk, cache.verdict_cache)
         self.assertIn(desk, cache.resolved_cache)
         self.assertIn(desk, cache.refuted_cache)

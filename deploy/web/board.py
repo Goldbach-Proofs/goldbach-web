@@ -86,7 +86,7 @@ class BoardCache:
         self.claim_counts_locks = {}
         self.claim_counts_gen = {}
         self.verdict_gen = {}
-        self.accepted_gen = {}
+        self.rejection_gen = {}
         self.verdict_cache = {}
         self.verdict_lock = Lock()
         self.rankings_snapshots = {}
@@ -364,8 +364,8 @@ class BoardCache:
             if verdicts:
                 with self.verdict_lock:
                     self.verdict_gen[desk] = self.verdict_gen.get(desk, 0) + 1
-                    if not rejection:
-                        self.accepted_gen[desk] = self.accepted_gen.get(desk, 0) + 1
+                    if rejection:
+                        self.rejection_gen[desk] = self.rejection_gen.get(desk, 0) + 1
                     self.verdict_cache.pop(desk, None)
             if not rejection:
                 rankings_entry = self.rankings_snapshots.pop(desk, None)

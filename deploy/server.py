@@ -625,37 +625,7 @@ rankings_page = lambda desk, mode, offset, limit, *, cache=None: _share.rankings
 )
 def _share_overview_counts(public):
     """Count public published/accepted tasks across desks in one query without building board snapshots."""
-    slugs = [item.slug for item, _ in public]
-    if not slugs:
-        return {"published": 0, "accepted": 0}
-    with CONTROL_PLANE.store._read_core(short=True) as db:
-        if hasattr(db, "pg"):
-            row = db.execute(
-                """
-                SELECT COUNT(*) AS published,
-                       COALESCE(SUM(CASE WHEN t.status = 'proved' THEN 1 ELSE 0 END), 0) AS accepted
-                FROM tasks t JOIN desks d ON d.slug = t.desk
-                WHERE t.desk = ANY(?::text[])
-                  AND t.visibility = 'public' AND d.visibility = 'public'
-                """,
-                (slugs,),
-            ).fetchone()
-        else:
-            marks = ",".join("?" for _ in slugs)
-            row = db.execute(
-                f"""
-                SELECT COUNT(*) AS published,
-                       COALESCE(SUM(CASE WHEN t.status = 'proved' THEN 1 ELSE 0 END), 0) AS accepted
-                FROM tasks t JOIN desks d ON d.slug = t.desk
-                WHERE t.desk IN ({marks})
-                  AND t.visibility = 'public' AND d.visibility = 'public'
-                """,
-                slugs,
-            ).fetchone()
-    return {
-        "published": int(row["published"] or 0),
-        "accepted": int(row["accepted"] or 0),
-    }
+    return _share.three_db_share_overview_counts(CONTROL_PLANE.store, public)
 
 
 def share_card_payload(desk, identity, lang):

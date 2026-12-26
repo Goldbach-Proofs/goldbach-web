@@ -303,13 +303,23 @@ def share_credited_gap_ids(desk, handle):
     return share_credited_gaps(desk, handle)[0]
 
 
-def _proved_card_rating(desk, gap_id, gap_map, *, cut_descriptors=None, lemma_hint=None):
+def _proved_card_rating(desk, gap_id, gap_map, *, cut_descriptors=None, lemma_hint=None, topology=None):
     """Resolve the unlocked (proved) battle rating for a contributor's credited gap."""
     gap = gap_map.get(gap_id)
     if isinstance(gap, dict):
         br = gap.get("battle_rating")
         if isinstance(br, dict) and br.get("rarity") in battle_ratings.VALID_RARITIES:
             return battle_ratings.to_proved_rating(br, gap)
+        if topology is not None:
+            degrees, rev_deps = topology
+            track = str(gap.get("track") or "").strip()
+            return battle_ratings.rate_task(
+                gap,
+                desk_slug=getattr(desk, "slug", ""),
+                route_degree=max(degrees.get(battle_ratings._route_key_for_gap(gap), 0), degrees.get(track, 0)),
+                dependents_count=rev_deps.get(gap_id, 0),
+                force_status="proved",
+            )
         return battle_ratings.rate_task(
             gap,
             desk_slug=getattr(desk, "slug", ""),
@@ -327,6 +337,16 @@ def _proved_card_rating(desk, gap_id, gap_map, *, cut_descriptors=None, lemma_hi
             descriptor = {"id": gap_id, "brief": lemma_hint.get("brief", "")}
         else:
             descriptor = {"id": gap_id}
+    if topology is not None:
+        degrees, rev_deps = topology
+        track = str(descriptor.get("track") or "").strip()
+        return battle_ratings.rate_task(
+            descriptor,
+            desk_slug=getattr(desk, "slug", ""),
+            route_degree=max(degrees.get(battle_ratings._route_key_for_gap(descriptor), 0), degrees.get(track, 0)),
+            dependents_count=rev_deps.get(gap_id, 0),
+            force_status="proved",
+        )
     return battle_ratings.rate_task(
         descriptor,
         desk_slug=getattr(desk, "slug", ""),
@@ -342,21 +362,104 @@ def _gap_map_from_snapshot(snap):
     }
 
 
+def _lightweight_desk_topology(desk):
+    desk_gaps = getattr(desk, "gaps", None)
+    if not isinstance(desk_gaps, dict) or not desk_gaps:
+        return None
+    gap_route = {}
+    dependencies = {}
+    for gid, g in desk_gaps.items():
+        if not isinstance(g, dict):
+            continue
+        gap_route[gid] = battle_ratings._route_key_for_gap(g)
+        deps = g.get("depends_on")
+        if deps:
+            dependencies[gid] = deps
+    return battle_ratings.desk_battle_topology(gap_route, dependencies)
+
+
 def _desk_gap_map(cache, desk, snapshot, snap_cache):
     if desk in snap_cache:
-        return _gap_map_from_snapshot(snap_cache[desk])
+        return _gap_map_from_snapshot(snap_cache[desk]), None
     if cache is not None:
         snapshots = getattr(cache, "snapshots", None)
         if isinstance(snapshots, dict):
             entry = snapshots.get(desk)
             if entry is not None:
                 if len(entry) >= 3 and isinstance(entry[2], dict) and isinstance(entry[2].get("by_id"), dict):
-                    return entry[2]["by_id"]
+                    return entry[2]["by_id"], None
                 if len(entry) >= 2 and isinstance(entry[1], dict):
-                    return _gap_map_from_snapshot(entry[1])
+                    return _gap_map_from_snapshot(entry[1]), None
+    # In three-DB mode, avoid triggering synchronous full board_snapshot builds across
+    # dozens of cold desks inside /api/share-card; rate directly from in-memory desk.gaps.
+    if getattr(desk, "three_db_lifecycle", None) is not None and isinstance(getattr(desk, "gaps", None), dict):
+        return desk.gaps, _lightweight_desk_topology(desk)
     snap = snapshot(desk)
     snap_cache[desk] = snap
-    return _gap_map_from_snapshot(snap)
+    return _gap_map_from_snapshot(snap), None
+
+
+def three_db_share_overview_counts(store, public):
+    """Count public published/accepted tasks (including cut_tasks, assembled_proofs, verdicts) in one query."""
+    slugs = [item.slug for item, _ in public]
+    if not slugs:
+        return {"published": 0, "accepted": 0}
+    with store._read_core(short=True) as db:
+        pg = hasattr(db, "pg")
+        if pg:
+            t_clause = "t.desk = ANY(?::text[])"
+            c_clause = "c.desk = ANY(?::text[])"
+            a_clause = "a.desk = ANY(?::text[])"
+            v_clause = "v.desk = ANY(?::text[])"
+            params = (slugs, slugs, slugs, slugs)
+        else:
+            marks = ",".join("?" for _ in slugs)
+            t_clause = f"t.desk IN ({marks})"
+            c_clause = f"c.desk IN ({marks})"
+            a_clause = f"a.desk IN ({marks})"
+            v_clause = f"v.desk IN ({marks})"
+            params = (*slugs, *slugs, *slugs, *slugs)
+        row = db.execute(
+            f"""
+            WITH pub_tasks AS (
+                SELECT t.desk, t.id,
+                       CASE WHEN t.status = 'proved' THEN 1 ELSE 0 END AS cp_proved
+                FROM main.tasks t
+                JOIN main.desks d ON d.slug = t.desk
+                WHERE {t_clause}
+                  AND t.visibility = 'public' AND d.visibility = 'public'
+                UNION ALL
+                SELECT c.desk, c.id, 0 AS cp_proved
+                FROM main.cut_tasks c
+                JOIN main.desks d ON d.slug = c.desk
+                WHERE {c_clause}
+                  AND d.visibility = 'public'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM main.tasks t WHERE t.desk = c.desk AND t.id = c.id
+                  )
+            ),
+            desk_proved AS (
+                SELECT a.desk, a.gap AS id
+                FROM main.assembled_proofs a
+                WHERE {a_clause}
+                UNION
+                SELECT v.desk, json_extract(CAST(v.body AS TEXT), '$.lemma_id') AS id
+                FROM main.verdicts v
+                WHERE {v_clause}
+                  AND json_extract(CAST(v.body AS TEXT), '$.verdict') = 'ACCEPTED'
+                  AND COALESCE(json_extract(CAST(v.body AS TEXT), '$.kind'), 'prove') = 'prove'
+            )
+            SELECT COUNT(*) AS published,
+                   COALESCE(SUM(CASE WHEN p.cp_proved = 1 OR dp.id IS NOT NULL THEN 1 ELSE 0 END), 0) AS accepted
+            FROM pub_tasks p
+            LEFT JOIN desk_proved dp ON dp.desk = p.desk AND dp.id = p.id
+            """,
+            params,
+        ).fetchone()
+    return {
+        "published": int(row["published"] or 0),
+        "accepted": int(row["accepted"] or 0),
+    }
 
 
 def three_db_share_rankings(store, public):
@@ -564,12 +667,32 @@ def _build_share_site_summary(cache, public, snapshot, overview_counts, snap_cac
 def _share_summary_key(cache, public, overview_counts, site_rankings):
     public_key = tuple(id(desk) for desk, _ in public)
     verdict_gen = getattr(cache, "verdict_gen", None)
-    verdict_sig = (
-        tuple(verdict_gen.get(desk, 0) for desk, _ in public)
-        if isinstance(verdict_gen, dict)
-        else ()
-    )
+    rejection_gen = getattr(cache, "rejection_gen", None)
+    if isinstance(verdict_gen, dict):
+        if isinstance(rejection_gen, dict):
+            verdict_sig = tuple(
+                verdict_gen.get(desk, 0) - rejection_gen.get(desk, 0)
+                for desk, _ in public
+            )
+        else:
+            verdict_sig = tuple(verdict_gen.get(desk, 0) for desk, _ in public)
+    else:
+        verdict_sig = ()
     return (public_key, verdict_sig, overview_counts is not None, site_rankings is not None)
+
+
+def _share_structural_key(key):
+    return (key[0], key[2], key[3])
+
+
+def _store_share_summary_locked(cache, public, overview_counts, site_rankings, start_key, summary, now_done):
+    current_key = _share_summary_key(cache, public, overview_counts, site_rankings)
+    if current_key == start_key:
+        cache._share_summary = (now_done + SHARE_SUMMARY_TTL, now_done, start_key, summary)
+    elif _share_structural_key(current_key) == _share_structural_key(start_key):
+        # Verdict moved mid-build: store as soft-expired under current_key so callers
+        # use SWR instead of discarding the work and thrashing synchronously.
+        cache._share_summary = (now_done - 0.001, now_done, current_key, summary)
 
 
 def _share_summary_lock(cache):
@@ -607,8 +730,9 @@ def _trigger_share_summary_refresh(cache, public, snapshot, overview_counts, sit
                 )
                 now_done = time.monotonic()
                 with refresh_lock:
-                    if _share_summary_key(cache, public, overview_counts, site_rankings) == start_key:
-                        cache._share_summary = (now_done + SHARE_SUMMARY_TTL, now_done, start_key, summary)
+                    _store_share_summary_locked(
+                        cache, public, overview_counts, site_rankings, start_key, summary, now_done,
+                    )
         except sqlite3.Error:
             pass
         finally:
@@ -664,8 +788,9 @@ def _share_site_summary(cache, public, snapshot, overview_counts, snap_cache, si
         )
         now_done = time.monotonic()
         with refresh_lock:
-            if _share_summary_key(cache, public, overview_counts, site_rankings) == start_key:
-                cache._share_summary = (now_done + SHARE_SUMMARY_TTL, now_done, start_key, summary)
+            _store_share_summary_locked(
+                cache, public, overview_counts, site_rankings, start_key, summary, now_done,
+            )
         return summary
 
 
@@ -683,7 +808,7 @@ def share_card_payload(cache, public, snapshot, identity, lang, *, overview_coun
 
     for desk in summary["accepted_desks"].get(handle, ()):
         title = title_by_desk.get(desk, "")
-        gap_map = _desk_gap_map(cache, desk, snapshot, snap_cache)
+        gap_map, topology = _desk_gap_map(cache, desk, snapshot, snap_cache)
         desk_top = share_top_lemmas(desk, handle, lang)
         has_real_desk = callable(getattr(desk, "transaction", None))
         credited_ids, cut_descriptors = (
@@ -710,6 +835,7 @@ def share_card_payload(cache, public, snapshot, identity, lang, *, overview_coun
                     gap_map,
                     cut_descriptors=cut_descriptors,
                     lemma_hint=item,
+                    topology=topology,
                 )
             else:
                 br = None
@@ -724,7 +850,7 @@ def share_card_payload(cache, public, snapshot, identity, lang, *, overview_coun
             for gid in credited_ids:
                 unlocked_cards.append(
                     _proved_card_rating(
-                        desk, gid, gap_map, cut_descriptors=cut_descriptors
+                        desk, gid, gap_map, cut_descriptors=cut_descriptors, topology=topology
                     )
                 )
 
