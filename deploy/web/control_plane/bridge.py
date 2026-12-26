@@ -564,7 +564,9 @@ def bind_scoring_tiers(
     cache_lock = threading.Lock()
     refresh_lock = threading.Lock()
     stop_event = threading.Event()
-    cached_state: list[Any] = [0.0, {}, {}, False]  # [expires_at_mono, by_handle, by_uid, loaded]
+    # Single immutable snapshot tuple (expires_at_mono, by_handle, by_uid) | None
+    # so lock-free fast-path reads never observe torn writes across fields.
+    cached_snapshot: list[tuple[float, dict[str, float], dict[int, float]] | None] = [None]
     refreshing: list[bool] = [False]
     bg_threads: list[threading.Thread] = []
 
@@ -574,19 +576,15 @@ def bind_scoring_tiers(
         skip_if_loaded: bool = False,
     ) -> tuple[dict[str, float], dict[int, float]]:
         with refresh_lock:
-            if skip_if_loaded:
-                with cache_lock:
-                    if cached_state[3]:
-                        return cached_state[1], cached_state[2]
+            snap = cached_snapshot[0]
+            if skip_if_loaded and snap is not None:
+                return snap[1], snap[2]
             if stop_event.is_set():
-                with cache_lock:
-                    return cached_state[1], cached_state[2]
+                return (snap[1], snap[2]) if snap is not None else ({}, {})
             by_handle, by_uid = _query_three_db_desk_points_maps(store)
+            expires = (time.monotonic() + ttl) if ttl > 0.0 else 0.0
             with cache_lock:
-                cached_state[0] = (time.monotonic() + ttl) if ttl > 0.0 else 0.0
-                cached_state[1] = by_handle
-                cached_state[2] = by_uid
-                cached_state[3] = True
+                cached_snapshot[0] = (expires, by_handle, by_uid)
             return by_handle, by_uid
 
     def _start_bg_refresh(ttl: float) -> None:
@@ -605,15 +603,61 @@ def bind_scoring_tiers(
 
         thread = threading.Thread(target=_bg, name="scoring-points-refresh", daemon=True)
         with cache_lock:
+            if stop_event.is_set():
+                refreshing[0] = False
+                return
             bg_threads.append(thread)
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            with cache_lock:
+                refreshing[0] = False
+                bg_threads[:] = [t for t in bg_threads if t is not thread and t.is_alive()]
+            raise
 
     def _stop_bg_refresh(timeout: float | None = 2.0) -> None:
         stop_event.set()
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
         with cache_lock:
             active = [t for t in bg_threads if t.is_alive() and t is not threading.current_thread()]
         for thread in active:
-            thread.join(timeout=timeout)
+            if deadline is None:
+                thread.join()
+            else:
+                rem = max(0.0, deadline - time.monotonic())
+                thread.join(timeout=rem)
+        # Also drain any in-flight foreground cold_miss / ttl==0 scan holding refresh_lock
+        # before store.close() shuts down the PostgreSQL pool.
+        if deadline is None:
+            with refresh_lock:
+                pass
+        else:
+            rem = max(0.0, deadline - time.monotonic())
+            if refresh_lock.acquire(timeout=rem):
+                refresh_lock.release()
+
+    def _warm_scoring_points_cache() -> None:
+        """Warm a cold PG points cache outside store._tx() so webhooks never see empty maps."""
+        if getattr(store, "three_db_lifecycle", None) is None or stop_event.is_set():
+            return
+        if cached_snapshot[0] is not None:
+            return
+        ttl = _sitewide_desk_points_ttl(store)
+        if ttl <= 0.0:
+            return
+        owns_refresh_flag = False
+        with cache_lock:
+            if cached_snapshot[0] is not None or stop_event.is_set():
+                return
+            if not refreshing[0]:
+                refreshing[0] = True
+                owns_refresh_flag = True
+        try:
+            _refresh_points_maps(ttl, skip_if_loaded=True)
+        finally:
+            if owns_refresh_flag:
+                with cache_lock:
+                    refreshing[0] = False
 
     def current_contributor_points(handle: str, github_uid: int | None = None) -> int:
         norm = str(handle or "").strip().lower()
@@ -625,17 +669,19 @@ def bind_scoring_tiers(
             ttl = _sitewide_desk_points_ttl(store)
             now_mono = time.monotonic()
             if ttl > 0.0:
-                if cached_state[3] and now_mono < cached_state[0]:
-                    by_handle, by_uid = cached_state[1], cached_state[2]
+                snap = cached_snapshot[0]
+                if snap is not None and now_mono < snap[0]:
+                    by_handle, by_uid = snap[1], snap[2]
                 else:
                     start_bg = False
                     cold_miss = False
                     owns_refresh_flag = False
                     with cache_lock:
                         now_mono = time.monotonic()
-                        if cached_state[3]:
-                            by_handle, by_uid = cached_state[1], cached_state[2]
-                            if now_mono >= cached_state[0] and not refreshing[0] and not stop_event.is_set():
+                        snap = cached_snapshot[0]
+                        if snap is not None:
+                            by_handle, by_uid = snap[1], snap[2]
+                            if now_mono >= snap[0] and not refreshing[0] and not stop_event.is_set():
                                 refreshing[0] = True
                                 start_bg = True
                         elif getattr(store, "_tx_thread", None) == threading.get_ident():
@@ -720,6 +766,7 @@ def bind_scoring_tiers(
     store.contributor_points_fn = current_contributor_points
     store.desk_scoring_tier_evaluator = evaluate_desk_scoring_tier
     store._stop_scoring_points_refresh = _stop_bg_refresh
+    store._warm_scoring_points_cache = _warm_scoring_points_cache
     for desk_obj in desks.values():
         try:
             desk_obj.scoring_tier_evaluator = evaluate_desk_scoring_tier
@@ -759,13 +806,21 @@ def seed_tasks_from_desks(
             else "seed_refuted" if status == "refuted"
             else ""
         )
+        now_close = int(time.time())
+        open_row = store._conn.execute(
+            "SELECT metadata_json FROM tasks WHERE id=? AND origin='seed' AND status='open'",
+            (tid,),
+        ).fetchone()
+        if not open_row:
+            return
+        settled_meta = store._stamp_settled_meta(open_row["metadata_json"], now_close)
         store._conn.execute(
             """
             UPDATE tasks SET status=?, closed_reason=?, resolved_module=?, resolved_sha256=?,
-                canonical_submission_id=?, updated_at=?
+                canonical_submission_id=?, metadata_json=?, updated_at=?
             WHERE id=? AND origin='seed' AND status='open'
             """,
-            (status, reason, *resolution, int(time.time()), tid),
+            (status, reason, *resolution, settled_meta, now_close, tid),
         )
 
     def current_desk_status(task: sqlite3.Row) -> str:
@@ -919,15 +974,24 @@ def seed_tasks_from_desks(
                     if status != "open":
                         close_if_open(tid, slug, mod, status)
                     else:
-                        store._conn.execute(
+                        reopen_row = store._conn.execute(
                             """
-                            UPDATE tasks SET status='open', closed_reason='', updated_at=?
+                            SELECT metadata_json FROM tasks
                             WHERE id=? AND origin='seed' AND status='closed' AND closed_reason='seed_claims_closed'
                             """,
-                            (now, tid),
-                        )
+                            (tid,),
+                        ).fetchone()
+                        if reopen_row:
+                            cleared_meta = store._stamp_settled_meta(reopen_row["metadata_json"], None, clear=True)
+                            store._conn.execute(
+                                """
+                                UPDATE tasks SET status='open', closed_reason='', metadata_json=?, updated_at=?
+                                WHERE id=? AND origin='seed' AND status='closed' AND closed_reason='seed_claims_closed'
+                                """,
+                                (cleared_meta, now, tid),
+                            )
                     existing_row = store._conn.execute(
-                        "SELECT origin, depends_on_json, metadata_json FROM tasks WHERE id=?",
+                        "SELECT origin, status, updated_at, depends_on_json, metadata_json FROM tasks WHERE id=?",
                         (tid,),
                     ).fetchone()
                     if existing_row and existing_row["origin"] == "seed":
@@ -938,15 +1002,24 @@ def seed_tasks_from_desks(
                             if cp_dynamic_deps:
                                 merged_deps = list(dict.fromkeys([*static_deps, *cp_dynamic_deps]))
                                 existing_meta["deps_overridden"] = True
+                                if existing_row["status"] != "open" and existing_row["updated_at"]:
+                                    existing_meta.setdefault("settled_at", int(existing_row["updated_at"]))
                                 store._conn.execute(
                                     "UPDATE tasks SET depends_on_json=?, metadata_json=?, updated_at=? WHERE id=?",
                                     (json.dumps(merged_deps), json.dumps(existing_meta, ensure_ascii=False), now, tid),
                                 )
                             elif cp_deps != static_deps:
-                                store._conn.execute(
-                                    "UPDATE tasks SET depends_on_json=?, updated_at=? WHERE id=?",
-                                    (json.dumps(static_deps), now, tid),
-                                )
+                                if existing_row["status"] != "open" and existing_row["updated_at"]:
+                                    existing_meta.setdefault("settled_at", int(existing_row["updated_at"]))
+                                    store._conn.execute(
+                                        "UPDATE tasks SET depends_on_json=?, metadata_json=?, updated_at=? WHERE id=?",
+                                        (json.dumps(static_deps), json.dumps(existing_meta, ensure_ascii=False), now, tid),
+                                    )
+                                else:
+                                    store._conn.execute(
+                                        "UPDATE tasks SET depends_on_json=?, updated_at=? WHERE id=?",
+                                        (json.dumps(static_deps), now, tid),
+                                    )
             try:
                 to_reset: list[tuple[str]] = []
                 with desk_obj.transaction(write=False) as dconn:

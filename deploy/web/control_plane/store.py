@@ -520,9 +520,21 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             row = self._conn.execute("SELECT * FROM routes WHERE desk=? AND id=?", (desk, route_id)).fetchone()
             if not row:
                 raise StoreError("route_not_found", f"route {desk}/{route_id} not found", status=404)
+            now = int(time.time())
+            settled_rows = self._conn.execute(
+                "SELECT id, updated_at, metadata_json FROM tasks WHERE desk=? AND route_id=? AND status != 'open'",
+                (desk, route_id),
+            ).fetchall()
+            for sr in settled_rows:
+                if sr["updated_at"]:
+                    meta_json = self._stamp_settled_meta(sr["metadata_json"], sr["updated_at"])
+                    self._conn.execute(
+                        "UPDATE tasks SET metadata_json=? WHERE id=?",
+                        (meta_json, sr["id"]),
+                    )
             reassigned = self._conn.execute(
                 "UPDATE tasks SET route_id='default', updated_at=? WHERE desk=? AND route_id=?",
-                (int(time.time()), desk, route_id),
+                (now, desk, route_id),
             ).rowcount
             self._conn.execute("DELETE FROM routes WHERE desk=? AND id=?", (desk, route_id))
             self._audit_locked(
@@ -1549,14 +1561,15 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     )
                     points_awarded = int(tier_eval["expected_points"])
                     outcome["scoring_preview"] = tier_eval
+                    settled_meta = self._stamp_settled_meta(task["metadata_json"], now)
                     self._conn.execute(
                         """
                         UPDATE tasks
                         SET status='proved', resolved_module=?, resolved_sha256=?,
-                            resolved_decl=?, canonical_submission_id=?, updated_at=?
+                            resolved_decl=?, canonical_submission_id=?, metadata_json=?, updated_at=?
                         WHERE id=? AND status='open'
                         """,
-                        (sub["module"], entry_sha, decl_name, sub_id, now, task["id"]),
+                        (sub["module"], entry_sha, decl_name, sub_id, settled_meta, now, task["id"]),
                     )
                     self._supersede_pending_hard_flags_locked(task["id"], now)
                     sup_cur = self._conn.execute(
@@ -1596,14 +1609,15 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     if self.three_db_lifecycle is not None and not payload.get("desk_submission_id"):
                         from .three_db import record_native_refutation
                         record_native_refutation(self._conn, task, sub, job_id, entry_sha, now)
+                    settled_meta = self._stamp_settled_meta(task["metadata_json"], now)
                     self._conn.execute(
                         """
                         UPDATE tasks
                         SET status='refuted', resolved_module=?, resolved_sha256=?,
-                            resolved_decl=?, canonical_submission_id=?, updated_at=?
+                            resolved_decl=?, canonical_submission_id=?, metadata_json=?, updated_at=?
                         WHERE id=? AND status='open'
                         """,
-                        (sub["module"], entry_sha, decl_name, sub_id, now, task["id"]),
+                        (sub["module"], entry_sha, decl_name, sub_id, settled_meta, now, task["id"]),
                     )
                     self._supersede_pending_hard_flags_locked(task["id"], now)
                     affected_parents = [
@@ -1724,14 +1738,20 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                             "UPDATE reductions SET state='superseded' WHERE parent_id=? AND id!=? AND state='live'",
                             (parent_id, red_id),
                         )
+                    parent_meta_row = self._conn.execute(
+                        "SELECT metadata_json FROM tasks WHERE id=?", (parent_id,)
+                    ).fetchone()
+                    settled_meta = self._stamp_settled_meta(
+                        parent_meta_row["metadata_json"] if parent_meta_row else "{}", now,
+                    )
                     self._conn.execute(
                         """
                         UPDATE tasks
                         SET status='proved', resolved_module=?, resolved_sha256=?,
-                            resolved_decl=?, canonical_submission_id=?, updated_at=?
+                            resolved_decl=?, canonical_submission_id=?, metadata_json=?, updated_at=?
                         WHERE id=? AND status='open'
                         """,
-                        (asm_mod, sha, decl, sub_ref, now, parent_id),
+                        (asm_mod, sha, decl, sub_ref, settled_meta, now, parent_id),
                     )
                     self._supersede_pending_hard_flags_locked(parent_id, now)
                     outcome["parent_id"] = parent_id
@@ -2281,6 +2301,21 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         rebuild_index = False
         cancelled_result: dict[str, Any] | None = None
         prune_sub_id = ""
+
+        # On cold PG startup, warm the sitewide scoring-points cache BEFORE entering self._tx()
+        # so an accepted prove/refute settlement inside _complete_job_locked never falls back to {}
+        # and awards un-diminished raw points to L2-L4 contributors.
+        if (
+            event_type == "completed"
+            and sub_idx is None
+            and str(payload.get("verdict") or "").strip().lower() == "accepted"
+        ):
+            warm_fn = getattr(self, "_warm_scoring_points_cache", None)
+            if callable(warm_fn):
+                try:
+                    warm_fn()
+                except Exception:
+                    LOG.warning("Pre-tx scoring points warm-up failed", exc_info=True)
 
         # Duplicates and unknown jobs are read-only. A fresh receipt still
         # counts as a write, even when the job is already terminal.

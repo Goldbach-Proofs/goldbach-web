@@ -680,11 +680,16 @@ class SubmissionsMixin:
             and hasattr(getattr(self, "scoring_tier_evaluator", None), "prefetch")
         ):
             pre_handle, pre_uid = None, None
+            skip_prefetch = False
             if auth is not None:
                 verified = verify_contributor_pass(self.secret, auth, now)
                 if verified is not None:
                     pre_uid, pre_handle = verified
-            if not pre_handle:
+                else:
+                    # Invalid/expired contributor pass will fail with 401 inside the tx;
+                    # skip redundant DB lookups and scoring-tier prefetch scans.
+                    skip_prefetch = True
+            if not skip_prefetch and not pre_handle:
                 try:
                     with self.transaction(write=False) as ro_conn:
                         row = ro_conn.execute(
@@ -695,7 +700,18 @@ class SubmissionsMixin:
                         pre_handle, pre_uid = row["handle"], row["github_uid"]
                 except Exception:
                     LOG.warning("Desk scoring-tier pre-lookup failed", exc_info=True)
-            if pre_handle:
+            if not skip_prefetch and pre_handle and pre_uid is None and auth is None and fleet is not None:
+                match = re.fullmatch(r"v1\.([0-9]{1,12})\.[a-f0-9]{64}", fleet)
+                if (
+                    match
+                    and int(match[1]) > now
+                    and hmac.compare_digest(fleet, fleet_pass(self.secret, pre_handle, int(match[1])))
+                ):
+                    try:
+                        pre_uid = self.lookup_uid(pre_handle)
+                    except Exception:
+                        LOG.warning("Desk fleet uid pre-lookup failed", exc_info=True)
+            if not skip_prefetch and pre_handle:
                 prefetched_tier_eval = self._prefetch_scoring_tier(pre_handle, pre_uid)
         with (nullcontext(connection) if connection is not None else self.transaction(write=write)) as conn:
             lease = conn.execute("SELECT * FROM goldbach_leases WHERE token_hash = ?", (digest,)).fetchone()

@@ -25,17 +25,33 @@ class TaskMixin:
             raise StoreError("invalid_points_base", str(exc), status=400) from exc
 
     @staticmethod
+    def _stamp_settled_meta(raw_meta: str | None, settled_at: int | None, *, clear: bool = False) -> str:
+        try:
+            meta = json.loads(raw_meta or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except (TypeError, ValueError):
+            meta = {}
+        if clear:
+            meta.pop("settled_at", None)
+        elif settled_at is not None and int(settled_at) > 0:
+            meta.setdefault("settled_at", int(settled_at))
+        return json.dumps(meta, ensure_ascii=False)
+
+    @staticmethod
     def _calc_task_points(
         points_base: Any,
         opened_at: Any,
         status: str,
         updated_at: Any,
         now: int,
+        *,
+        settled_at: Any = None,
     ) -> int:
         base = int(points_base or 1)
         opened = int(opened_at or now)
         if status != "open":
-            effective_now = int(updated_at or opened)
+            effective_now = int(settled_at or updated_at or opened)
         else:
             effective_now = now
         return max(1, base) + max(0, effective_now - opened) // _task_reads.POINT_STEP_SECONDS
@@ -45,7 +61,24 @@ class TaskMixin:
         keys = row.keys()
         status = row["status"] if "status" in keys else "open"
         updated_at = row["updated_at"] if "updated_at" in keys else None
-        return TaskMixin._calc_task_points(row["points_base"], row["opened_at"], status, updated_at, now)
+        settled_at = None
+        if status != "open":
+            if "_settled_at" in keys and row["_settled_at"]:
+                settled_at = row["_settled_at"]
+            elif "_proof_verified_at" in keys and row["_proof_verified_at"]:
+                settled_at = row["_proof_verified_at"]
+            elif "metadata_json" in keys:
+                raw_meta = row["metadata_json"] or ""
+                if "settled_at" in raw_meta:
+                    try:
+                        val = json.loads(raw_meta).get("settled_at")
+                        if isinstance(val, int) and val > 0:
+                            settled_at = val
+                    except (TypeError, ValueError, AttributeError):
+                        pass
+        return TaskMixin._calc_task_points(
+            row["points_base"], row["opened_at"], status, updated_at, now, settled_at=settled_at,
+        )
 
     @staticmethod
     def _task_readiness(rank: int) -> str:
@@ -776,6 +809,8 @@ class TaskMixin:
                 if "depends_on" in patch and row["origin"] == "seed":
                     meta["deps_overridden"] = True
             now = int(time.time())
+            if row["status"] != "open" and row["updated_at"]:
+                meta.setdefault("settled_at", int(row["updated_at"]))
             reset_opened = (
                 row["status"] == "open"
                 and visibility == "public"
@@ -897,7 +932,7 @@ class TaskMixin:
         with self._tx():
             for tid in clean_ids:
                 row = self._conn.execute(
-                    "SELECT id, desk, visibility, status FROM tasks WHERE id = ?", (tid,)
+                    "SELECT id, desk, visibility, status, updated_at, metadata_json FROM tasks WHERE id = ?", (tid,)
                 ).fetchone()
                 if not row:
                     raise StoreError("task_not_found", f"task {tid!r} not found", status=404)
@@ -914,6 +949,12 @@ class TaskMixin:
                         (vis, now, now, tid),
                     )
                     self._sync_task_opening_locked(row["desk"], tid, now)
+                elif row["status"] != "open" and row["updated_at"]:
+                    meta_json = self._stamp_settled_meta(row["metadata_json"], row["updated_at"])
+                    self._conn.execute(
+                        "UPDATE tasks SET visibility = ?, metadata_json = ?, updated_at = ? WHERE id = ?",
+                        (vis, meta_json, now, tid),
+                    )
                 else:
                     self._conn.execute(
                         "UPDATE tasks SET visibility = ?, updated_at = ? WHERE id = ?",
@@ -946,7 +987,9 @@ class TaskMixin:
         is_admin: bool = False,
     ) -> dict[str, Any]:
         with self._tx():
-            row = self._conn.execute("SELECT status, origin FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            row = self._conn.execute(
+                "SELECT status, origin, updated_at, metadata_json FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
             if not row:
                 raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
             if row["origin"] == "seed" and not is_admin:
@@ -956,9 +999,15 @@ class TaskMixin:
             new_status = "closed" if closed else "open"
             if self.three_db_lifecycle is not None and row["status"] != new_status:
                 self._check_task_idle_locked(task_id)
+            now = int(time.time())
+            meta_json = self._stamp_settled_meta(
+                row["metadata_json"],
+                (row["updated_at"] if row["status"] == "closed" and row["updated_at"] else now) if closed else None,
+                clear=not closed,
+            )
             self._conn.execute(
-                "UPDATE tasks SET status=?, closed_reason=?, updated_at=? WHERE id=?",
-                (new_status, reason if closed else "", int(time.time()), task_id),
+                "UPDATE tasks SET status=?, closed_reason=?, metadata_json=?, updated_at=? WHERE id=?",
+                (new_status, reason if closed else "", meta_json, now, task_id),
             )
             self._audit_locked("task.close" if closed else "task.reopen", actor_handle, task_id, {"reason": reason})
         return self.get_task(task_id, can_view_reserve=True)

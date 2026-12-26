@@ -808,11 +808,20 @@ class CiV4Dispatcher:
         with self._gc_lock:
             if self._stop.is_set() or self._gc_running:
                 return
+            prev_next_gc = self._next_submission_gc_at
             self._gc_running = True
             self._next_submission_gc_at = float("inf")
             gc_thread = threading.Thread(target=_do_gc, name="control-plane-submission-gc", daemon=True)
             self._gc_thread = gc_thread
-        gc_thread.start()
+        try:
+            gc_thread.start()
+        except BaseException:
+            with self._gc_lock:
+                self._gc_running = False
+                if self._gc_thread is gc_thread:
+                    self._gc_thread = None
+                self._next_submission_gc_at = prev_next_gc
+            raise
 
     def run_submission_gc_once(self, *, limit: int = DEFAULT_SUBMISSION_GC_BATCH_LIMIT) -> dict[str, int]:
         """Reclaim disk space from terminal failed submission directories and leftover precompiled artifacts."""

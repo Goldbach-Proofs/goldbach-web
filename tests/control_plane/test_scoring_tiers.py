@@ -801,7 +801,7 @@ class ScoringTiersModeBindingTest(unittest.TestCase):
         import time as _time
         from types import SimpleNamespace
         from unittest.mock import patch
-        from web.control_plane import bridge
+        from deploy.web.control_plane import bridge
 
         class FakeStore:
             def __init__(self):
@@ -875,6 +875,177 @@ class ScoringTiersModeBindingTest(unittest.TestCase):
             query_release.set()
             self.assertTrue(stop_done.wait(timeout=2.0))
             stopper.join(timeout=2.0)
+
+    def test_fleet_submit_resolves_uid_before_prefetch_and_invalid_auth_skips_prefetch(self):
+        import hashlib
+        import time
+
+        from deploy.desk import Desk
+        from deploy.web.desk.protocol import fleet_pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            now = int(time.time())
+            secret = b"fleet-uid-prefetch-secret"
+            stmt = "theorem g : True"
+            gap = {
+                "id": "g",
+                "statement": stmt,
+                "module": "Conjectures.Goldbach.G",
+                "file": "Conjectures/Goldbach/G.lean",
+                "points_base": 50,
+            }
+            desk = Desk(root / "goldbach.sqlite3", [gap], secret, slug="goldbach")
+            token_raw = "a" * 43
+            tok_hash = desk.token_hash(token_raw)
+            with desk.transaction(write=True) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO goldbach_leases(
+                        token_hash, gap, statement_sha256, handle, github_uid,
+                        ip_key, claimed_at, expires_at, absolute_expires_at, kind, target_module
+                    ) VALUES (?, 'g', ?, 'renamed-fleet', NULL, '127.0.0.1', ?, ?, ?, 'prove', ?)
+                    """,
+                    (tok_hash, hashlib.sha256(stmt.encode("utf-8")).hexdigest(), now - 60, now + 3600, now + 7200, gap["module"]),
+                )
+            desk.record_identity(98765, "renamed-fleet", now)
+
+            prefetched: list[tuple[str, int | None]] = []
+
+            def eval_fn(handle, github_uid, raw_points, kind="prove"):
+                raise AssertionError("must use prefetched evaluator")
+
+            def prefetch_fn(handle, github_uid):
+                prefetched.append((handle, github_uid))
+                return lambda raw_points, kind="prove": scoring_tiers.evaluate(
+                    scoring_tiers.default_config(),
+                    user_points=25000 if github_uid == 98765 else 0,
+                    task_raw_points=raw_points,
+                    kind=kind,
+                )
+
+            eval_fn.prefetch = prefetch_fn
+            desk.scoring_tier_evaluator = eval_fn
+
+            # 1) Invalid contributor pass must fail 401 WITHOUT calling prefetch.
+            st_bad, _ = desk.update_lease(
+                "submit",
+                {"source_sha256": "b" * 64},
+                f"Bearer {token_raw}",
+                now,
+                auth="v1.bogus.bad",
+            )
+            self.assertEqual(st_bad, 401)
+            self.assertEqual(prefetched, [])
+
+            # 2) Valid fleet pass on a lease with github_uid=NULL must resolve uid=98765 before prefetch.
+            st_ok, resp_ok = desk.update_lease(
+                "submit",
+                {
+                    "source_sha256": "b" * 64,
+                    "agent": {"model": "claude-opus-4-6", "harness": "claude-code"},
+                },
+                f"Bearer {token_raw}",
+                now,
+                fleet=fleet_pass(secret, "renamed-fleet", now + 3600),
+            )
+            self.assertEqual(st_ok, 200, msg=resp_ok)
+            self.assertEqual(prefetched, [("renamed-fleet", 98765)])
+            self.assertEqual(resp_ok["points"], 0)
+            self.assertTrue(resp_ok["scoring_preview"]["reduced"])
+
+    def test_apply_ci_v4_event_warms_cold_cache_and_stop_drains_foreground_and_handles_start_error(self):
+        from contextlib import closing
+        import os
+        import threading
+        import time as _time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from deploy.web.control_plane import bridge
+        from deploy.web.control_plane.store import PlatformStore
+
+        class FakeStore:
+            def __init__(self):
+                self.three_db_lifecycle = object()
+                self._conn = SimpleNamespace(pg=object())
+                self._tx_thread = None
+                self.contributor_points_fn = None
+                self.desk_scoring_tier_evaluator = None
+                self._stop_scoring_points_refresh = None
+                self._warm_scoring_points_cache = None
+
+        # 1) Foreground cold_miss scan is drained by _stop_scoring_points_refresh
+        store = FakeStore()
+        fg_entered = threading.Event()
+        fg_release = threading.Event()
+
+        def fg_query(_store):
+            fg_entered.set()
+            fg_release.wait(timeout=5.0)
+            return {"alice": 30000.0}, {101: 30000.0}
+
+        with patch.dict(os.environ, {"GOLDBACH_SCORING_POINTS_CACHE_TTL": "30"}), \
+             patch.object(bridge, "_query_three_db_desk_points_maps", side_effect=fg_query):
+            bridge.bind_scoring_tiers(store, {})
+            fg_thread = threading.Thread(target=lambda: store.contributor_points_fn("alice", 101), daemon=True)
+            fg_thread.start()
+            self.assertTrue(fg_entered.wait(timeout=2.0))
+            stop_done = threading.Event()
+            stopper = threading.Thread(
+                target=lambda: (store._stop_scoring_points_refresh(timeout=2.0), stop_done.set()),
+                daemon=True,
+            )
+            stopper.start()
+            _time.sleep(0.05)
+            self.assertFalse(stop_done.is_set())
+            fg_release.set()
+            self.assertTrue(stop_done.wait(timeout=2.0))
+            fg_thread.join(timeout=2.0)
+            stopper.join(timeout=2.0)
+
+        # 2) Thread.start() failure resets refreshing flag instead of wedging forever
+        store2 = FakeStore()
+        calls = {"n": 0}
+
+        def count_query(_store):
+            calls["n"] += 1
+            return {"alice": 1000.0 * calls["n"]}, {}
+
+        with patch.dict(os.environ, {"GOLDBACH_SCORING_POINTS_CACHE_TTL": "0.01"}), \
+             patch.object(bridge, "_query_three_db_desk_points_maps", side_effect=count_query):
+            bridge.bind_scoring_tiers(store2, {})
+            self.assertEqual(store2.contributor_points_fn("alice"), 1000)
+            _time.sleep(0.02)
+            with patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")):
+                with self.assertRaises(RuntimeError):
+                    store2.contributor_points_fn("alice")
+            # Next attempt must NOT be wedged by stale refreshing[0]=True
+            store2.contributor_points_fn("alice")
+            deadline = _time.monotonic() + 2.0
+            while _time.monotonic() < deadline and calls["n"] < 2:
+                _time.sleep(0.02)
+            self.assertGreaterEqual(calls["n"], 2)
+
+        # 3) PlatformStore.apply_ci_v4_event invokes _warm_scoring_points_cache before _tx() on accepted completed events
+        with tempfile.TemporaryDirectory() as tmp, closing(PlatformStore(Path(tmp))) as real_store:
+            warm_events: list[str] = []
+            orig_tx = real_store._tx
+
+            def tracked_tx(*args, **kwargs):
+                warm_events.append("tx")
+                return orig_tx(*args, **kwargs)
+
+            real_store._warm_scoring_points_cache = lambda: warm_events.append("warm")
+            real_store._tx = tracked_tx
+            res = real_store.apply_ci_v4_event({
+                "event_id": "ev-warm-1",
+                "job_id": "nonexistent-job",
+                "event_type": "completed",
+                "verdict": "accepted",
+            })
+            self.assertTrue(res["ok"])
+            self.assertEqual(warm_events[:2], ["warm", "tx"])
 
 
 if __name__ == "__main__":

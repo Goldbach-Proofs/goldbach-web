@@ -318,6 +318,23 @@ class SubmissionGcTests(unittest.TestCase):
         disp._start_submission_gc_async()
         self.assertFalse(disp._gc_running)
 
+    def test_gc_thread_start_failure_restores_gc_state(self):
+        import threading
+        from unittest.mock import patch
+
+        disp = CiV4Dispatcher(
+            self.store,
+            client=CiV4Client(base_url="http://127.0.0.1:1", token="tok"),
+            submission_gc_interval_s=60.0,
+        )
+        before_next = disp._next_submission_gc_at
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("thread limit")):
+            with self.assertRaises(RuntimeError):
+                disp._start_submission_gc_async()
+        self.assertFalse(disp._gc_running)
+        self.assertIsNone(disp._gc_thread)
+        self.assertEqual(disp._next_submission_gc_at, before_next)
+
 
 if __name__ == "__main__":
     unittest.main()

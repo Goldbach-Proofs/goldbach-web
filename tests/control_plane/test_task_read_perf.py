@@ -327,6 +327,72 @@ class CatalogueChecks:
             self.store.list_tasks(sort="bogus")
         self.assertEqual(bad_sort.exception.code, "invalid_sort")
 
+    def test_settled_task_points_stay_frozen_after_metadata_visibility_and_route_edits(self):
+        # Issue #492: editing title/visibility/route of a proved or closed task must NOT inflate points,
+        # and already-corrupted tasks (updated_at > verified_proofs.verified_at) must immediately heal.
+        target_proved = tid(6)  # seeded as status='proved' with verified_proofs row
+        target_closed = tid(8)  # open task we will close, edit, and reopen
+        t0 = NOW - 180 * 104
+        t_proved = NOW
+        t_later = NOW + 180 * 25  # +75 minutes (+25 points if erroneously using updated_at)
+
+        with self.store._tx():
+            db = self.store._conn
+            db.execute(
+                "UPDATE tasks SET points_base=1, opened_at=?, updated_at=?, metadata_json='{}' WHERE id=?",
+                (t0, t_later, target_proved),  # simulate already-corrupted OQ02 where updated_at > verified_at
+            )
+            db.execute(
+                "UPDATE verified_proofs SET verified_at=? WHERE module=(SELECT resolved_module FROM tasks WHERE id=?)",
+                (t_proved, target_proved),
+            )
+            db.execute(
+                "UPDATE tasks SET points_base=1, opened_at=?, updated_at=?, metadata_json='{}' WHERE id=?",
+                (t0, t0, target_closed),
+            )
+
+        # 1) Already-corrupted proved task immediately heals back to 105 across get_task, list_tasks, summary, and hard_flag.
+        detail = self.store.get_task(target_proved, can_view_reserve=True)
+        self.assertEqual(detail["points"], 105)
+        full_list = {t["id"]: t for t in self.store.list_tasks(status="all", limit=200)["tasks"]}
+        summary_list = {t["id"]: t for t in self.store.list_tasks(status="all", summary=True, limit=200)["tasks"]}
+        self.assertEqual(full_list[target_proved]["points"], 105)
+        self.assertEqual(summary_list[target_proved]["points"], 105)
+
+        # Editing plain_statement (title) even further into the future must NOT inflate points.
+        with patch("time.time", return_value=t_later + 180 * 50):
+            updated = self.store.update_task_metadata(
+                target_proved,
+                {"plain_statement": {"zh": "修正标题", "en": "Edited title"}},
+                actor_handle="admin",
+                is_admin=True,
+            )
+        self.assertEqual(updated["points"], 105)
+        self.assertEqual(self.store.get_task(target_proved, can_view_reserve=True)["points"], 105)
+
+        # 2) Closed task without a verified_proofs row freezes at close time across metadata/visibility edits,
+        #    and resumes accruing points if reopened.
+        with patch("time.time", return_value=t_proved):
+            closed = self.store.set_task_closed(
+                target_closed, closed=True, reason="pause", actor_handle="admin", is_admin=True,
+            )
+        self.assertEqual(closed["points"], 105)
+        with patch("time.time", return_value=t_later):
+            edited = self.store.update_task_metadata(
+                target_closed,
+                {"plain_statement": {"zh": "关闭后改标题", "en": "Edited while closed"}},
+                actor_handle="admin",
+                is_admin=True,
+            )
+            self.assertEqual(edited["points"], 105)
+            self.store.set_task_visibility([target_closed], "reserve", actor_handle="admin")
+            self.assertEqual(self.store.get_task(target_closed, can_view_reserve=True)["points"], 105)
+            # Reopening clears settled_at so open points accrue again at t_later (= 130).
+            reopened = self.store.set_task_closed(
+                target_closed, closed=False, reason="resume", actor_handle="admin", is_admin=True,
+            )
+            self.assertEqual(reopened["points"], 130)
+
 class SQLiteCatalogueTests(CatalogueChecks, unittest.TestCase):
     def setUp(self):
         self.clock = self.enterContext(patch("time.time", return_value=NOW))
