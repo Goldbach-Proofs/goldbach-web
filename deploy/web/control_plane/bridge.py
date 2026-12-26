@@ -167,11 +167,13 @@ def ensure_legacy_cut_task_seeded(
         paired = getattr(store, "three_db_lifecycle", None)
         if paired is None or paired.core_path != lifecycle.core_path or paired._workspace != lifecycle._workspace:
             raise ValueError("三库禁止从未绑定的拆题记录补造平台任务")
-        binding = lifecycle.ticket(slug, task_id)
-        if binding["source"] != "cut" or binding["status"] != "open" or binding["closing_event"]:
-            return False
     if desk_obj is None or not task_id or store.task_exists(task_id):
         return False
+    binding: dict[str, Any] | None = None
+    if lifecycle is not None:
+        binding = lifecycle.find_ticket(slug, task_id)
+        if binding is None or binding["source"] != "cut" or binding["status"] != "open" or binding["closing_event"]:
+            return False
     static_gaps = getattr(desk_obj, "gaps", None) or {}
     vmap = verified_imports_map if verified_imports_map is not None else getattr(store, "_baseline_verified_imports", {}) or {}
     try:
@@ -237,8 +239,8 @@ def ensure_legacy_cut_task_seeded(
     now = int(time.time())
     with store._tx():
         if lifecycle is not None:
-            current = lifecycle._task(store._conn, slug, task_id)
-            if (current != binding or tid != task_id or policy.sha256_text(stmt) != current["statement_sha256"]
+            current = lifecycle._find_task(store._conn, slug, task_id)
+            if (current is None or current != binding or tid != task_id or policy.sha256_text(stmt) != current["statement_sha256"]
                     or status != "open" or not store._conn.execute(
                         """SELECT 1 FROM cut_premises p JOIN desk_reductions r USING(desk,run)
                            WHERE p.desk=? AND p.child=? AND r.state='live'""", (slug, tid)).fetchone()):
