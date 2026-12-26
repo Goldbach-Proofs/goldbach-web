@@ -162,10 +162,10 @@ class BoardCache:
             expired = min(expires, time.monotonic() - 0.001)
             self.snapshots[scope] = (expired, data, meta)
 
-    def invalidate(self, desk, *, verdicts=False, desks=None, soft=False):
+    def invalidate(self, desk, *, verdicts=False, desks=None, soft=False, dependent_only=False):
         with self.graph_lock:
             self.global_graph = None
-        self._invalidate_views(desk, verdicts=verdicts, desks=desks, soft=soft)
+        self._invalidate_views(desk, verdicts=verdicts, desks=desks, soft=soft, dependent_only=dependent_only)
 
     def invalidate_rejection(self, desk, desks):
         """An additional rejection changes this desk's history, never its dependency graph."""
@@ -210,8 +210,9 @@ class BoardCache:
         return refs
 
     def _dependent_scopes(self, desk, desks):
+        slug = getattr(desk, "slug", None)
         desk_gaps = getattr(desk, "gaps", None)
-        if not isinstance(desk_gaps, dict):
+        if (slug is not None and desks.get(slug) is not desk) or not isinstance(desk_gaps, dict):
             scopes = list(desks.values())
         else:
             desk_ids = self._scope_gap_ids(desk)
@@ -235,13 +236,18 @@ class BoardCache:
             scopes.append(desk)
         return scopes
 
-    def _invalidate_views(self, desk, *, verdicts, desks, soft):
+    def _invalidate_views(self, desk, *, verdicts, desks, soft, dependent_only=False):
         with self.refresh_lock:
             self.resolved_cache.pop(desk, None)
             self.refuted_cache.pop(desk, None)
             self._scope_refs_cache.pop(desk, None)
             if verdicts and desks:
-                scopes = self._dependent_scopes(desk, desks)
+                if dependent_only:
+                    scopes = self._dependent_scopes(desk, desks)
+                else:
+                    scopes = list(desks.values())
+                    if not any(scope is desk for scope in scopes):
+                        scopes.append(desk)
                 for scope in scopes:
                     self.gen[scope] = self.gen.get(scope, 0) + 1
                     if scope is desk and not soft:
