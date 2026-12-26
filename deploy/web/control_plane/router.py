@@ -393,11 +393,8 @@ class ControlPlane:
         return count
 
     def close(self) -> None:
-        # Drain any running dispatch and background refresh before allowing maintenance to copy the database.
+        # Drain any running dispatch before allowing maintenance to copy the database.
         self.ci_v4_dispatcher.stop(timeout=None)
-        stop_points_refresh = getattr(self.store, "_stop_scoring_points_refresh", None)
-        if callable(stop_points_refresh):
-            stop_points_refresh(timeout=None)
         self.store.close()
 
     @staticmethod
