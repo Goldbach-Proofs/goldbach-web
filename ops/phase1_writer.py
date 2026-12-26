@@ -252,6 +252,8 @@ class Writer:
         self._condition = threading.Condition()
         self._requests = 0
         self._draining = False
+        self.site = None
+        self.stop = None
         self.done = threading.Event()
         self._lock = writer_lock(path.parent, doc['environment'], wait=drain_timeout)
         with timed('writer_lock_wait'):
@@ -266,6 +268,10 @@ class Writer:
                 self.site, self.stop = factory(self.root)
             threading.Thread(target=self._watch, name='phase1-writer', daemon=True).start()
         except BaseException:
+            if self.stop is not None:
+                # Fail closed like _watch(): only release writer.lock if background workers stopped cleanly.
+                self.stop()
+                self.site = self.stop = None
             self._lock.__exit__(None, None, None)
             raise
 

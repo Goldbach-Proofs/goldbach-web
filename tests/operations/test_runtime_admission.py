@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Condition, Event
+import time
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 import weakref
@@ -208,3 +209,61 @@ class AdmissionTests(unittest.TestCase):
         self.assertIsNotNone(w.site)
         self.assertFalse(w.done.is_set())
         w._lock.__exit__.assert_not_called()
+
+    def test_writer_init_stops_application_before_releasing_lock_if_watcher_start_fails(self):
+        lock_ctx = MagicMock()
+        stop_called = []
+
+        def fake_stop():
+            lock_ctx.__exit__.assert_not_called()
+            stop_called.append(True)
+
+        fake_doc = {'environment': 'production'}
+        with patch.object(writer, 'writer_lock', return_value=lock_ctx), \
+             patch.object(writer, 'read_binding', return_value=fake_doc), \
+             patch.object(writer, 'validate_writer', return_value=(Path('/tmp'), ('id',))), \
+             patch.object(writer, 'file_identity', return_value=('id',)), \
+             patch.object(writer.os.path, 'lexists', return_value=False), \
+             patch.object(writer.threading.Thread, 'start', side_effect=RuntimeError('pids_limit')):
+            with self.assertRaisesRegex(RuntimeError, 'pids_limit'):
+                writer.Writer(
+                    Path('/tmp/binding.json'),
+                    fake_doc,
+                    lambda _root: (object(), fake_stop),
+                    lambda *a: None,
+                    lambda: True,
+                )
+        self.assertEqual(stop_called, [True])
+        lock_ctx.__exit__.assert_called_once()
+
+    def test_prepare_standby_rebuilds_when_cached_standby_expired_or_asset_cache_consumed(self):
+        gate = self.gate
+        gate.binding = self.current.path
+        calls = []
+
+        def fake_standby(binding, identity, key_digest):
+            calls.append(len(calls) + 1)
+            gate._asset_cache = ('root', {'k': len(calls)})
+            obj = Mock()
+            obj.expires = time.monotonic() + (180.0 if len(calls) > 1 else -1.0)
+            return obj
+
+        fake_cached = writer.functools.lru_cache(maxsize=1)(fake_standby) if hasattr(writer, 'functools') else __import__('functools').lru_cache(maxsize=1)(fake_standby)
+        gate.standby = fake_cached
+        fake_doc = {'environment': 'production'}
+        with patch.object(writer, 'working_root', return_value=Path('/tmp/work')), \
+             patch.object(writer, 'file_identity', return_value=['id']), \
+             patch.object(writer, 'key_digest', return_value='digest'):
+            # First call returns expired standby -> must automatically clear cache and rebuild
+            s1 = gate.prepare_standby(fake_doc)
+            self.assertEqual(len(calls), 2)
+            self.assertGreater(s1.expires, time.monotonic())
+            # Warm non-expired standby with intact _asset_cache hits cache
+            s2 = gate.prepare_standby(fake_doc)
+            self.assertIs(s2, s1)
+            self.assertEqual(len(calls), 2)
+            # Once _asset_cache is consumed by promotion, subsequent prepare_standby must rebuild
+            gate._asset_cache = None
+            s3 = gate.prepare_standby(fake_doc)
+            self.assertEqual(len(calls), 3)
+            self.assertIsNot(s3, s1)

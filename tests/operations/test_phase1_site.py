@@ -153,6 +153,17 @@ class SiteTests(unittest.TestCase):
                     dict(mode=mode, writes_enabled=flag)]), self.assertRaises(SystemExit):
                 self.site.restart()
 
+    def test_restart_retries_transient_socket_and_boot_errors(self):
+        ok = dict(mode='three-db-readwrite', writes_enabled=True, maintenance=False)
+        with patch.object(self.site, 'health', side_effect=[
+                ok,
+                FileNotFoundError('socket booting'),
+                ConnectionRefusedError('socket not listening'),
+                SystemExit('活动版本健康检查失败'),
+                ok]), patch.object(site.time, 'sleep') as sleep:
+            self.site.restart()
+        self.assertEqual(sleep.call_count, 3)
+
     def test_refuse_unconfirmed_open_before_docker(self):
         with patch.object(site, 'Site') as factory, patch('sys.argv', ['site', 'open']):
             with self.assertRaises(SystemExit):

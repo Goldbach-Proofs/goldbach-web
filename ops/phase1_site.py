@@ -95,19 +95,25 @@ class Site:
               '允许写入', result.get('writes_enabled', '旧版未提供'))
         return result
 
+    RESTART_HEALTH_TIMEOUT_S = 240
+
     def restart(self):
         before = self.health()
         self.active()
         subprocess.run(['docker', 'restart', '--time', '30', self.container], check=True)
-        for _ in range(30):
+        deadline = time.monotonic() + self.RESTART_HEALTH_TIMEOUT_S
+        while True:
+            self.active()
             try:
                 current = self.health()
-                require(all(current.get(k) == before.get(k) for k in ('mode', 'writes_enabled', 'maintenance')),
-                        '重启后服务模式发生变化，请保持停写并检查授权及日志')
-                return
-            except (subprocess.SubprocessError, json.JSONDecodeError):
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError, SystemExit):
+                if time.monotonic() >= deadline:
+                    raise SystemExit('重启后健康检查未通过，请检查活动槽日志')
                 time.sleep(1)
-        raise SystemExit('重启后健康检查未通过，请检查活动槽日志')
+                continue
+            require(all(current.get(k) == before.get(k) for k in ('mode', 'writes_enabled', 'maintenance')),
+                    '重启后服务模式发生变化，请保持停写并检查授权及日志')
+            return
 
     def command(self, args, snapshot, merged):
         # The existing web container has no access to the frozen input paths.
