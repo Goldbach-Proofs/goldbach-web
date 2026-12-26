@@ -211,6 +211,29 @@ class BoardCacheTests(unittest.TestCase):
         self.assertNotIn(other, self.cache.resolved_cache)
         self.assertNotIn(other, self.cache.refuted_cache)
 
+    def test_board_enriches_fresh_descriptors_without_copying_the_desk_twice(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        desk = Desk(folder / "local.sqlite3", [gap("a"), gap("b")], b"test")
+        app = SimpleNamespace(DESK=None, DESKS={}, ZHIHU=SimpleNamespace(public_profiles=lambda names: {}),
+                              BOARD_CACHE=self.cache, RELEASE_SHA="abc", TASK_ROUTE={"a": "first"})
+        original = {key: dict(row) for key, row in desk.gaps.items()}
+        descriptors = []
+        research_gaps = desk.research_gaps
+
+        def capture(*args, **kwargs):
+            for row in research_gaps(*args, **kwargs):
+                descriptors.append(row)
+                yield row
+
+        with patch.object(desk, "research_gaps", capture):
+            rows = board.research_status(app, desk, board=True, index=True)["gaps"]
+        self.assertEqual([row["id"] for row in rows], ["a", "b"])
+        self.assertEqual([row["route_id"] for row in rows], ["first", "unclassified"])
+        for row, descriptor in zip(rows, descriptors, strict=True):
+            self.assertIs(row, descriptor)
+            self.assertIsNot(row, desk.gaps[row["id"]])
+        self.assertEqual(desk.gaps, original)
+
     def test_prefetch_precedes_local_read_and_profiles_are_batched(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         desk = Desk(folder / "local.sqlite3", [gap("a")], b"test")

@@ -7,10 +7,11 @@ import sqlite3
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from deploy.web import dep_overlay
+from deploy.web import core_postgres, dep_overlay
 from deploy.web.dep_overlay import empty_overlay
+from ops import phase1_assets
 from ops.phase1_assets import validate_assets
 
 
@@ -253,6 +254,114 @@ class WriterAssetTests(unittest.TestCase):
             validate_assets('production', self.state, self.work, self.catalogue, asset_cache=cache)
         conj.unlink()
         moved_file.rename(conj)
+
+    def test_manifest_batches_share_files_and_close_the_snapshot_before_io(self):
+        limit = phase1_assets._ASSET_BATCH_SIZE
+        shared = json.loads(self.manifest)[0]
+        rows = []
+        for i in range(limit):
+            name = f'lean/Part{i}.lean'
+            (self.cp / 'proofs' / name).write_bytes(b'x')
+            rows.append((name, sha(b'x'), json.dumps([shared, dict(shared, path=name)])))
+        with self.db:
+            self.db.executemany('INSERT INTO verified_proofs VALUES (?,?,?)', rows)
+
+        # Exercise the PG adapter's cursor contract against the same offline snapshot.
+        source = sqlite3.connect(self.core.as_uri() + '?mode=ro', uri=True)
+        self.addCleanup(source.close)
+        cursors = []
+
+        def execute(sql):
+            if cursors:
+                cursors[-1].close.assert_called_once()
+            raw = source.execute(sql)
+            if raw.description is None:
+                return raw
+
+            cursor = Mock(wraps=raw, spec=['fetchmany', 'close'])
+            cursors.append(cursor)
+            return cursor
+
+        db = Mock(wraps=source)
+        db.execute.side_effect = execute
+        verify_path = phase1_assets._DirChecker.verify_path
+
+        def after_close(checker, relative):
+            db.close.assert_called_once()
+            return verify_path(checker, relative)
+
+        with patch.object(core_postgres, 'connect', return_value=db) as connect, \
+             patch.object(phase1_assets._DirChecker, 'verify_path', after_close), \
+             patch.object(phase1_assets, '_verify_file', wraps=phase1_assets._verify_file) as verify:
+            self.check()
+        connect.assert_called_once_with(self.core, read_only=True)
+        self.assertEqual(len(cursors), 2)
+        cursors[-1].close.assert_called_once()
+        for cursor in cursors:
+            for call in cursor.fetchmany.call_args_list:
+                self.assertTrue(0 < call.args[0] <= limit)
+        # X is shared across proof manifests, but the pending X has its own root.
+        self.assertCountEqual([call.args[0] for call in verify.call_args_list], [
+            'control-plane/proofs/lean/X.lean', 'control-plane/submissions/sub_1/lean/X.lean',
+            *('control-plane/proofs/' + name for name, _, _ in rows),
+        ])
+
+        # A conflicting reference in the next batch must not be hidden by deduplication.
+        name, _, manifest = rows[-1]
+        for change in ({'bytes': 2}, {'sha256': sha(b'y')}):
+            with self.subTest(change=change):
+                files = json.loads(manifest)
+                files[0].update(change)
+                with self.db:
+                    self.db.execute('UPDATE verified_proofs SET files_json=? WHERE entry_file=?',
+                                    (json.dumps(files), name))
+                with self.assertRaisesRegex(ValueError, 'digest mismatch: .*X[.]lean'):
+                    self.check()
+
+    def test_parallel_batches_bound_outstanding_files_and_publish_only_on_success(self):
+        limit = phase1_assets._ASSET_BATCH_SIZE
+        folder = self.cp / 'proofs/lean/Conjectures'
+        folder.mkdir()
+        files = json.loads(self.manifest)
+        for i in range(2 * limit):
+            path = folder / f'Part{i}.lean'
+            path.write_bytes(b'x')
+            files.append(dict(path='lean/Conjectures/' + path.name, bytes=1, sha256=sha(b'x')))
+        with self.db:
+            self.db.execute('UPDATE verified_proofs SET files_json=?', (json.dumps(files),))
+
+        # Count submitted results not yet consumed, even if a worker finishes immediately.
+        submitted = consumed = peak = 0
+
+        def consume(results):
+            nonlocal consumed
+            for result in results:
+                consumed += 1
+                yield result
+
+        class MeasuredPool(phase1_assets.ThreadPoolExecutor):
+            def submit(self, *args, **kwargs):
+                nonlocal submitted, peak
+                submitted += 1
+                peak = max(peak, submitted - consumed)
+                return super().submit(*args, **kwargs)
+
+            def map(self, *args, **kwargs):
+                return consume(super().map(*args, **kwargs))
+
+        # A same-size failure in the final pending file must discard both staged caches.
+        self.sub.write_bytes(b'y')
+        cache = {('other', 'untouched'): None}
+        future_ns = time.time_ns() + 10_000_000_000
+        with patch.object(phase1_assets, 'ThreadPoolExecutor', MeasuredPool), \
+             patch('ops.phase1_assets.time.time_ns', return_value=future_ns), \
+             patch.object(dep_overlay, 'cache_runtime_proof_imports_batch') as publish:
+            with self.assertRaisesRegex(ValueError, 'digest mismatch: .*submissions/sub_1/'):
+                validate_assets('production', self.state, self.work, self.catalogue, asset_cache=cache)
+            self.assertEqual(cache, {('other', 'untouched'): None})
+            publish.assert_not_called()
+        self.assertEqual(consumed, len(files))
+        self.assertLessEqual(peak, limit)
 
     def test_parallel_asset_validation_and_dep_overlay_priming(self):
         from types import SimpleNamespace

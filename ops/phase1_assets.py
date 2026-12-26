@@ -1,8 +1,9 @@
 """Check the external inputs needed by an offline, production writer."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 import errno
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import stat
 import time
 
 _ASSET_READ_CHUNK = 1024 * 1024
+_ASSET_BATCH_SIZE = 64
 _PARALLEL_FILE_THRESHOLD = 32
 _RACY_FILE_WINDOW_NS = 2_000_000_000
 _PROOF_IMPORT_PREFIX = 'control-plane/proofs/'
@@ -43,10 +45,9 @@ class _DirChecker:
         self._verified = set()
 
     def verify_path(self, relative: str) -> Path:
+        # Manifest components were validated before indexing. Keep directory
+        # checks on the submitting thread, after closing the source database.
         parts = relative.split('/')
-        for part in parts:
-            _require(part not in ('', '.', '..') and '\\' not in part and '\0' not in part,
-                     'Unsafe asset path')
         path = self.root
         if '' not in self._verified:
             _require(stat.S_ISDIR(path.lstat().st_mode), 'Unsafe asset directory')
@@ -85,10 +86,12 @@ def _check_catalogue(catalogue):
     _require(isinstance(modules, dict) and all(
         k and isinstance(v, str) and re.fullmatch('[0-9a-f]{64}', v) for k, v in modules.items()
     ), 'Invalid verified-imports.json')
+    del imports, modules
     openings = json.loads(_regular(catalogue, 'openings.json').read_bytes())
     _require(isinstance(openings, dict) and all(
         k and type(v) is int and v >= 0 for k, v in openings.items()
     ), 'Invalid openings.json')
+    del openings
     overlay = json.loads(_regular(catalogue, 'dependency-overlay.json').read_bytes())
     _require(isinstance(overlay, dict) and type(overlay.get('version')) is int
              and overlay['version'] in supported
@@ -96,14 +99,15 @@ def _check_catalogue(catalogue):
              'Invalid or mismatched dependency-overlay.json')
 
 
-def _parse_manifest(dir_checker, prefix, manifest, entry_file, *, pending=False):
+def _parse_manifest(prefix, manifest, entry_file, *, pending=False):
     # Only queued verification bundles may contain precompiled companions.
     suffixes = ('.lean', '.olean', '.olean.server', '.olean.private') if pending else ('.lean',)
     _require(isinstance(entry_file, str) and entry_file.endswith('.lean'), 'Invalid Lean entry file')
     records = json.loads(manifest)
     _require(isinstance(records, list) and records, 'Missing file manifest')
     files = {}
-    for item in records:
+    while records:
+        item = records.pop()
         _require(isinstance(item, dict), 'Invalid file manifest')
         name, size, digest = item.get('path'), item.get('bytes'), item.get('sha256')
         _require(isinstance(name, str) and name.startswith('lean/') and name.endswith(suffixes)
@@ -111,8 +115,10 @@ def _parse_manifest(dir_checker, prefix, manifest, entry_file, *, pending=False)
                  and isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest),
                  'Invalid file manifest entry')
         relative = prefix + '/' + name
-        path = dir_checker.verify_path(relative)
-        files[name] = (relative, path, size, digest)
+        for part in relative.split('/'):
+            _require(part not in ('', '.', '..') and '\\' not in part and '\0' not in part,
+                     'Unsafe asset path')
+        files[name] = (relative, size, digest)
     _require(entry_file in files, 'Entry file missing from manifest')
     if pending:
         # Mirror PlatformStore.create_submission. Never load or execute attachments.
@@ -126,6 +132,54 @@ def _parse_manifest(dir_checker, prefix, manifest, entry_file, *, pending=False)
                     expected.update(pair)
             _require(attachments == expected, 'Invalid precompiled attachment set')
     return files
+
+
+def _manifest_rows(db, sql):
+    # Bound the Python rows retained by both sqlite3 and the PostgreSQL adapter.
+    # The latter uses a client-side cursor, so release each result before the next query.
+    with closing(db.execute(sql)) as cursor:
+        while rows := cursor.fetchmany(_ASSET_BATCH_SIZE):
+            yield from rows
+
+
+def _index_files(targets, files, *, pending):
+    for relative, size, digest in files.values():
+        expected = (size, digest, pending)
+        # Verified proofs and pending submissions have disjoint prefixes. Every
+        # reference to a shared path must agree before one read can validate all.
+        _require(targets.setdefault(relative, expected) == expected,
+                 'Asset size or digest mismatch: ' + relative)
+
+
+def _load_targets(db):
+    """Keep one expectation per unique path. No filesystem lookups during the read transaction."""
+    targets = {}
+    for entry, digest, manifest in _manifest_rows(db,
+            'SELECT entry_file,entry_sha256,files_json FROM verified_proofs'):
+        files = _parse_manifest('control-plane/proofs', manifest, entry)
+        _require(files[entry][2] == digest, 'Verified proof entry digest mismatch')
+        _index_files(targets, files, pending=False)
+
+    # Either side of a pending verification can refer to a live bundle.
+    # Assembly and statement jobs carry their sources in the DB itself.
+    for sid, entry, manifest, count, size, digest in _manifest_rows(db, """
+            WITH pending AS (
+                SELECT id FROM submissions WHERE state IN ('queued','running')
+                UNION
+                SELECT target_id FROM jobs WHERE kind='verify' AND state IN ('queued','running')
+            )
+            SELECT s.id,s.entry_file,s.files_json,s.file_count,s.total_bytes,s.bundle_sha256
+            FROM pending p LEFT JOIN submissions s ON s.id=p.id"""):
+        _require(isinstance(sid, str) and '/' not in sid, 'Missing or invalid pending submission')
+        files = _parse_manifest('control-plane/submissions/' + sid, manifest, entry, pending=True)
+        # Same canonical byte stream as PlatformStore.create_submission.
+        bundle = hashlib.sha256()
+        for name in sorted(files):
+            bundle.update(f'{name}\0{files[name][2]}\n'.encode('utf-8'))
+        _require(len(files) == count and sum(f[1] for f in files.values()) == size
+                 and bundle.hexdigest() == digest, 'Pending submission bundle mismatch')
+        _index_files(targets, files, pending=True)
+    return targets
 
 
 def _verify_file(relative, path, is_pending, state_key, asset_cache, now_ns, parse_prefix, max_blob_bytes):
@@ -215,89 +269,43 @@ def validate_assets(env: str, state: Path, work: Path, catalogue: Path, *, asset
     with closing(pg or sqlite3.connect(core.absolute().as_uri() + '?mode=ro', uri=True)) as db:
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
-        verified_rows = list(db.execute(
-            'SELECT entry_file,entry_sha256,files_json FROM verified_proofs'))
-        pending_rows = list(db.execute("""
-            WITH pending AS (
-                SELECT id FROM submissions WHERE state IN ('queued','running')
-                UNION
-                SELECT target_id FROM jobs WHERE kind='verify' AND state IN ('queued','running')
-            )
-            SELECT s.id,s.entry_file,s.files_json,s.file_count,s.total_bytes,s.bundle_sha256
-            FROM pending p LEFT JOIN submissions s ON s.id=p.id"""))
-
-    dir_checker = _DirChecker(state)
-    targets = {}
-    verified_checks = []
-    for entry, digest, manifest in verified_rows:
-        files = _parse_manifest(dir_checker, 'control-plane/proofs', manifest, entry, pending=False)
-        for relative, path, _size, _digest in files.values():
-            if relative not in targets:
-                targets[relative] = (path, False)
-        verified_checks.append((entry, digest, files))
-
-    pending_checks = []
-    # Either side of a pending verification can refer to a live bundle.
-    # Assembly and statement jobs carry their sources in the DB itself.
-    for sid, entry, manifest, count, size, digest in pending_rows:
-        _require(isinstance(sid, str) and '/' not in sid, 'Missing or invalid pending submission')
-        files = _parse_manifest(dir_checker, 'control-plane/submissions/' + sid, manifest, entry, pending=True)
-        for relative, path, _size, _digest in files.values():
-            existing = targets.get(relative)
-            if existing is None:
-                targets[relative] = (path, True)
-            elif not existing[1]:
-                targets[relative] = (existing[0], True)
-        pending_checks.append((count, size, digest, files))
+        targets = _load_targets(db)
 
     dep_overlay = _dep_overlay_module() if asset_cache is not None else None
     parse_prefix = dep_overlay.parse_lean_imports_bytes_prefix if dep_overlay is not None else None
     max_blob_bytes = dep_overlay.MAX_BLOB_BYTES if dep_overlay is not None else 0
     state_key = str(state.resolve()) if asset_cache is not None else ''
     now_ns = time.time_ns()
-
-    target_items = list(targets.items())
+    dir_checker = _DirChecker(state)
 
     def _run_one(item):
-        relative, (path, is_pending) = item
-        return _verify_file(
-            relative, path, is_pending, state_key, asset_cache, now_ns, parse_prefix, max_blob_bytes
+        relative, path, (size, digest, pending) = item
+        _, measured, cache_entry, import_entry = _verify_file(
+            relative, path, pending, state_key, asset_cache, now_ns, parse_prefix, max_blob_bytes
         )
+        _require(measured == (size, digest), 'Asset size or digest mismatch: ' + relative)
+        return relative, cache_entry, import_entry
 
-    if len(target_items) >= _PARALLEL_FILE_THRESHOLD:
-        workers = min(8, max(2, os.cpu_count() or 4))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(_run_one, target_items))
-    else:
-        results = [_run_one(item) for item in target_items]
-
-    checked = {}
-    new_cache_entries = []
+    # Python 3.13 Executor.map submits the entire iterable eagerly. Bound both
+    # the Path objects and futures, and consume each batch before submitting more.
+    workers = min(8, max(2, os.cpu_count() or 4))
+    parallel = len(targets) >= _PARALLEL_FILE_THRESHOLD
+    items = ((rel, dir_checker.verify_path(rel), expected) for rel, expected in targets.items())
+    new_cache_entries = {}
     import_entries = []
-    for relative, measured, cache_entry, import_entry in results:
-        checked[relative] = measured
-        if cache_entry is not None:
-            new_cache_entries.append(((state_key, relative), cache_entry))
-        if import_entry is not None:
-            import_entries.append(import_entry)
+    with ThreadPoolExecutor(max_workers=workers) if parallel else nullcontext() as pool:
+        run = pool.map if pool is not None else map
+        while batch := list(islice(items, _ASSET_BATCH_SIZE)):
+            for relative, cache_entry, import_entry in run(_run_one, batch):
+                if cache_entry is not None:
+                    new_cache_entries[(state_key, relative)] = cache_entry
+                if import_entry is not None:
+                    import_entries.append(import_entry)
 
-    for entry, digest, files in verified_checks:
-        for _name, (relative, _path, size, expected_digest) in files.items():
-            _require(checked[relative] == (size, expected_digest), 'Asset size or digest mismatch: ' + relative)
-        _require(files[entry][3] == digest, 'Verified proof entry digest mismatch')
-
-    for count, size, digest, files in pending_checks:
-        for _name, (relative, _path, fsize, expected_digest) in files.items():
-            _require(checked[relative] == (fsize, expected_digest), 'Asset size or digest mismatch: ' + relative)
-        # Same canonical byte stream as PlatformStore.create_submission.
-        bundle = hashlib.sha256()
-        for name in sorted(files):
-            bundle.update(f'{name}\0{files[name][3]}\n'.encode('utf-8'))
-        _require(len(files) == count and sum(f[2] for f in files.values()) == size
-                 and bundle.hexdigest() == digest, 'Pending submission bundle mismatch')
-
-    if asset_cache is not None and new_cache_entries:
-        for key, entry in new_cache_entries:
-            asset_cache[key] = entry
+    # Publish only after every manifest and every file has passed.
+    del targets, dir_checker
+    if asset_cache is not None:
+        asset_cache.update(new_cache_entries)
+    del new_cache_entries
     if dep_overlay is not None and import_entries:
         dep_overlay.cache_runtime_proof_imports_batch(state / 'control-plane/proofs', import_entries, now_ns=now_ns)

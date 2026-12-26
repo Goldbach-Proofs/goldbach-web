@@ -290,18 +290,29 @@ class Writer:
                 self._condition.wait_for(lambda: self._requests == 0)
         with timed('background_stop'):
             self.stop()
+        # The gate can keep this Writer until its replacement has fully started.
+        # Drop both owners of the retired application before handing off the lock.
+        self.site = self.stop = None
         self._lock.__exit__(None, None, None)
         self.done.set()
 
     def __call__(self, *args):
-        return self._dispatch(self.site, self.closed, *args)
+        return self._dispatch(self._serve, self.closed, *args)
+
+    def _serve(self, *args):
+        # Only take an application reference after admission. A late request may
+        # still be validating its files when the watcher finishes draining.
+        return self.site(*args)
 
     def warm_board(self):
         # Count this read as admitted work so shutdown cannot close its DB mid-build.
+        self._dispatch(self._warm_board, lambda: None)
+
+    def _warm_board(self):
         warm = getattr(self.site, 'warm_board', None)
         if warm is not None:
             with timed('board_warmup'):
-                self._dispatch(warm, lambda: None)
+                warm()
 
     def _dispatch(self, serve, closed, *args):
         # File checks can block. Let independent readers validate concurrently,
