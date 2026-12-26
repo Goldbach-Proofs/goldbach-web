@@ -212,6 +212,59 @@ print(json.dumps({"gap": gap, "zh": share_card_payload(DESK, identity, "zh"),
             self.assertEqual(overview_calls, [3, 3])
             self.assertEqual(refreshed["overview"]["accepted"], 301)
 
+    def test_share_card_uses_site_rankings_callback_without_calling_per_desk_rankings(self):
+        from deploy.web import board, share
+
+        cache = board.BoardCache()
+        site_calls = []
+
+        def fail_rankings(_cache, desk):
+            raise AssertionError(f"per-desk rankings_snapshot should not be called for desk {desk}")
+
+        def site_rankings(public):
+            site_calls.append(len(public))
+            return (
+                {
+                    "alice": {"points": 120, "accepted": 3, "latest": 50, "desks": 1},
+                    "bob": {"points": 200, "accepted": 4, "latest": 40, "desks": 2},
+                },
+                {"alice": (1,)},
+            )
+
+        def snap(desk):
+            return {
+                "counts": {"published": 1, "accepted": 1},
+                "gaps": [{"id": f"G-{desk}", "battle_rating": {"rarity": "SSR", "power": 64, "projected": False}}],
+            }
+
+        def top(desk, handle, lang):
+            return [{"id": f"G-{desk}", "points": 120, "finished_at": 50}]
+
+        alice = {"handle": "alice", "name": "Alice", "avatar_url": "", "github_id": 77}
+        with patch.object(share, "rankings_snapshot", fail_rankings), patch.object(share, "share_top_lemmas", top):
+            card = share.share_card_payload(
+                cache,
+                [(1, "Alpha"), (2, "Beta")],
+                snap,
+                alice,
+                "en",
+                overview_counts=lambda _pub: {"published": 20, "accepted": 10},
+                site_rankings=site_rankings,
+            )
+            card2 = share.share_card_payload(
+                cache,
+                [(1, "甲"), (2, "乙")],
+                snap,
+                alice,
+                "zh",
+                overview_counts=lambda _pub: {"published": 20, "accepted": 10},
+                site_rankings=site_rankings,
+            )
+        self.assertEqual(site_calls, [2])
+        self.assertEqual([cell["value"] for cell in card["stats"]], ["2", "120", "3"])
+        self.assertEqual(card["lemmas"][0]["desk"], "Alpha")
+        self.assertEqual(card2["lemmas"][0]["desk"], "甲")
+
     def test_share_top_lemmas_orders_by_points_then_finished_at(self):
         from deploy.desk import Desk
         from deploy.web.share import share_top_lemmas

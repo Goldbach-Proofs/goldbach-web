@@ -404,6 +404,48 @@ class SQLiteReaderTests(unittest.TestCase):
         self.assertEqual(page["total"], 1)
         self.assertEqual(page["tasks"], [])
 
+    def test_three_db_share_rankings_aggregates_core_and_activity(self):
+        from types import SimpleNamespace
+        from deploy.web import share
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        work = root / "work"
+        work.mkdir()
+        raw_copy(work)
+        now = int(NOW)
+        with closing(sqlite3.connect(work / "goldbach.sqlite3")) as db, db:
+            db.execute(
+                """
+                INSERT INTO goldbach_leases(
+                    desk, lease_seq, token_hash, gap, statement_sha256, handle, github_uid,
+                    ip_key, claimed_at, expires_at, absolute_expires_at, pr, head, kind,
+                    target_module, submitted_at, run_id, finished_at, verdict, points
+                ) VALUES ('goldbach', 101, 'tok-share-1', 'hist-g', 'sha', 'Alice', 77, 'ip', ?, ?, ?, 0, 'aa',
+                          'prove', 'M', ?, 101, ?, 'ACCEPTED', 45)
+                """,
+                (now - 300, now, now, now - 200, now - 100),
+            )
+        with closing(sqlite3.connect(work / "activity.sqlite3")) as act, act:
+            act.execute(
+                """
+                INSERT INTO display_heartbeat_credits(
+                    desk, lease_id, hour_index, github_uid, handle, gap, points, credited_at
+                ) VALUES ('erdos', 99, 1, 77, 'Alice', 'hist-e', 5, ?)
+                """,
+                (now - 50,),
+            )
+        bootstrap(work)
+        store = self.enterContext(closing(PlatformStore(root / "vault", three_db_dir=work)))
+        with patch("time.time", return_value=NOW):
+            totals, accepted_desks = share.three_db_share_rankings(
+                store,
+                [(SimpleNamespace(slug="goldbach"), "Goldbach"), (SimpleNamespace(slug="erdos"), "Erdos")],
+            )
+        self.assertEqual(totals["alice"]["points"], 50.0)
+        self.assertEqual(totals["alice"]["accepted"], 1)
+        self.assertEqual(totals["alice"]["desks"], 2)
+        self.assertEqual([d.slug for d in accepted_desks["alice"]], ["goldbach"])
+
 
 @unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL database")
 class PostgresCatalogueTests(CatalogueChecks, unittest.TestCase):
@@ -425,6 +467,52 @@ class PostgresCatalogueTests(CatalogueChecks, unittest.TestCase):
         self.other = self.enterContext(closing(psycopg.connect(pg.TEST_DSN, autocommit=True)))
         self.other.execute(f"SET search_path TO {ident(self.schema)}")
         self.clock = self.enterContext(patch("time.time", return_value=NOW))
+
+    def test_postgres_three_db_share_rankings_and_scoring_caches(self):
+        from types import SimpleNamespace
+        from deploy.web import share
+        from deploy.web.control_plane import scoring_tiers
+
+        now = int(NOW)
+        row = self.store._conn.execute(
+            "SELECT statement_sha256, task_rev FROM tasks WHERE id=?", (tid(4),)
+        ).fetchone()
+        with self.store._tx():
+            self.store._conn.execute(
+                "INSERT OR IGNORE INTO goldbach_task_openings(desk, gap, opened_at) VALUES ('goldbach', ?, ?)",
+                (tid(4), now - 600),
+            )
+            self.store._conn.execute(
+                """
+                INSERT INTO goldbach_leases(
+                    desk, lease_seq, token_hash, gap, statement_sha256, task_rev, handle, github_uid,
+                    ip_key, claimed_at, expires_at, absolute_expires_at, pr, head, kind,
+                    target_module, submitted_at, run_id, finished_at, verdict, points
+                ) VALUES ('goldbach', 201, 'tok-pg-share-1', ?, ?, ?, 'Alice', 77, 'ip', ?, ?, ?, 0, 'aa',
+                          'prove', 'M', ?, 201, ?, 'ACCEPTED', 80)
+                """,
+                (tid(4), row["statement_sha256"], row["task_rev"], now - 300, now, now, now - 200, now - 100),
+            )
+        totals, accepted_desks = share.three_db_share_rankings(
+            self.store,
+            [(SimpleNamespace(slug="goldbach"), "Goldbach"), (SimpleNamespace(slug="erdos"), "Erdos")],
+        )
+        self.assertEqual(totals["alice"]["points"], 80.0)
+        self.assertEqual(totals["alice"]["accepted"], 1)
+        self.assertEqual([d.slug for d in accepted_desks["alice"]], ["goldbach"])
+
+        # Scoring tier evaluation caches config & CP points on PostgreSQL and invalidates on save_settings.
+        ev1 = scoring_tiers.evaluate_for_store(self.store, handle="alice", task_raw_points=50, kind="prove")
+        self.assertTrue(ev1["enabled"])
+        with patch.object(scoring_tiers, "get_config_on_conn", side_effect=AssertionError("should hit config cache")), \
+             patch.object(self.store, "_cp_contributor_points_on_conn", side_effect=AssertionError("should hit cp points cache")):
+            ev2 = scoring_tiers.evaluate_for_store(self.store, handle="alice", task_raw_points=50, kind="prove")
+        self.assertEqual(ev2, ev1)
+        cfg = scoring_tiers.default_config()
+        cfg["enabled"] = False
+        scoring_tiers.save_settings(self.store, payload=cfg, actor_handle="admin", note="disable")
+        ev3 = scoring_tiers.evaluate_for_store(self.store, handle="alice", task_raw_points=50, kind="prove")
+        self.assertFalse(ev3["enabled"])
 
 
 if __name__ == "__main__":
