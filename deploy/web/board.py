@@ -740,7 +740,9 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                 (row["target"], row["version"]): {key: row[key] for key in pool_fields}
                 for row in pool_cursor.execute("SELECT * FROM public_reward_pools")
             }
-            descriptors = list(desk.research_gaps(conn, **options))
+            # research_gaps yields fresh dictionaries. Enrich them in place so a
+            # refresh never holds a second set of rows alongside the old snapshot.
+            gaps = list(desk.research_gaps(conn, **options))
             cp_proved = set()
             if merged:
                 raw_conn = getattr(conn, "_db", None)
@@ -753,13 +755,13 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                         )
                     }
             refuted_ids = {
-                g["id"] for g in descriptors
+                g["id"] for g in gaps
                 if isinstance(g.get("refutation"), dict) and g["refutation"].get("status") == "verified"
             }
             settled = {key for key, (_, proved) in latest.items() if proved}
             settled.update(cp_proved)
             settled.update(
-                g["id"] for g in descriptors
+                g["id"] for g in gaps
                 if g.get("assembly") or g["id"] in refuted_ids
             )
             resolved = desk.resolution_group(settled)
@@ -769,7 +771,7 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                     cache.resolved_cache[desk] = (ttl, resolved)
                     cache.refuted_cache[desk] = (ttl, refuted_ids)
             now = int(time.time())
-            for gap in descriptors:
+            for gap in gaps:
                 key = gap["id"]
                 result, proved = latest.get(key, (None, False))
                 proved = proved or bool(gap.get("assembly")) or (key in cp_proved)
@@ -793,8 +795,7 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                         }
                     else:
                         hf = None
-                gaps.append({
-                    **gap,
+                gap.update({
                     "latest": result,
                     "proved": proved,
                     "points": points,
