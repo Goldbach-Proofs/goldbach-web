@@ -131,6 +131,11 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._overview_cache: dict[str, tuple[float, tuple, dict[str, Any]]] = {}
         self._battle_topology_lock = threading.Lock()
         self._battle_topology_cache: dict[str, tuple[tuple, tuple]] = {}
+        self._scoring_cache_lock = threading.Lock()
+        self._scoring_tiers_cache: tuple[float, dict[str, Any], dict[str, Any]] | None = None
+        self._cp_points_cache: dict[str, tuple[float, int]] = {}
+        self._cp_impact_totals_cache: tuple[float, dict[str, Any]] | None = None
+        self._catalogue_features_ready: bool = False
         self._rating_board = RatingBoard()
         self._write_epoch: int = 0
         # isolation_level=None => autocommit mode so every transaction is explicitly BEGIN IMMEDIATE / COMMIT / ROLLBACK
@@ -208,6 +213,10 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._overview_cache = {}
         with self._battle_topology_lock:
             self._battle_topology_cache.clear()
+        with self._scoring_cache_lock:
+            self._scoring_tiers_cache = None
+            self._cp_points_cache.clear()
+            self._cp_impact_totals_cache = None
 
     @contextmanager
     def _read_core(self, *, short: bool = False):
@@ -2813,7 +2822,16 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 out.append(row_out)
             return out
 
-    def _cp_contributor_points_on_conn(self, db: Any, handle: str) -> int:
+    def _scoring_cache_ttl(self) -> float:
+        raw = os.getenv("GOLDBACH_SCORING_POINTS_CACHE_TTL")
+        if raw is not None and raw.strip() != "":
+            try:
+                return max(0.0, float(raw))
+            except ValueError:
+                pass
+        return 30.0 if getattr(self._conn, "pg", None) is not None else 0.0
+
+    def _cp_contributor_points_on_conn(self, db: Any, handle: str, *, impact_totals: dict[str, Any] | None = None) -> int:
         from fractions import Fraction
 
         norm = str(handle or "").strip().lower()
@@ -2828,7 +2846,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             (norm,),
         ).fetchone()
         pts = Fraction(int(row["pts"] or 0) if row else 0)
-        if _conn_has_hard_flag_tables(db):
+        if getattr(self, "_catalogue_features_ready", False) or _conn_has_hard_flag_tables(db):
             hf_row = db.execute(
                 """
                 SELECT COALESCE(SUM(points_awarded), 0) AS pts
@@ -2838,7 +2856,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 (norm,),
             ).fetchone()
             pts += Fraction(int(hf_row["pts"] or 0) if hf_row else 0)
-        imp = impact_score.handle_totals(db, int(time.time())).get(norm)
+        totals = impact_score.handle_totals(db, int(time.time())) if impact_totals is None else impact_totals
+        imp = totals.get(norm)
         if imp is not None:
             pts += Fraction(imp["total"])
         return max(0, int(pts))
@@ -2855,8 +2874,43 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         return max(cp_pts, desk_pts)
 
     def get_contributor_total_points(self, *, handle: str = "", github_uid: int | None = None) -> int:
-        with self._read_core(short=True) as db:
-            cp_pts = self._cp_contributor_points_on_conn(db, handle)
+        norm = str(handle or "").strip().lower()
+        ttl = self._scoring_cache_ttl() if self._tx_thread != threading.get_ident() else 0.0
+        cp_pts: int | None = None
+        if norm and ttl > 0.0:
+            now_mono = time.monotonic()
+            with self._scoring_cache_lock:
+                cached = self._cp_points_cache.get(norm)
+                if cached is not None and now_mono < cached[0]:
+                    cp_pts = cached[1]
+        if cp_pts is None:
+            if not norm:
+                cp_pts = 0
+            elif ttl > 0.0:
+                now_mono = time.monotonic()
+                impact_totals = None
+                with self._scoring_cache_lock:
+                    imp_cached = self._cp_impact_totals_cache
+                    if imp_cached is not None and now_mono < imp_cached[0]:
+                        impact_totals = imp_cached[1]
+                start_epoch = self._write_epoch
+                with self._read_core(short=True) as db:
+                    if impact_totals is None:
+                        impact_totals = impact_score.handle_totals(db, int(time.time()))
+                        done_mono = time.monotonic()
+                        with self._scoring_cache_lock:
+                            if self._write_epoch == start_epoch:
+                                self._cp_impact_totals_cache = (done_mono + ttl, impact_totals)
+                    cp_pts = self._cp_contributor_points_on_conn(db, norm, impact_totals=impact_totals)
+                done_mono = time.monotonic()
+                with self._scoring_cache_lock:
+                    if self._write_epoch == start_epoch:
+                        if len(self._cp_points_cache) >= 4096:
+                            self._cp_points_cache.clear()
+                        self._cp_points_cache[norm] = (done_mono + ttl, cp_pts)
+            else:
+                with self._read_core(short=True) as db:
+                    cp_pts = self._cp_contributor_points_on_conn(db, norm)
         desk_pts = 0
         if self.contributor_points_fn is not None:
             try:

@@ -668,6 +668,11 @@ def share_card_payload(desk, identity, lang):
         identity,
         lang,
         overview_counts=_share_overview_counts if THREE_DB_DIR else None,
+        site_rankings=(
+            (lambda pub: _share.three_db_share_rankings(CONTROL_PLANE.store, pub))
+            if THREE_DB_DIR
+            else None
+        ),
     )
 
 
