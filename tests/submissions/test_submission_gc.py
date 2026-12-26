@@ -233,6 +233,41 @@ class SubmissionGcTests(unittest.TestCase):
         self.assertTrue(act_dir.is_dir())
         self.assertTrue(list(act_dir.rglob("*.olean")), msg="active queued submission .olean must stay intact")
 
+    def test_async_gc_does_not_block_dispatcher_loop(self):
+        import threading
+
+        gc_entered = threading.Event()
+        gc_release = threading.Event()
+        gc_threads: list[str] = []
+
+        disp = CiV4Dispatcher(
+            self.store,
+            client=CiV4Client(base_url="http://127.0.0.1:1", token="tok"),
+            submission_gc_interval_s=60.0,
+        )
+
+        def fake_gc_once():
+            gc_threads.append(threading.current_thread().name)
+            gc_entered.set()
+            gc_release.wait(timeout=5.0)
+            return {"scanned": 1, "dirs_removed": 0, "olean_bytes_reclaimed": 0, "dir_bytes_reclaimed": 0}
+
+        disp.run_submission_gc_once = fake_gc_once
+        t0 = time.monotonic()
+        disp._start_submission_gc_async()
+        # Starting async GC returns immediately without waiting for slow filesystem cleanup.
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertTrue(gc_entered.wait(timeout=2.0))
+        self.assertEqual(gc_threads, ["control-plane-submission-gc"])
+        # Re-entry while GC is already running is a no-op.
+        disp._start_submission_gc_async()
+        gc_release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and disp._gc_running:
+            time.sleep(0.01)
+        self.assertFalse(disp._gc_running)
+        self.assertEqual(len(gc_threads), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -677,6 +677,124 @@ class ScoringTiersModeBindingTest(unittest.TestCase):
                 ev3 = scoring_tiers.evaluate_for_store(store, handle="alice", task_raw_points=50, kind="prove")
                 self.assertFalse(ev3["enabled"])
 
+    def test_submit_direct_prefetches_scoring_tier_outside_write_transaction(self):
+        from contextlib import contextmanager
+        import hashlib
+        import time
+
+        from deploy.desk import Desk
+        from deploy.web.desk.protocol import contributor_pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            now = int(time.time())
+            secret = b"prefetch-order-secret"
+            stmt = "theorem g : True"
+            gap = {
+                "id": "g",
+                "statement": stmt,
+                "module": "Conjectures.Goldbach.G",
+                "file": "Conjectures/Goldbach/G.lean",
+                "points_base": 50,
+            }
+            desk = Desk(root / "goldbach.sqlite3", [gap], secret, slug="goldbach")
+            events: list[str] = []
+            orig_tx = desk.transaction
+
+            @contextmanager
+            def tracked_tx(write=False):
+                if write:
+                    events.append("tx_write_enter")
+                with orig_tx(write=write) as conn:
+                    yield conn
+                if write:
+                    events.append("tx_write_exit")
+
+            def eval_fn(handle, github_uid, raw_points, kind="prove"):
+                raise AssertionError("must not call direct evaluator inside write transaction when .prefetch exists")
+
+            def prefetch_fn(handle, github_uid):
+                events.append(f"prefetch:{handle}:{github_uid}")
+                return lambda raw_points, kind="prove": scoring_tiers.evaluate(
+                    scoring_tiers.default_config(),
+                    user_points=25000,
+                    task_raw_points=raw_points,
+                    kind=kind,
+                )
+
+            eval_fn.prefetch = prefetch_fn
+            desk.transaction = tracked_tx
+            desk.scoring_tier_evaluator = eval_fn
+
+            st, resp = desk.submit_direct(
+                {
+                    "gap": "g",
+                    "kind": "prove",
+                    "module": gap["module"],
+                    "statement_sha256": hashlib.sha256(stmt.encode("utf-8")).hexdigest(),
+                    "source_sha256": "a" * 64,
+                    "agent": {"model": "claude-opus-4-6", "harness": "claude-code"},
+                },
+                "Bearer " + "9" * 43,
+                contributor_pass(secret, 4242, "high-scorer", now + 3600),
+                "127.0.0.1",
+                now,
+            )
+            self.assertEqual(st, 200, msg=resp)
+            self.assertEqual(resp["points"], 0)
+            self.assertTrue(resp["scoring_preview"]["reduced"])
+            self.assertEqual(events[:2], ["prefetch:high-scorer:4242", "tx_write_enter"])
+
+    def test_three_db_points_cache_swr_never_blocks_inside_store_tx(self):
+        import os
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from deploy.web.control_plane import bridge
+
+        class FakeStore:
+            def __init__(self):
+                self.three_db_lifecycle = object()
+                self._conn = SimpleNamespace(pg=object())
+                self._tx_thread = None
+                self.contributor_points_fn = None
+                self.desk_scoring_tier_evaluator = None
+
+        store = FakeStore()
+        calls = {"n": 0}
+        bg_started = threading.Event()
+        bg_release = threading.Event()
+
+        def fake_query(_store):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"alice": 15000.0}, {101: 15000.0}
+            bg_started.set()
+            bg_release.wait(timeout=5.0)
+            return {"alice": 22000.0}, {101: 22000.0}
+
+        with patch.dict(os.environ, {"GOLDBACH_SCORING_POINTS_CACHE_TTL": "0.05"}), \
+             patch.object(bridge, "_query_three_db_desk_points_maps", side_effect=fake_query):
+            bridge.bind_scoring_tiers(store, {})
+            # Cold read populates cache synchronously.
+            self.assertEqual(store.contributor_points_fn("alice", 101), 15000)
+            # Expire TTL and call while inside store._tx(): must return stale immediately without blocking.
+            import time as _time
+            _time.sleep(0.08)
+            store._tx_thread = threading.get_ident()
+            try:
+                pts = store.contributor_points_fn("alice", 101)
+            finally:
+                store._tx_thread = None
+            self.assertEqual(pts, 15000)
+            self.assertTrue(bg_started.wait(timeout=2.0))
+            bg_release.set()
+            deadline = _time.monotonic() + 2.0
+            while _time.monotonic() < deadline and store.contributor_points_fn("alice", 101) != 22000:
+                _time.sleep(0.02)
+            self.assertEqual(store.contributor_points_fn("alice", 101), 22000)
+
 
 if __name__ == "__main__":
     unittest.main()
