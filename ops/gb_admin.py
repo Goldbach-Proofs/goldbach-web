@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unified local system operations CLI for Goldbach Web (PostgreSQL + SQLite).
 
-Intended for SSH operators on the Compose host or inside an active web container:
+Intended for SSH operators on the Compose host:
 - Zero application-layer auth (relies on host/container OS permissions).
 - Auto-discovers active/standby blue-green slot, container, credentials, and PG schema.
 - Manages runtime state (status/hold/open/restart/logs), health/metrics/timers,
@@ -38,6 +38,7 @@ from deploy.web.control_plane.local_tokens import (  # noqa: E402
 )
 from deploy.web.control_plane.store import StoreError  # noqa: E402
 from deploy.web.desk.protocol import canonical_handle, fleet_pass  # noqa: E402
+from ops.operator_container import command as operator_command  # noqa: E402
 
 PROD_BASE = Path("/opt/goldbach-web-compose")
 STAGING_BASE = Path("/var/lib/goldbach-compose")
@@ -104,7 +105,7 @@ def _write_local_audit(
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
     except OSError:
-        # Web containers mount rootfs read-only; DB audit_log still captures token writes.
+        # The operator container has a read-only rootfs. The host records the audit event.
         pass
 
 
@@ -211,7 +212,9 @@ def inspect_host_site(env: str) -> dict[str, Any]:
         "standby_running": bool(standby_info and standby_info.get("State", {}).get("Running")),
         "standby_status": standby_info.get("State", {}).get("Status", "absent") if standby_info else "absent",
         "sha": sha,
-        "image": active_info.get("Config", {}).get("Image", ""),
+        "image": active_info["Image"],
+        "user": active_info["Config"]["User"],
+        "network": active_info["HostConfig"]["NetworkMode"],
         "app_path": app_path,
         "state_path": state_path,
         "credentials_path": cred_path,
@@ -246,7 +249,7 @@ def probe_unix_http(
         conn.close()
 
 
-def _should_use_container_exec(args: argparse.Namespace) -> bool:
+def _should_use_operator_container(args: argparse.Namespace) -> bool:
     if getattr(args, "in_container", False):
         return False
     if getattr(args, "state_dir", None) is not None:
@@ -256,23 +259,14 @@ def _should_use_container_exec(args: argparse.Namespace) -> bool:
     return True
 
 
-def _dispatch_in_container(
+def _operator_command(
     site: dict[str, Any],
     sub_argv: list[str],
     *,
     operator: str,
     interactive: bool = False,
-) -> int:
-    if not site["active_running"]:
-        raise SystemExit(f"活动容器 {site['active_container']} 未运行，无法进入容器执行命令")
-    cmd = ["docker", "exec"]
-    if interactive:
-        cmd.append("-i")
-        if sys.stdin.isatty():
-            cmd.append("-t")
-    cmd.extend([
-        site["active_container"],
-        "python",
+) -> list[str]:
+    args = [
         "-B",
         "/app/ops/gb_admin.py",
         "--in-container",
@@ -280,10 +274,14 @@ def _dispatch_in_container(
         site["environment"],
         "--operator",
         operator,
-    ])
-    cmd.extend(sub_argv)
-    proc = subprocess.run(cmd)
-    return proc.returncode
+        *sub_argv,
+    ]
+    return operator_command(
+        image=site["image"], user=site["user"], network=site["network"],
+        app=site["app_path"], state=site["state_path"], credentials=site["credentials_path"],
+        environment=site["environment"], sha=site["sha"], args=args,
+        interactive=interactive, tty=interactive and sys.stdin.isatty(),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -367,20 +365,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     db_meta: dict[str, Any] = {}
     if site["active_running"]:
         proc = subprocess.run(
-            [
-                "docker",
-                "exec",
-                site["active_container"],
-                "python",
-                "-B",
-                "/app/ops/gb_admin.py",
-                "--in-container",
-                "--env",
-                env,
-                "db",
-                "info",
-                "--json",
-            ],
+            _operator_command(site, ["db", "info", "--json"], operator=_current_operator(args.operator)),
             capture_output=True,
             text=True,
             timeout=20,
@@ -550,7 +535,7 @@ def cmd_site(args: argparse.Namespace) -> int:
 
 def cmd_token(args: argparse.Namespace) -> int:
     operator = _current_operator(args.operator)
-    if _should_use_container_exec(args):
+    if _should_use_operator_container(args):
         env = detect_host_env(args.env)
         site = inspect_host_site(env)
         sub_argv = ["token", args.token_cmd]
@@ -582,7 +567,7 @@ def cmd_token(args: argparse.Namespace) -> int:
             sub_argv.extend([args.token_id, "--scopes", args.scopes])
             if args.force:
                 sub_argv.append("--force")
-        rc = _dispatch_in_container(site, sub_argv, operator=operator)
+        rc = subprocess.run(_operator_command(site, sub_argv, operator=operator)).returncode
         if args.token_cmd != "list":
             _write_local_audit(
                 operator=operator,
@@ -686,13 +671,13 @@ def cmd_token(args: argparse.Namespace) -> int:
 
 def cmd_fleet_pass(args: argparse.Namespace) -> int:
     operator = _current_operator(args.operator)
-    if _should_use_container_exec(args):
+    if _should_use_operator_container(args):
         env = detect_host_env(args.env)
         site = inspect_host_site(env)
         sub_argv = ["fleet-pass", "issue", "--handle", args.handle, "--days", str(args.days)]
         if args.json:
             sub_argv.append("--json")
-        rc = _dispatch_in_container(site, sub_argv, operator=operator)
+        rc = subprocess.run(_operator_command(site, sub_argv, operator=operator)).returncode
         _write_local_audit(
             operator=operator,
             env=env,
@@ -957,7 +942,7 @@ def _launch_native_psql(work_dir: Path, schema: str, *, write: bool) -> int | No
 
 def cmd_db(args: argparse.Namespace) -> int:
     operator = _current_operator(args.operator)
-    if _should_use_container_exec(args):
+    if _should_use_operator_container(args):
         env = detect_host_env(args.env)
         site = inspect_host_site(env)
         sub_argv = ["db", args.db_cmd]
@@ -983,7 +968,7 @@ def cmd_db(args: argparse.Namespace) -> int:
             sub_argv.append(str(args.pid))
             if args.terminate:
                 sub_argv.append("--terminate")
-        rc = _dispatch_in_container(site, sub_argv, operator=operator, interactive=interactive)
+        rc = subprocess.run(_operator_command(site, sub_argv, operator=operator, interactive=interactive)).returncode
         if args.db_cmd in ("kill",) or (args.db_cmd in ("sql", "psql") and getattr(args, "write", False)):
             _write_local_audit(
                 operator=operator,
@@ -1125,11 +1110,11 @@ def cmd_db(args: argparse.Namespace) -> int:
 
 def cmd_overview(args: argparse.Namespace) -> int:
     operator = _current_operator(args.operator)
-    if _should_use_container_exec(args):
+    if _should_use_operator_container(args):
         env = detect_host_env(args.env)
         site = inspect_host_site(env)
         sub_argv = ["overview"] + (["--json"] if args.json else [])
-        return _dispatch_in_container(site, sub_argv, operator=operator)
+        return subprocess.run(_operator_command(site, sub_argv, operator=operator)).returncode
     work_dir, _, _ = _resolve_work_context(args)
     conn, _, _ = open_core_db(work_dir, read_only=True)
     with closing(conn):
