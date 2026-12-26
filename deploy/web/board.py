@@ -367,6 +367,32 @@ def bind_dependencies(cache, desks, desk):
     desk.prefetch_resolved_fn = external_resolved_for(cache, desks, desk, prefetch=True)
     desk.external_refuted_fn = external_refuted_for(cache, desks, desk)
     desk.global_graph_fn = lambda: global_graph_snapshot(cache, desks)
+    desk.board_external_state = lambda: _board_external_state(cache, desks, desk)
+
+
+def _board_external_state(cache, desks, current_desk):
+    """Reuse peer results for one board TTL only on the public snapshot path.
+
+    A cold build occupies the single status slot. Re-reading every peer after
+    five seconds makes queued builds repeat that work. Use the original read
+    time (no sliding expiry); invalidation still drops both entries immediately.
+    Claim, submission and verdict paths retain their normal short TTL.
+    """
+    resolved, refuted = set(), set()
+    for other in desks.values():
+        if other is current_desk:
+            continue
+        with cache.refresh_lock:
+            cutoff = time.monotonic() - (SNAPSHOT_TTL - RESOLVED_CACHE_TTL)
+            done = cache.resolved_cache.get(other)
+            refs = cache.refuted_cache.get(other)
+        if done and refs and min(done[0], refs[0]) > cutoff:
+            resolved.update(done[1])
+            refuted.update(refs[1])
+        else:
+            resolved.update(_prefetch_resolved(cache, other))
+            refuted.update(desk_refuted_fast(cache, other))
+    return resolved, refuted, global_graph_snapshot(cache, desks)
 
 
 def _prefetch_resolved(cache, target_desk):
@@ -646,7 +672,9 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
         # Cross-desk reads use the same connection pool as the primary desk.
         # Finish them before opening our snapshot, including on a one-slot pool.
         options = {}
-        if hasattr(desk, "prefetch_external_state"):
+        if board and getattr(desk, "board_external_state", None) is not None:
+            options["external_state"] = desk.board_external_state()
+        elif hasattr(desk, "prefetch_external_state"):
             options["external_state"] = desk.prefetch_external_state()
         hard_flags = {}
         rating_summaries = {}
@@ -966,7 +994,7 @@ def _format_available_task(gap, points, active, pending, reported, *, full_state
     stmt = gap.get("statement", "")
     if stmt:
         row["statement_chars"] = len(stmt)
-        row["statement_preview"] = stmt if len(stmt) <= 300 else stmt[:299].rstrip() + "…"
+        row["statement_preview"] = _statement_preview(stmt)
         if full_statement:
             row["statement"] = stmt
     return row
@@ -1668,6 +1696,18 @@ def _ranked_route(source):
     return ordered, graph, has_edges
 
 
+def _statement_preview(statement):
+    return statement if len(statement) <= 300 else statement[:299].rstrip() + "…"
+
+
+def _page_row(primary_desk, desk, data, gap, counts):
+    row = board_task(primary_desk, desk, data, gap, counts)
+    # Only the visible page, never the full index or answer-review tasks.
+    if gap.get("statement") and not gap.get("answer_review"):
+        row["statement_preview"] = _statement_preview(gap["statement"])
+    return row
+
+
 def task_page(primary_desk, desk, data, query, *, cache=None):
     source = data["gaps"]
     assignments = data["desk"]["assignments"]
@@ -1751,7 +1791,7 @@ def task_page(primary_desk, desk, data, query, *, cache=None):
         "page": page,
         "total": total,
         "has_edges": has_edges,
-        "gaps": [board_task(primary_desk, desk, data, gap, counts) for gap in source[(page - 1) * limit : page * limit]],
+        "gaps": [_page_row(primary_desk, desk, data, gap, counts) for gap in source[(page - 1) * limit : page * limit]],
     }
 
 

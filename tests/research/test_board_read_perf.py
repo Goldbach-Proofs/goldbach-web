@@ -546,6 +546,19 @@ class BoardResponseTests(unittest.TestCase):
         self.assertEqual(updated["one"]["problem"], "other")
         self.assertNotIn("route_id", updated["one"])
 
+    def test_page_preview_is_bounded_and_does_not_leak_into_snapshot_or_review(self):
+        gaps = [gap('a'), gap('b', statement='β' * 301), gap('c', answer_review=True)]
+        data = snapshot(gaps)
+        result = board.task_page(self.desk, self.desk, data, {})
+        a, b, c = result['gaps']
+        self.assertEqual(a['statement_preview'], 'statement a')
+        self.assertEqual(b['statement_preview'], 'β' * 299 + '…')
+        self.assertNotIn('statement_preview', c)
+        for row, original in zip(result['gaps'], gaps):
+            self.assertNotIn('statement', row)
+            self.assertNotIn('statement_preview', original)
+            self.assertNotIn('statement_preview', board.task_index(original, delta=False))
+
     def test_route_readers_share_depths_but_recheck_heartbeats_and_expiry(self):
         desk, cache = self.desk, self.cache
         data = self.install([
