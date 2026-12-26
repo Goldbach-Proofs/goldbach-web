@@ -126,6 +126,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self.stage_desk_upsert = None
         self._vault_lock = threading.Lock()
         self._verified_index_cache: tuple[vault._FileVersion, bytes, str] | None = None
+        self._verified_index_state: tuple[vault._FileVersion, list[str], list[bytes]] | None = None
         self._pending_counts_lock = threading.Lock()
         self._pending_counts_cache: tuple[float, int, dict[str, dict[str, int]]] | None = None
         self._overview_cache: dict[str, tuple[float, tuple, dict[str, Any]]] = {}
@@ -1458,6 +1459,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
 
         post_commit_writes: list[tuple[Path, bytes | Path]] = []
         rebuild_index = False
+        added_verified_modules: dict[str, str] = {}
 
         payload = json.loads(job["payload_json"])
         outcome: dict[str, Any] = {"job_id": job_id, "kind": job["kind"], "verdict": verdict}
@@ -1536,7 +1538,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     else:
                         # Stage & record verified cut proof ONLY after premise checks pass
                         entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(
-                            sub, manifest, now, ci_backend=job_ci_backend
+                            sub, manifest, now, ci_backend=job_ci_backend, recorded_modules=added_verified_modules
                         )
                         created_children = self._register_cut_locked(sub, task, norm_children, child_descs, decl_name, now)
                         post_commit_writes.extend(writes)
@@ -1548,7 +1550,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     from . import scoring_tiers
 
                     entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(
-                        sub, manifest, now, ci_backend=job_ci_backend
+                        sub, manifest, now, ci_backend=job_ci_backend, recorded_modules=added_verified_modules
                     )
                     raw_points = self._task_points(task, now)
                     tier_cfg, _ = scoring_tiers.get_config_on_conn(self._conn)
@@ -1593,7 +1595,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     from . import scoring_tiers
 
                     entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(
-                        sub, manifest, now, ci_backend=job_ci_backend
+                        sub, manifest, now, ci_backend=job_ci_backend, recorded_modules=added_verified_modules
                     )
                     raw_points = self._task_points(task, now)
                     tier_cfg, _ = scoring_tiers.get_config_on_conn(self._conn)
@@ -1759,6 +1761,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     if is_legacy_asm:
                         outcome["legacy_assembly"] = True
                     post_commit_writes.append((asm_dest, asm_src))
+                    added_verified_modules[asm_mod] = sha
                     rebuild_index = True
                     self._check_ready_assemblies_locked(parent_id, now)
 
@@ -1777,6 +1780,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                       policy.sha256_file(data) if isinstance(data, Path) else policy.sha256_bytes(data))
                      for dest, data in post_commit_writes]
             queue_bound_job(self._conn, job, outcome["verdict"], now, files=files)
+        if rebuild_index and added_verified_modules:
+            outcome["_verified_index_added"] = added_verified_modules
         return outcome, post_commit_writes, rebuild_index
 
     def _cancel_competing_submissions_locked(
@@ -2010,7 +2015,13 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             return res
 
     def _prepare_and_record_proof_locked(
-        self, sub: sqlite3.Row, manifest: dict[str, Any], now: int, *, ci_backend: str = "v3"
+        self,
+        sub: sqlite3.Row,
+        manifest: dict[str, Any],
+        now: int,
+        *,
+        ci_backend: str = "v3",
+        recorded_modules: dict[str, str] | None = None,
     ) -> tuple[str, str, list[tuple[Path, bytes | Path]]]:
         """Validate submission files, insert immutable verified_proofs rows, return deferred disk writes."""
         sub_dir = self.submissions_dir / sub["id"]
@@ -2056,6 +2067,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 if entry:
                     entry_sha, entry_decl = sha, decl
                 rows.append((mod, f["path"], sha, decl, json.dumps(files if entry else [f])))
+                if recorded_modules is not None:
+                    recorded_modules[mod] = sha
             except Exception:
                 # A database rejection of an earlier file still takes precedence.
                 # The enclosing transaction rolls back the entire bundle either way.
@@ -2221,6 +2234,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 """, (job["desk"], job_id))
             body = {"verdict": "rejected", "diagnostic": diagnostic, "manifest": {}, "elapsed_ms": 0}
             outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
+        added_verified = outcome.pop("_verified_index_added", None)
         if post_commit_writes or rebuild_index:
             for dest, data in post_commit_writes:
                 if isinstance(data, Path):
@@ -2228,7 +2242,10 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 else:
                     vault.atomic_write_bytes(dest, data)
             if rebuild_index:
-                self._rebuild_verified_index()
+                if added_verified:
+                    self._publish_verified_index_updates(added_verified)
+                else:
+                    self._rebuild_verified_index()
         if job["kind"] == "verify" and job["target_id"]:
             self.prune_submission_precompiled(str(job["target_id"]))
         return outcome
@@ -2533,6 +2550,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 self.prune_submission_precompiled(prune_sub_id)
             return cancelled_result
 
+        added_verified = outcome.pop("_verified_index_added", None)
         if post_commit_writes or rebuild_index:
             for dest, data in post_commit_writes:
                 if isinstance(data, Path):
@@ -2540,7 +2558,10 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 else:
                     vault.atomic_write_bytes(dest, data)
             if rebuild_index:
-                self._rebuild_verified_index()
+                if added_verified:
+                    self._publish_verified_index_updates(added_verified)
+                else:
+                    self._rebuild_verified_index()
         if prune_sub_id:
             self.prune_submission_precompiled(prune_sub_id)
 

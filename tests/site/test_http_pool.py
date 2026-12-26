@@ -495,6 +495,72 @@ class LoopbackHTTPTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=5)
 
+    def test_stale_retry_uses_fresh_connection_even_when_multiple_idle_sockets_are_dead(self):
+        import http.client
+
+        class _DeadThenFreshHandler(http_pool.PooledHTTPHandler):
+            def __init__(self, pool, factory_calls):
+                super().__init__(pool=pool)
+                self._factory_calls = factory_calls
+
+            def _new_connection(self, host, timeout):
+                self._factory_calls.append(host)
+                return _StubConn(host, timeout, fail_once=False)
+
+        class _StubResp:
+            status = 200
+            reason = "OK"
+            headers = {}
+            will_close = False
+            length = 0
+            chunked = False
+            closed = False
+
+            def isclosed(self):
+                return True
+
+            def read(self, amt=None):
+                return b'{"ok":true}'
+
+            def close(self):
+                self.closed = True
+
+        class _StubConn:
+            def __init__(self, host, timeout, *, fail_once):
+                self.host = host
+                self.timeout = timeout
+                self.sock = None
+                self.fail_once = fail_once
+                self.closed = False
+
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                if self.fail_once:
+                    raise http.client.RemoteDisconnected("peer closed idle socket")
+                return _StubResp()
+
+            def close(self):
+                self.closed = True
+
+        pool = http_pool.ConnectionPool(idle_ttl=25.0, max_idle=6)
+        factory_calls = []
+        handler = _DeadThenFreshHandler(pool, factory_calls)
+        key = ("http", "127.0.0.1:8782", "", "", None)
+        dead1 = _StubConn("127.0.0.1:8782", 5.0, fail_once=True)
+        dead2 = _StubConn("127.0.0.1:8782", 5.0, fail_once=True)
+        pool.release(key, dead1)
+        pool.release(key, dead2)
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), handler)
+        req = urllib.request.Request("http://127.0.0.1:8782/ci/v4/jobs", data=b"payload", method="POST")
+        with opener.open(req, timeout=5.0) as resp:
+            self.assertEqual(resp.read(), b'{"ok":true}')
+        # Retry must have opened a genuinely fresh connection instead of popping dead1 from the pool.
+        self.assertEqual(factory_calls, ["127.0.0.1:8782"])
+        self.assertTrue(dead2.closed)
+
 
 if __name__ == "__main__":
     unittest.main()
