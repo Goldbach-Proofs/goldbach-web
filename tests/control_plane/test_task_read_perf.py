@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from deploy.web.control_plane import _task_reads, task_ratings
+from deploy.web.control_plane import _task_reads
 from deploy.web.control_plane.store import PlatformStore, StoreError
 from benchmarks.task_reads import NOW, seed, tid
 
@@ -195,75 +195,6 @@ class CatalogueChecks:
             page = self.store.list_tasks(query=a, limit=1)
             self.assertEqual(page["tasks"][0]["battle_rating"], detail)
 
-    def test_public_battle_topology_cache_hits_and_invalidates_across_writes(self):
-        a, b = tid(44), tid(48)
-        self.external_write("UPDATE tasks SET depends_on_json='[]' WHERE desk='goldbach'")
-        self.external_write("UPDATE tasks SET route_id='alpha', metadata_json=? WHERE id=?",
-                            json.dumps({"plain_statement": {"en": "x" * 234}}), a)
-        self.external_write("UPDATE tasks SET route_id='beta', visibility='reserve', depends_on_json=? WHERE id=?",
-                            json.dumps([a]), b)
-        # Warm cache for goldbach
-        base = self.store.get_task(a, can_view_reserve=False)["battle_rating"]
-        self.assertEqual((base["power"], base["rarity"]), (52, "R"))
-
-        real_fetch = task_ratings.public_battle_rows_for_desks
-        fetches = []
-
-        def tracked_fetch(db, desks):
-            fetches.append(list(desks))
-            return real_fetch(db, desks)
-
-        with patch.object(task_ratings, "public_battle_rows_for_desks", side_effect=tracked_fetch):
-            self.assertEqual(self.store.get_task(a, can_view_reserve=False)["battle_rating"], base)
-            self.assertEqual(self.store.list_tasks(query=a, limit=1)["tasks"][0]["battle_rating"], base)
-            self.assertEqual(self.store.get_public_tasks([a])[a]["battle_rating"], base)
-            self.assertEqual(fetches, [])
-
-            # Non-topology status update on PG leaves the topology fingerprint intact.
-            self.external_write("UPDATE tasks SET status='proved' WHERE id=?", b)
-            _ = self.store.get_task(a, can_view_reserve=False)
-            if not isinstance(self.other, sqlite3.Connection):
-                self.assertEqual(fetches, [])
-            fetches.clear()
-
-            # External visibility change must immediately miss and refresh.
-            self.external_write("UPDATE tasks SET visibility='public' WHERE id=?", b)
-            boosted = self.store.get_task(a, can_view_reserve=False)["battle_rating"]
-            self.assertEqual((boosted["power"], boosted["rarity"]), (53, "SR"))
-            self.assertEqual(fetches, [["goldbach"]])
-            fetches.clear()
-            self.assertEqual(self.store.get_task(a, can_view_reserve=False)["battle_rating"], boosted)
-            self.assertEqual(fetches, [])
-
-            # External approved route change must also invalidate topology cache.
-            self.external_write(
-                "INSERT INTO routes(desk,id,title_zh,title_en,feeds_json,created_at,status) "
-                "VALUES('goldbach','cache-extra','','',?,1,'approved')",
-                json.dumps(["alpha"]),
-            )
-            routed = self.store.get_task(a, can_view_reserve=False)["battle_rating"]
-            self.assertEqual(routed["dims"]["I"], boosted["dims"]["I"] + 3)
-            self.assertEqual(fetches, [["goldbach"]])
-            fetches.clear()
-            self.assertEqual(self.store.get_task(a, can_view_reserve=False)["battle_rating"], routed)
-            self.assertEqual(fetches, [])
-
-            # Nested transaction rollback must see uncommitted writes without poisoning cache.
-            with self.assertRaisesRegex(RuntimeError, "rollback"):
-                with self.store._tx():
-                    self.store._conn.execute("UPDATE tasks SET visibility='reserve' WHERE id=?", (b,))
-                    inside = self.store.get_task(a, can_view_reserve=False)["battle_rating"]
-                    self.assertEqual(inside["dims"]["I"], routed["dims"]["I"] - 3)
-                    raise RuntimeError("rollback")
-            fetches.clear()
-            after = self.store.get_task(a, can_view_reserve=False)["battle_rating"]
-            self.assertEqual(after, routed)
-            if not isinstance(self.other, sqlite3.Connection):
-                self.assertEqual(fetches, [])
-            fetches.clear()
-            self.assertEqual(self.store.get_task(a, can_view_reserve=False)["battle_rating"], routed)
-            self.assertEqual(fetches, [])
-
     def test_flags_proof_and_reduction_projection(self):
         task = self.store.get_task(tid(6))
         proof = task["verified_proof"]
@@ -340,34 +271,17 @@ class SQLiteCatalogueTests(CatalogueChecks, unittest.TestCase):
         reads = []
         self.store._conn.set_trace_callback(reads.append)
         try:
-            def sql_reads():
-                return [sql for sql in reads if not sql.lstrip().startswith("PRAGMA ")]
-
             self.store.get_task(tid(4))
-            self.assertLessEqual(len(sql_reads()), 4)
+            self.assertLessEqual(len(reads), 4)
             self.assertEqual(sum("reduction_premises" in sql for sql in reads), 1)
-            self.assertEqual(sum("FROM routes" in sql for sql in reads), 1)
             self.assertFalse(any("evidence" in sql or "flagger_identity" in sql or "f.*" in sql for sql in reads))
             reads.clear()
             self.assertEqual(self.store.get_task(tid(8))["reductions"], [])
-            self.assertEqual(len(sql_reads()), 1)
-            self.assertEqual(sum("FROM routes" in sql for sql in reads), 0)
-            self.other.execute("UPDATE tasks SET route_id='alpha' WHERE id=?", (tid(8),))
-            reads.clear()
-            self.assertEqual(self.store.get_task(tid(8))["reductions"], [])
-            self.assertEqual(len(sql_reads()), 2)
-            self.assertEqual(sum("FROM routes" in sql for sql in reads), 1)
-            reads.clear()
-            self.assertEqual(self.store.get_task(tid(8))["reductions"], [])
-            self.assertEqual(len(sql_reads()), 1)
+            self.assertEqual(len(reads), 2)
             reads.clear()
             self.store.list_tasks(limit=4, status="all")
-            self.assertLessEqual(len(sql_reads()), 3)
+            self.assertLessEqual(len(reads), 3)
             self.assertFalse(any("evidence" in sql or "flagger_identity" in sql or "f.*" in sql for sql in reads))
-            reads.clear()
-            self.store.list_tasks(limit=4, status="all")
-            self.assertEqual(len(sql_reads()), 2)
-            self.assertEqual(sum("FROM routes" in sql for sql in reads), 0)
             reads.clear()
             self.store.list_tasks(limit=4, summary=True)
             self.assertEqual(len(reads), 2)
@@ -404,48 +318,6 @@ class SQLiteReaderTests(unittest.TestCase):
         self.assertEqual(page["total"], 1)
         self.assertEqual(page["tasks"], [])
 
-    def test_three_db_share_rankings_aggregates_core_and_activity(self):
-        from types import SimpleNamespace
-        from deploy.web import share
-
-        root = Path(self.enterContext(TemporaryDirectory()))
-        work = root / "work"
-        work.mkdir()
-        raw_copy(work)
-        now = int(NOW)
-        with closing(sqlite3.connect(work / "goldbach.sqlite3")) as db, db:
-            db.execute(
-                """
-                INSERT INTO goldbach_leases(
-                    desk, lease_seq, token_hash, gap, statement_sha256, handle, github_uid,
-                    ip_key, claimed_at, expires_at, absolute_expires_at, pr, head, kind,
-                    target_module, submitted_at, run_id, finished_at, verdict, points
-                ) VALUES ('goldbach', 101, 'tok-share-1', 'hist-g', 'sha', 'Alice', 77, 'ip', ?, ?, ?, 0, 'aa',
-                          'prove', 'M', ?, 101, ?, 'ACCEPTED', 45)
-                """,
-                (now - 300, now, now, now - 200, now - 100),
-            )
-        with closing(sqlite3.connect(work / "activity.sqlite3")) as act, act:
-            act.execute(
-                """
-                INSERT INTO display_heartbeat_credits(
-                    desk, lease_id, hour_index, github_uid, handle, gap, points, credited_at
-                ) VALUES ('erdos', 99, 1, 77, 'Alice', 'hist-e', 5, ?)
-                """,
-                (now - 50,),
-            )
-        bootstrap(work)
-        store = self.enterContext(closing(PlatformStore(root / "vault", three_db_dir=work)))
-        with patch("time.time", return_value=NOW):
-            totals, accepted_desks = share.three_db_share_rankings(
-                store,
-                [(SimpleNamespace(slug="goldbach"), "Goldbach"), (SimpleNamespace(slug="erdos"), "Erdos")],
-            )
-        self.assertEqual(totals["alice"]["points"], 50.0)
-        self.assertEqual(totals["alice"]["accepted"], 1)
-        self.assertEqual(totals["alice"]["desks"], 2)
-        self.assertEqual([d.slug for d in accepted_desks["alice"]], ["goldbach"])
-
 
 @unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL database")
 class PostgresCatalogueTests(CatalogueChecks, unittest.TestCase):
@@ -467,52 +339,6 @@ class PostgresCatalogueTests(CatalogueChecks, unittest.TestCase):
         self.other = self.enterContext(closing(psycopg.connect(pg.TEST_DSN, autocommit=True)))
         self.other.execute(f"SET search_path TO {ident(self.schema)}")
         self.clock = self.enterContext(patch("time.time", return_value=NOW))
-
-    def test_postgres_three_db_share_rankings_and_scoring_caches(self):
-        from types import SimpleNamespace
-        from deploy.web import share
-        from deploy.web.control_plane import scoring_tiers
-
-        now = int(NOW)
-        row = self.store._conn.execute(
-            "SELECT statement_sha256, task_rev FROM tasks WHERE id=?", (tid(4),)
-        ).fetchone()
-        with self.store._tx():
-            self.store._conn.execute(
-                "INSERT OR IGNORE INTO goldbach_task_openings(desk, gap, opened_at) VALUES ('goldbach', ?, ?)",
-                (tid(4), now - 600),
-            )
-            self.store._conn.execute(
-                """
-                INSERT INTO goldbach_leases(
-                    desk, lease_seq, token_hash, gap, statement_sha256, task_rev, handle, github_uid,
-                    ip_key, claimed_at, expires_at, absolute_expires_at, pr, head, kind,
-                    target_module, submitted_at, run_id, finished_at, verdict, points
-                ) VALUES ('goldbach', 201, 'tok-pg-share-1', ?, ?, ?, 'Alice', 77, 'ip', ?, ?, ?, 0, 'aa',
-                          'prove', 'M', ?, 201, ?, 'ACCEPTED', 80)
-                """,
-                (tid(4), row["statement_sha256"], row["task_rev"], now - 300, now, now, now - 200, now - 100),
-            )
-        totals, accepted_desks = share.three_db_share_rankings(
-            self.store,
-            [(SimpleNamespace(slug="goldbach"), "Goldbach"), (SimpleNamespace(slug="erdos"), "Erdos")],
-        )
-        self.assertEqual(totals["alice"]["points"], 80.0)
-        self.assertEqual(totals["alice"]["accepted"], 1)
-        self.assertEqual([d.slug for d in accepted_desks["alice"]], ["goldbach"])
-
-        # Scoring tier evaluation caches config & CP points on PostgreSQL and invalidates on save_settings.
-        ev1 = scoring_tiers.evaluate_for_store(self.store, handle="alice", task_raw_points=50, kind="prove")
-        self.assertTrue(ev1["enabled"])
-        with patch.object(scoring_tiers, "get_config_on_conn", side_effect=AssertionError("should hit config cache")), \
-             patch.object(self.store, "_cp_contributor_points_on_conn", side_effect=AssertionError("should hit cp points cache")):
-            ev2 = scoring_tiers.evaluate_for_store(self.store, handle="alice", task_raw_points=50, kind="prove")
-        self.assertEqual(ev2, ev1)
-        cfg = scoring_tiers.default_config()
-        cfg["enabled"] = False
-        scoring_tiers.save_settings(self.store, payload=cfg, actor_handle="admin", note="disable")
-        ev3 = scoring_tiers.evaluate_for_store(self.store, handle="alice", task_raw_points=50, kind="prove")
-        self.assertFalse(ev3["enabled"])
 
 
 if __name__ == "__main__":

@@ -41,10 +41,10 @@ DEFAULT_CI_DISPATCH_MODE: Literal["v4"] = "v4"
 DEFAULT_CI_V4_URL = "http://127.0.0.1:8780"
 WEBHOOK_MAX_SKEW_S = 300
 DEFAULT_LOG_TAIL_BYTES = 32768
-DEFAULT_RECONCILE_INTERVAL_S = 60.0
-DEFAULT_RECONCILE_STALE_AFTER_S = 180
+DEFAULT_RECONCILE_INTERVAL_S = 300.0
+DEFAULT_RECONCILE_STALE_AFTER_S = 1800
 DEFAULT_RECONCILE_MISSING_AFTER_S = 7200
-DEFAULT_RECONCILE_BATCH_LIMIT = 32
+DEFAULT_RECONCILE_BATCH_LIMIT = 16
 DEFAULT_SUBMISSION_GC_INTERVAL_S = 1800.0
 DEFAULT_SUBMISSION_GC_BATCH_LIMIT = 500
 _LOG_TIMEOUT_S = 2.5
@@ -666,12 +666,9 @@ class CiV4Dispatcher:
         self._thread: threading.Thread | None = None
         self._cancel_lock = threading.Lock()
         self._inflight_cancels: set[str] = set()
-        self._gc_lock = threading.Lock()
-        self._gc_running = False
-        self._gc_thread: threading.Thread | None = None
         self._reconcile_cooldown: dict[str, float] = {}
         self._next_reconcile_at = (
-            time.monotonic() + min(15.0, self.reconcile_interval_s)
+            time.monotonic() + min(60.0, self.reconcile_interval_s)
             if self.reconcile_interval_s > 0
             else float("inf")
         )
@@ -693,10 +690,6 @@ class CiV4Dispatcher:
         self._wake.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)
-        with self._gc_lock:
-            gc_thread = self._gc_thread
-        if gc_thread is not None and gc_thread.is_alive() and gc_thread is not threading.current_thread():
-            gc_thread.join(timeout=timeout)
 
     def wake(self) -> None:
         self._wake.set()
@@ -771,8 +764,8 @@ class CiV4Dispatcher:
             ):
                 try:
                     stats = self.reconcile_stale_once()
-                    if stats.get("reconciled", 0) > 0 or stats.get("checked", 0) >= DEFAULT_RECONCILE_BATCH_LIMIT:
-                        self._next_reconcile_at = time.monotonic() + min(5.0, self.reconcile_interval_s)
+                    if stats.get("reconciled", 0) > 0 and stats.get("checked", 0) >= DEFAULT_RECONCILE_BATCH_LIMIT:
+                        self._next_reconcile_at = time.monotonic() + min(10.0, self.reconcile_interval_s)
                     else:
                         self._next_reconcile_at = time.monotonic() + self.reconcile_interval_s
                 except Exception:
@@ -783,46 +776,24 @@ class CiV4Dispatcher:
                 and self.submission_gc_interval_s > 0
                 and time.monotonic() >= self._next_submission_gc_at
             ):
-                self._start_submission_gc_async()
+                try:
+                    gc_stats = self.run_submission_gc_once()
+                    if gc_stats.get("dirs_removed", 0) >= DEFAULT_SUBMISSION_GC_BATCH_LIMIT:
+                        self._next_submission_gc_at = time.monotonic() + min(30.0, self.submission_gc_interval_s)
+                    else:
+                        self._next_submission_gc_at = time.monotonic() + self.submission_gc_interval_s
+                except Exception:
+                    LOG.exception("Control-plane submission GC error")
+                    self._next_submission_gc_at = time.monotonic() + self.submission_gc_interval_s
             if not self._stop.is_set():
                 self._wake.wait(timeout=self.poll_interval_s)
-
-    def _start_submission_gc_async(self) -> None:
-        """Run filesystem submission GC in a separate daemon thread so it never stalls CI dispatch."""
-        def _do_gc() -> None:
-            next_delay = self.submission_gc_interval_s
-            try:
-                gc_stats = self.run_submission_gc_once()
-                if gc_stats.get("dirs_removed", 0) >= DEFAULT_SUBMISSION_GC_BATCH_LIMIT:
-                    next_delay = min(30.0, self.submission_gc_interval_s)
-            except Exception:
-                LOG.exception("Control-plane submission GC error")
-            finally:
-                with self._gc_lock:
-                    self._gc_running = False
-                    if self._gc_thread is threading.current_thread():
-                        self._gc_thread = None
-                    if self.submission_gc_interval_s > 0 and not self._stop.is_set():
-                        self._next_submission_gc_at = time.monotonic() + next_delay
-
-        with self._gc_lock:
-            if self._stop.is_set() or self._gc_running:
-                return
-            self._gc_running = True
-            self._next_submission_gc_at = float("inf")
-            gc_thread = threading.Thread(target=_do_gc, name="control-plane-submission-gc", daemon=True)
-            self._gc_thread = gc_thread
-        gc_thread.start()
 
     def run_submission_gc_once(self, *, limit: int = DEFAULT_SUBMISSION_GC_BATCH_LIMIT) -> dict[str, int]:
         """Reclaim disk space from terminal failed submission directories and leftover precompiled artifacts."""
         if self._stop.is_set() or not hasattr(self.store, "prune_terminal_submission_dirs"):
             return {"scanned": 0, "dirs_removed": 0, "olean_bytes_reclaimed": 0, "dir_bytes_reclaimed": 0}
-        try:
-            stats = self.store.prune_terminal_submission_dirs(limit=limit, should_stop=self._stop.is_set)
-        except TypeError:
-            stats = self.store.prune_terminal_submission_dirs(limit=limit)
-        if not self._stop.is_set() and hasattr(self.store, "prune_leck_observations"):
+        stats = self.store.prune_terminal_submission_dirs(limit=limit)
+        if hasattr(self.store, "prune_leck_observations"):
             try:
                 self.store.prune_leck_observations()
             except Exception:
