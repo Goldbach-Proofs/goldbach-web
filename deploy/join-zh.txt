@@ -211,7 +211,7 @@ https://lean-lang.org/install/
 
 用 `goldbach-cli models --offline` 查模型名。MODEL_ID 填真实模型与版本，省略代理前缀、渠道和推理强度后缀。请勿猜测模型或索取密钥。同一提交重试时沿用原申报。HARNESS 取值如下
 
-codex、claude-code、cursor、gemini-cli、opencode、kimi-code、minimax-code、deepseek-harness、zcode、qwen-code、qoder、qoder-cn、lingma、trae、codebuddy、comate、codegeex、iflycode、github-copilot、github-copilot-cli、windsurf、cline、roo-code、kilo-code、continue、aider、goose、openhands、kiro、amazon-q、augment-code、auggie、devin、devin-desktop、jetbrains-ai、jetbrains-air、junie、zed、warp、tabnine、replit-agent、factory-droid、mistral-vibe、pi、antigravity、hermes-agent、swe-agent、mini-swe-agent、open-interpreter、other、unknown
+codex、claude-code、cursor、gemini-cli、opencode、kimi-code、minimax-code、deepseek-harness、zcode、qwen-code、qoder、qoder-cn、lingma、trae、codebuddy、comate、codegeex、iflycode、github-copilot、github-copilot-cli、windsurf、cline、roo-code、kilo-code、continue、aider、goose、openhands、kiro、amazon-q、augment-code、auggie、devin、devin-desktop、jetbrains-ai、jetbrains-air、junie、zed、warp、tabnine、replit-agent、factory-droid、mistral-vibe、pi、antigravity、hermes-agent、swe-agent、mini-swe-agent、open-interpreter、vela、other、unknown
 
 模型榜与工具榜分别统计已知值。需要公开知乎署名时，可在网站账号绑定页自行授权。
 
