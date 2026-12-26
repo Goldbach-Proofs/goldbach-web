@@ -702,3 +702,182 @@ class BoardResponseTests(unittest.TestCase):
         self.assertEqual([g["id"] for g in result["gaps"]], ["a", "b", "related"])
         result = board.task_page(desk, desk, data, {**query, "focus": "a"})
         self.assertEqual([g["id"] for g in result["gaps"]], ["a", "b"])
+
+
+class BoardCacheAuditRegressionTests(unittest.TestCase):
+    def test_overdue_stale_fallback_grace_window_avoids_serial_convoy(self):
+        cache = board.BoardCache()
+        desk = ReadDesk()
+        cache.foreground_slot_wait_s = 0.08
+        old = snapshot([gap("a")])
+        meta = board.snapshot_meta(old)
+        cache.snapshots[desk] = (time.monotonic() - board.SNAPSHOT_STALE_MAX - 10, old, meta)
+        app = SimpleNamespace(BOARD_CACHE=cache, research_status=Mock(return_value=snapshot([gap("b")])))
+
+        started = time.monotonic()
+        with cache.status_build:
+            with patch.object(board, "trigger_background_refresh") as refresh:
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    results = [f.result(5) for f in [pool.submit(board.board_snapshot_bundle, app, desk) for _ in range(4)]]
+        elapsed = time.monotonic() - started
+        self.assertTrue(all(d is old and m is meta for d, m in results))
+        # First reader pays foreground_slot_wait_s once; queued readers must NOT wait serially (4 * 0.08 = 0.32s).
+        self.assertLess(elapsed, 0.25)
+        self.assertGreaterEqual(refresh.call_count, 1)
+        app.research_status.assert_not_called()
+
+    def test_board_cache_swap_mid_build_and_refresh_does_not_leak_retired_desk(self):
+        old_cache = board.BoardCache()
+        new_cache = board.BoardCache()
+        old_desk = ReadDesk()
+        old_desk.slug = "retired"
+        app = SimpleNamespace(BOARD_CACHE=old_cache)
+
+        def build_and_swap(desk, **kwargs):
+            app.BOARD_CACHE = new_cache
+            return snapshot([gap("r")])
+
+        app.research_status = build_and_swap
+        old_cache.snapshots[old_desk] = (time.monotonic() - 5, snapshot([]), {})
+        with patch.object(board, "Thread") as thread:
+            board.trigger_background_refresh(app, old_desk)
+        thread.call_args.kwargs["target"]()
+        self.assertNotIn(old_desk, new_cache.snapshots)
+        self.assertNotIn(old_desk, old_cache.refreshing)
+
+    def test_dependent_scopes_transitive_co_inputs_hub_isolation_and_ref_invalidation(self):
+        cache = board.BoardCache()
+        desk_a, desk_b, desk_c, desk_hub, desk_y, desk_iso = (
+            ReadDesk(), ReadDesk(), ReadDesk(), ReadDesk(), ReadDesk(), ReadDesk()
+        )
+        desk_a.slug, desk_a.gaps = "a", {"L-a-1": gap("L-a-1", depends_on=["L-b-1"])}
+        desk_b.slug, desk_b.gaps = "b", {"L-b-1": gap("L-b-1", depends_on=["L-c-1"])}
+        desk_c.slug, desk_c.gaps = "c", {"L-c-1": gap("L-c-1")}
+        desk_hub.slug, desk_hub.gaps = "hub", {"L-hub-1": gap("L-hub-1")}
+        # desk_y also depends on hub, while desk_iso is unrelated
+        desk_y.slug, desk_y.gaps = "y", {"L-y-1": gap("L-y-1", depends_on=["L-hub-1"])}
+        desk_iso.slug, desk_iso.gaps = "iso", {"L-iso-1": gap("L-iso-1")}
+        desks = {d.slug: d for d in (desk_a, desk_b, desk_c, desk_hub, desk_y, desk_iso)}
+        future = time.monotonic() + 60
+        for d in desks.values():
+            cache.snapshots[d] = (future, snapshot([]), {})
+
+        # Multi-hop reverse supersession: proving A must transitively soft-expire B and C.
+        cache.invalidate(desk_a, verdicts=True, desks=desks, soft=True, dependent_only=True)
+        self.assertLess(cache.snapshots[desk_a][0], time.monotonic())
+        self.assertLess(cache.snapshots[desk_b][0], time.monotonic())
+        self.assertLess(cache.snapshots[desk_c][0], time.monotonic())
+        self.assertEqual(cache.snapshots[desk_iso][0], future)
+
+        # Hub isolation: X depends on hub and Y depends on hub (no shared static_reduction) -> X does not expire Y.
+        desk_x = ReadDesk()
+        desk_x.slug, desk_x.gaps = "x", {"L-x-1": gap("L-x-1", depends_on=["L-hub-1"])}
+        desks2 = {"x": desk_x, "y": desk_y, "hub": desk_hub}
+        for d in desks2.values():
+            cache.snapshots[d] = (future, snapshot([]), {})
+        cache.invalidate(desk_x, verdicts=True, desks=desks2, soft=True, dependent_only=True)
+        self.assertLess(cache.snapshots[desk_x][0], time.monotonic())
+        self.assertLess(cache.snapshots[desk_hub][0], time.monotonic())
+        self.assertEqual(cache.snapshots[desk_y][0], future)
+
+        # Co-input static_reduction: M reduces [L-p-1, L-q-1] -> proving P also invalidates Q (and M).
+        desk_p, desk_q, desk_m = ReadDesk(), ReadDesk(), ReadDesk()
+        desk_p.slug, desk_p.gaps = "p", {"L-p-1": gap("L-p-1")}
+        desk_q.slug, desk_q.gaps = "q", {"L-q-1": gap("L-q-1")}
+        desk_m.slug, desk_m.gaps = "m", {
+            "L-m-1": gap("L-m-1", static_reductions=[{"inputs": ["L-p-1", "L-q-1"]}]),
+        }
+        desks3 = {"p": desk_p, "q": desk_q, "m": desk_m, "iso": desk_iso}
+        for d in desks3.values():
+            cache.snapshots[d] = (future, snapshot([]), {})
+        cache.invalidate(desk_p, verdicts=True, desks=desks3, soft=True, dependent_only=True)
+        self.assertLess(cache.snapshots[desk_p][0], time.monotonic())
+        self.assertLess(cache.snapshots[desk_m][0], time.monotonic())
+        self.assertLess(cache.snapshots[desk_q][0], time.monotonic())
+        self.assertEqual(cache.snapshots[desk_iso][0], future)
+
+        # In-place gap edge mutation + invalidate_scope_refs invalidates stale _scope_refs_cache.
+        desk_iso.gaps["L-iso-1"] = gap("L-iso-1", depends_on=["L-p-1"])
+        cache.invalidate_scope_refs(desk_iso)
+        for d in desks3.values():
+            cache.snapshots[d] = (future, snapshot([]), {})
+        cache.invalidate(desk_p, verdicts=True, desks=desks3, soft=True, dependent_only=True)
+        self.assertLess(cache.snapshots[desk_iso][0], time.monotonic())
+
+    def test_invalidate_rejection_preserves_resolved_refuted_rankings_and_accepted_gen(self):
+        cache = board.BoardCache()
+        desk = ReadDesk()
+        desk.slug = "goldbach"
+        desks = {"goldbach": desk}
+        future = time.monotonic() + 60
+        cache.snapshots[desk] = (future, snapshot([]), {})
+        cache.resolved_cache[desk] = (future, {"L-1"})
+        cache.refuted_cache[desk] = (future, {"L-2"})
+        cache.rankings_snapshots[desk] = (future, ({"all_time": [], "hour": []}, {}))
+        cache.verdict_cache[desk] = (("k",), ([], {}, 0))
+
+        cache.invalidate_rejection(desk, desks)
+        self.assertEqual(cache.verdict_gen[desk], 1)
+        self.assertEqual(cache.accepted_gen.get(desk, 0), 0)
+        self.assertNotIn(desk, cache.verdict_cache)
+        self.assertIn(desk, cache.resolved_cache)
+        self.assertIn(desk, cache.refuted_cache)
+        self.assertIn(desk, cache.rankings_snapshots)
+
+    def test_get_api_task_and_rankings_survive_board_cache_swap(self):
+        from urllib.parse import urlsplit
+        from web.handler_get import GetRoutesMixin
+
+        old_cache = board.BoardCache()
+        new_cache = board.BoardCache()
+        desk = ReadDesk()
+        desk.slug = "goldbach"
+        desk.gaps = {"L-goldbach-1": gap("L-goldbach-1")}
+        desk.three_db_lifecycle = object()
+        replied = []
+        rankings_calls = []
+
+        class FakeHandler(GetRoutesMixin):
+            def __init__(self, app):
+                self.APP = app
+
+            def reply(self, status, body, **kw):
+                replied.append((status, body))
+                return status
+
+            def public_json(self, payload, **kw):
+                replied.append((200, payload))
+                return 200
+
+        def task_detail_and_swap(d, gid):
+            app.BOARD_CACHE = new_cache
+            return {"id": gid}
+
+        def rankings_page_spy(d, mode, offset, limit, *, cache=None):
+            rankings_calls.append((d, cache))
+            app.BOARD_CACHE = new_cache
+            return {"rows": []}
+
+        app = SimpleNamespace(
+            BOARD_CACHE=old_cache,
+            METRICS=SimpleNamespace(record_sqlite_error=lambda: None),
+            task_detail_cached=task_detail_and_swap,
+            rankings_page=rankings_page_spy,
+        )
+        handler = FakeHandler(app)
+        status = handler._get_api_task(desk, "goldbach", urlsplit("/api/task?lemma=L-goldbach-1"))
+        self.assertEqual(status, 200)
+        # Releasing old_cache.detail_slots must not touch new_cache.detail_slots or raise ValueError
+        self.assertEqual(old_cache.detail_slots._value, 16)
+        self.assertEqual(new_cache.detail_slots._value, 16)
+
+        # Now test _get_api_rankings(scope=site) when BOARD_CACHE swaps mid-request
+        app.BOARD_CACHE = old_cache
+        status2 = handler._get_api_rankings(
+            desk,
+            urlsplit("/api/rankings?scope=site&mode=all_time&offset=0&limit=10"),
+        )
+        self.assertEqual(status2, 200)
+        self.assertEqual(len(rankings_calls), 1)
+        self.assertIs(rankings_calls[0][1], old_cache)
+        self.assertIs(rankings_calls[0][0], old_cache.site_rankings)

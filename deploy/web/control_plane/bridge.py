@@ -382,6 +382,13 @@ def _sync_control_plane_reductions(
             elif isinstance(problems, dict) and slug in problems:
                 _upsert_gap_list(problems[slug].get("gaps"), pid, updated, indexes=gap_indexes)
             touched.add(slug)
+    if touched:
+        cache = getattr(app, "BOARD_CACHE", None)
+        if cache is not None and hasattr(cache, "invalidate_scope_refs"):
+            for slug in touched:
+                desk_obj = desks.get(slug)
+                if desk_obj is not None:
+                    cache.invalidate_scope_refs(desk_obj)
     return touched
 
 
@@ -446,6 +453,12 @@ def _apply_control_plane_proof_imports(
                 _upsert_gap_list(goldbach_gaps, tid, gap, indexes=gap_indexes)
             elif isinstance(problems, dict) and slug in problems:
                 _upsert_gap_list(problems[slug].get("gaps"), tid, gap, indexes=gap_indexes)
+    cache = getattr(app, "BOARD_CACHE", None)
+    if cache is not None and hasattr(cache, "invalidate_scope_refs"):
+        for slug in touched_by_desk:
+            desk_obj = desks.get(slug)
+            if desk_obj is not None:
+                cache.invalidate_scope_refs(desk_obj)
     return set(touched_by_desk.keys())
 
 

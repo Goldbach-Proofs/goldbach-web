@@ -620,7 +620,9 @@ CONTROL_PLANE.store.stage_desk_visibility = _stage_desk_visibility
 
 attach_zhihu_profiles = lambda rows: _share.attach_zhihu_profiles(ZHIHU, rows)
 rankings_snapshot = lambda desk: _share.rankings_snapshot(_APP.BOARD_CACHE, desk)
-rankings_page = lambda desk, mode, offset, limit: _share.rankings_page(_APP.BOARD_CACHE, ZHIHU, desk, mode, offset, limit)
+rankings_page = lambda desk, mode, offset, limit, *, cache=None: _share.rankings_page(
+    _APP.BOARD_CACHE if cache is None else cache, ZHIHU, desk, mode, offset, limit
+)
 def _share_overview_counts(public):
     """Count public published/accepted tasks across desks in one query without building board snapshots."""
     slugs = [item.slug for item, _ in public]
@@ -676,8 +678,8 @@ def share_card_payload(desk, identity, lang):
     )
 
 
-research_status = lambda desk=DESK, *, compact=False, board=False, index=False: _board.research_status(
-    _APP, desk, compact=compact, board=board, index=index
+research_status = lambda desk=DESK, *, compact=False, board=False, index=False, cache=None: _board.research_status(
+    _APP, desk, compact=compact, board=board, index=index, cache=cache
 )
 invalidate_desk_cache = lambda desk, *, verdicts=False, soft=False, dependent_only=True: _APP.BOARD_CACHE.invalidate(
     desk, verdicts=verdicts, desks=DESKS, soft=soft, dependent_only=dependent_only
