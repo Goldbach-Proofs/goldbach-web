@@ -118,12 +118,13 @@ def _postgres_ranked_ids(db, where, args, ready_only, offset, limit, *, sort: st
         ), ranked AS MATERIALIZED (
             SELECT t.id, t.sort_key,
                    MAX(CASE WHEN item.ord IS NULL THEN 0
-                            WHEN item.value IN (SELECT id FROM tasks WHERE status='proved') THEN 0
-                            WHEN item.value IN (SELECT id FROM tasks WHERE status='refuted') THEN 2
+                            WHEN dep.status='proved' THEN 0
+                            WHEN dep.status='refuted' THEN 2
                             ELSE 1 END) AS readiness
             FROM candidates t
             LEFT JOIN LATERAL json_array_elements_text(NULLIF(t.depends_on_json, '')::json)
                 WITH ORDINALITY item(value, ord) ON TRUE
+            LEFT JOIN tasks dep ON dep.id = item.value
             GROUP BY t.sort_key, t.id ORDER BY t.sort_key {sort_dir}, t.id
         ), ready AS MATERIALIZED (
             SELECT * FROM ranked WHERE readiness=0 ORDER BY sort_key {sort_dir}, id LIMIT ?
