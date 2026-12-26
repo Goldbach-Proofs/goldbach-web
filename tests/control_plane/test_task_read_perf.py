@@ -479,6 +479,10 @@ class PostgresCatalogueTests(CatalogueChecks, unittest.TestCase):
         ).fetchone()
         with self.store._tx():
             self.store._conn.execute(
+                "INSERT OR IGNORE INTO goldbach_task_openings(desk, gap, opened_at) VALUES ('goldbach', ?, ?)",
+                (tid(4), now - 600),
+            )
+            self.store._conn.execute(
                 """
                 INSERT INTO goldbach_leases(
                     desk, lease_seq, token_hash, gap, statement_sha256, task_rev, handle, github_uid,
