@@ -19,7 +19,7 @@ import math
 import sqlite3
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from . import policy
 from .errors import StoreError
@@ -408,6 +408,27 @@ def _cached_config_for_store(store: Any) -> dict[str, Any]:
     with store._read_core(short=True) as db:
         cfg, _ = get_config_on_conn(db)
     return cfg
+
+
+def prefetch_for_store(
+    store: Any,
+    *,
+    handle: str = "",
+    github_uid: int | None = None,
+) -> Callable[[int, str], dict[str, Any]]:
+    """Read scoring config and contributor points outside any desk write transaction."""
+    cfg = _cached_config_for_store(store)
+    user_points = store.get_contributor_total_points(handle=handle, github_uid=github_uid)
+
+    def _evaluate_prefetched(task_raw_points: int, kind: str = "prove") -> dict[str, Any]:
+        return evaluate(
+            cfg,
+            user_points=user_points,
+            task_raw_points=task_raw_points,
+            kind=kind,
+        )
+
+    return _evaluate_prefetched
 
 
 def evaluate_for_store(

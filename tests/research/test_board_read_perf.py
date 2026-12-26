@@ -100,6 +100,54 @@ class BoardCacheTests(unittest.TestCase):
         self.assertEqual(stats["snapshot_foreground_builds"], 1)
         self.assertEqual(stats["snapshot_refresh_skips"], 1)
 
+    def test_overdue_stale_snapshot_falls_back_when_build_slot_is_busy(self):
+        cache, desk = self.cache, self.desk
+        cache.foreground_slot_wait_s = 0.05
+        old = snapshot([gap("a")])
+        meta = board.snapshot_meta(old)
+        cache.snapshots[desk] = (time.monotonic() - board.SNAPSHOT_STALE_MAX - 10, old, meta)
+        app = SimpleNamespace(BOARD_CACHE=cache, research_status=Mock(return_value=snapshot([gap("b")])))
+
+        with cache.status_build:
+            with patch.object(board, "trigger_background_refresh") as refresh:
+                data, got_meta = board.board_snapshot_bundle(app, desk)
+        self.assertIs(data, old)
+        self.assertIs(got_meta, meta)
+        refresh.assert_called_once_with(app, desk)
+        app.research_status.assert_not_called()
+        stats = cache.cache_stats()
+        self.assertEqual(stats["snapshot_stale_hits"], 1)
+        self.assertEqual(stats["snapshot_foreground_builds"], 0)
+
+    def test_verdict_invalidation_only_soft_expires_desks_with_cross_desk_dependencies(self):
+        cache = self.cache
+        source, dependent, unrelated = ReadDesk(), ReadDesk(), ReadDesk()
+        source.slug, source.gaps = "bsd", {"L-bsd-1": gap("L-bsd-1")}
+        dependent.slug, dependent.gaps = "goldbach", {"L-gb-1": gap("L-gb-1", depends_on=["L-bsd-1"])}
+        unrelated.slug, unrelated.gaps = "twin-primes", {"L-tp-1": gap("L-tp-1", depends_on=["L-tp-0"])}
+        desks = {"bsd": source, "goldbach": dependent, "twin-primes": unrelated}
+        future = time.monotonic() + 30
+        for d in desks.values():
+            cache.snapshots[d] = (future, snapshot([]), {})
+
+        cache.invalidate(source, verdicts=True, desks=desks, soft=True, dependent_only=True)
+
+        self.assertEqual(cache.gen[source], 1)
+        self.assertEqual(cache.gen[dependent], 1)
+        self.assertEqual(cache.gen.get(unrelated, 0), 0)
+        self.assertLess(cache.snapshots[source][0], time.monotonic())
+        self.assertLess(cache.snapshots[dependent][0], time.monotonic())
+        self.assertEqual(cache.snapshots[unrelated][0], future)
+
+        # After a catalogue swap (stale desk object), dependent_only falls back to broad invalidation.
+        swapped = ReadDesk()
+        swapped.slug, swapped.gaps = "bsd", {"L-bsd-1": gap("L-bsd-1")}
+        desks_swapped = {"bsd": swapped, "twin-primes": unrelated}
+        cache.snapshots[swapped] = (future, snapshot([]), {})
+        cache.invalidate(source, verdicts=True, desks=desks_swapped, soft=True, dependent_only=True)
+        self.assertLess(cache.snapshots[swapped][0], time.monotonic())
+        self.assertLess(cache.snapshots[unrelated][0], time.monotonic())
+
     def test_stale_hit_charges_the_build_only_to_background_work(self):
         cache, desk = self.cache, self.desk
         old, fresh = snapshot([]), snapshot([gap("a")])
