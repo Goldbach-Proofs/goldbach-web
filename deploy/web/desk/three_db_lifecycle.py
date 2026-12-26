@@ -335,12 +335,21 @@ class Lifecycle:
                 self._checkpoint(phase + ".after_commit")
 
     @staticmethod
-    def _task(db, desk, gap):
-        row = db.execute("""SELECT desk,id AS gap,statement_sha256,task_rev,status,source,
+    def _find_task(db, desk, gap):
+        row = db.execute("""SELECT desk,id AS gap,statement_sha256,task_rev,status,closing_event,source,
                 EXISTS(SELECT 1 FROM cut_tasks c WHERE c.desk=t.desk AND c.id=t.id) AS is_cut
             FROM lifecycle_tasks t WHERE desk=? AND id=? AND statement_sha256<>''""", (desk, gap)).fetchone()
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    def _task(db, desk, gap):
+        row = Lifecycle._find_task(db, desk, gap)
         _require(row, "未知任务或无可靠的原桌绑定")
-        return dict(row)
+        return row
+
+    def find_ticket(self, desk, gap):
+        with self._db(self.core_path) as db:
+            return self._find_task(db, desk, gap)
 
     def ticket(self, desk, gap):
         with self._db(self.core_path) as db:

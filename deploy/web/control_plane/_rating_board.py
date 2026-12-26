@@ -285,11 +285,13 @@ def _page_items(db, page, desks, summaries, cfg, identity, rater_type):
         return []
     ids = [task.task_id for _, task in page]
     marks = ",".join("?" for _ in ids)
+    settled_sql = _task_reads.settled_at_sql(hasattr(db, "pg"), "t")
     rows = {
         r["id"]: r
         for r in db.execute(
             f"""SELECT t.id, t.desk, t.route_id, t.origin, t.points_base, t.opened_at,
-                       t.updated_at, t.metadata_json
+                       t.updated_at, t.metadata_json,
+                       CASE WHEN t.status = 'open' THEN NULL ELSE {settled_sql} END AS _settled_at
                 FROM tasks t JOIN desks d ON d.slug = t.desk
                 WHERE t.visibility = 'public' AND d.visibility = 'public' AND t.id IN ({marks})""",
             ids,
@@ -314,7 +316,7 @@ def _page_items(db, page, desks, summaries, cfg, identity, rater_type):
         meta = ratings._parse_task_metadata(row["metadata_json"])
         zh, en = ratings._extract_task_plain(meta)
         opened = int(row["opened_at"] or now)
-        end = now if task.status == "open" else int(row["updated_at"] or opened)
+        end = now if task.status == "open" else int(row["_settled_at"] or row["updated_at"] or opened)
         points = max(1, int(row["points_base"] or 1)) + max(0, end - opened) // _task_reads.POINT_STEP_SECONDS
         items.append({
             "order_index": seq,

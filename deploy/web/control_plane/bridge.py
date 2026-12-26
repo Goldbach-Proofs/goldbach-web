@@ -167,11 +167,13 @@ def ensure_legacy_cut_task_seeded(
         paired = getattr(store, "three_db_lifecycle", None)
         if paired is None or paired.core_path != lifecycle.core_path or paired._workspace != lifecycle._workspace:
             raise ValueError("三库禁止从未绑定的拆题记录补造平台任务")
-        binding = lifecycle.ticket(slug, task_id)
-        if binding["source"] != "cut" or binding["status"] != "open" or binding["closing_event"]:
-            return False
     if desk_obj is None or not task_id or store.task_exists(task_id):
         return False
+    binding: dict[str, Any] | None = None
+    if lifecycle is not None:
+        binding = lifecycle.find_ticket(slug, task_id)
+        if binding is None or binding["source"] != "cut" or binding["status"] != "open" or binding["closing_event"]:
+            return False
     static_gaps = getattr(desk_obj, "gaps", None) or {}
     vmap = verified_imports_map if verified_imports_map is not None else getattr(store, "_baseline_verified_imports", {}) or {}
     try:
@@ -237,8 +239,8 @@ def ensure_legacy_cut_task_seeded(
     now = int(time.time())
     with store._tx():
         if lifecycle is not None:
-            current = lifecycle._task(store._conn, slug, task_id)
-            if (current != binding or tid != task_id or policy.sha256_text(stmt) != current["statement_sha256"]
+            current = lifecycle._find_task(store._conn, slug, task_id)
+            if (current is None or current != binding or tid != task_id or policy.sha256_text(stmt) != current["statement_sha256"]
                     or status != "open" or not store._conn.execute(
                         """SELECT 1 FROM cut_premises p JOIN desk_reductions r USING(desk,run)
                            WHERE p.desk=? AND p.child=? AND r.state='live'""", (slug, tid)).fetchone()):
@@ -380,6 +382,13 @@ def _sync_control_plane_reductions(
             elif isinstance(problems, dict) and slug in problems:
                 _upsert_gap_list(problems[slug].get("gaps"), pid, updated, indexes=gap_indexes)
             touched.add(slug)
+    if touched:
+        cache = getattr(app, "BOARD_CACHE", None)
+        if cache is not None and hasattr(cache, "invalidate_scope_refs"):
+            for slug in touched:
+                desk_obj = desks.get(slug)
+                if desk_obj is not None:
+                    cache.invalidate_scope_refs(desk_obj)
     return touched
 
 
@@ -444,6 +453,12 @@ def _apply_control_plane_proof_imports(
                 _upsert_gap_list(goldbach_gaps, tid, gap, indexes=gap_indexes)
             elif isinstance(problems, dict) and slug in problems:
                 _upsert_gap_list(problems[slug].get("gaps"), tid, gap, indexes=gap_indexes)
+    cache = getattr(app, "BOARD_CACHE", None)
+    if cache is not None and hasattr(cache, "invalidate_scope_refs"):
+        for slug in touched_by_desk:
+            desk_obj = desks.get(slug)
+            if desk_obj is not None:
+                cache.invalidate_scope_refs(desk_obj)
     return set(touched_by_desk.keys())
 
 
@@ -547,7 +562,102 @@ def bind_scoring_tiers(
 ) -> Any:
     """Wire sitewide contributor points lookup and Desk scoring-tier evaluator for all modes."""
     cache_lock = threading.Lock()
-    cached_state: list[Any] = [0.0, {}, {}]  # [expires_at_mono, by_handle, by_uid]
+    refresh_lock = threading.Lock()
+    stop_event = threading.Event()
+    # Single immutable snapshot tuple (expires_at_mono, by_handle, by_uid) | None
+    # so lock-free fast-path reads never observe torn writes across fields.
+    cached_snapshot: list[tuple[float, dict[str, float], dict[int, float]] | None] = [None]
+    refreshing: list[bool] = [False]
+    bg_threads: list[threading.Thread] = []
+
+    def _refresh_points_maps(
+        ttl: float,
+        *,
+        skip_if_loaded: bool = False,
+    ) -> tuple[dict[str, float], dict[int, float]]:
+        with refresh_lock:
+            snap = cached_snapshot[0]
+            if skip_if_loaded and snap is not None:
+                return snap[1], snap[2]
+            if stop_event.is_set():
+                return (snap[1], snap[2]) if snap is not None else ({}, {})
+            by_handle, by_uid = _query_three_db_desk_points_maps(store)
+            expires = (time.monotonic() + ttl) if ttl > 0.0 else 0.0
+            with cache_lock:
+                cached_snapshot[0] = (expires, by_handle, by_uid)
+            return by_handle, by_uid
+
+    def _start_bg_refresh(ttl: float) -> None:
+        def _bg() -> None:
+            try:
+                _refresh_points_maps(ttl)
+            except Exception:
+                if not stop_event.is_set():
+                    LOG.warning("Background scoring-tier points refresh failed", exc_info=True)
+            finally:
+                with cache_lock:
+                    refreshing[0] = False
+                    bg_threads[:] = [
+                        t for t in bg_threads if t is not threading.current_thread() and t.is_alive()
+                    ]
+
+        thread = threading.Thread(target=_bg, name="scoring-points-refresh", daemon=True)
+        with cache_lock:
+            if stop_event.is_set():
+                refreshing[0] = False
+                return
+            bg_threads.append(thread)
+        try:
+            thread.start()
+        except BaseException:
+            with cache_lock:
+                refreshing[0] = False
+                bg_threads[:] = [t for t in bg_threads if t is not thread and t.is_alive()]
+            raise
+
+    def _stop_bg_refresh(timeout: float | None = 2.0) -> None:
+        stop_event.set()
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, float(timeout)))
+        with cache_lock:
+            active = [t for t in bg_threads if t.is_alive() and t is not threading.current_thread()]
+        for thread in active:
+            if deadline is None:
+                thread.join()
+            else:
+                rem = max(0.0, deadline - time.monotonic())
+                thread.join(timeout=rem)
+        # Also drain any in-flight foreground cold_miss / ttl==0 scan holding refresh_lock
+        # before store.close() shuts down the PostgreSQL pool.
+        if deadline is None:
+            with refresh_lock:
+                pass
+        else:
+            rem = max(0.0, deadline - time.monotonic())
+            if refresh_lock.acquire(timeout=rem):
+                refresh_lock.release()
+
+    def _warm_scoring_points_cache() -> None:
+        """Warm a cold PG points cache outside store._tx() so webhooks never see empty maps."""
+        if getattr(store, "three_db_lifecycle", None) is None or stop_event.is_set():
+            return
+        if cached_snapshot[0] is not None:
+            return
+        ttl = _sitewide_desk_points_ttl(store)
+        if ttl <= 0.0:
+            return
+        owns_refresh_flag = False
+        with cache_lock:
+            if cached_snapshot[0] is not None or stop_event.is_set():
+                return
+            if not refreshing[0]:
+                refreshing[0] = True
+                owns_refresh_flag = True
+        try:
+            _refresh_points_maps(ttl, skip_if_loaded=True)
+        finally:
+            if owns_refresh_flag:
+                with cache_lock:
+                    refreshing[0] = False
 
     def current_contributor_points(handle: str, github_uid: int | None = None) -> int:
         norm = str(handle or "").strip().lower()
@@ -558,18 +668,46 @@ def bind_scoring_tiers(
         if getattr(store, "three_db_lifecycle", None) is not None:
             ttl = _sitewide_desk_points_ttl(store)
             now_mono = time.monotonic()
-            if ttl > 0.0 and now_mono < cached_state[0]:
-                by_handle, by_uid = cached_state[1], cached_state[2]
+            if ttl > 0.0:
+                snap = cached_snapshot[0]
+                if snap is not None and now_mono < snap[0]:
+                    by_handle, by_uid = snap[1], snap[2]
+                else:
+                    start_bg = False
+                    cold_miss = False
+                    owns_refresh_flag = False
+                    with cache_lock:
+                        now_mono = time.monotonic()
+                        snap = cached_snapshot[0]
+                        if snap is not None:
+                            by_handle, by_uid = snap[1], snap[2]
+                            if now_mono >= snap[0] and not refreshing[0] and not stop_event.is_set():
+                                refreshing[0] = True
+                                start_bg = True
+                        elif getattr(store, "_tx_thread", None) == threading.get_ident():
+                            # Never hold store._lock + pg_advisory_xact_lock for a cold multi-second sitewide scan.
+                            by_handle, by_uid = {}, {}
+                            if not refreshing[0] and not stop_event.is_set():
+                                refreshing[0] = True
+                                start_bg = True
+                        else:
+                            cold_miss = True
+                            if not refreshing[0]:
+                                refreshing[0] = True
+                                owns_refresh_flag = True
+                    if start_bg:
+                        _start_bg_refresh(ttl)
+                    elif cold_miss:
+                        # Run the cold scan under refresh_lock (never cache_lock) so concurrent
+                        # _tx_thread callers never stall behind a multi-second sitewide scan.
+                        try:
+                            by_handle, by_uid = _refresh_points_maps(ttl, skip_if_loaded=True)
+                        finally:
+                            if owns_refresh_flag:
+                                with cache_lock:
+                                    refreshing[0] = False
             else:
-                with cache_lock:
-                    now_mono = time.monotonic()
-                    if ttl > 0.0 and now_mono < cached_state[0]:
-                        by_handle, by_uid = cached_state[1], cached_state[2]
-                    else:
-                        by_handle, by_uid = _query_three_db_desk_points_maps(store)
-                        cached_state[0] = (time.monotonic() + ttl) if ttl > 0.0 else 0.0
-                        cached_state[1] = by_handle
-                        cached_state[2] = by_uid
+                by_handle, by_uid = _refresh_points_maps(0.0)
             total = max(by_handle.get(norm, 0.0) if norm else 0.0, by_uid.get(uid, 0.0) if uid > 0 else 0.0)
             return max(0, int(total))
 
@@ -614,8 +752,21 @@ def bind_scoring_tiers(
             kind=kind,
         )
 
+    def prefetch_desk_scoring_tier(handle: str, github_uid: int | None):
+        from . import scoring_tiers
+
+        return scoring_tiers.prefetch_for_store(
+            store,
+            handle=handle,
+            github_uid=github_uid,
+        )
+
+    evaluate_desk_scoring_tier.prefetch = prefetch_desk_scoring_tier
+
     store.contributor_points_fn = current_contributor_points
     store.desk_scoring_tier_evaluator = evaluate_desk_scoring_tier
+    store._stop_scoring_points_refresh = _stop_bg_refresh
+    store._warm_scoring_points_cache = _warm_scoring_points_cache
     for desk_obj in desks.values():
         try:
             desk_obj.scoring_tier_evaluator = evaluate_desk_scoring_tier
@@ -655,13 +806,21 @@ def seed_tasks_from_desks(
             else "seed_refuted" if status == "refuted"
             else ""
         )
+        now_close = int(time.time())
+        open_row = store._conn.execute(
+            "SELECT metadata_json FROM tasks WHERE id=? AND origin='seed' AND status='open'",
+            (tid,),
+        ).fetchone()
+        if not open_row:
+            return
+        settled_meta = store._stamp_settled_meta(open_row["metadata_json"], now_close)
         store._conn.execute(
             """
             UPDATE tasks SET status=?, closed_reason=?, resolved_module=?, resolved_sha256=?,
-                canonical_submission_id=?, updated_at=?
+                canonical_submission_id=?, metadata_json=?, updated_at=?
             WHERE id=? AND origin='seed' AND status='open'
             """,
-            (status, reason, *resolution, int(time.time()), tid),
+            (status, reason, *resolution, settled_meta, now_close, tid),
         )
 
     def current_desk_status(task: sqlite3.Row) -> str:
@@ -815,15 +974,24 @@ def seed_tasks_from_desks(
                     if status != "open":
                         close_if_open(tid, slug, mod, status)
                     else:
-                        store._conn.execute(
+                        reopen_row = store._conn.execute(
                             """
-                            UPDATE tasks SET status='open', closed_reason='', updated_at=?
+                            SELECT metadata_json FROM tasks
                             WHERE id=? AND origin='seed' AND status='closed' AND closed_reason='seed_claims_closed'
                             """,
-                            (now, tid),
-                        )
+                            (tid,),
+                        ).fetchone()
+                        if reopen_row:
+                            cleared_meta = store._stamp_settled_meta(reopen_row["metadata_json"], None, clear=True)
+                            store._conn.execute(
+                                """
+                                UPDATE tasks SET status='open', closed_reason='', metadata_json=?, updated_at=?
+                                WHERE id=? AND origin='seed' AND status='closed' AND closed_reason='seed_claims_closed'
+                                """,
+                                (cleared_meta, now, tid),
+                            )
                     existing_row = store._conn.execute(
-                        "SELECT origin, depends_on_json, metadata_json FROM tasks WHERE id=?",
+                        "SELECT origin, status, updated_at, depends_on_json, metadata_json FROM tasks WHERE id=?",
                         (tid,),
                     ).fetchone()
                     if existing_row and existing_row["origin"] == "seed":
@@ -834,15 +1002,24 @@ def seed_tasks_from_desks(
                             if cp_dynamic_deps:
                                 merged_deps = list(dict.fromkeys([*static_deps, *cp_dynamic_deps]))
                                 existing_meta["deps_overridden"] = True
+                                if existing_row["status"] != "open" and existing_row["updated_at"]:
+                                    existing_meta.setdefault("settled_at", int(existing_row["updated_at"]))
                                 store._conn.execute(
                                     "UPDATE tasks SET depends_on_json=?, metadata_json=?, updated_at=? WHERE id=?",
                                     (json.dumps(merged_deps), json.dumps(existing_meta, ensure_ascii=False), now, tid),
                                 )
                             elif cp_deps != static_deps:
-                                store._conn.execute(
-                                    "UPDATE tasks SET depends_on_json=?, updated_at=? WHERE id=?",
-                                    (json.dumps(static_deps), now, tid),
-                                )
+                                if existing_row["status"] != "open" and existing_row["updated_at"]:
+                                    existing_meta.setdefault("settled_at", int(existing_row["updated_at"]))
+                                    store._conn.execute(
+                                        "UPDATE tasks SET depends_on_json=?, metadata_json=?, updated_at=? WHERE id=?",
+                                        (json.dumps(static_deps), json.dumps(existing_meta, ensure_ascii=False), now, tid),
+                                    )
+                                else:
+                                    store._conn.execute(
+                                        "UPDATE tasks SET depends_on_json=?, updated_at=? WHERE id=?",
+                                        (json.dumps(static_deps), now, tid),
+                                    )
             try:
                 to_reset: list[tuple[str]] = []
                 with desk_obj.transaction(write=False) as dconn:

@@ -136,3 +136,39 @@ class VerifiedImportsTests(unittest.TestCase):
                     self.assertEqual(encode.call_count, i + 1)
                     self.assertEqual(json.loads(gzip.decompress(results[0][0])), {"K": str(i), "B": "baseline"})
         self.assertEqual(store.get_verified_imports_bytes.call_count, 108)
+
+    def test_incremental_publish_skips_db_scan_and_lock_and_matches_canonical_bytes(self):
+        with TemporaryDirectory() as tmp, closing(PlatformStore(Path(tmp))) as store:
+            initial = {"Conjectures.Z": "1" * 64, "Conjectures.A": "2" * 64}
+            with store._tx():
+                store._conn.executemany(
+                    """INSERT INTO verified_proofs(module,desk,task_id,submission_id,
+                       entry_file,entry_sha256,files_json,verified_at)
+                       VALUES(?,'goldbach','g','s','a.lean',?,'[]',1)""",
+                    initial.items(),
+                )
+            store._rebuild_verified_index()
+
+            # Incremental publish must NOT scan verified_proofs or acquire self._lock.
+            added = {"Conjectures.Ω.Mid": "3" * 64, "Conjectures.A": "4" * 64}
+            with patch.object(
+                store, "_verified_imports_map_from_db_locked",
+                side_effect=AssertionError("must not full-scan verified_proofs"),
+            ):
+                store._publish_verified_index_updates(added)
+
+            expected = (json.dumps({**initial, **added}, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            self.assertEqual(store.verified_index_path.read_bytes(), expected)
+            self.assertEqual(store.get_verified_imports_bytes(), expected)
+            self.assertEqual(store.verified_imports_sha256(), hashlib.sha256(expected).hexdigest())
+
+            # External replacement of verified-imports.json falls back cleanly to DB rebuild.
+            other = store.verified_index_path.with_name("external.next")
+            other.write_bytes(b'{"External":"stale"}\n')
+            other.replace(store.verified_index_path)
+            with patch.object(
+                store, "_rebuild_verified_index_under_vault_lock",
+                wraps=store._rebuild_verified_index_under_vault_lock,
+            ) as fallback:
+                store._publish_verified_index_updates({"Conjectures.New": "5" * 64})
+            fallback.assert_called_once()

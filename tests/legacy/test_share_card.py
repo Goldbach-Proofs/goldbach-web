@@ -140,6 +140,131 @@ print(json.dumps({"gap": gap, "zh": share_card_payload(DESK, identity, "zh"),
             [("A", "A-big", 120), ("B", "B-tie", 40), ("A", "A-tie", 40)],
         )
 
+    def test_share_card_skips_cold_snapshots_when_overview_counts_provided_and_caches_summary(self):
+        from deploy.web import board, share
+
+        cache = board.BoardCache()
+        # Desk 1 already has a cached snapshot with meta["by_id"]; desks 2 and 3 are cold.
+        cache.snapshots[1] = (
+            time.monotonic() + 60,
+            {"counts": {"published": 10, "accepted": 5}, "gaps": []},
+            {"by_id": {"G-1": {"id": "G-1", "battle_rating": {"rarity": "SSR", "power": 64, "projected": False}}}},
+        )
+        ranking_calls = []
+        snapshot_calls = []
+        overview_calls = []
+        overview_state = {"published": 500, "accepted": 300}
+
+        def rankings(_cache, desk):
+            ranking_calls.append(desk)
+            if desk in (1, 2):
+                return {"all_time": [{"handle": "alice", "accepted": 1, "points": 10 * desk, "latest_accepted_at": desk}]}, {}
+            return {"all_time": [{"handle": "bob", "accepted": 2, "points": 50, "latest_accepted_at": 9}]}, {}
+
+        def snap(desk):
+            snapshot_calls.append(desk)
+            return {
+                "counts": {"published": 999, "accepted": 999},
+                "gaps": [{"id": f"G-{desk}", "battle_rating": {"rarity": "SR", "power": 56, "projected": False}}],
+            }
+
+        def top(desk, handle, lang):
+            return [{"id": f"G-{desk}", "points": 10 * desk, "finished_at": desk}]
+
+        def counts(public):
+            overview_calls.append(len(public))
+            return dict(overview_state)
+
+        alice = {"handle": "alice", "name": "Alice", "avatar_url": "", "github_id": 77}
+        carol = {"handle": "carol", "name": "Carol", "avatar_url": "", "github_id": 78}
+        zh_public = [(1, "甲"), (2, "乙"), (3, "丙")]
+        en_public = [(1, "Alpha"), (2, "Beta"), (3, "Gamma")]
+
+        with patch.object(share, "rankings_snapshot", rankings), patch.object(share, "share_top_lemmas", top):
+            zh_card = share.share_card_payload(cache, zh_public, snap, alice, "zh", overview_counts=counts)
+            # Desk 3 (no accepted proofs for alice) and desk 1 (already in cache.snapshots) must not call snap().
+            self.assertEqual(snapshot_calls, [2])
+            self.assertEqual(overview_calls, [3])
+            self.assertEqual(ranking_calls, [1, 2, 3])
+            self.assertEqual(zh_card["overview"], {"desks": 3, "published": 500, "accepted": 300})
+            self.assertEqual([item["desk"] for item in zh_card["lemmas"]], ["乙", "甲"])
+            self.assertEqual(zh_card["card_summary"]["counts"]["SSR"], 1)
+            self.assertEqual(zh_card["card_summary"]["counts"]["SR"], 1)
+
+            # Second request in English hits cached summary while keeping English desk titles.
+            en_card = share.share_card_payload(cache, en_public, snap, alice, "en", overview_counts=counts)
+            self.assertEqual(overview_calls, [3])
+            self.assertEqual(ranking_calls, [1, 2, 3])
+            self.assertEqual([item["desk"] for item in en_card["lemmas"]], ["Beta", "Alpha"])
+
+            # Unranked contributor with 0 accepted proofs triggers zero snapshots and zero ranking rebuilds.
+            carol_card = share.share_card_payload(cache, zh_public, snap, carol, "zh", overview_counts=counts)
+            self.assertEqual(carol_card["lemmas"], [])
+            self.assertEqual(carol_card["overview"], {"desks": 3, "published": 500, "accepted": 300})
+            self.assertEqual(overview_calls, [3])
+            self.assertEqual(ranking_calls, [1, 2, 3])
+            self.assertEqual(snapshot_calls, [2, 2])
+
+            # Verdict invalidation on any public desk refreshes summary immediately.
+            cache.verdict_gen[2] = 1
+            overview_state["accepted"] = 301
+            refreshed = share.share_card_payload(cache, zh_public, snap, carol, "zh", overview_counts=counts)
+            self.assertEqual(overview_calls, [3, 3])
+            self.assertEqual(refreshed["overview"]["accepted"], 301)
+
+    def test_share_card_uses_site_rankings_callback_without_calling_per_desk_rankings(self):
+        from deploy.web import board, share
+
+        cache = board.BoardCache()
+        site_calls = []
+
+        def fail_rankings(_cache, desk):
+            raise AssertionError(f"per-desk rankings_snapshot should not be called for desk {desk}")
+
+        def site_rankings(public):
+            site_calls.append(len(public))
+            return (
+                {
+                    "alice": {"points": 120, "accepted": 3, "latest": 50, "desks": 1},
+                    "bob": {"points": 200, "accepted": 4, "latest": 40, "desks": 2},
+                },
+                {"alice": (1,)},
+            )
+
+        def snap(desk):
+            return {
+                "counts": {"published": 1, "accepted": 1},
+                "gaps": [{"id": f"G-{desk}", "battle_rating": {"rarity": "SSR", "power": 64, "projected": False}}],
+            }
+
+        def top(desk, handle, lang):
+            return [{"id": f"G-{desk}", "points": 120, "finished_at": 50}]
+
+        alice = {"handle": "alice", "name": "Alice", "avatar_url": "", "github_id": 77}
+        with patch.object(share, "rankings_snapshot", fail_rankings), patch.object(share, "share_top_lemmas", top):
+            card = share.share_card_payload(
+                cache,
+                [(1, "Alpha"), (2, "Beta")],
+                snap,
+                alice,
+                "en",
+                overview_counts=lambda _pub: {"published": 20, "accepted": 10},
+                site_rankings=site_rankings,
+            )
+            card2 = share.share_card_payload(
+                cache,
+                [(1, "甲"), (2, "乙")],
+                snap,
+                alice,
+                "zh",
+                overview_counts=lambda _pub: {"published": 20, "accepted": 10},
+                site_rankings=site_rankings,
+            )
+        self.assertEqual(site_calls, [2])
+        self.assertEqual([cell["value"] for cell in card["stats"]], ["2", "120", "3"])
+        self.assertEqual(card["lemmas"][0]["desk"], "Alpha")
+        self.assertEqual(card2["lemmas"][0]["desk"], "甲")
+
     def test_share_top_lemmas_orders_by_points_then_finished_at(self):
         from deploy.desk import Desk
         from deploy.web.share import share_top_lemmas
@@ -218,6 +343,178 @@ print(json.dumps({"gap": gap, "zh": share_card_payload(DESK, identity, "zh"),
         for site in zh["sites"]:
             self.assertEqual(site["size"], len(qr.encode(site["url"])))
             self.assertEqual(site["matrix"], qr.matrix_payload(site["url"])[0])
+
+    def test_three_db_share_overview_counts_includes_cut_tasks_assemblies_and_verdicts(self):
+        import sqlite3
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from deploy.web import share
+
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            CREATE TABLE desks (slug TEXT PRIMARY KEY, visibility TEXT NOT NULL);
+            CREATE TABLE tasks (
+                desk TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL, visibility TEXT NOT NULL,
+                PRIMARY KEY (desk, id)
+            );
+            CREATE TABLE cut_tasks (desk TEXT NOT NULL, id TEXT NOT NULL, descriptor TEXT NOT NULL, PRIMARY KEY (desk, id));
+            CREATE TABLE assembled_proofs (desk TEXT NOT NULL, gap TEXT NOT NULL, PRIMARY KEY (desk, gap));
+            CREATE TABLE verdicts (desk TEXT NOT NULL, run_id INTEGER, attempt INTEGER, body BLOB);
+        """)
+        conn.execute("INSERT INTO desks VALUES ('goldbach', 'public'), ('hidden', 'reserve')")
+        conn.executemany(
+            "INSERT INTO tasks VALUES (?, ?, ?, ?)",
+            [
+                ("goldbach", "L-1", "proved", "public"),      # counted via tasks.status='proved'
+                ("goldbach", "L-2", "open", "public"),        # proved via verdicts
+                ("goldbach", "L-3", "open", "public"),        # proved via assembled_proofs
+                ("goldbach", "L-4", "open", "public"),        # still open (only rejected/refute verdicts)
+                ("goldbach", "L-5", "proved", "reserve"),     # hidden task excluded
+                ("goldbach", "L-cut-promoted", "open", "public"),  # also in cut_tasks -> no double count
+                ("hidden", "L-h1", "proved", "public"),       # hidden desk excluded
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO cut_tasks VALUES (?, ?, '{}')",
+            [
+                ("goldbach", "L-cut-open"),       # unpromoted open cut -> published +1
+                ("goldbach", "L-cut-verdict"),    # unpromoted cut proved in verdicts -> published +1, accepted +1
+                ("goldbach", "L-cut-promoted"),   # already in tasks -> must NOT double-count
+                ("hidden", "L-cut-hidden"),       # hidden desk excluded
+            ],
+        )
+        conn.execute("INSERT INTO assembled_proofs VALUES ('goldbach', 'L-3')")
+        conn.executemany(
+            "INSERT INTO verdicts VALUES (?, ?, 1, ?)",
+            [
+                ("goldbach", 1, json.dumps({"lemma_id": "L-2", "verdict": "ACCEPTED", "kind": "prove"}).encode()),
+                ("goldbach", 2, json.dumps({"lemma_id": "L-cut-verdict", "verdict": "ACCEPTED"}).encode()),
+                ("goldbach", 3, json.dumps({"lemma_id": "L-4", "verdict": "REJECTED", "kind": "prove"}).encode()),
+                ("goldbach", 4, json.dumps({"lemma_id": "L-4", "verdict": "ACCEPTED", "kind": "refute"}).encode()),
+            ],
+        )
+
+        class _Store:
+            @contextmanager
+            def _read_core(self, short=True):
+                yield conn
+
+        counts = share.three_db_share_overview_counts(
+            _Store(),
+            [(SimpleNamespace(slug="goldbach"), "Goldbach"), (SimpleNamespace(slug="hidden"), "Hidden")],
+        )
+        # Published in goldbach: L-1, L-2, L-3, L-4, L-cut-promoted (5 tasks) + L-cut-open, L-cut-verdict (2 cuts) = 7
+        # Accepted in goldbach: L-1 (cp), L-2 (verdict), L-3 (assembled), L-cut-verdict (verdict) = 4
+        self.assertEqual(counts, {"published": 7, "accepted": 4})
+
+    def test_share_summary_ignores_rejections_and_preserves_mid_flight_build_for_swr(self):
+        from types import SimpleNamespace
+        from deploy.web import board, share
+
+        class _StubDesk:
+            def __init__(self, slug, gaps, three_db_lifecycle=None):
+                self.slug = slug
+                self.gaps = gaps
+                self.three_db_lifecycle = three_db_lifecycle
+
+        cache = board.BoardCache()
+        desk = _StubDesk("goldbach", {"L-1": {"id": "L-1"}})
+        desks = {"goldbach": desk}
+        public = [(desk, "Goldbach")]
+        overview_calls = 0
+
+        def counts(_pub):
+            nonlocal overview_calls
+            overview_calls += 1
+            if overview_calls == 2:
+                # Accepted verdict arrives mid-build!
+                cache.invalidate(desk, verdicts=True, desks=desks, soft=True, dependent_only=True)
+            return {"published": 10, "accepted": overview_calls}
+
+        def site_rankings(_pub):
+            return ({"alice": {"points": 50, "accepted": 1, "latest": 10, "desks": 1}}, {})
+
+        alice = {"handle": "alice", "name": "Alice", "avatar_url": "", "github_id": 77}
+        card1 = share.share_card_payload(
+            cache, public, lambda _d: {}, alice, "en",
+            overview_counts=counts, site_rankings=site_rankings,
+        )
+        self.assertEqual(overview_calls, 1)
+        self.assertEqual(card1["overview"]["accepted"], 1)
+
+        # Rejections must NOT invalidate share summary cache.
+        cache.invalidate_rejection(desk, desks)
+        cache.invalidate_rejection(desk, desks)
+        card2 = share.share_card_payload(
+            cache, public, lambda _d: {}, alice, "en",
+            overview_counts=counts, site_rankings=site_rankings,
+        )
+        self.assertEqual(overview_calls, 1)
+        self.assertEqual(card2["overview"]["accepted"], 1)
+
+        # Accepted verdict triggers build #2, during which ANOTHER accepted verdict lands mid-flight.
+        cache.invalidate(desk, verdicts=True, desks=desks, soft=True, dependent_only=True)
+        card3 = share.share_card_payload(
+            cache, public, lambda _d: {}, alice, "en",
+            overview_counts=counts, site_rankings=site_rankings,
+        )
+        self.assertEqual(overview_calls, 2)
+        self.assertEqual(card3["overview"]["accepted"], 2)
+
+        # Next caller must hit SWR (soft-expired entry preserved instead of discarded) with zero sync rebuild!
+        with patch.object(share, "_trigger_share_summary_refresh") as bg_refresh:
+            card4 = share.share_card_payload(
+                cache, public, lambda _d: {}, alice, "en",
+                overview_counts=counts, site_rankings=site_rankings,
+            )
+        self.assertEqual(overview_calls, 2)
+        self.assertEqual(card4["overview"]["accepted"], 2)
+        bg_refresh.assert_called_once()
+
+    def test_three_db_cold_desk_share_card_avoids_synchronous_board_snapshot(self):
+        from types import SimpleNamespace
+        from deploy.web import board, share
+
+        class _StubDesk:
+            def __init__(self, slug, gaps, three_db_lifecycle=None):
+                self.slug = slug
+                self.gaps = gaps
+                self.three_db_lifecycle = three_db_lifecycle
+
+        cache = board.BoardCache()
+        cold_desk = _StubDesk(
+            "bsd",
+            {
+                "L-bsd-1": {"id": "L-bsd-1", "statement": "theorem b1 : True := by trivial", "route_id": "r1"},
+                "L-bsd-2": {"id": "L-bsd-2", "statement": "theorem b2 : True := by trivial", "route_id": "r2", "depends_on": ["L-bsd-1"]},
+            },
+            three_db_lifecycle=object(),
+        )
+        snap_calls = []
+
+        def fail_snap(d):
+            snap_calls.append(d)
+            raise AssertionError("cold three-DB desk must not invoke board_snapshot synchronously")
+
+        alice = {"handle": "alice", "name": "Alice", "avatar_url": "", "github_id": 77}
+        with patch.object(share, "share_top_lemmas", return_value=[{"id": "L-bsd-1", "points": 20, "finished_at": 5}]):
+            card = share.share_card_payload(
+                cache,
+                [(cold_desk, "BSD")],
+                fail_snap,
+                alice,
+                "en",
+                overview_counts=lambda _pub: {"published": 2, "accepted": 1},
+                site_rankings=lambda _pub: (
+                    {"alice": {"points": 20, "accepted": 1, "latest": 5, "desks": 1}},
+                    {"alice": (cold_desk,)},
+                ),
+            )
+        self.assertEqual(snap_calls, [])
+        self.assertEqual(len(card["lemmas"]), 1)
+        self.assertIn("battle_rating", card["lemmas"][0])
 
 
 if __name__ == "__main__":

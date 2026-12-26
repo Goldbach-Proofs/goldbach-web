@@ -1,7 +1,7 @@
 """Research board snapshots, caching, task queries, and verification queue scheduling."""
 
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from functools import lru_cache
 import gzip
@@ -28,13 +28,14 @@ from .share import RANKINGS_PAGE_SIZE, _store_rankings_snapshot, attach_zhihu_pr
 ENDPOINT = "L-goldbach-binary-pointwise-positivity"
 
 SNAPSHOT_TTL = 25
-SNAPSHOT_STALE_MAX = 60
+SNAPSHOT_STALE_MAX = 600
+FOREGROUND_SLOT_WAIT_S = 2.0
 SNAPSHOT_REFRESH_COALESCE_S = 1.0
 SNAPSHOT_REFRESH_COALESCE_MAX_S = 12.0
 SNAPSHOT_REFRESH_BUILD_MULT = 3.0
 CLAIM_COUNTS_TTL = 5
-RESOLVED_CACHE_TTL = 5.0
-GLOBAL_GRAPH_TTL = 5.0
+RESOLVED_CACHE_TTL = 60.0
+GLOBAL_GRAPH_TTL = 60.0
 
 READINESS_ORDER = {"ready": 0, "deps_incomplete": 1, "awaiting_premises": 2, "blocked_refuted": 3}
 RETIRED_CLOSE_REASONS = frozenset({"cut_inactive", "superseded_by_parent"})
@@ -77,6 +78,7 @@ class BoardCache:
         self.refresh_lock = Lock()
         self.refresh_coalesce_s = SNAPSHOT_REFRESH_COALESCE_S
         self.refresh_coalesce_max_s = SNAPSHOT_REFRESH_COALESCE_MAX_S
+        self.foreground_slot_wait_s = FOREGROUND_SLOT_WAIT_S
         self.last_refresh_finished = {}
         self.last_build_duration_s = {}
         self.claim_counts = {}
@@ -84,6 +86,7 @@ class BoardCache:
         self.claim_counts_locks = {}
         self.claim_counts_gen = {}
         self.verdict_gen = {}
+        self.rejection_gen = {}
         self.verdict_cache = {}
         self.verdict_lock = Lock()
         self.rankings_snapshots = {}
@@ -93,6 +96,7 @@ class BoardCache:
         self.resolved_cache = {}
         self.refuted_cache = {}
         self.resolution_reads = {}
+        self._scope_refs_cache = {}
         self.global_graph = None
         self.graph_lock = Lock()
         self.snapshot_hits = 0
@@ -159,10 +163,17 @@ class BoardCache:
             expired = min(expires, time.monotonic() - 0.001)
             self.snapshots[scope] = (expired, data, meta)
 
-    def invalidate(self, desk, *, verdicts=False, desks=None, soft=False):
+    def invalidate_scope_refs(self, desk=None):
+        with self.refresh_lock:
+            if desk is None:
+                self._scope_refs_cache.clear()
+            else:
+                self._scope_refs_cache.pop(desk, None)
+
+    def invalidate(self, desk, *, verdicts=False, desks=None, soft=False, dependent_only=False):
         with self.graph_lock:
             self.global_graph = None
-        self._invalidate_views(desk, verdicts=verdicts, desks=desks, soft=soft)
+        self._invalidate_views(desk, verdicts=verdicts, desks=desks, soft=soft, dependent_only=dependent_only)
 
     def invalidate_rejection(self, desk, desks):
         """An additional rejection changes this desk's history, never its dependency graph."""
@@ -170,16 +181,170 @@ class BoardCache:
             # Publication may have replaced the desk while the callback committed.
             self.invalidate(desk, verdicts=True, desks=desks, soft=True)
             return
-        self._invalidate_views(desk, verdicts=True, desks=None, soft=True)
+        self._invalidate_views(desk, verdicts=True, desks=None, soft=True, rejection=True)
 
-    def _invalidate_views(self, desk, *, verdicts, desks, soft):
+    @staticmethod
+    def _gap_refs_and_co_groups(gaps_iter):
+        refs = set()
+        co_groups = []
+        for gap in gaps_iter:
+            refs.update(gap.get("depends_on") or ())
+            for red in gap.get("static_reductions") or ():
+                group = set(red.get("inputs") or ())
+                if red.get("bridge"):
+                    group.add(red["bridge"])
+                if group:
+                    refs.update(group)
+                    if len(group) > 1:
+                        co_groups.append(frozenset(group))
+            for cut in gap.get("cuts") or ():
+                children = set(cut.get("children") or ())
+                if children:
+                    refs.update(children)
+                    if len(children) > 1:
+                        co_groups.append(frozenset(children))
+        return refs, tuple(co_groups)
+
+    def _scope_by_id(self, scope):
+        entry = self.snapshots.get(scope)
+        if entry is not None and isinstance(entry[2], dict):
+            by_id = entry[2].get("by_id")
+            if isinstance(by_id, dict):
+                return by_id
+        return None
+
+    def _scope_gap_ids(self, scope):
+        ids = set()
+        scope_gaps = getattr(scope, "gaps", None)
+        if isinstance(scope_gaps, dict):
+            ids.update(scope_gaps.keys())
+        by_id = self._scope_by_id(scope)
+        if by_id is not None:
+            ids.update(by_id.keys())
+        return ids
+
+    def _scope_external_graph(self, scope, scope_gaps, scope_ids):
+        refutation_targets = getattr(scope, "refutation_targets", None)
+        ref_target_count = len(refutation_targets) if isinstance(refutation_targets, dict) else 0
+        by_id = self._scope_by_id(scope)
+        size = (
+            len(scope_gaps),
+            ref_target_count,
+            id(by_id) if by_id is not None else 0,
+            len(by_id) if by_id is not None else 0,
+        )
+        cached = self._scope_refs_cache.get(scope)
+        if cached is not None and cached[0] == size:
+            return cached[1], cached[2]
+        if by_id is not None:
+            all_gaps = list(scope_gaps.values())
+            for gid, g in by_id.items():
+                if gid not in scope_gaps and isinstance(g, dict):
+                    all_gaps.append(g)
+            refs, co_groups = self._gap_refs_and_co_groups(all_gaps)
+        else:
+            refs, co_groups = self._gap_refs_and_co_groups(scope_gaps.values())
+        if isinstance(refutation_targets, dict):
+            refs.update(refutation_targets.values())
+        refs -= scope_ids
+        self._scope_refs_cache[scope] = (size, refs, co_groups)
+        return refs, co_groups
+
+    def _dependent_scopes(self, desk, desks):
+        slug = getattr(desk, "slug", None)
+        desk_gaps = getattr(desk, "gaps", None)
+        if (slug is not None and desks.get(slug) is not desk) or not isinstance(desk_gaps, dict):
+            scopes = list(desks.values())
+        else:
+            all_scopes = list(desks.values())
+            if not any(scope is desk for scope in all_scopes):
+                all_scopes.append(desk)
+            scope_ids_map = {}
+            scope_refs_map = {}
+            co_groups_all = []
+            opaque_scopes = []
+            id_to_scopes = {}
+            for scope in all_scopes:
+                scope_gaps = getattr(scope, "gaps", None)
+                if not isinstance(scope_gaps, dict):
+                    opaque_scopes.append(scope)
+                    continue
+                s_ids = self._scope_gap_ids(scope)
+                s_refs, s_co = self._scope_external_graph(scope, scope_gaps, s_ids)
+                scope_ids_map[scope] = s_ids
+                scope_refs_map[scope] = s_refs
+                if s_co:
+                    co_groups_all.extend(s_co)
+                for gid in s_ids:
+                    bucket = id_to_scopes.get(gid)
+                    if bucket is None:
+                        id_to_scopes[gid] = [scope]
+                    else:
+                        bucket.append(scope)
+
+            forward = {}
+            reverse = {}
+            for consumer, refs in scope_refs_map.items():
+                if not refs:
+                    continue
+                rev_set = reverse.setdefault(consumer, set())
+                for ref_id in refs:
+                    providers = id_to_scopes.get(ref_id)
+                    if not providers:
+                        continue
+                    for provider in providers:
+                        if provider is consumer:
+                            continue
+                        rev_set.add(provider)
+                        forward.setdefault(provider, set()).add(consumer)
+
+            co_peers = {}
+            for group in co_groups_all:
+                involved = set()
+                for ref_id in group:
+                    providers = id_to_scopes.get(ref_id)
+                    if providers:
+                        involved.update(providers)
+                if len(involved) > 1:
+                    for s in involved:
+                        co_peers.setdefault(s, set()).update(involved)
+
+            def _bfs(adj):
+                visited = {desk}
+                queue = [desk]
+                while queue:
+                    cur = queue.pop()
+                    for nxt in adj.get(cur, ()):
+                        if nxt not in visited:
+                            visited.add(nxt)
+                            queue.append(nxt)
+                return visited
+
+            affected = _bfs(forward) | _bfs(reverse)
+            for s in list(affected):
+                affected.update(co_peers.get(s, ()))
+            affected.update(opaque_scopes)
+            scopes = [scope for scope in all_scopes if scope in affected]
+        if not any(scope is desk for scope in scopes):
+            scopes.append(desk)
+        return scopes
+
+    def _invalidate_views(self, desk, *, verdicts, desks, soft, dependent_only=False, rejection=False):
         with self.refresh_lock:
-            self.resolved_cache.pop(desk, None)
-            self.refuted_cache.pop(desk, None)
+            if not rejection:
+                self.resolved_cache.pop(desk, None)
+                self.refuted_cache.pop(desk, None)
+                if not verdicts:
+                    self._scope_refs_cache.clear()
+                else:
+                    self._scope_refs_cache.pop(desk, None)
             if verdicts and desks:
-                scopes = list(desks.values())
-                if not any(scope is desk for scope in scopes):
-                    scopes.append(desk)
+                if dependent_only:
+                    scopes = self._dependent_scopes(desk, desks)
+                else:
+                    scopes = list(desks.values())
+                    if not any(scope is desk for scope in scopes):
+                        scopes.append(desk)
                 for scope in scopes:
                     self.gen[scope] = self.gen.get(scope, 0) + 1
                     if scope is desk and not soft:
@@ -199,16 +364,19 @@ class BoardCache:
             if verdicts:
                 with self.verdict_lock:
                     self.verdict_gen[desk] = self.verdict_gen.get(desk, 0) + 1
+                    if rejection:
+                        self.rejection_gen[desk] = self.rejection_gen.get(desk, 0) + 1
                     self.verdict_cache.pop(desk, None)
-            rankings_entry = self.rankings_snapshots.pop(desk, None)
-            if soft:
-                if rankings_entry is not None:
-                    self.rankings_snapshots_stale[desk] = (
-                        min(rankings_entry[0], time.monotonic()),
-                        rankings_entry[1],
-                    )
-            else:
-                self.rankings_snapshots_stale.pop(desk, None)
+            if not rejection:
+                rankings_entry = self.rankings_snapshots.pop(desk, None)
+                if soft:
+                    if rankings_entry is not None:
+                        self.rankings_snapshots_stale[desk] = (
+                            min(rankings_entry[0], time.monotonic()),
+                            rankings_entry[1],
+                        )
+                else:
+                    self.rankings_snapshots_stale.pop(desk, None)
             self._invalidate_claim_counts_locked(desk, soft)
 
     def _invalidate_claim_counts_locked(self, desk, soft):
@@ -630,8 +798,8 @@ def build_task_routes(desks, gaps, problems, goldbach_catalogue):
     }
 
 
-def research_status(app, desk, *, compact=False, board=False, index=False):
-    cache = app.BOARD_CACHE
+def research_status(app, desk, *, compact=False, board=False, index=False, cache=None):
+    cache = app.BOARD_CACHE if cache is None else cache
     with cache.refresh_lock:
         start_gen = cache.gen.get(desk, 0)
         verdict_gen = cache.verdict_gen.get(desk, 0)
@@ -740,7 +908,9 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                 (row["target"], row["version"]): {key: row[key] for key in pool_fields}
                 for row in pool_cursor.execute("SELECT * FROM public_reward_pools")
             }
-            descriptors = list(desk.research_gaps(conn, **options))
+            # research_gaps yields fresh dictionaries. Enrich them in place so a
+            # refresh never holds a second set of rows alongside the old snapshot.
+            gaps = list(desk.research_gaps(conn, **options))
             cp_proved = set()
             if merged:
                 raw_conn = getattr(conn, "_db", None)
@@ -753,13 +923,13 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                         )
                     }
             refuted_ids = {
-                g["id"] for g in descriptors
+                g["id"] for g in gaps
                 if isinstance(g.get("refutation"), dict) and g["refutation"].get("status") == "verified"
             }
             settled = {key for key, (_, proved) in latest.items() if proved}
             settled.update(cp_proved)
             settled.update(
-                g["id"] for g in descriptors
+                g["id"] for g in gaps
                 if g.get("assembly") or g["id"] in refuted_ids
             )
             resolved = desk.resolution_group(settled)
@@ -769,7 +939,23 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                     cache.resolved_cache[desk] = (ttl, resolved)
                     cache.refuted_cache[desk] = (ttl, refuted_ids)
             now = int(time.time())
-            for gap in descriptors:
+            openings = getattr(desk, "openings", None)
+            if isinstance(openings, dict):
+                missing_targets = [
+                    desk.refutation_targets.get(g["id"], g["id"])
+                    for g in gaps
+                    if g["id"] not in resolved
+                    and not g.get("refutation")
+                    and g.get("claims_closed_reason") not in RETIRED_CLOSE_REASONS
+                    and desk.refutation_targets.get(g["id"], g["id"]) not in openings
+                ]
+                if missing_targets:
+                    try:
+                        for row_gap, row_opened in conn.execute("SELECT gap, opened_at FROM goldbach_task_openings"):
+                            openings.setdefault(row_gap, row_opened)
+                    except sqlite3.Error:
+                        pass
+            for gap in gaps:
                 key = gap["id"]
                 result, proved = latest.get(key, (None, False))
                 proved = proved or bool(gap.get("assembly")) or (key in cp_proved)
@@ -793,8 +979,7 @@ def research_status(app, desk, *, compact=False, board=False, index=False):
                         }
                     else:
                         hf = None
-                gaps.append({
-                    **gap,
+                gap.update({
                     "latest": result,
                     "proved": proved,
                     "points": points,
@@ -1095,11 +1280,46 @@ def _snapshot_view(meta, key, build, *args):
     return meta[key]
 
 
-def _build_snapshot(app, desk, *, background=False):
+def _build_snapshot(app, desk, *, background=False, stale_fallback=None, cache=None):
     """Build once under the desk lock, then publish against the generation actually read."""
-    cache = app.BOARD_CACHE
+    cache = app.BOARD_CACHE if cache is None else cache
     queued = time.monotonic()
-    with cache.status_build:
+    use_timeout = (
+        not background
+        and stale_fallback is not None
+        and hasattr(cache.status_build, "acquire")
+        and getattr(cache, "foreground_slot_wait_s", None) is not None
+    )
+    acquired = False
+    if use_timeout:
+        acquired = cache.status_build.acquire(timeout=cache.foreground_slot_wait_s)
+        if not acquired:
+            now = time.monotonic()
+            waited_ms = round((now - queued) * 1000)
+            with cache.refresh_lock:
+                cache.snapshot_hits += 1
+                cache.snapshot_stale_hits += 1
+                cache.snapshot_slot_ms += waited_ms
+                cache.snapshot_foreground_slot_ms += waited_ms
+                # Extend overdue stale fallback by a brief grace window (still expired <= now)
+                # so queued foreground readers behind desk_lock immediately hit _cached_snapshot
+                # rather than serially waiting foreground_slot_wait_s each and starving background_build.
+                entry = cache.snapshots.get(desk)
+                if entry is not None and entry[1] is stale_fallback[0] and now - entry[0] > SNAPSHOT_STALE_MAX:
+                    grace_expiry = min(now - 0.001, now - SNAPSHOT_STALE_MAX + 5.0)
+                    cache.snapshots[desk] = (grace_expiry, entry[1], entry[2])
+            if getattr(app, "BOARD_CACHE", cache) is cache:
+                trigger_background_refresh(app, desk)
+            return stale_fallback
+
+    @contextmanager
+    def _release_acquired():
+        try:
+            yield
+        finally:
+            cache.status_build.release()
+
+    with (_release_acquired() if acquired else cache.status_build):
         started = time.monotonic()
         slot_ms = round((started - queued) * 1000)
         # Events arriving while another desk owns the slot precede our read.
@@ -1108,7 +1328,10 @@ def _build_snapshot(app, desk, *, background=False):
             gen = cache.gen.get(desk, 0)
             verdict_gen = cache.verdict_gen.get(desk, 0)
         try:
-            data = app.research_status(desk, compact=True, board=True, index=True)
+            try:
+                data = app.research_status(desk, compact=True, board=True, index=True, cache=cache)
+            except TypeError:
+                data = app.research_status(desk, compact=True, board=True, index=True)
             meta = snapshot_meta(data)
         finally:
             finished = time.monotonic()
@@ -1125,6 +1348,9 @@ def _build_snapshot(app, desk, *, background=False):
                 cache.last_build_duration_s[desk] = duration
                 cache.last_refresh_finished[desk] = finished
 
+    if getattr(app, "BOARD_CACHE", cache) is not cache:
+        return data, meta
+
     with cache.refresh_lock:
         now = time.monotonic()
         if cache.gen.get(desk, 0) == gen:
@@ -1139,12 +1365,13 @@ def _build_snapshot(app, desk, *, background=False):
         # Readers can use our partial catch-up while a new build is queued,
         # even when soft invalidations arrive faster than we can rebuild.
         cache.snapshots[desk] = (now - 0.001, data, meta)
-    trigger_background_refresh(app, desk)
+    if getattr(app, "BOARD_CACHE", cache) is cache:
+        trigger_background_refresh(app, desk)
     return data, meta
 
 
-def rebuild_snapshot(app, desk, *, if_stale=False, background=False):
-    cache = app.BOARD_CACHE
+def rebuild_snapshot(app, desk, *, if_stale=False, background=False, cache=None):
+    cache = app.BOARD_CACHE if cache is None else cache
     queued = time.monotonic()
     with cache.desk_lock(desk):
         with cache.refresh_lock:
@@ -1156,7 +1383,7 @@ def rebuild_snapshot(app, desk, *, if_stale=False, background=False):
                 if entry and entry[0] > time.monotonic():
                     cache.snapshot_refresh_skips += 1
                     return entry[1], entry[2]
-        return _build_snapshot(app, desk, background=background)
+        return _build_snapshot(app, desk, background=background, cache=cache)
 
 
 def _refresh_cooldown_delay(cache, desk):
@@ -1183,6 +1410,8 @@ def trigger_background_refresh(app, desk):
     def refresh():
         try:
             for _ in range(3):
+                if getattr(app, "BOARD_CACHE", cache) is not cache:
+                    break
                 with cache.refresh_lock:
                     entry = cache.snapshots.get(desk)
                     if entry and entry[0] > time.monotonic():
@@ -1193,12 +1422,16 @@ def trigger_background_refresh(app, desk):
                     with cache.refresh_lock:
                         cache.snapshot_refresh_coalesced += 1
                     time.sleep(delay)
+                    if getattr(app, "BOARD_CACHE", cache) is not cache:
+                        break
                 queued = time.monotonic()
                 with cache.background_build:
+                    if getattr(app, "BOARD_CACHE", cache) is not cache:
+                        break
                     with cache.refresh_lock:
                         cache.snapshot_background_wait_ms += round((time.monotonic() - queued) * 1000)
                         start_gen = cache.gen.get(desk, 0)
-                    rebuild_snapshot(app, desk, if_stale=True, background=True)
+                    rebuild_snapshot(app, desk, if_stale=True, background=True, cache=cache)
                 with cache.refresh_lock:
                     if cache.gen.get(desk, 0) == start_gen:
                         break
@@ -1221,8 +1454,8 @@ def trigger_background_refresh(app, desk):
         raise
 
 
-def _cached_snapshot(app, desk, now, *, queued=None):
-    cache = app.BOARD_CACHE
+def _cached_snapshot(app, desk, now, *, queued=None, cache=None):
+    cache = app.BOARD_CACHE if cache is None else cache
     with cache.refresh_lock:
         if queued is not None:
             cache.snapshot_lock_ms += round((now - queued) * 1000)
@@ -1237,23 +1470,26 @@ def _cached_snapshot(app, desk, now, *, queued=None):
             cache.snapshot_recheck_hits += 1
         if expires <= now:
             cache.snapshot_stale_hits += 1
-    if expires <= now:
+    if expires <= now and getattr(app, "BOARD_CACHE", cache) is cache:
         trigger_background_refresh(app, desk)
     return data, meta
 
 
 def board_snapshot_bundle(app, desk):
     cache = app.BOARD_CACHE
-    cached = _cached_snapshot(app, desk, time.monotonic())
+    cached = _cached_snapshot(app, desk, time.monotonic(), cache=cache)
     if cached:
         return cached
     queued = time.monotonic()
     with cache.desk_lock(desk):
         # Reuse a soft-expired result too, so queued readers do not all rebuild.
-        cached = _cached_snapshot(app, desk, time.monotonic(), queued=queued)
+        cached = _cached_snapshot(app, desk, time.monotonic(), queued=queued, cache=cache)
         if cached:
             return cached
-        return _build_snapshot(app, desk)
+        with cache.refresh_lock:
+            entry = cache.snapshots.get(desk)
+            stale_fallback = (entry[1], entry[2]) if entry is not None else None
+        return _build_snapshot(app, desk, stale_fallback=stale_fallback, cache=cache)
 
 
 def desk_has_task(cache, desk, gap_id):
