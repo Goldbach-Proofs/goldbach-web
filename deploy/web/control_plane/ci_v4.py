@@ -668,6 +668,7 @@ class CiV4Dispatcher:
         self._inflight_cancels: set[str] = set()
         self._gc_lock = threading.Lock()
         self._gc_running = False
+        self._gc_thread: threading.Thread | None = None
         self._reconcile_cooldown: dict[str, float] = {}
         self._next_reconcile_at = (
             time.monotonic() + min(15.0, self.reconcile_interval_s)
@@ -692,6 +693,10 @@ class CiV4Dispatcher:
         self._wake.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)
+        with self._gc_lock:
+            gc_thread = self._gc_thread
+        if gc_thread is not None and gc_thread.is_alive() and gc_thread is not threading.current_thread():
+            gc_thread.join(timeout=timeout)
 
     def wake(self) -> None:
         self._wake.set()
@@ -784,12 +789,6 @@ class CiV4Dispatcher:
 
     def _start_submission_gc_async(self) -> None:
         """Run filesystem submission GC in a separate daemon thread so it never stalls CI dispatch."""
-        with self._gc_lock:
-            if self._gc_running:
-                return
-            self._gc_running = True
-            self._next_submission_gc_at = float("inf")
-
         def _do_gc() -> None:
             next_delay = self.submission_gc_interval_s
             try:
@@ -801,17 +800,29 @@ class CiV4Dispatcher:
             finally:
                 with self._gc_lock:
                     self._gc_running = False
+                    if self._gc_thread is threading.current_thread():
+                        self._gc_thread = None
                     if self.submission_gc_interval_s > 0 and not self._stop.is_set():
                         self._next_submission_gc_at = time.monotonic() + next_delay
 
-        threading.Thread(target=_do_gc, name="control-plane-submission-gc", daemon=True).start()
+        with self._gc_lock:
+            if self._stop.is_set() or self._gc_running:
+                return
+            self._gc_running = True
+            self._next_submission_gc_at = float("inf")
+            gc_thread = threading.Thread(target=_do_gc, name="control-plane-submission-gc", daemon=True)
+            self._gc_thread = gc_thread
+        gc_thread.start()
 
     def run_submission_gc_once(self, *, limit: int = DEFAULT_SUBMISSION_GC_BATCH_LIMIT) -> dict[str, int]:
         """Reclaim disk space from terminal failed submission directories and leftover precompiled artifacts."""
         if self._stop.is_set() or not hasattr(self.store, "prune_terminal_submission_dirs"):
             return {"scanned": 0, "dirs_removed": 0, "olean_bytes_reclaimed": 0, "dir_bytes_reclaimed": 0}
-        stats = self.store.prune_terminal_submission_dirs(limit=limit)
-        if hasattr(self.store, "prune_leck_observations"):
+        try:
+            stats = self.store.prune_terminal_submission_dirs(limit=limit, should_stop=self._stop.is_set)
+        except TypeError:
+            stats = self.store.prune_terminal_submission_dirs(limit=limit)
+        if not self._stop.is_set() and hasattr(self.store, "prune_leck_observations"):
             try:
                 self.store.prune_leck_observations()
             except Exception:

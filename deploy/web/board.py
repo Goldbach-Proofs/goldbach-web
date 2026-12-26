@@ -201,11 +201,16 @@ class BoardCache:
         return ids
 
     def _scope_external_refs(self, scope, scope_gaps, scope_ids):
-        size = len(scope_gaps)
+        refutation_targets = getattr(scope, "refutation_targets", None)
+        ref_target_count = len(refutation_targets) if isinstance(refutation_targets, dict) else 0
+        size = (len(scope_gaps), ref_target_count)
         cached = self._scope_refs_cache.get(scope)
         if cached is not None and cached[0] == size:
             return cached[1]
-        refs = self._gap_refs(scope_gaps.values()) - scope_ids
+        refs = self._gap_refs(scope_gaps.values())
+        if isinstance(refutation_targets, dict):
+            refs.update(refutation_targets.values())
+        refs -= scope_ids
         self._scope_refs_cache[scope] = (size, refs)
         return refs
 
