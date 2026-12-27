@@ -244,6 +244,26 @@ def _title_of(entry: dict[str, Any], lang: str) -> str:
     return plain["en"] or plain["zh"] or entry["task_id"]
 
 
+def _share_card_stats(app: Any, store: Any, handle: str) -> dict[str, Any] | None:
+    """Return the contributor share-card totals and ratings when available."""
+    desks = getattr(app, "DESKS", None)
+    snapshot = getattr(app, "board_snapshot", None)
+    if (not isinstance(desks, dict) or not desks or not callable(snapshot)
+            or getattr(store, "three_db_lifecycle", None) is None):
+        return None
+    hidden = set(store.hidden_desk_slugs()) if hasattr(store, "hidden_desk_slugs") else set()
+    profiles = {"goldbach", *(getattr(app, "PROBLEMS", None) or {})}
+    public = [(desk, "") for slug, desk in desks.items() if slug in profiles and slug not in hidden]
+    if not public:
+        return None
+    cache = getattr(app, "BOARD_CACHE", None)
+    return share.handle_card_ratings(
+        cache, public, snapshot, handle,
+        overview_counts=lambda pubs: share.three_db_share_overview_counts(store, pubs),
+        site_rankings=lambda pubs: share.three_db_share_rankings(store, pubs),
+    )
+
+
 def _stats(entries: list[dict[str, Any]]) -> dict[str, Any]:
     grades: dict[str, int] = {}
     desk_counts: dict[str, int] = {}
@@ -289,10 +309,30 @@ def build(app: Any, *, handle: str, state: str, page: int = 1, limit: int = DEFA
     page = max(1, int(page or 1))
     limit = max(1, min(MAX_PAGE_SIZE, int(limit or DEFAULT_PAGE_SIZE)))
     submissions = store.list_accepted_submissions(handle=handle, public_only=True)
-    ratings = _share_rating_map(app, submissions)
-    entries = (_fallback_entries(store, submissions) if ratings is None
-               else _fast_entries(store, submissions, ratings))
-    stats = _stats(entries)
+    share_stats = _share_card_stats(app, store, handle)
+    if share_stats is not None:
+        credited = share_stats["credited"]
+        desk_ratings = share_stats["ratings"]
+        entries = []
+        for sub in submissions:
+            slug = str(sub.get("desk") or "")
+            task_id = str(sub.get("task_id") or "")
+            if task_id not in credited.get(slug, ()):
+                continue
+            entries.append(_entry(sub, desk_ratings.get(slug, {}).get(task_id)))
+        stats = {
+            "accepted": share_stats["totals"]["accepted"],
+            "desks": share_stats["totals"]["desks"],
+            "points": share_stats["totals"]["points"],
+            "highest": share_stats["highest"],
+            "grades": share_stats["grades"],
+            "desk_counts": share_stats["desk_counts"],
+        }
+    else:
+        ratings = _share_rating_map(app, submissions)
+        entries = (_fallback_entries(store, submissions) if ratings is None
+                   else _fast_entries(store, submissions, ratings))
+        stats = _stats(entries)
     grade_filter = str(grade or "all").strip()
     if grade_filter in VALID_GRADES and grade_filter not in ("all", "none"):
         entries = [entry for entry in entries if entry["rarity"] == grade_filter]
