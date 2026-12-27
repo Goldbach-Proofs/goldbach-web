@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from deploy import zhihu_oauth
 from deploy.web import my_proofs
@@ -340,6 +341,43 @@ class MyProofsTests(unittest.TestCase):
         self.assertEqual([item["rarity"] for item in data["items"]], ["EX", "C"])
         ex, _ = self.get(app, "my-proofs?handle=Octocat&grade=EX")
         self.assertEqual([item["task_id"] for item in ex["items"]], ["L-1"])
+
+    def test_uses_share_card_totals_and_credited_gaps(self):
+        subs = [submission(id="sub-1", task_id="L-1", desk="goldbach", kind="cut"),
+                submission(id="sub-2", task_id="L-2", desk="goldbach")]
+        tasks = {"L-1": task(id="L-1"), "L-2": task(id="L-2")}
+        store = SimpleNamespace(
+            list_accepted_submissions=lambda **kw: list(subs),
+            get_public_tasks=lambda ids: {tid: tasks[tid] for tid in ids if tid in tasks},
+            three_db_lifecycle=object(),
+            hidden_desk_slugs=lambda: set(),
+        )
+        app = SimpleNamespace(
+            CONTROL_PLANE=SimpleNamespace(store=store),
+            ZHIHU=SimpleNamespace(share_identity=lambda headers: ("ready", {"handle": "Octocat"})),
+            DESKS={"goldbach": object()}, PROBLEMS={}, BOARD_CACHE=None,
+            board_snapshot=lambda _desk: {"by_id": {}},
+        )
+        share_stats = {
+            "totals": {"accepted": 1, "desks": 1, "points": 3114},
+            "highest": "UR",
+            "grades": {"UR": 1},
+            "desk_counts": {"goldbach": 1},
+            "credited": {"goldbach": {"L-2"}},
+            "ratings": {"goldbach": {"L-2": {"rarity": "UR", "power": 70, "projected": False}}},
+        }
+        with patch.object(my_proofs.share, "handle_card_ratings", return_value=share_stats) as mocked:
+            data, _ = self.get(app, "my-proofs?handle=Octocat")
+        self.assertEqual(mocked.call_count, 1)
+        self.assertEqual(data["accepted_count"], 1)
+        self.assertEqual(data["stats"]["accepted"], 1)
+        self.assertEqual(data["stats"]["points"], 3114)
+        self.assertEqual(data["stats"]["highest"], "UR")
+        self.assertEqual(data["stats"]["grades"], {"UR": 1})
+        self.assertEqual(data["stats"]["desk_counts"], {"goldbach": 1})
+        self.assertEqual([item["task_id"] for item in data["items"]], ["L-2"])
+        self.assertEqual(data["items"][0]["rarity"], "UR")
+        self.assertEqual(data["items"][0]["power"], 70)
 
     def test_share_card_rating_overrides_control_plane_rating(self):
         app, _ = self.make_app(

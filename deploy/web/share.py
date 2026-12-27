@@ -832,6 +832,47 @@ def _share_site_summary(cache, public, snapshot, overview_counts, snap_cache, si
         return summary
 
 
+def handle_card_ratings(cache, public, snapshot, handle, *, overview_counts=None, site_rankings=None):
+    """Return share-card totals, card summary and per-gap ratings for one handle."""
+    key = handle.lower()
+    snap_cache = {}
+    summary = _share_site_summary(cache, public, snapshot, overview_counts, snap_cache, site_rankings)
+    mine = summary["totals"].get(key, {"points": 0, "accepted": 0, "desks": 0})
+    unlocked_cards = []
+    ratings = {}
+    credited = {}
+    desk_counts = {}
+    for desk in summary["accepted_desks"].get(key, ()):
+        gap_map, topology = _desk_gap_map(cache, desk, snapshot, snap_cache)
+        has_real_desk = callable(getattr(desk, "transaction", None))
+        credited_ids, cut_descriptors = (
+            share_credited_gaps(desk, handle) if has_real_desk else ([], {})
+        )
+        slug = getattr(desk, "slug", "")
+        credited[slug] = set(credited_ids)
+        desk_counts[slug] = len(credited_ids)
+        desk_ratings = ratings.setdefault(slug, {})
+        for gid in credited_ids:
+            br = _proved_card_rating(
+                desk, gid, gap_map, cut_descriptors=cut_descriptors, topology=topology,
+            )
+            desk_ratings[gid] = br
+            unlocked_cards.append(br)
+    card_summary = battle_ratings.summarize_cards(unlocked_cards)
+    return {
+        "totals": {
+            "accepted": int(mine["accepted"]),
+            "desks": int(mine["desks"]),
+            "points": int(round(float(mine["points"]))),
+        },
+        "highest": str(card_summary["highest_rarity"] or ""),
+        "grades": {tier: count for tier, count in card_summary["counts"].items() if count},
+        "desk_counts": desk_counts,
+        "credited": credited,
+        "ratings": ratings,
+    }
+
+
 def share_card_payload(cache, public, snapshot, identity, lang, *, overview_counts=None, site_rankings=None):
     """Aggregate complete public leaderboards, never the paginated preview rows."""
     handle = identity["handle"].lower()
