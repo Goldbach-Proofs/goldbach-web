@@ -230,10 +230,11 @@ class MyProofsTests(unittest.TestCase):
 
     def test_fast_share_rating_path_paginates_without_hydrating_every_task(self):
         calls = []
-        subs = [submission(id=f"sub-{i}", task_id=f"L-{i}", finished_at=100 + i, created_at=100 + i) for i in range(1, 4)]
+        subs = [submission(id=f"sub-{i}", task_id=f"L-{i}", finished_at=100 + i, created_at=100 + i)
+                for i in range(1, 206)]
         tasks = {
             f"L-{i}": task(id=f"L-{i}", battle_rating={"rarity": "SSR", "power": 64})
-            for i in range(1, 4)
+            for i in range(1, 206)
         }
         def list_accepted_submissions(*, handle, public_only):
             return list(subs)
@@ -253,20 +254,31 @@ class MyProofsTests(unittest.TestCase):
                 "id": f"L-{i}", "proved": True, "resolved": True,
                 "battle_rating": {"rarity": "UR", "power": 67, "projected": False},
             }
-            for i in range(1, 4)
+            for i in range(1, 206)
         }
         app.DESKS = {"goldbach": desk}
         app.BOARD_CACHE = SimpleNamespace(snapshots={desk: (0, None, {"by_id": gaps})})
         app.board_snapshot = lambda _desk: {"by_id": gaps}
-        data, _ = self.get(app, "my-proofs?handle=Octocat&page=1&limit=2")
-        self.assertEqual(data["accepted_count"], 3)
-        self.assertEqual(data["total"], 3)
+        data, _ = self.get(app, "my-proofs?handle=Octocat&page=1&limit=200")
+        self.assertEqual(data["accepted_count"], 205)
+        self.assertEqual(data["total"], 205)
+        self.assertEqual(data["page"], 1)
+        self.assertEqual(data["limit"], 200)
         self.assertEqual(data["pages"], 2)
-        self.assertEqual([item["task_id"] for item in data["items"]], ["L-3", "L-2"])
+        self.assertEqual(len(data["items"]), 200)
+        self.assertEqual(data["items"][0]["task_id"], "L-205")
+        self.assertEqual(data["items"][-1]["task_id"], "L-6")
         self.assertTrue(all(item["rarity"] == "UR" and item["power"] == 67 for item in data["items"]))
         self.assertEqual(data["stats"]["highest"], "UR")
-        self.assertEqual(data["stats"]["grades"], {"UR": 3})
-        self.assertEqual(calls, [("L-3", "L-2")])
+        self.assertEqual(data["stats"]["grades"], {"UR": 205})
+        self.assertEqual(calls, [tuple(f"L-{i}" for i in range(205, 5, -1))])
+        second, _ = self.get(app, "my-proofs?handle=Octocat&page=2&limit=200")
+        self.assertEqual(second["page"], 2)
+        self.assertEqual([item["task_id"] for item in second["items"]],
+                         ["L-5", "L-4", "L-3", "L-2", "L-1"])
+        self.assertEqual(calls[-1], ("L-5", "L-4", "L-3", "L-2", "L-1"))
+        ur, _ = self.get(app, "my-proofs?handle=Octocat&grade=UR&page=1&limit=200")
+        self.assertEqual((ur["total"], len(ur["items"]), ur["page"]), (205, 200, 1))
 
     def test_ex_grade_is_preserved_in_stats_filter_and_sort(self):
         subs = [submission(id="sub-1", task_id="L-1"), submission(id="sub-2", task_id="L-2")]
