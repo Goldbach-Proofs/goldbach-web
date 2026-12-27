@@ -8,7 +8,7 @@
 | --- | --- |
 | `site` | `lang`、交流与报名二维码 `groups`、署名 `credits`、已审核单位和赞助方 `walls`、备案 `filing`、公开的 `proofmesh_url` 和捐赠板文案 `donations`。关闭捐赠板时 `donations` 为 `null`。 |
 | `account` | 当前浏览器的账号入口 `label`、`url`。已登录时另有 `name` 和 `avatar_url`。只读预览可返回 `url: null`。 |
-| `my-proofs` | 当前账号已通过权威核验的题目 `items` 及 `state`、`handle`、`fetched_at`、`accepted_count`。不传 `handle` 时按知乎会话绑定的 GitHub 账号读取，`state` 为 `ready`、`link`（已登录未绑定）或 `login`；传 `handle` 时按公开记录读取，`state` 为 `public`。每项含题号、研究台、模块、等级、题面与提交信息。 |
+| `my-proofs` | 当前账号已通过权威核验的题目分页 `items` 及 `state`、`handle`、`fetched_at`、`accepted_count`（全部已通过数）、`total`（筛选后总数）、`page`、`limit`、`pages`、`stats`（全量统计：`accepted`、`desks`、`points`、`highest`、`grades`、`desk_counts`）。默认每页 200 条，`limit` 最大 200；支持 `page`、`grade=all\|UR\|SSR\|SR\|R\|N\|EX\|C\|none`、`desk`、`sort=recent\|grade\|power\|alpha`、`q`（至多 200 字符）。不传 `handle` 时按知乎会话绑定的 GitHub 账号读取，`state` 为 `ready`、`link`（已登录未绑定）或 `login`；传 `handle` 时按公开记录读取，`state` 为 `public`。每项含题号、研究台、模块、等级、题面与提交信息。 |
 | `problems` | 按页面顺序排列的公开研究台 `items`，每项含 `slug`、`title`、`formula`、`question` 和 `preview`。 |
 | `desks/<slug>` | 目录卡片字段、`summary`、`background`、参考链接 `materials`、参与提示词 `prompt` 和路线 `routes`。部分研究台有 `baseline`。若 `preview` 为真，只展示预览文案，跳过任务请求。 |
 | `community` | 审核通过且链接有效的社区投稿 `items`、投稿入口 `submit_url` 和翻页游标 `next_cursor`。每项含 `title`、`description`、`purpose`、`url`、`author`。 |
@@ -23,7 +23,7 @@
 
 ## 缓存与可见性
 
-- `my-proofs` 按 GitHub 用户名（不区分大小写）合并新提交与旧研究台核验通过的 `prove`、`cut`。旧记录要求原台、当前台和任务均公开，且题面哈希匹配；同题同类型优先展示新提交，否则只取最新旧记录。返回该用户的全部公开记录（不截断）。旧记录带 `submission.legacy: true`，`submission.id` 为展示用的 `legacy:研究台:run_id`，并非提交查询凭据。旧积分和耗时等未核实字段用 0 占位，不代表实际获奖积分。
+- `my-proofs` 按 GitHub 用户名（不区分大小写）合并新提交与旧研究台核验通过的 `prove`、`cut`。旧记录要求原台、当前台和任务均公开，且题面哈希匹配；同题同类型优先展示新提交，否则只取最新旧记录。结果按页返回（默认每页 200 条，上限 200 条），`stats` 基于该用户的全部公开记录计算。旧记录带 `submission.legacy: true`，`submission.id` 为展示用的 `legacy:研究台:run_id`，并非提交查询凭据。旧积分和耗时等未核实字段用 0 占位，不代表实际获奖积分。
 - 代理应保留 Host、查询参数和账号请求的 Cookie。账号与 `my-proofs` 响应使用 `Cache-Control: private, no-store` 和 `Vary: Cookie`，不得共享缓存。其余接口独立于登录状态，支持 ETag 再验证。捐赠分页可缓存 20 秒。
 - 捐赠行只有公开昵称、头像首字、匿名标记、展示金额和可选时间、说明或公开留言。隐藏金额时 `amount` 为 `null`。匿名捐赠者从昵称搜索中排除。订单标识、原始备注、个人账号标识不进入响应。
 - 非法、重复或未支持的查询参数返回 400。隐藏或不存在的研究台返回 404，关闭的捐赠板也返回 404。目录可见性读取失败返回 503。错误响应带 `error` 字段，客户端应尊重该结果。旧版 web 对未识别的 API 路径返回 404 和空对象 `{}`。

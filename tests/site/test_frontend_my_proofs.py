@@ -127,7 +127,10 @@ class MyProofsTests(unittest.TestCase):
             data, _ = self.get(app, "my-proofs")
             self.assertEqual(data, {
                 "state": expected, "handle": "", "fetched_at": data["fetched_at"],
-                "accepted_count": 0, "items": [],
+                "accepted_count": 0, "total": 0, "page": 1, "limit": 200, "pages": 0,
+                "stats": {"accepted": 0, "desks": 0, "points": 0, "highest": "",
+                          "grades": {}, "desk_counts": {}},
+                "items": [],
             })
             self.assertEqual(calls, [])
 
@@ -174,6 +177,96 @@ class MyProofsTests(unittest.TestCase):
         self.assertEqual(item["points"], 9)
         self.assertEqual(item["points_awarded"], 0)
         self.assertEqual(item["module"], "Goldbach/One.lean")
+
+    def test_paginates_filters_sorts_and_returns_global_stats(self):
+        rarities = [("R", 45), ("UR", 70), ("SSR", 62), ("R", 44), ("N", 30)]
+        names = [("甲", "Alpha"), ("乙", "Beta"), ("丙", "Gamma"), ("丁", "Delta"), ("戊", "Epsilon")]
+        subs = [
+            submission(id=f"sub-{i}", task_id=f"L-{i}", module=f"M{i}", desk="bsd" if i % 2 == 0 else "goldbach",
+                       points_awarded=i, finished_at=100 + i, created_at=100 + i)
+            for i in range(1, 6)
+        ]
+        tasks = {
+            f"L-{i}": task(
+                id=f"L-{i}", module=f"M{i}", file=f"M{i}",
+                plain_statement={"zh": names[i - 1][0], "en": names[i - 1][1]},
+                brief={"zh": "", "en": ""},
+                battle_rating={"rarity": rarities[i - 1][0], "power": rarities[i - 1][1]},
+            )
+            for i in range(1, 6)
+        }
+        app, _ = self.make_app(subs=subs, tasks=tasks)
+        data, _ = self.get(app, "my-proofs?handle=Octocat&page=2&limit=2")
+        self.assertEqual(data["accepted_count"], 5)
+        self.assertEqual(data["total"], 5)
+        self.assertEqual(data["page"], 2)
+        self.assertEqual(data["limit"], 2)
+        self.assertEqual(data["pages"], 3)
+        self.assertEqual([item["task_id"] for item in data["items"]], ["L-3", "L-2"])
+        self.assertEqual(data["stats"]["accepted"], 5)
+        self.assertEqual(data["stats"]["desks"], 2)
+        self.assertEqual(data["stats"]["points"], 15)
+        self.assertEqual(data["stats"]["highest"], "UR")
+        self.assertEqual(data["stats"]["grades"], {"R": 2, "UR": 1, "SSR": 1, "N": 1})
+        self.assertEqual(data["stats"]["desk_counts"], {"goldbach": 3, "bsd": 2})
+
+        grade, _ = self.get(app, "my-proofs?handle=Octocat&grade=UR")
+        self.assertEqual(grade["total"], 1)
+        self.assertEqual([item["task_id"] for item in grade["items"]], ["L-2"])
+        desk, _ = self.get(app, "my-proofs?handle=Octocat&desk=bsd")
+        self.assertEqual([item["task_id"] for item in desk["items"]], ["L-4", "L-2"])
+        search, _ = self.get(app, "my-proofs?handle=Octocat&q=gamma")
+        self.assertEqual([item["task_id"] for item in search["items"]], ["L-3"])
+        power, _ = self.get(app, "my-proofs?handle=Octocat&sort=power&limit=2")
+        self.assertEqual([item["task_id"] for item in power["items"]], ["L-2", "L-3"])
+        ranked, _ = self.get(app, "my-proofs?handle=Octocat&sort=grade")
+        self.assertEqual([item["task_id"] for item in ranked["items"]], ["L-2", "L-3", "L-1", "L-4", "L-5"])
+        clamped, _ = self.get(app, "my-proofs?handle=Octocat&page=99&limit=2")
+        self.assertEqual(clamped["page"], 3)
+        self.assertEqual(len(clamped["items"]), 1)
+
+        for bad in ("limit=201", "limit=0", "page=0", "grade=ZZ", "sort=bad", "desk=Bad", "q=" + "a" * 201):
+            self.get(app, "my-proofs?handle=Octocat&" + bad, status=400)
+
+    def test_fast_share_rating_path_paginates_without_hydrating_every_task(self):
+        calls = []
+        subs = [submission(id=f"sub-{i}", task_id=f"L-{i}", finished_at=100 + i, created_at=100 + i) for i in range(1, 4)]
+        tasks = {
+            f"L-{i}": task(id=f"L-{i}", battle_rating={"rarity": "SSR", "power": 64})
+            for i in range(1, 4)
+        }
+        def list_accepted_submissions(*, handle, public_only):
+            return list(subs)
+        def get_public_tasks(ids):
+            calls.append(tuple(ids))
+            return {tid: tasks[tid] for tid in ids if tid in tasks}
+        app = SimpleNamespace(
+            CONTROL_PLANE=SimpleNamespace(store=SimpleNamespace(
+                list_accepted_submissions=list_accepted_submissions,
+                get_public_tasks=get_public_tasks,
+            )),
+            ZHIHU=SimpleNamespace(share_identity=lambda headers: ("ready", {"handle": "Octocat"})),
+        )
+        desk = type("Desk", (), {"slug": "goldbach"})()
+        gaps = {
+            f"L-{i}": {
+                "id": f"L-{i}", "proved": True, "resolved": True,
+                "battle_rating": {"rarity": "UR", "power": 67, "projected": False},
+            }
+            for i in range(1, 4)
+        }
+        app.DESKS = {"goldbach": desk}
+        app.BOARD_CACHE = SimpleNamespace(snapshots={desk: (0, None, {"by_id": gaps})})
+        app.board_snapshot = lambda _desk: {"by_id": gaps}
+        data, _ = self.get(app, "my-proofs?handle=Octocat&page=1&limit=2")
+        self.assertEqual(data["accepted_count"], 3)
+        self.assertEqual(data["total"], 3)
+        self.assertEqual(data["pages"], 2)
+        self.assertEqual([item["task_id"] for item in data["items"]], ["L-3", "L-2"])
+        self.assertTrue(all(item["rarity"] == "UR" and item["power"] == 67 for item in data["items"]))
+        self.assertEqual(data["stats"]["highest"], "UR")
+        self.assertEqual(data["stats"]["grades"], {"UR": 3})
+        self.assertEqual(calls, [("L-3", "L-2")])
 
     def test_share_card_rating_overrides_control_plane_rating(self):
         app, _ = self.make_app(
@@ -356,7 +449,16 @@ class RealStoreTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in limited], ['legacy:goldbach:2004', 'legacy:goldbach:2003'])
         result = my_proofs.build(app, handle='octocat', state='public')
         self.assertEqual(result['accepted_count'], 1005)
-        self.assertEqual(len(result['items']), 1005)
+        self.assertEqual(result['total'], 1005)
+        self.assertEqual(result['page'], 1)
+        self.assertEqual(result['limit'], 200)
+        self.assertEqual(result['pages'], 6)
+        self.assertEqual(len(result['items']), 200)
+        self.assertEqual(result['items'][0]['task_id'], 'g1004')
+        last = my_proofs.build(app, handle='octocat', state='public', page=6)
+        self.assertEqual(last['page'], 6)
+        self.assertEqual(len(last['items']), 5)
+        self.assertEqual(last['items'][-1]['task_id'], 'g0')
 
 
 if __name__ == "__main__":

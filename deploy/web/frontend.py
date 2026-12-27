@@ -136,7 +136,7 @@ def respond(handler, url):
         return handler._get_api_donations(url, structured=True)
     params = parse_qs(url.query, keep_blank_values=True)
     allowed = {"lang"} | {"research-changes": {"end"}, "community": {"before"},
-                           "my-proofs": {"handle"}}.get(name, set())
+                           "my-proofs": {"handle", "page", "limit", "grade", "desk", "sort", "q"}}.get(name, set())
     lang = params.get("lang", ["zh"])[0]
     end = params.get("end", [None])[0]
     before = params.get("before", [None])[0]
@@ -144,6 +144,23 @@ def respond(handler, url):
             or lang not in {"zh", "en"} or (end is not None and not re.fullmatch(r"[0-9]{1,10}", end))
             or (before is not None and (not re.fullmatch(r"[1-9][0-9]{0,18}", before) or int(before) >= 2**63))):
         return handler.reply(400, b'{"error":"invalid_frontend_query"}')
+    my_query: dict[str, object] = {}
+    if name == "my-proofs":
+        page_text = params.get("page", ["1"])[0]
+        limit_text = params.get("limit", [str(my_proofs.DEFAULT_PAGE_SIZE)])[0]
+        grade_filter = params.get("grade", ["all"])[0]
+        desk_filter = params.get("desk", ["all"])[0]
+        sort_filter = params.get("sort", ["recent"])[0]
+        term = params.get("q", [""])[0]
+        if (not re.fullmatch(r"[1-9][0-9]{0,5}", page_text)
+                or not re.fullmatch(r"[1-9][0-9]{0,3}", limit_text)
+                or int(limit_text) > my_proofs.MAX_PAGE_SIZE
+                or grade_filter not in my_proofs.VALID_GRADES
+                or not (desk_filter == "all" or (len(desk_filter) <= 60 and re.fullmatch(r"[a-z]+(?:-[a-z]+)*", desk_filter)))
+                or sort_filter not in my_proofs.VALID_SORTS or len(term) > 200):
+            return handler.reply(400, b'{"error":"invalid_frontend_query"}')
+        my_query = {"page": int(page_text), "limit": int(limit_text), "grade": grade_filter,
+                    "desk": desk_filter, "sort": sort_filter, "query": term}
     try:
         if name == "account":
             account = app.ZHIHU.account_data(handler.headers, lang)
@@ -153,12 +170,13 @@ def respond(handler, url):
             if requested:
                 if not my_proofs.HANDLE_RE.fullmatch(requested):
                     return handler.reply(400, b'{"error":"invalid_handle"}')
-                payload = my_proofs.build(app, handle=requested, state="public")
+                payload = my_proofs.build(app, handle=requested, state="public", lang=lang, **my_query)
             else:
                 state, handle = my_proofs.identity(getattr(app, "ZHIHU", None), handler.headers)
-                payload = (my_proofs.build(app, handle=handle, state=state) if handle
-                           else {"state": state, "handle": "", "fetched_at": int(time.time()),
-                                 "accepted_count": 0, "items": []})
+                payload = (my_proofs.build(app, handle=handle, state=state, lang=lang, **my_query) if handle
+                           else my_proofs.empty_payload(
+                               state, page=int(my_query["page"]), limit=int(my_query["limit"]),
+                           ))
             return handler.reply(200, json.dumps(payload, ensure_ascii=False).encode(), cache="private, no-store", vary="Cookie")
         if name == "site":
             payload = site(app, lang, handler.headers.get("Host", ""))
