@@ -280,6 +280,63 @@ class RealStoreTests(unittest.TestCase):
             finally:
                 store._conn.close()
 
+    def test_accepted_history_is_not_capped_at_1000(self):
+        with TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            store = PlatformStore(Path(folder))
+            try:
+                db = store._conn
+                with store._tx():
+                    db.execute("INSERT INTO actors(id,handle,display_name,created_at) VALUES(1,'Octocat','',0)")
+                    db.execute("""INSERT INTO tasks(id,desk,route_id,module,file,statement,statement_sha256,
+                                  status,points_base,opened_at,depends_on_json,imports_json,metadata_json,
+                                  author_handle,created_at,updated_at,visibility)
+                                  VALUES('L-1','goldbach','r1','M','M',
+                                  'theorem one : True := by trivial','sha1','proved',1,0,'[]','[]','{}',
+                                  'author',0,0,'public')""")
+                    insert = """INSERT INTO submissions(id,desk,task_id,kind,module,entry_file,actor_id,
+                                  handle,model,harness,harness_version,bundle_sha256,file_count,total_bytes,
+                                  files_json,state,points_awarded,elapsed_ms,created_at,finished_at)
+                                  VALUES(?, 'goldbach', 'L-1', 'prove', 'M', 'M', 1, 'Octocat',
+                                         'm', 'h', '1', 'b', 1, 1, '[]', 'accepted', 1, 1, ?, ?)"""
+                    db.executemany(insert, [(f"s{i}", 100 + i, 200 + i) for i in range(1005)])
+
+                rows = store.list_accepted_submissions(handle="octocat", public_only=True)
+                self.assertEqual(len(rows), 1005)
+                self.assertEqual([row["id"] for row in rows[:2]], ["s1004", "s1003"])
+                limited = store.list_accepted_submissions(handle="octocat", public_only=True, limit=3)
+                self.assertEqual([row["id"] for row in limited], ["s1004", "s1003", "s1002"])
+            finally:
+                store._conn.close()
+
+    def test_shared_core_history_returns_every_accepted_proof(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        work = root / 'work'
+        work.mkdir()
+        raw_copy(work)
+        with database(work / CORE) as db:
+            for i in range(1005):
+                gap = f"g{i}"
+                db.execute("""INSERT INTO tasks(id,desk,module,file,statement,statement_sha256,
+                             opened_at,created_at,updated_at) VALUES(?, 'goldbach', ?, ?, ?, ?, 0,0,0)""",
+                           (gap, gap, gap, gap, 'sha-' + gap))
+                db.execute("""INSERT INTO goldbach_leases(desk,lease_seq,token_hash,gap,statement_sha256,
+                            handle,ip_key,claimed_at,expires_at,absolute_expires_at,run_id,kind,verdict,
+                            submitted_at,finished_at,points)
+                            VALUES('goldbach',?,?,?,?,'OctoCat','ip',1,8000,8000,?,'prove','ACCEPTED',50,?,1)""",
+                           (i + 100, f"t{i}", gap, 'sha-' + gap, 1000 + i, 2000 + i))
+        bootstrap(work)
+        store = self.enterContext(closing(PlatformStore(root / 'vault', three_db_dir=work)))
+        app = SimpleNamespace(CONTROL_PLANE=SimpleNamespace(store=store))
+        rows = store.list_accepted_submissions(handle='octocat', public_only=True)
+        self.assertEqual(len(rows), 1005)
+        self.assertEqual(rows[0]['id'], 'legacy:goldbach:2004')
+        self.assertEqual(rows[-1]['id'], 'legacy:goldbach:1000')
+        limited = store.list_accepted_submissions(handle='octocat', public_only=True, limit=2)
+        self.assertEqual([row['id'] for row in limited], ['legacy:goldbach:2004', 'legacy:goldbach:2003'])
+        result = my_proofs.build(app, handle='octocat', state='public')
+        self.assertEqual(result['accepted_count'], 1005)
+        self.assertEqual(len(result['items']), 1005)
+
 
 if __name__ == "__main__":
     unittest.main()

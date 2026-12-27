@@ -1294,10 +1294,15 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def list_accepted_submissions(self, *, handle: str, limit: int = 1000,
+    def list_accepted_submissions(self, *, handle: str, limit: int | None = None,
                                   public_only: bool = False) -> list[dict[str, Any]]:
-        """Return one handle's accepted submissions, newest first."""
-        limit = max(1, min(1000, int(limit)))
+        """Return one handle's accepted submissions, newest first.
+
+        Omitting limit returns the complete accepted history instead of a
+        truncated preview page.
+        """
+        if limit is not None:
+            limit = max(1, int(limit))
         clauses = ["lower(handle) = lower(?)", "state = 'accepted'"]
         if public_only:
             clauses.append(_PUBLIC_SUBMISSION)
@@ -1305,6 +1310,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             # Standalone platform databases do not contain the shared Desk ledger.
             if public_only and self.three_db_lifecycle is not None:
                 return _queue_reads.public_proof_history(db, handle, limit)
+            limit_sql = "" if limit is None else "\n                LIMIT ?"
+            args: tuple[Any, ...] = (handle,) if limit is None else (handle, limit)
             rows = db.execute(
                 f"""
                 SELECT id, desk, task_id, kind, module, handle, model, harness,
@@ -1312,10 +1319,9 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                        points_awarded, elapsed_ms, created_at, started_at, finished_at
                 FROM submissions
                 WHERE {' AND '.join(clauses)}
-                ORDER BY COALESCE(NULLIF(finished_at, 0), created_at) DESC, id DESC
-                LIMIT ?
+                ORDER BY COALESCE(NULLIF(finished_at, 0), created_at) DESC, id DESC{limit_sql}
                 """,
-                (handle, limit),
+                args,
             ).fetchall()
         return [dict(r) for r in rows]
 

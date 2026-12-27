@@ -18,7 +18,7 @@ _PUBLIC_SUBMISSION = """EXISTS (
       AND d.visibility='public' AND original.visibility='public')"""
 
 
-def public_proof_history(db, handle: str, limit: int) -> list[dict[str, Any]]:
+def public_proof_history(db, handle: str, limit: int | None = None) -> list[dict[str, Any]]:
     """Read both generations of the shared core, never a private lease payload.
 
     A verified control-plane submission may also have a mirrored Desk lease.
@@ -26,6 +26,8 @@ def public_proof_history(db, handle: str, limit: int) -> list[dict[str, Any]]:
     contributor, task and kind, even if the task moved to another public desk.
     Apply visibility before ranking and limit only after discarding mirrors.
     """
+    limit_sql = "" if limit is None else "\n        LIMIT ?"
+    params: tuple[Any, ...] = (handle, handle) if limit is None else (handle, handle, limit)
     rows = db.execute(f"""
         WITH history AS (
             SELECT id, desk, task_id, kind, module, handle, model, harness,
@@ -48,8 +50,8 @@ def public_proof_history(db, handle: str, limit: int) -> list[dict[str, Any]]:
             FROM history AS submissions WHERE {_PUBLIC_SUBMISSION}
         )
         SELECT * FROM ranked WHERE legacy=0 OR position=1
-        ORDER BY COALESCE(NULLIF(finished_at, 0), created_at) DESC, id DESC LIMIT ?
-    """, (handle, handle, limit)).fetchall()
+        ORDER BY COALESCE(NULLIF(finished_at, 0), created_at) DESC, id DESC{limit_sql}
+    """, params).fetchall()
     return [dict(row) for row in rows]
 
 
