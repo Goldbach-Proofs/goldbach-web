@@ -218,7 +218,8 @@ def to_proved_rating(rating: dict[str, Any], task: dict[str, Any] | None = None)
     pen = 25 if (hard and challenge) else (15 if (hard or challenge) else 0)
     t_proved = _clamp100(120.0 - 0.55 * m - 0.25 * l - pen)
     power = _clamp100(0.24 * m + 0.22 * l + 0.20 * impact + 0.18 * t_proved + 0.16 * 100)
-    rarity = rarity_for_power(power)
+    explicit_rarity = str(rating.get("rarity") or "").strip().upper()
+    rarity = explicit_rarity if explicit_rarity in ("EX", "C") else rarity_for_power(power)
     dims["E"] = 100
     dims["T"] = t_proved
     return {

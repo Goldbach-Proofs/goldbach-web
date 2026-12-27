@@ -22,6 +22,12 @@ GRADE_KEYS = ("EX", "UR", "SSR", "SR", "R", "N", "C")
 GRADE_RANK = {key: index for index, key in enumerate(GRADE_KEYS)}
 VALID_SORTS = ("recent", "grade", "power", "alpha")
 VALID_GRADES = frozenset({"all", "none", *GRADE_KEYS})
+CARD_RARITIES = frozenset(GRADE_KEYS)
+
+
+def _normalize_rarity(value: Any) -> str:
+    text = str(value or "").strip().upper()
+    return text if text in CARD_RARITIES else ""
 
 
 def _int(value: Any) -> int:
@@ -48,7 +54,7 @@ def _string_list(value: Any) -> list[str]:
 def _rating_fields(rating: Any) -> tuple[str, int | None]:
     if not isinstance(rating, dict):
         return "", None
-    rarity = str(rating.get("rarity") or rating.get("live_rarity") or "")
+    rarity = _normalize_rarity(rating.get("rarity") or rating.get("live_rarity"))
     power = rating.get("power")
     if not isinstance(power, (int, float)) or isinstance(power, bool):
         return rarity, None
@@ -131,7 +137,7 @@ def _apply_share_card_ratings(app: Any, items: list[dict[str, Any]], tasks: dict
             if not isinstance(rating, dict):
                 continue
             rarity, power = _rating_fields(rating)
-            if rarity in battle_ratings.VALID_RARITIES:
+            if rarity in CARD_RARITIES:
                 entry["rarity"] = rarity
             if power is not None:
                 entry["power"] = power
@@ -243,8 +249,7 @@ def _stats(entries: list[dict[str, Any]]) -> dict[str, Any]:
     desk_counts: dict[str, int] = {}
     total_points = 0
     for entry in entries:
-        rarity = entry.get("rarity") or ""
-        rarity = rarity if rarity in battle_ratings.VALID_RARITIES else ""
+        rarity = _normalize_rarity(entry.get("rarity"))
         grades[rarity] = grades.get(rarity, 0) + 1
         desk = entry.get("desk") or ""
         desk_counts[desk] = desk_counts.get(desk, 0) + 1
@@ -328,7 +333,7 @@ def build(app: Any, *, handle: str, state: str, page: int = 1, limit: int = DEFA
         page_tasks[entry["task_id"]] = task
         item = _item(entry["sub"], task)
         rarity = str(entry.get("rarity") or "")
-        if rarity in battle_ratings.VALID_RARITIES or rarity == "":
+        if rarity in CARD_RARITIES or rarity == "":
             item["rarity"] = rarity
         if entry.get("power") is not None:
             item["power"] = int(entry["power"])
