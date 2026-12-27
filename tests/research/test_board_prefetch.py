@@ -141,6 +141,25 @@ class PeerPrefetchTests(unittest.TestCase):
             self.assertEqual(self.desk._single_claim_context(conn, "g", None), (set(), False))
         self.desk.prefetch_resolved_fn.assert_not_called()
 
+    def test_board_reuses_peer_for_one_non_sliding_ttl_but_claims_do_not(self):
+        self.sqlite_desks()
+        self.peer.resolution_sets = Mock(side_effect=[
+            ({"old"}, {"ref"}), ({"fresh"}, set()), ({"writer"}, set()), ({"changed"}, set()),
+        ])
+        with patch.object(board.time, 'monotonic', return_value=100) as clock:
+            self.assertEqual(self.desk.board_external_state()[:2], ({"old"}, {"ref"}))
+            for age in (6, 12, 18, 24):
+                clock.return_value = 100 + age
+                self.assertEqual(self.desk.board_external_state()[:2], ({"old"}, {"ref"}))
+            self.peer.resolution_sets.assert_called_once()
+            clock.return_value = 100 + board.SNAPSHOT_TTL
+            self.assertEqual(self.desk.board_external_state()[:2], ({"fresh"}, set()))
+            clock.return_value += board.RESOLVED_CACHE_TTL + 1
+            self.assertEqual(self.desk.prefetch_external_state()[0], {"writer"})
+            self.cache.invalidate(self.peer, verdicts=True)
+            self.assertEqual(self.desk.board_external_state()[0], {"changed"})
+        self.assertEqual(self.peer.resolution_sets.call_count, 4)
+
     @unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL database")
     def test_two_board_reads_share_the_peer_before_checkout_on_a_one_slot_pool(self):
         self.work = self.parent / "work"
