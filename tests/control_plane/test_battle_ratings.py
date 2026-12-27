@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests import enable_deploy_imports
@@ -155,6 +156,20 @@ class BattleRatingEngineTests(unittest.TestCase):
         self.assertEqual(by_id["L-goldbach-frontier-alpha"]["dims"]["I"], 82)
         # route-a connects to frontier-medium-arc-scales (+3) => 68
         self.assertEqual(by_id["L-goldbach-aux-a"]["dims"]["I"], 68)
+
+    def test_lightweight_topology_uses_static_reduction_and_cut_edges(self):
+        gaps = {
+            "a": {
+                "id": "a", "route_id": "r1", "track": "r1",
+                "depends_on": ["d"], "static_reductions": [{"inputs": ["b"]}],
+                "cuts": [{"status": "live", "children": ["c"]}],
+            },
+            "b": {"id": "b", "route_id": "r2", "track": "r2"},
+            "c": {"id": "c", "route_id": "r3", "track": "r3"},
+            "d": {"id": "d", "route_id": "r4", "track": "r4"},
+        }
+        degrees, _rev = share._lightweight_desk_topology(SimpleNamespace(gaps=gaps))
+        self.assertEqual(degrees.get("r1"), 3)
 
     def test_summarize_cards_counts_and_highest(self):
         summary = battle_ratings.summarize_cards([

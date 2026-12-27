@@ -127,7 +127,10 @@ class MyProofsTests(unittest.TestCase):
             data, _ = self.get(app, "my-proofs")
             self.assertEqual(data, {
                 "state": expected, "handle": "", "fetched_at": data["fetched_at"],
-                "accepted_count": 0, "items": [],
+                "accepted_count": 0, "total": 0, "page": 1, "limit": 200, "pages": 0,
+                "stats": {"accepted": 0, "desks": 0, "points": 0, "highest": "",
+                          "grades": {}, "desk_counts": {}},
+                "items": [],
             })
             self.assertEqual(calls, [])
 
@@ -174,6 +177,117 @@ class MyProofsTests(unittest.TestCase):
         self.assertEqual(item["points"], 9)
         self.assertEqual(item["points_awarded"], 0)
         self.assertEqual(item["module"], "Goldbach/One.lean")
+
+    def test_paginates_filters_sorts_and_returns_global_stats(self):
+        rarities = [("R", 45), ("UR", 70), ("SSR", 62), ("R", 44), ("N", 30)]
+        names = [("甲", "Alpha"), ("乙", "Beta"), ("丙", "Gamma"), ("丁", "Delta"), ("戊", "Epsilon")]
+        subs = [
+            submission(id=f"sub-{i}", task_id=f"L-{i}", module=f"M{i}", desk="bsd" if i % 2 == 0 else "goldbach",
+                       points_awarded=i, finished_at=100 + i, created_at=100 + i)
+            for i in range(1, 6)
+        ]
+        tasks = {
+            f"L-{i}": task(
+                id=f"L-{i}", module=f"M{i}", file=f"M{i}",
+                plain_statement={"zh": names[i - 1][0], "en": names[i - 1][1]},
+                brief={"zh": "", "en": ""},
+                battle_rating={"rarity": rarities[i - 1][0], "power": rarities[i - 1][1]},
+            )
+            for i in range(1, 6)
+        }
+        app, _ = self.make_app(subs=subs, tasks=tasks)
+        data, _ = self.get(app, "my-proofs?handle=Octocat&page=2&limit=2")
+        self.assertEqual(data["accepted_count"], 5)
+        self.assertEqual(data["total"], 5)
+        self.assertEqual(data["page"], 2)
+        self.assertEqual(data["limit"], 2)
+        self.assertEqual(data["pages"], 3)
+        self.assertEqual([item["task_id"] for item in data["items"]], ["L-3", "L-2"])
+        self.assertEqual(data["stats"]["accepted"], 5)
+        self.assertEqual(data["stats"]["desks"], 2)
+        self.assertEqual(data["stats"]["points"], 15)
+        self.assertEqual(data["stats"]["highest"], "UR")
+        self.assertEqual(data["stats"]["grades"], {"R": 2, "UR": 1, "SSR": 1, "N": 1})
+        self.assertEqual(data["stats"]["desk_counts"], {"goldbach": 3, "bsd": 2})
+
+        grade, _ = self.get(app, "my-proofs?handle=Octocat&grade=UR")
+        self.assertEqual(grade["total"], 1)
+        self.assertEqual([item["task_id"] for item in grade["items"]], ["L-2"])
+        desk, _ = self.get(app, "my-proofs?handle=Octocat&desk=bsd")
+        self.assertEqual([item["task_id"] for item in desk["items"]], ["L-4", "L-2"])
+        search, _ = self.get(app, "my-proofs?handle=Octocat&q=gamma")
+        self.assertEqual([item["task_id"] for item in search["items"]], ["L-3"])
+        power, _ = self.get(app, "my-proofs?handle=Octocat&sort=power&limit=2")
+        self.assertEqual([item["task_id"] for item in power["items"]], ["L-2", "L-3"])
+        ranked, _ = self.get(app, "my-proofs?handle=Octocat&sort=grade")
+        self.assertEqual([item["task_id"] for item in ranked["items"]], ["L-2", "L-3", "L-1", "L-4", "L-5"])
+        clamped, _ = self.get(app, "my-proofs?handle=Octocat&page=99&limit=2")
+        self.assertEqual(clamped["page"], 3)
+        self.assertEqual(len(clamped["items"]), 1)
+
+        for bad in ("limit=201", "limit=0", "page=0", "grade=ZZ", "sort=bad", "desk=Bad", "q=" + "a" * 201):
+            self.get(app, "my-proofs?handle=Octocat&" + bad, status=400)
+
+    def test_fast_share_rating_path_paginates_without_hydrating_every_task(self):
+        calls = []
+        subs = [submission(id=f"sub-{i}", task_id=f"L-{i}", finished_at=100 + i, created_at=100 + i) for i in range(1, 4)]
+        tasks = {
+            f"L-{i}": task(id=f"L-{i}", battle_rating={"rarity": "SSR", "power": 64})
+            for i in range(1, 4)
+        }
+        def list_accepted_submissions(*, handle, public_only):
+            return list(subs)
+        def get_public_tasks(ids):
+            calls.append(tuple(ids))
+            return {tid: tasks[tid] for tid in ids if tid in tasks}
+        app = SimpleNamespace(
+            CONTROL_PLANE=SimpleNamespace(store=SimpleNamespace(
+                list_accepted_submissions=list_accepted_submissions,
+                get_public_tasks=get_public_tasks,
+            )),
+            ZHIHU=SimpleNamespace(share_identity=lambda headers: ("ready", {"handle": "Octocat"})),
+        )
+        desk = type("Desk", (), {"slug": "goldbach"})()
+        gaps = {
+            f"L-{i}": {
+                "id": f"L-{i}", "proved": True, "resolved": True,
+                "battle_rating": {"rarity": "UR", "power": 67, "projected": False},
+            }
+            for i in range(1, 4)
+        }
+        app.DESKS = {"goldbach": desk}
+        app.BOARD_CACHE = SimpleNamespace(snapshots={desk: (0, None, {"by_id": gaps})})
+        app.board_snapshot = lambda _desk: {"by_id": gaps}
+        data, _ = self.get(app, "my-proofs?handle=Octocat&page=1&limit=2")
+        self.assertEqual(data["accepted_count"], 3)
+        self.assertEqual(data["total"], 3)
+        self.assertEqual(data["pages"], 2)
+        self.assertEqual([item["task_id"] for item in data["items"]], ["L-3", "L-2"])
+        self.assertTrue(all(item["rarity"] == "UR" and item["power"] == 67 for item in data["items"]))
+        self.assertEqual(data["stats"]["highest"], "UR")
+        self.assertEqual(data["stats"]["grades"], {"UR": 3})
+        self.assertEqual(calls, [("L-3", "L-2")])
+
+    def test_share_card_rating_overrides_control_plane_rating(self):
+        app, _ = self.make_app(
+            subs=[submission()],
+            tasks={"L-1": task(battle_rating={"rarity": "SSR", "power": 65})},
+        )
+        desk = type("Desk", (), {"slug": "goldbach"})()
+        gap = {
+            "id": "L-1", "proved": True, "resolved": True,
+            "battle_rating": {
+                "rarity": "UR", "power": 67, "live_rarity": "UR", "live_power": 67,
+                "projected": False, "dims": {"M": 50, "L": 32, "I": 82, "E": 100, "T": 84},
+            },
+        }
+        app.DESKS = {"goldbach": desk}
+        app.BOARD_CACHE = SimpleNamespace(snapshots={desk: (0, None, {"by_id": {"L-1": gap}})})
+        app.board_snapshot = lambda _desk: {"by_id": {"L-1": gap}}
+        data, _ = self.get(app, "my-proofs?handle=Octocat")
+        item = data["items"][0]
+        self.assertEqual(item["rarity"], "UR")
+        self.assertEqual(item["power"], 67)
 
     def test_binding_round_trip_can_return_to_my_proofs(self):
         self.assertEqual(zhihu_oauth.NEXT_STEPS["my-proofs"], "/?view=my-proofs&lang={lang}")
@@ -279,6 +393,72 @@ class RealStoreTests(unittest.TestCase):
                 self.assertEqual(store.get_public_tasks(["L-1"]), {})
             finally:
                 store._conn.close()
+
+    def test_accepted_history_is_not_capped_at_1000(self):
+        with TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            store = PlatformStore(Path(folder))
+            try:
+                db = store._conn
+                with store._tx():
+                    db.execute("INSERT INTO actors(id,handle,display_name,created_at) VALUES(1,'Octocat','',0)")
+                    db.execute("""INSERT INTO tasks(id,desk,route_id,module,file,statement,statement_sha256,
+                                  status,points_base,opened_at,depends_on_json,imports_json,metadata_json,
+                                  author_handle,created_at,updated_at,visibility)
+                                  VALUES('L-1','goldbach','r1','M','M',
+                                  'theorem one : True := by trivial','sha1','proved',1,0,'[]','[]','{}',
+                                  'author',0,0,'public')""")
+                    insert = """INSERT INTO submissions(id,desk,task_id,kind,module,entry_file,actor_id,
+                                  handle,model,harness,harness_version,bundle_sha256,file_count,total_bytes,
+                                  files_json,state,points_awarded,elapsed_ms,created_at,finished_at)
+                                  VALUES(?, 'goldbach', 'L-1', 'prove', 'M', 'M', 1, 'Octocat',
+                                         'm', 'h', '1', 'b', 1, 1, '[]', 'accepted', 1, 1, ?, ?)"""
+                    db.executemany(insert, [(f"s{i}", 100 + i, 200 + i) for i in range(1005)])
+
+                rows = store.list_accepted_submissions(handle="octocat", public_only=True)
+                self.assertEqual(len(rows), 1005)
+                self.assertEqual([row["id"] for row in rows[:2]], ["s1004", "s1003"])
+                limited = store.list_accepted_submissions(handle="octocat", public_only=True, limit=3)
+                self.assertEqual([row["id"] for row in limited], ["s1004", "s1003", "s1002"])
+            finally:
+                store._conn.close()
+
+    def test_shared_core_history_returns_every_accepted_proof(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        work = root / 'work'
+        work.mkdir()
+        raw_copy(work)
+        with database(work / CORE) as db:
+            for i in range(1005):
+                gap = f"g{i}"
+                db.execute("""INSERT INTO tasks(id,desk,module,file,statement,statement_sha256,
+                             opened_at,created_at,updated_at) VALUES(?, 'goldbach', ?, ?, ?, ?, 0,0,0)""",
+                           (gap, gap, gap, gap, 'sha-' + gap))
+                db.execute("""INSERT INTO goldbach_leases(desk,lease_seq,token_hash,gap,statement_sha256,
+                            handle,ip_key,claimed_at,expires_at,absolute_expires_at,run_id,kind,verdict,
+                            submitted_at,finished_at,points)
+                            VALUES('goldbach',?,?,?,?,'OctoCat','ip',1,8000,8000,?,'prove','ACCEPTED',50,?,1)""",
+                           (i + 100, f"t{i}", gap, 'sha-' + gap, 1000 + i, 2000 + i))
+        bootstrap(work)
+        store = self.enterContext(closing(PlatformStore(root / 'vault', three_db_dir=work)))
+        app = SimpleNamespace(CONTROL_PLANE=SimpleNamespace(store=store))
+        rows = store.list_accepted_submissions(handle='octocat', public_only=True)
+        self.assertEqual(len(rows), 1005)
+        self.assertEqual(rows[0]['id'], 'legacy:goldbach:2004')
+        self.assertEqual(rows[-1]['id'], 'legacy:goldbach:1000')
+        limited = store.list_accepted_submissions(handle='octocat', public_only=True, limit=2)
+        self.assertEqual([row['id'] for row in limited], ['legacy:goldbach:2004', 'legacy:goldbach:2003'])
+        result = my_proofs.build(app, handle='octocat', state='public')
+        self.assertEqual(result['accepted_count'], 1005)
+        self.assertEqual(result['total'], 1005)
+        self.assertEqual(result['page'], 1)
+        self.assertEqual(result['limit'], 200)
+        self.assertEqual(result['pages'], 6)
+        self.assertEqual(len(result['items']), 200)
+        self.assertEqual(result['items'][0]['task_id'], 'g1004')
+        last = my_proofs.build(app, handle='octocat', state='public', page=6)
+        self.assertEqual(last['page'], 6)
+        self.assertEqual(len(last['items']), 5)
+        self.assertEqual(last['items'][-1]['task_id'], 'g0')
 
 
 if __name__ == "__main__":
