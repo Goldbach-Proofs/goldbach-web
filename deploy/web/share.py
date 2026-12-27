@@ -372,9 +372,15 @@ def _lightweight_desk_topology(desk):
         if not isinstance(g, dict):
             continue
         gap_route[gid] = battle_ratings._route_key_for_gap(g)
-        deps = g.get("depends_on")
-        if deps:
-            dependencies[gid] = deps
+        parents = set(battle_ratings._iter_str_ids(g.get("depends_on")))
+        for sr in g.get("static_reductions") or ():
+            if isinstance(sr, dict):
+                parents.update(battle_ratings._iter_str_ids(sr.get("inputs")))
+        for cut in g.get("cuts") or ():
+            if isinstance(cut, dict) and cut.get("status") in ("live", "completed"):
+                parents.update(battle_ratings._iter_str_ids(cut.get("children")))
+        if parents:
+            dependencies[gid] = parents
     return battle_ratings.desk_battle_topology(gap_route, dependencies)
 
 
@@ -397,6 +403,37 @@ def _desk_gap_map(cache, desk, snapshot, snap_cache):
     snap = snapshot(desk)
     snap_cache[desk] = snap
     return _gap_map_from_snapshot(snap), None
+
+
+def desk_card_ratings(cache, desk, snapshot, gap_ids, *, snap_cache=None):
+    """Return proved card ratings using the same data path as share cards."""
+    gap_map, topology = _desk_gap_map(
+        cache, desk, snapshot, snap_cache if snap_cache is not None else {},
+    )
+    wanted = list(dict.fromkeys(gid for gid in gap_ids if isinstance(gid, str) and gid))
+    cut_descriptors = {}
+    missing = [gid for gid in wanted if gid not in gap_map]
+    if missing and callable(getattr(desk, "transaction", None)):
+        try:
+            with desk.transaction() as conn:
+                for start in range(0, len(missing), 500):
+                    chunk = missing[start:start + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    for row in conn.execute(
+                        f"SELECT id, descriptor FROM cut_tasks WHERE id IN ({marks})", chunk,
+                    ).fetchall():
+                        if row[1] is not None:
+                            cut_descriptors[row[0]] = reductions.cut_descriptor(row[1])
+        except sqlite3.Error:
+            pass
+    ratings = {}
+    for gid in wanted:
+        if gid not in gap_map and gid not in cut_descriptors:
+            continue
+        ratings[gid] = _proved_card_rating(
+            desk, gid, gap_map, cut_descriptors=cut_descriptors, topology=topology,
+        )
+    return ratings
 
 
 def three_db_share_overview_counts(store, public):

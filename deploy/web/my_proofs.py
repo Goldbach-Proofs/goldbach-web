@@ -10,6 +10,11 @@ import re
 import time
 from typing import Any
 
+if __package__ and __package__.startswith("deploy."):
+    from . import battle_ratings, share
+else:
+    from web import battle_ratings, share
+
 HANDLE_RE = re.compile(r"^(?=.{1,39}$)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$")
 
 
@@ -86,6 +91,37 @@ def identity(zhihu: Any, headers: dict[str, str]) -> tuple[str, str]:
     return "login", ""
 
 
+def _apply_share_card_ratings(app: Any, items: list[dict[str, Any]], tasks: dict[str, dict[str, Any]]) -> None:
+    """Use the share-card rating path so card tiers match contributor share cards."""
+    desks = getattr(app, "DESKS", None)
+    snapshot = getattr(app, "board_snapshot", None)
+    if not isinstance(desks, dict) or not desks or not callable(snapshot):
+        return
+    cache = getattr(app, "BOARD_CACHE", None)
+    snap_cache: dict[Any, Any] = {}
+    by_desk: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        task = tasks.get(item["task_id"]) or {}
+        desk_slug = str(task.get("desk") or item["desk"])
+        if desk_slug in desks:
+            by_desk.setdefault(desk_slug, []).append(item)
+    for slug, entries in by_desk.items():
+        ratings = share.desk_card_ratings(
+            cache, desks[slug], snapshot,
+            [entry["task_id"] for entry in entries], snap_cache=snap_cache,
+        )
+        for entry in entries:
+            rating = ratings.get(entry["task_id"])
+            if not isinstance(rating, dict):
+                continue
+            rarity = str(rating.get("rarity") or rating.get("live_rarity") or "")
+            if rarity in battle_ratings.VALID_RARITIES:
+                entry["rarity"] = rarity
+            power = rating.get("power")
+            if isinstance(power, (int, float)) and not isinstance(power, bool):
+                entry["power"] = int(power)
+
+
 def build(app: Any, *, handle: str, state: str) -> dict[str, Any]:
     store = getattr(getattr(app, "CONTROL_PLANE", None), "store", None)
     if store is None:
@@ -94,6 +130,7 @@ def build(app: Any, *, handle: str, state: str) -> dict[str, Any]:
     tasks = store.get_public_tasks([sub["task_id"] for sub in submissions])
     # A task can leave the public catalogue between these two reads.
     items = [_item(sub, tasks[sub["task_id"]]) for sub in submissions if sub["task_id"] in tasks]
+    _apply_share_card_ratings(app, items, tasks)
     return {
         "state": state,
         "handle": handle,

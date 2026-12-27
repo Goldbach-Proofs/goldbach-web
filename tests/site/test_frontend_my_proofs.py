@@ -175,6 +175,27 @@ class MyProofsTests(unittest.TestCase):
         self.assertEqual(item["points_awarded"], 0)
         self.assertEqual(item["module"], "Goldbach/One.lean")
 
+    def test_share_card_rating_overrides_control_plane_rating(self):
+        app, _ = self.make_app(
+            subs=[submission()],
+            tasks={"L-1": task(battle_rating={"rarity": "SSR", "power": 65})},
+        )
+        desk = type("Desk", (), {"slug": "goldbach"})()
+        gap = {
+            "id": "L-1", "proved": True, "resolved": True,
+            "battle_rating": {
+                "rarity": "UR", "power": 67, "live_rarity": "UR", "live_power": 67,
+                "projected": False, "dims": {"M": 50, "L": 32, "I": 82, "E": 100, "T": 84},
+            },
+        }
+        app.DESKS = {"goldbach": desk}
+        app.BOARD_CACHE = SimpleNamespace(snapshots={desk: (0, None, {"by_id": {"L-1": gap}})})
+        app.board_snapshot = lambda _desk: {"by_id": {"L-1": gap}}
+        data, _ = self.get(app, "my-proofs?handle=Octocat")
+        item = data["items"][0]
+        self.assertEqual(item["rarity"], "UR")
+        self.assertEqual(item["power"], 67)
+
     def test_binding_round_trip_can_return_to_my_proofs(self):
         self.assertEqual(zhihu_oauth.NEXT_STEPS["my-proofs"], "/?view=my-proofs&lang={lang}")
         self.assertEqual(zhihu_oauth.ZhihuOAuth.destination("my-proofs", "zh"), "/?view=my-proofs&lang=zh")
