@@ -281,21 +281,65 @@ class MyProofsTests(unittest.TestCase):
         self.assertEqual((ur["total"], len(ur["items"]), ur["page"]), (205, 200, 1))
 
     def test_ex_grade_is_preserved_in_stats_filter_and_sort(self):
-        subs = [submission(id="sub-1", task_id="L-1"), submission(id="sub-2", task_id="L-2")]
+        subs = [
+            submission(id="sub-1", task_id="L-1"),
+            submission(id="sub-2", task_id="L-2"),
+            submission(id="sub-3", task_id="L-3"),
+            submission(id="sub-4", task_id="L-4"),
+        ]
         tasks = {
             "L-1": task(id="L-1", battle_rating={"rarity": "EX", "power": 80}),
             "L-2": task(id="L-2", battle_rating={"rarity": "UR", "power": 70}),
+            "L-3": task(id="L-3", battle_rating={"rarity": "C", "power": 20}),
+            "L-4": task(id="L-4", battle_rating={"rarity": "UNKNOWN", "power": 10}),
         }
         app, _ = self.make_app(subs=subs, tasks=tasks)
         data, _ = self.get(app, "my-proofs?handle=Octocat")
         self.assertEqual(data["stats"]["highest"], "EX")
-        self.assertEqual(data["stats"]["grades"], {"EX": 1, "UR": 1})
-        self.assertEqual([item["rarity"] for item in data["items"]], ["EX", "UR"])
+        self.assertEqual(data["stats"]["grades"], {"EX": 1, "UR": 1, "C": 1, "": 1})
+        self.assertEqual([item["rarity"] for item in data["items"]], ["EX", "UR", "C", ""])
         ex, _ = self.get(app, "my-proofs?handle=Octocat&grade=EX")
         self.assertEqual(ex["total"], 1)
         self.assertEqual([item["task_id"] for item in ex["items"]], ["L-1"])
+        c_only, _ = self.get(app, "my-proofs?handle=Octocat&grade=C")
+        self.assertEqual(c_only["total"], 1)
+        self.assertEqual([item["task_id"] for item in c_only["items"]], ["L-3"])
+        unrated, _ = self.get(app, "my-proofs?handle=Octocat&grade=none")
+        self.assertEqual(unrated["total"], 1)
+        self.assertEqual([item["task_id"] for item in unrated["items"]], ["L-4"])
         ranked, _ = self.get(app, "my-proofs?handle=Octocat&sort=grade")
-        self.assertEqual([item["task_id"] for item in ranked["items"]], ["L-1", "L-2"])
+        self.assertEqual([item["task_id"] for item in ranked["items"]], ["L-1", "L-2", "L-3", "L-4"])
+
+    def test_ex_and_c_grades_survive_share_card_rating_path(self):
+        subs = [
+            submission(id="sub-1", task_id="L-1", finished_at=200, created_at=200),
+            submission(id="sub-2", task_id="L-2", finished_at=100, created_at=100),
+        ]
+        tasks = {
+            "L-1": task(id="L-1", battle_rating={"rarity": "SSR", "power": 65}),
+            "L-2": task(id="L-2", battle_rating={"rarity": "N", "power": 30}),
+        }
+        app, _ = self.make_app(subs=subs, tasks=tasks)
+        desk = type("Desk", (), {"slug": "goldbach"})()
+        gaps = {
+            "L-1": {
+                "id": "L-1", "proved": True, "resolved": True,
+                "battle_rating": {"rarity": "EX", "power": 88, "projected": True, "dims": {"M": 70, "L": 60, "I": 95}},
+            },
+            "L-2": {
+                "id": "L-2", "proved": True, "resolved": True,
+                "battle_rating": {"rarity": "C", "power": 22, "projected": False},
+            },
+        }
+        app.DESKS = {"goldbach": desk}
+        app.BOARD_CACHE = SimpleNamespace(snapshots={desk: (0, None, {"by_id": gaps})})
+        app.board_snapshot = lambda _desk: {"by_id": gaps}
+        data, _ = self.get(app, "my-proofs?handle=Octocat")
+        self.assertEqual(data["stats"]["highest"], "EX")
+        self.assertEqual(data["stats"]["grades"], {"EX": 1, "C": 1})
+        self.assertEqual([item["rarity"] for item in data["items"]], ["EX", "C"])
+        ex, _ = self.get(app, "my-proofs?handle=Octocat&grade=EX")
+        self.assertEqual([item["task_id"] for item in ex["items"]], ["L-1"])
 
     def test_share_card_rating_overrides_control_plane_rating(self):
         app, _ = self.make_app(

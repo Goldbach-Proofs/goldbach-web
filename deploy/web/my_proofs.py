@@ -22,7 +22,12 @@ GRADE_KEYS = ("EX", "UR", "SSR", "SR", "R", "N", "C")
 GRADE_RANK = {key: index for index, key in enumerate(GRADE_KEYS)}
 VALID_SORTS = ("recent", "grade", "power", "alpha")
 VALID_GRADES = frozenset({"all", "none", *GRADE_KEYS})
-CARD_RARITIES = frozenset({"EX", *battle_ratings.VALID_RARITIES})
+CARD_RARITIES = frozenset(GRADE_KEYS)
+
+
+def _normalize_rarity(value: Any) -> str:
+    text = str(value or "").strip().upper()
+    return text if text in CARD_RARITIES else ""
 
 
 def _int(value: Any) -> int:
@@ -49,7 +54,7 @@ def _string_list(value: Any) -> list[str]:
 def _rating_fields(rating: Any) -> tuple[str, int | None]:
     if not isinstance(rating, dict):
         return "", None
-    rarity = str(rating.get("rarity") or rating.get("live_rarity") or "")
+    rarity = _normalize_rarity(rating.get("rarity") or rating.get("live_rarity"))
     power = rating.get("power")
     if not isinstance(power, (int, float)) or isinstance(power, bool):
         return rarity, None
@@ -244,8 +249,7 @@ def _stats(entries: list[dict[str, Any]]) -> dict[str, Any]:
     desk_counts: dict[str, int] = {}
     total_points = 0
     for entry in entries:
-        rarity = entry.get("rarity") or ""
-        rarity = rarity if rarity in CARD_RARITIES else ""
+        rarity = _normalize_rarity(entry.get("rarity"))
         grades[rarity] = grades.get(rarity, 0) + 1
         desk = entry.get("desk") or ""
         desk_counts[desk] = desk_counts.get(desk, 0) + 1

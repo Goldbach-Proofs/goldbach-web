@@ -23,6 +23,7 @@ SHARE_SUMMARY_TTL = 15
 SHARE_SUMMARY_STALE_MAX = 60
 
 _SHARE_SUMMARY_INIT_LOCK = Lock()
+_CARD_RARITIES = frozenset({"EX", "C", *battle_ratings.VALID_RARITIES})
 
 SHARE_SITES = (
     {
@@ -308,7 +309,7 @@ def _proved_card_rating(desk, gap_id, gap_map, *, cut_descriptors=None, lemma_hi
     gap = gap_map.get(gap_id)
     if isinstance(gap, dict):
         br = gap.get("battle_rating")
-        if isinstance(br, dict) and br.get("rarity") in battle_ratings.VALID_RARITIES:
+        if isinstance(br, dict) and br.get("rarity") in _CARD_RARITIES:
             return battle_ratings.to_proved_rating(br, gap)
         if topology is not None:
             degrees, rev_deps = topology
@@ -854,13 +855,13 @@ def share_card_payload(cache, public, snapshot, identity, lang, *, overview_coun
         for item in desk_top:
             enriched = dict(item, desk=title)
             raw_br = item.get("battle_rating")
-            if isinstance(raw_br, dict) and raw_br.get("rarity") in battle_ratings.VALID_RARITIES:
+            if isinstance(raw_br, dict) and raw_br.get("rarity") in _CARD_RARITIES:
                 br = {
                     **raw_br,
                     "rarity": raw_br["rarity"],
                     "power": battle_ratings._safe_int(raw_br.get("power"), 0),
                 }
-            elif item.get("rarity") in battle_ratings.VALID_RARITIES:
+            elif item.get("rarity") in _CARD_RARITIES:
                 br = {
                     "rarity": item["rarity"],
                     "power": battle_ratings._safe_int(item.get("power"), 0),
