@@ -748,6 +748,27 @@ class GetRoutesMixin:
     def do_GET(self):
         app = self.APP
         url = urlsplit(self.path)
+        if url.path == "/media-license":
+            self.send_response(301)
+            self.send_header("Location", "/media-license/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if url.path.startswith("/media-license/"):
+            name = url.path.removeprefix("/media-license/") or "index.html"
+            mime = {
+                "index.html": "text/html; charset=utf-8",
+                "images/Goldbach-Research-home-en-2026-12.png": "image/png",
+                "images/Goldbach-Research-home-zh-2026-12.png": "image/png",
+                "images/Goldbach-Research-map-en-2026-12.png": "image/png",
+                "images/Goldbach-Research-map-zh-2026-12.png": "image/png",
+                "images/Goldbach-Research-pelican-2026-11.svg": "image/svg+xml",
+                "images/OurGoldbachProofs-logo-2026-12.svg": "image/svg+xml",
+            }.get(name)
+            if not mime:
+                return self.reply(404, b"{}")
+            data = (app.ROOT / "media-license" / name).read_bytes()
+            return self.public_conditional(data, mime, cache="public, max-age=300")
         from . import research_index
         if research_index.ROUTE.fullmatch(url.path):
             return research_index.respond(self, url.path)
