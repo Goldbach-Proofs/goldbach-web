@@ -268,6 +268,23 @@ class MyProofsTests(unittest.TestCase):
         self.assertEqual(data["stats"]["grades"], {"UR": 3})
         self.assertEqual(calls, [("L-3", "L-2")])
 
+    def test_ex_grade_is_preserved_in_stats_filter_and_sort(self):
+        subs = [submission(id="sub-1", task_id="L-1"), submission(id="sub-2", task_id="L-2")]
+        tasks = {
+            "L-1": task(id="L-1", battle_rating={"rarity": "EX", "power": 80}),
+            "L-2": task(id="L-2", battle_rating={"rarity": "UR", "power": 70}),
+        }
+        app, _ = self.make_app(subs=subs, tasks=tasks)
+        data, _ = self.get(app, "my-proofs?handle=Octocat")
+        self.assertEqual(data["stats"]["highest"], "EX")
+        self.assertEqual(data["stats"]["grades"], {"EX": 1, "UR": 1})
+        self.assertEqual([item["rarity"] for item in data["items"]], ["EX", "UR"])
+        ex, _ = self.get(app, "my-proofs?handle=Octocat&grade=EX")
+        self.assertEqual(ex["total"], 1)
+        self.assertEqual([item["task_id"] for item in ex["items"]], ["L-1"])
+        ranked, _ = self.get(app, "my-proofs?handle=Octocat&sort=grade")
+        self.assertEqual([item["task_id"] for item in ranked["items"]], ["L-1", "L-2"])
+
     def test_share_card_rating_overrides_control_plane_rating(self):
         app, _ = self.make_app(
             subs=[submission()],
