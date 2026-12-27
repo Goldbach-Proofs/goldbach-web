@@ -357,6 +357,24 @@ class BattleRatingIntegrationTests(unittest.TestCase):
         self.assertEqual(payload["card_summary"]["total"], 4)
         self.assertGreaterEqual(payload["card_summary"]["counts"][card4_rarity], 1)
         self.assertEqual(payload["card_summary"]["highest_rarity"], card4_rarity)
+        share_stats = share.handle_card_ratings(
+            None, [(desk, "强哥德巴赫猜想")],
+            lambda _d: {"counts": {"published": 4, "accepted": 4}, "gaps": snap_gaps},
+            "alice",
+            overview_counts=lambda _p: {"published": 4, "accepted": 4},
+            site_rankings=lambda _p: (
+                {"alice": {"points": 610, "accepted": 4, "latest": now, "desks": 1}},
+                {"alice": (desk,)},
+            ),
+        )
+        self.assertEqual(share_stats["totals"], {"accepted": 4, "desks": 1, "points": 610})
+        self.assertEqual(share_stats["grades"], {
+            key: count for key, count in payload["card_summary"]["counts"].items() if count
+        })
+        self.assertEqual(share_stats["highest"], card4_rarity)
+        self.assertEqual(share_stats["desk_counts"], {"goldbach": 4})
+        self.assertEqual(set(share_stats["credited"]["goldbach"]), {g["id"] for g in gaps})
+        self.assertEqual(len(share_stats["ratings"]["goldbach"]), 4)
 
     def test_control_plane_tasks_and_rating_board_include_battle_rating_and_rarity_filter(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
