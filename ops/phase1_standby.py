@@ -75,8 +75,6 @@ def preview(state, root, doc, scratch, origin, load_app, *, asset_cache=None):
             with writer.timed('preview_render'):
                 scope = public_scope(work)
                 app = load_app(target, origin)
-                for desk in app.DESKS.values():
-                    app.board_snapshot(desk)
                 responses = public_responses(app)
             hosts = ('localhost', 'staging.goldbach.tech', 'www.goldbach.tech', 'www.movan.tech')
             pages = {host: render_homepage(app, 'goldbach', 'zh', {'Host': host}).encode() for host in hosts}

@@ -12,6 +12,11 @@ import subprocess
 import time
 import uuid
 
+if __package__:
+    from .operator_container import command as operator_command
+else:
+    from operator_container import command as operator_command
+
 
 BASE = Path('/opt/goldbach-web-compose')
 STAGING_BASE = Path('/var/lib/goldbach-compose')
@@ -49,6 +54,7 @@ class Site:
         self.sha = self.app.name
         self.image = info['Image']
         self.user = info['Config']['User']
+        self.network = info['HostConfig']['NetworkMode']
         require(re.fullmatch('[a-f0-9]{40}', self.sha) and self.app == self.base / 'releases' / self.sha,
                 '发布路径异常')
         require(mounts['/socket'] == self.target.parent, '容器与活动槽不一致')
@@ -89,19 +95,25 @@ class Site:
               '允许写入', result.get('writes_enabled', '旧版未提供'))
         return result
 
+    RESTART_HEALTH_TIMEOUT_S = 240
+
     def restart(self):
         before = self.health()
         self.active()
         subprocess.run(['docker', 'restart', '--time', '30', self.container], check=True)
-        for _ in range(30):
+        deadline = time.monotonic() + self.RESTART_HEALTH_TIMEOUT_S
+        while True:
+            self.active()
             try:
                 current = self.health()
-                require(all(current.get(k) == before.get(k) for k in ('mode', 'writes_enabled', 'maintenance')),
-                        '重启后服务模式发生变化，请保持停写并检查授权及日志')
-                return
-            except (subprocess.SubprocessError, json.JSONDecodeError):
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError, SystemExit):
+                if time.monotonic() >= deadline:
+                    raise SystemExit('重启后健康检查未通过，请检查活动槽日志')
                 time.sleep(1)
-        raise SystemExit('重启后健康检查未通过，请检查活动槽日志')
+                continue
+            require(all(current.get(k) == before.get(k) for k in ('mode', 'writes_enabled', 'maintenance')),
+                    '重启后服务模式发生变化，请保持停写并检查授权及日志')
+            return
 
     def command(self, args, snapshot, merged):
         # The existing web container has no access to the frozen input paths.
@@ -121,6 +133,11 @@ class Site:
             suffix = '' if destination == '/state' else ',readonly'
             cmd.extend(['--mount', f'type=bind,src={path},dst={destination}{suffix}'])
         return [*cmd, self.image, *args, '--backup-root', '/snapshot', '--merged-dir', '/merged']
+
+    def maintenance_command(self, args):
+        return operator_command(image=self.image, user=self.user, network=self.network,
+                                app=self.app, state=self.state, credentials=self.credentials,
+                                environment=self.env, sha=self.sha, args=args)
 
     def change(self, action, snapshot, merged):
         require((self.app / 'ops/phase1_gate.py').is_file(), '请先部署包含维护入口的版本')
@@ -153,7 +170,7 @@ class Site:
         if snapshot:
             cmd = self.command(args, snapshot, merged)
         else:
-            cmd = ['docker', 'exec', self.container, 'python', *args]
+            cmd = self.maintenance_command(args)
         self.active()
         expected = {'hold': 'maintenance', 'open-readonly': 'three-db-readonly', 'open': 'three-db-readwrite'}
         try:
@@ -166,9 +183,9 @@ class Site:
             if action != 'hold':
                 print('放行后未能确认服务，尝试撤销本次授权，保留当前工作集')
                 try:
-                    subprocess.run(['docker', 'exec', self.container, 'python', '-B', GATE, 'hold',
-                                    '--environment', self.env, '--state-dir', '/state',
-                                    '--site-sha', self.sha, '--if-operation', operation], check=True)
+                    rollback = ['-B', GATE, 'hold', '--environment', self.env, '--state-dir', '/state',
+                                '--site-sha', self.sha, '--if-operation', operation]
+                    subprocess.run(self.maintenance_command(rollback), check=True)
                     check = self.health()
                     require(check.get('mode') == 'maintenance' and check.get('writes_enabled') is False,
                             '无法确认已停写')

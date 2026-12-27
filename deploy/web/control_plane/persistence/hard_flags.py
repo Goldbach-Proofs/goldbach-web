@@ -539,7 +539,15 @@ class HardFlagMixin:
             row = self._conn.execute("SELECT * FROM task_hard_flags WHERE id = ?", (fid,)).fetchone()
             if not row:
                 raise StoreError("hard_flag_not_found", f"hard flag {fid} not found", status=404)
-            task_row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (row["task_id"],)).fetchone()
+            task_row = self._conn.execute(
+                """
+                SELECT t.*,
+                       (SELECT NULLIF(v.verified_at, 0) FROM verified_proofs v
+                        WHERE v.module = t.resolved_module AND t.resolved_module != '') AS _proof_verified_at
+                FROM tasks t WHERE t.id = ?
+                """,
+                (row["task_id"],),
+            ).fetchone()
             resolved = bool(task_row and task_row["status"] in ("proved", "refuted"))
             item = self.format_hard_flag_review(row, resolved=resolved)
             if task_row is not None:

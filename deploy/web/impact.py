@@ -28,6 +28,7 @@ _REWARD_PARAMS = (REWARD_PREFIX, SETTLEMENT_PREFIX, len(REWARD_PREFIX), REWARD_P
 _SETTLEMENT_FILTER = "key >= ? AND key < ? AND substr(key, 1, ?) = ?"
 _SETTLEMENT_PARAMS = (SETTLEMENT_PREFIX, SETTLEMENT_UPPER, len(SETTLEMENT_PREFIX), SETTLEMENT_PREFIX)
 _reward_presence = {}
+_tables_ready_cache = {}
 
 # Built-in system/automation accounts and non-contributor submission prefixes
 # (library imports, automatic assemblies, historical seeds) never receive
@@ -45,8 +46,16 @@ SYSTEM_SUBMISSION_PREFIXES = ("lib:", "asm:", "legacy_asm:")
 
 def tables_ready(conn):
     """The shared settings table owns all impact records; no DDL is needed."""
+    owner = getattr(conn, "_db", conn)
+    is_pg = getattr(owner, "pg", None) is not None
+    key = _cache_key(owner) if is_pg else None
+    if key is not None and _tables_ready_cache.get(key):
+        return True
     # Pooled PostgreSQL readers may have a desk projection as their read schema.
-    return conn.execute("PRAGMA main.table_info(control_plane_settings)").fetchone() is not None
+    ready = conn.execute("PRAGMA main.table_info(control_plane_settings)").fetchone() is not None
+    if ready and key is not None:
+        _tables_ready_cache[key] = True
+    return ready
 
 
 def _table_columns(conn, table):

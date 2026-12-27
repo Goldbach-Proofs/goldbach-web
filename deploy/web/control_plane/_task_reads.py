@@ -15,12 +15,46 @@ PROOF_FIELDS = ("module", "entry_file", "entry_sha256", "decl_name", "verified_a
 VALID_SORTS = ("points_desc", "points_asc", "newest", "updated_desc")
 
 # Mirror PlatformStore._calc_task_points. An absent/zero opening means now.
-# Non-open tasks stop accumulating at updated_at (zero means no accrual).
+# Non-open tasks freeze at their immutable settlement time: verified_proofs.verified_at
+# when resolved by a proof, else metadata_json.settled_at, else updated_at.
 # Integer division is exact after clamping negative elapsed time.
 POINT_STEP_SECONDS = 180
-_POINTS = f"""MAX(1, COALESCE(t.points_base, 1)) +
-    COALESCE(MAX(0, (CASE WHEN t.status='open' THEN ? ELSE NULLIF(t.updated_at, 0) END
-                    - COALESCE(NULLIF(t.opened_at, 0), ?)) / {POINT_STEP_SECONDS}), 0)"""
+
+
+def settled_at_sql(pg: bool, alias: str = "t") -> str:
+    """Return SQL expression for a non-open task's immutable settlement timestamp."""
+    if pg:
+        meta_settled = (
+            f"CASE WHEN {alias}.metadata_json LIKE '%settled_at%' "
+            f"AND (NULLIF({alias}.metadata_json, '')::jsonb ->> 'settled_at') ~ '^[0-9]+$' "
+            f"THEN NULLIF((NULLIF({alias}.metadata_json, '')::jsonb ->> 'settled_at')::bigint, 0) "
+            f"ELSE NULL END"
+        )
+    else:
+        meta_settled = (
+            f"CASE WHEN {alias}.metadata_json LIKE '%settled_at%' AND json_valid({alias}.metadata_json) "
+            f"THEN NULLIF(CAST(json_extract({alias}.metadata_json, '$.settled_at') AS INTEGER), 0) "
+            f"ELSE NULL END"
+        )
+    return (
+        f"COALESCE("
+        f"(SELECT NULLIF(vp.verified_at, 0) FROM verified_proofs vp "
+        f"WHERE vp.module = {alias}.resolved_module AND {alias}.resolved_module != ''), "
+        f"{meta_settled}, "
+        f"NULLIF({alias}.updated_at, 0))"
+    )
+
+
+def _points_sql(pg: bool) -> str:
+    settled = settled_at_sql(pg, "t")
+    return (
+        f"MAX(1, COALESCE(t.points_base, 1)) + "
+        f"COALESCE(MAX(0, (CASE WHEN t.status='open' THEN ? ELSE {settled} END "
+        f"- COALESCE(NULLIF(t.opened_at, 0), ?)) / {POINT_STEP_SECONDS}), 0)"
+    )
+
+
+_POINTS = _points_sql(False)
 
 
 def _challenge_only_expr(pg: bool) -> str:
@@ -44,12 +78,12 @@ def _exclude_challenges_clause(pg: bool) -> str:
     return f"{_challenge_only_expr(False)} = 0"
 
 
-def _sort_spec(sort: str) -> tuple[str, str, bool]:
+def _sort_spec(sort: str, *, pg: bool = False) -> tuple[str, str, bool]:
     """Return (sql_expr, sql_dir, uses_points_args) for a validated sort key."""
     if sort == "points_desc":
-        return _POINTS, "DESC", True
+        return _points_sql(pg), "DESC", True
     if sort == "points_asc":
-        return _POINTS, "ASC", True
+        return _points_sql(pg), "ASC", True
     if sort == "newest":
         return "COALESCE(NULLIF(t.opened_at, 0), t.created_at, 0)", "DESC", False
     if sort == "updated_desc":
@@ -73,7 +107,7 @@ def _postgres_ranked_ids(db, where, args, ready_only, offset, limit, *, sort: st
     # candidates ordered so PostgreSQL can stop the grouped dependency read
     # once it fills that prefix. If it cannot, include the other two ranks.
     # An exact ready-only count needs the full ranking even on the first page.
-    sort_expr, sort_dir, _ = _sort_spec(sort)
+    sort_expr, sort_dir, _ = _sort_spec(sort, pg=True)
     needed = min(offset + limit, 2**63 - 1)
     tally = "ranked WHERE readiness=0" if ready_only else "candidates"
     order = f"ORDER BY readiness, sort_key {sort_dir}, id"
@@ -84,12 +118,13 @@ def _postgres_ranked_ids(db, where, args, ready_only, offset, limit, *, sort: st
         ), ranked AS MATERIALIZED (
             SELECT t.id, t.sort_key,
                    MAX(CASE WHEN item.ord IS NULL THEN 0
-                            WHEN item.value IN (SELECT id FROM tasks WHERE status='proved') THEN 0
-                            WHEN item.value IN (SELECT id FROM tasks WHERE status='refuted') THEN 2
+                            WHEN dep.status='proved' THEN 0
+                            WHEN dep.status='refuted' THEN 2
                             ELSE 1 END) AS readiness
             FROM candidates t
             LEFT JOIN LATERAL json_array_elements_text(NULLIF(t.depends_on_json, '')::json)
                 WITH ORDINALITY item(value, ord) ON TRUE
+            LEFT JOIN tasks dep ON dep.id = item.value
             GROUP BY t.sort_key, t.id ORDER BY t.sort_key {sort_dir}, t.id
         ), ready AS MATERIALIZED (
             SELECT * FROM ranked WHERE readiness=0 ORDER BY sort_key {sort_dir}, id LIMIT ?
@@ -112,9 +147,9 @@ def ranked_ids(store, clauses: list[str], params: list[Any], *, ready_only: bool
                now: int, offset: int, limit: int, exclude_challenges: bool = False,
                sort: str = "points_desc") -> tuple[int, list[str]]:
     """Rank narrow rows using one consistent snapshot, even across desks."""
-    sort_expr, sort_dir, uses_points_args = _sort_spec(sort)
     with store._read_core() as db:
         pg = hasattr(db, "pg")
+        sort_expr, sort_dir, uses_points_args = _sort_spec(sort, pg=pg)
         effective_clauses = [*clauses, _exclude_challenges_clause(pg)] if exclude_challenges else clauses
         where = " AND ".join(effective_clauses) or "TRUE"
         args = (now, now, *params) if uses_points_args else tuple(params)
@@ -191,8 +226,9 @@ def task_rows(db, clauses: list[str], params: list[Any], *, flags: bool, ratings
         # Avoid a separate round trip for the common case of no cuts.
         fields.append("EXISTS (SELECT 1 FROM reductions cut WHERE cut.parent_id=p.id) AS _has_cuts")
         joins.append("LEFT JOIN verified_proofs v ON v.module=p.resolved_module AND p.resolved_module!=''")
-    columns = (f"{_SUMMARY}, {_challenge_only_expr(pg)} AS _challenge_only" if summary
-               else "t.*, d.visibility AS _desk_visibility")
+    settled_col = f"CASE WHEN t.status='open' THEN NULL ELSE {settled_at_sql(pg, 't')} END AS _settled_at"
+    columns = (f"{_SUMMARY}, {_challenge_only_expr(pg)} AS _challenge_only, {settled_col}" if summary
+               else f"t.*, d.visibility AS _desk_visibility, {settled_col}")
     return db.execute(f"""
         SELECT {', '.join(fields)}
         FROM (SELECT {columns} {source} WHERE {' AND '.join(effective_clauses)}) p

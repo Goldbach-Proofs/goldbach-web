@@ -1,6 +1,7 @@
 """Atomic proof publication, verified import index and archive records."""
 from __future__ import annotations
 
+import bisect
 from contextlib import closing
 import json
 import os
@@ -114,20 +115,56 @@ class VaultMixin:
             return None
 
     @staticmethod
+    def _encode_verified_index_parts(
+        mapping: dict[str, str],
+    ) -> tuple[list[str], list[bytes], bytes, str]:
+        keys = sorted(mapping)
+        lines = [f"  {json.dumps(k)}: {json.dumps(mapping[k])}".encode("utf-8") for k in keys]
+        data = (b"{\n" + b",\n".join(lines) + b"\n}\n") if lines else b"{}\n"
+        return keys, lines, data, policy.sha256_bytes(data)
+
+    @staticmethod
     def _encode_verified_index(mapping: dict[str, str]) -> tuple[bytes, str]:
-        data = (json.dumps(mapping, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        return data, policy.sha256_bytes(data)
+        _, _, data, sha = VaultMixin._encode_verified_index_parts(mapping)
+        return data, sha
 
     def _rebuild_verified_index_under_vault_lock(self) -> tuple[bytes, str]:
         with self._lock:
             mapping = self._verified_imports_map_from_db_locked()
-        data, sha = self._encode_verified_index(mapping)
+        keys, lines, data, sha = self._encode_verified_index_parts(mapping)
         version = atomic_write_bytes(self.verified_index_path, data)
         self._verified_index_cache = (version, data, sha)
+        self._verified_index_state = (version, keys, lines)
         return data, sha
 
     def _rebuild_verified_index(self) -> None:
         with self._vault_lock:
+            self._rebuild_verified_index_under_vault_lock()
+
+    def _publish_verified_index_updates(self, added: dict[str, str]) -> None:
+        """Incrementally splice newly committed proofs without scanning verified_proofs or taking self._lock."""
+        if not added:
+            return
+        with self._vault_lock:
+            state = getattr(self, "_verified_index_state", None)
+            cur_stat = self._verified_index_stat()
+            if state is not None and cur_stat is not None and state[0] == cur_stat:
+                keys = list(state[1])
+                lines = list(state[2])
+                for mod, sha_hex in added.items():
+                    idx = bisect.bisect_left(keys, mod)
+                    line = f"  {json.dumps(mod)}: {json.dumps(sha_hex)}".encode("utf-8")
+                    if idx < len(keys) and keys[idx] == mod:
+                        lines[idx] = line
+                    else:
+                        keys.insert(idx, mod)
+                        lines.insert(idx, line)
+                data = (b"{\n" + b",\n".join(lines) + b"\n}\n") if lines else b"{}\n"
+                sha = policy.sha256_bytes(data)
+                version = atomic_write_bytes(self.verified_index_path, data)
+                self._verified_index_cache = (version, data, sha)
+                self._verified_index_state = (version, keys, lines)
+                return
             self._rebuild_verified_index_under_vault_lock()
 
     def _verified_index_bytes_and_sha(self) -> tuple[bytes, str]:

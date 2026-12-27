@@ -43,6 +43,7 @@ class SiteTests(unittest.TestCase):
         mounts = {'/app': self.app, '/state': self.base / 'state', '/socket': self.base / 'blue'}
         return json.dumps([dict(Id='exact-id', Image='pinned-image', State=dict(Running=True),
                                 Config=dict(User='1001:1001', Env=['WEB_ENV=production', 'SITE_SHA=' + self.app.name]),
+                                HostConfig=dict(NetworkMode='host'),
                                 Mounts=[dict(Destination=k, Source=str(v)) for k, v in mounts.items()])])
 
     def probe(self, path):
@@ -67,8 +68,13 @@ class SiteTests(unittest.TestCase):
         self.assertTrue(any(x.endswith('dst=/state') for x in cmd))
         self.site.change('hold', None, None)
         self.site.change('open', None, None)
-        self.assertEqual(self.commands[-1][:3], ['docker', 'exec', 'exact-id'])
-        self.assertNotIn('--backup-root', self.commands[-1])
+        for command in self.commands[1:]:
+            self.assertEqual(command[:3], ['docker', 'run', '--rm'])
+            self.assertIn('--network=host', command)
+            self.assertIn('--memory=1g', command)
+            self.assertIn('pinned-image', command)
+            self.assertIn(f'type=bind,src={self.site.state},dst=/state', command)
+            self.assertNotIn('--backup-root', command)
         self.site.restart()
         self.assertEqual(self.commands[-1][-1], 'exact-id')
 
@@ -105,6 +111,7 @@ class SiteTests(unittest.TestCase):
             if args == ('docker', 'inspect', 'goldbach-blue-web-1'):
                 info, = json.loads(self.read(*args))
                 info['Config']['Env'][0] = 'WEB_ENV=staging'
+                info['HostConfig']['NetworkMode'] = 'stage-db-net'
                 info['Mounts'].append(dict(Destination='/credentials', Source=str(self.base/'credentials')))
                 return json.dumps([info])
             return self.read(*args)
@@ -115,6 +122,8 @@ class SiteTests(unittest.TestCase):
                 staging.change('hold', None, None)
         cmd = self.commands[-1]
         self.assertEqual(cmd[cmd.index('--environment') + 1], 'staging')
+        self.assertIn('--network=stage-db-net', cmd)
+        self.assertIn(f'type=bind,src={self.base / "credentials"},dst=/credentials,readonly', cmd)
         self.assertEqual(staging.name, 'goldbach-blue-web-1')
 
     def test_approval_is_revoked_if_runtime_stays_closed(self):
@@ -133,6 +142,7 @@ class SiteTests(unittest.TestCase):
         with patch.object(site.subprocess, 'run', fail_after_write), self.assertRaises(OSError):
             self.site.change('open', self.snapshot, self.merged)
         grant, revoke = self.commands
+        self.assertEqual(revoke[:3], ['docker', 'run', '--rm'])
         self.assertEqual(grant[grant.index('--operation-id') + 1], revoke[revoke.index('--if-operation') + 1])
         self.assertEqual(self.mode, 'maintenance')
 
@@ -142,6 +152,17 @@ class SiteTests(unittest.TestCase):
                     dict(mode='three-db-readwrite', writes_enabled=True),
                     dict(mode=mode, writes_enabled=flag)]), self.assertRaises(SystemExit):
                 self.site.restart()
+
+    def test_restart_retries_transient_socket_and_boot_errors(self):
+        ok = dict(mode='three-db-readwrite', writes_enabled=True, maintenance=False)
+        with patch.object(self.site, 'health', side_effect=[
+                ok,
+                FileNotFoundError('socket booting'),
+                ConnectionRefusedError('socket not listening'),
+                SystemExit('活动版本健康检查失败'),
+                ok]), patch.object(site.time, 'sleep') as sleep:
+            self.site.restart()
+        self.assertEqual(sleep.call_count, 3)
 
     def test_refuse_unconfirmed_open_before_docker(self):
         with patch.object(site, 'Site') as factory, patch('sys.argv', ['site', 'open']):

@@ -279,14 +279,16 @@ class GetRoutesMixin:
         key = query.get("lemma", [])
         if set(query) != {"lemma"} or len(key) != 1 or not re.fullmatch(r"L-[A-Za-z0-9_.-]{1,160}", key[0]):
             return self.reply(400, b'{"error":"invalid lemma"}')
+        cache = app.BOARD_CACHE
+        detail_slots = cache.detail_slots
         try:
-            if not desk_has_task(app.BOARD_CACHE, desk, key[0]):
+            if not desk_has_task(cache, desk, key[0]):
                 return self.reply(404, b'{"error":"task not found"}')
         except sqlite3.Error as error:
             app.METRICS.record_sqlite_error()
             emit_event("sqlite_error", level="ERROR", desk=slug, detail=f"task_exists: {error}")
             return self.reply(503, b'{"error":"task unavailable"}')
-        if not app.BOARD_CACHE.detail_slots.acquire(blocking=False):
+        if not detail_slots.acquire(blocking=False):
             return self.reply(429, b'{"error":"detail_busy"}', retry_after=5)
         try:
             detail = app.task_detail_cached(desk, key[0])
@@ -295,7 +297,7 @@ class GetRoutesMixin:
             emit_event("sqlite_error", level="ERROR", desk=slug, detail=f"task_detail: {error}")
             return self.reply(503, b'{"error":"task unavailable"}')
         finally:
-            app.BOARD_CACHE.detail_slots.release()
+            detail_slots.release()
         if detail is None:
             return self.reply(404, b'{"error":"task not found"}')
         return self.public_json(detail)
@@ -509,14 +511,18 @@ class GetRoutesMixin:
         if not 1 <= limit <= 50:
             return self.reply(400, b'{"error":"invalid rankings query"}')
         try:
+            cache = app.BOARD_CACHE
             if scope == ["site"]:
                 if desk.three_db_lifecycle is None:
                     return self.reply(503, b'{"error":"site rankings unavailable"}')
-                with app.BOARD_CACHE.refresh_lock:
-                    if not hasattr(app.BOARD_CACHE, "site_rankings"):
-                        app.BOARD_CACHE.site_rankings = SiteRankings(desk)
-                    desk = app.BOARD_CACHE.site_rankings
-            payload = app.rankings_page(desk, mode_param[0], int(offset_param[0]), limit)
+                with cache.refresh_lock:
+                    if not hasattr(cache, "site_rankings"):
+                        cache.site_rankings = SiteRankings(desk)
+                    desk = cache.site_rankings
+            try:
+                payload = app.rankings_page(desk, mode_param[0], int(offset_param[0]), limit, cache=cache)
+            except TypeError:
+                payload = app.rankings_page(desk, mode_param[0], int(offset_param[0]), limit)
         except sqlite3.Error:
             return self.reply(503, b'{"error":"rankings unavailable"}')
         return self.public_json(payload, cache="public, max-age=10")

@@ -656,6 +656,397 @@ class ScoringTiersModeBindingTest(unittest.TestCase):
             ev_mid = desks["goldbach"].scoring_tier_evaluator("veteran", None, 300, "prove")
             self.assertEqual(ev_mid["expected_points"], 30)
 
+    def test_scoring_tier_config_and_cp_points_cache_when_ttl_enabled(self):
+        from contextlib import closing
+        import os
+        from unittest.mock import patch
+
+        from deploy.web.control_plane.store import PlatformStore
+
+        with tempfile.TemporaryDirectory() as tmp, closing(PlatformStore(Path(tmp))) as store:
+            with patch.dict(os.environ, {"GOLDBACH_SCORING_POINTS_CACHE_TTL": "30"}):
+                ev1 = scoring_tiers.evaluate_for_store(store, handle="alice", task_raw_points=50, kind="prove")
+                self.assertTrue(ev1["enabled"])
+                with patch.object(scoring_tiers, "get_config_on_conn", side_effect=AssertionError("config cache miss")), \
+                     patch.object(store, "_cp_contributor_points_on_conn", side_effect=AssertionError("cp points cache miss")):
+                    ev2 = scoring_tiers.evaluate_for_store(store, handle="alice", task_raw_points=50, kind="prove")
+                self.assertEqual(ev2, ev1)
+                cfg = scoring_tiers.default_config()
+                cfg["enabled"] = False
+                scoring_tiers.save_settings(store, payload=cfg, actor_handle="admin", note="off")
+                ev3 = scoring_tiers.evaluate_for_store(store, handle="alice", task_raw_points=50, kind="prove")
+                self.assertFalse(ev3["enabled"])
+
+    def test_submit_direct_prefetches_scoring_tier_outside_write_transaction(self):
+        from contextlib import contextmanager
+        import hashlib
+        import time
+
+        from deploy.desk import Desk
+        from deploy.web.desk.protocol import contributor_pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            now = int(time.time())
+            secret = b"prefetch-order-secret"
+            stmt = "theorem g : True"
+            gap = {
+                "id": "g",
+                "statement": stmt,
+                "module": "Conjectures.Goldbach.G",
+                "file": "Conjectures/Goldbach/G.lean",
+                "points_base": 50,
+            }
+            desk = Desk(root / "goldbach.sqlite3", [gap], secret, slug="goldbach")
+            events: list[str] = []
+            orig_tx = desk.transaction
+
+            @contextmanager
+            def tracked_tx(write=False):
+                if write:
+                    events.append("tx_write_enter")
+                with orig_tx(write=write) as conn:
+                    yield conn
+                if write:
+                    events.append("tx_write_exit")
+
+            def eval_fn(handle, github_uid, raw_points, kind="prove"):
+                raise AssertionError("must not call direct evaluator inside write transaction when .prefetch exists")
+
+            def prefetch_fn(handle, github_uid):
+                events.append(f"prefetch:{handle}:{github_uid}")
+                return lambda raw_points, kind="prove": scoring_tiers.evaluate(
+                    scoring_tiers.default_config(),
+                    user_points=25000,
+                    task_raw_points=raw_points,
+                    kind=kind,
+                )
+
+            eval_fn.prefetch = prefetch_fn
+            desk.transaction = tracked_tx
+            desk.scoring_tier_evaluator = eval_fn
+
+            st, resp = desk.submit_direct(
+                {
+                    "gap": "g",
+                    "kind": "prove",
+                    "module": gap["module"],
+                    "statement_sha256": hashlib.sha256(stmt.encode("utf-8")).hexdigest(),
+                    "source_sha256": "a" * 64,
+                    "agent": {"model": "claude-opus-4-6", "harness": "claude-code"},
+                },
+                "Bearer " + "9" * 43,
+                contributor_pass(secret, 4242, "high-scorer", now + 3600),
+                "127.0.0.1",
+                now,
+            )
+            self.assertEqual(st, 200, msg=resp)
+            self.assertEqual(resp["points"], 0)
+            self.assertTrue(resp["scoring_preview"]["reduced"])
+            self.assertEqual(events[:2], ["prefetch:high-scorer:4242", "tx_write_enter"])
+
+    def test_three_db_points_cache_swr_never_blocks_inside_store_tx(self):
+        import os
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from deploy.web.control_plane import bridge
+
+        class FakeStore:
+            def __init__(self):
+                self.three_db_lifecycle = object()
+                self._conn = SimpleNamespace(pg=object())
+                self._tx_thread = None
+                self.contributor_points_fn = None
+                self.desk_scoring_tier_evaluator = None
+
+        store = FakeStore()
+        calls = {"n": 0}
+        bg_started = threading.Event()
+        bg_release = threading.Event()
+
+        def fake_query(_store):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"alice": 15000.0}, {101: 15000.0}
+            bg_started.set()
+            bg_release.wait(timeout=5.0)
+            return {"alice": 22000.0}, {101: 22000.0}
+
+        with patch.dict(os.environ, {"GOLDBACH_SCORING_POINTS_CACHE_TTL": "0.05"}), \
+             patch.object(bridge, "_query_three_db_desk_points_maps", side_effect=fake_query):
+            bridge.bind_scoring_tiers(store, {})
+            # Cold read populates cache synchronously.
+            self.assertEqual(store.contributor_points_fn("alice", 101), 15000)
+            # Expire TTL and call while inside store._tx(): must return stale immediately without blocking.
+            import time as _time
+            _time.sleep(0.08)
+            store._tx_thread = threading.get_ident()
+            try:
+                pts = store.contributor_points_fn("alice", 101)
+            finally:
+                store._tx_thread = None
+            self.assertEqual(pts, 15000)
+            self.assertTrue(bg_started.wait(timeout=2.0))
+            bg_release.set()
+            deadline = _time.monotonic() + 2.0
+            while _time.monotonic() < deadline and store.contributor_points_fn("alice", 101) != 22000:
+                _time.sleep(0.02)
+            self.assertEqual(store.contributor_points_fn("alice", 101), 22000)
+
+    def test_cold_miss_scan_does_not_block_tx_thread_on_cache_lock_and_stop_joins_bg(self):
+        import os
+        import threading
+        import time as _time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from deploy.web.control_plane import bridge
+
+        class FakeStore:
+            def __init__(self):
+                self.three_db_lifecycle = object()
+                self._conn = SimpleNamespace(pg=object())
+                self._tx_thread = None
+                self.contributor_points_fn = None
+                self.desk_scoring_tier_evaluator = None
+                self._stop_scoring_points_refresh = None
+
+        store = FakeStore()
+        query_started = threading.Event()
+        query_release = threading.Event()
+        calls = {"n": 0}
+
+        def slow_query(_store):
+            calls["n"] += 1
+            query_started.set()
+            query_release.wait(timeout=5.0)
+            return {"alice": 18000.0}, {101: 18000.0}
+
+        with patch.dict(os.environ, {"GOLDBACH_SCORING_POINTS_CACHE_TTL": "0.05"}), \
+             patch.object(bridge, "_query_three_db_desk_points_maps", side_effect=slow_query):
+            bridge.bind_scoring_tiers(store, {})
+            cold_result: list[int] = []
+
+            def run_cold():
+                cold_result.append(store.contributor_points_fn("alice", 101))
+
+            cold_thread = threading.Thread(target=run_cold, daemon=True)
+            cold_thread.start()
+            self.assertTrue(query_started.wait(timeout=2.0))
+
+            # Concurrent _tx_thread call must return immediately without waiting on the cold scan
+            # and must not trigger a duplicate query while the cold scan is already in flight.
+            store._tx_thread = threading.get_ident()
+            t0 = _time.monotonic()
+            try:
+                tx_pts = store.contributor_points_fn("alice", 101)
+            finally:
+                store._tx_thread = None
+            elapsed = _time.monotonic() - t0
+            self.assertEqual(tx_pts, 0)
+            self.assertLess(elapsed, 0.5)
+            self.assertEqual(calls["n"], 1)
+
+            query_release.set()
+            cold_thread.join(timeout=2.0)
+            self.assertEqual(cold_result, [18000])
+
+            # Now verify stop hook joins an active background refresh thread cleanly.
+            _time.sleep(0.08)
+            query_started.clear()
+            query_release.clear()
+            store._tx_thread = threading.get_ident()
+            try:
+                self.assertEqual(store.contributor_points_fn("alice", 101), 18000)
+            finally:
+                store._tx_thread = None
+            self.assertTrue(query_started.wait(timeout=2.0))
+            stop_done = threading.Event()
+
+            def run_stop():
+                store._stop_scoring_points_refresh(timeout=2.0)
+                stop_done.set()
+
+            stopper = threading.Thread(target=run_stop, daemon=True)
+            stopper.start()
+            _time.sleep(0.05)
+            self.assertFalse(stop_done.is_set())
+            query_release.set()
+            self.assertTrue(stop_done.wait(timeout=2.0))
+            stopper.join(timeout=2.0)
+
+    def test_fleet_submit_resolves_uid_before_prefetch_and_invalid_auth_skips_prefetch(self):
+        import hashlib
+        import time
+
+        from deploy.desk import Desk
+        from deploy.web.desk.protocol import fleet_pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            now = int(time.time())
+            secret = b"fleet-uid-prefetch-secret"
+            stmt = "theorem g : True"
+            gap = {
+                "id": "g",
+                "statement": stmt,
+                "module": "Conjectures.Goldbach.G",
+                "file": "Conjectures/Goldbach/G.lean",
+                "points_base": 50,
+            }
+            desk = Desk(root / "goldbach.sqlite3", [gap], secret, slug="goldbach")
+            token_raw = "a" * 43
+            tok_hash = desk.token_hash(token_raw)
+            with desk.transaction(write=True) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO goldbach_leases(
+                        token_hash, gap, statement_sha256, handle, github_uid,
+                        ip_key, claimed_at, expires_at, absolute_expires_at, kind, target_module
+                    ) VALUES (?, 'g', ?, 'renamed-fleet', NULL, '127.0.0.1', ?, ?, ?, 'prove', ?)
+                    """,
+                    (tok_hash, hashlib.sha256(stmt.encode("utf-8")).hexdigest(), now - 60, now + 3600, now + 7200, gap["module"]),
+                )
+            desk.record_identity(98765, "renamed-fleet", now)
+
+            prefetched: list[tuple[str, int | None]] = []
+
+            def eval_fn(handle, github_uid, raw_points, kind="prove"):
+                raise AssertionError("must use prefetched evaluator")
+
+            def prefetch_fn(handle, github_uid):
+                prefetched.append((handle, github_uid))
+                return lambda raw_points, kind="prove": scoring_tiers.evaluate(
+                    scoring_tiers.default_config(),
+                    user_points=25000 if github_uid == 98765 else 0,
+                    task_raw_points=raw_points,
+                    kind=kind,
+                )
+
+            eval_fn.prefetch = prefetch_fn
+            desk.scoring_tier_evaluator = eval_fn
+
+            # 1) Invalid contributor pass must fail 401 WITHOUT calling prefetch.
+            st_bad, _ = desk.update_lease(
+                "submit",
+                {"source_sha256": "b" * 64},
+                f"Bearer {token_raw}",
+                now,
+                auth="v1.bogus.bad",
+            )
+            self.assertEqual(st_bad, 401)
+            self.assertEqual(prefetched, [])
+
+            # 2) Valid fleet pass on a lease with github_uid=NULL must resolve uid=98765 before prefetch.
+            st_ok, resp_ok = desk.update_lease(
+                "submit",
+                {
+                    "source_sha256": "b" * 64,
+                    "agent": {"model": "claude-opus-4-6", "harness": "claude-code"},
+                },
+                f"Bearer {token_raw}",
+                now,
+                fleet=fleet_pass(secret, "renamed-fleet", now + 3600),
+            )
+            self.assertEqual(st_ok, 200, msg=resp_ok)
+            self.assertEqual(prefetched, [("renamed-fleet", 98765)])
+            self.assertEqual(resp_ok["points"], 0)
+            self.assertTrue(resp_ok["scoring_preview"]["reduced"])
+
+    def test_apply_ci_v4_event_warms_cold_cache_and_stop_drains_foreground_and_handles_start_error(self):
+        from contextlib import closing
+        import os
+        import threading
+        import time as _time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from deploy.web.control_plane import bridge
+        from deploy.web.control_plane.store import PlatformStore
+
+        class FakeStore:
+            def __init__(self):
+                self.three_db_lifecycle = object()
+                self._conn = SimpleNamespace(pg=object())
+                self._tx_thread = None
+                self.contributor_points_fn = None
+                self.desk_scoring_tier_evaluator = None
+                self._stop_scoring_points_refresh = None
+                self._warm_scoring_points_cache = None
+
+        # 1) Foreground cold_miss scan is drained by _stop_scoring_points_refresh
+        store = FakeStore()
+        fg_entered = threading.Event()
+        fg_release = threading.Event()
+
+        def fg_query(_store):
+            fg_entered.set()
+            fg_release.wait(timeout=5.0)
+            return {"alice": 30000.0}, {101: 30000.0}
+
+        with patch.dict(os.environ, {"GOLDBACH_SCORING_POINTS_CACHE_TTL": "30"}), \
+             patch.object(bridge, "_query_three_db_desk_points_maps", side_effect=fg_query):
+            bridge.bind_scoring_tiers(store, {})
+            fg_thread = threading.Thread(target=lambda: store.contributor_points_fn("alice", 101), daemon=True)
+            fg_thread.start()
+            self.assertTrue(fg_entered.wait(timeout=2.0))
+            stop_done = threading.Event()
+            stopper = threading.Thread(
+                target=lambda: (store._stop_scoring_points_refresh(timeout=2.0), stop_done.set()),
+                daemon=True,
+            )
+            stopper.start()
+            _time.sleep(0.05)
+            self.assertFalse(stop_done.is_set())
+            fg_release.set()
+            self.assertTrue(stop_done.wait(timeout=2.0))
+            fg_thread.join(timeout=2.0)
+            stopper.join(timeout=2.0)
+
+        # 2) Thread.start() failure resets refreshing flag instead of wedging forever
+        store2 = FakeStore()
+        calls = {"n": 0}
+
+        def count_query(_store):
+            calls["n"] += 1
+            return {"alice": 1000.0 * calls["n"]}, {}
+
+        with patch.dict(os.environ, {"GOLDBACH_SCORING_POINTS_CACHE_TTL": "0.01"}), \
+             patch.object(bridge, "_query_three_db_desk_points_maps", side_effect=count_query):
+            bridge.bind_scoring_tiers(store2, {})
+            self.assertEqual(store2.contributor_points_fn("alice"), 1000)
+            _time.sleep(0.02)
+            with patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")):
+                with self.assertRaises(RuntimeError):
+                    store2.contributor_points_fn("alice")
+            # Next attempt must NOT be wedged by stale refreshing[0]=True
+            store2.contributor_points_fn("alice")
+            deadline = _time.monotonic() + 2.0
+            while _time.monotonic() < deadline and calls["n"] < 2:
+                _time.sleep(0.02)
+            self.assertGreaterEqual(calls["n"], 2)
+
+        # 3) PlatformStore.apply_ci_v4_event invokes _warm_scoring_points_cache before _tx() on accepted completed events
+        with tempfile.TemporaryDirectory() as tmp, closing(PlatformStore(Path(tmp))) as real_store:
+            warm_events: list[str] = []
+            orig_tx = real_store._tx
+
+            def tracked_tx(*args, **kwargs):
+                warm_events.append("tx")
+                return orig_tx(*args, **kwargs)
+
+            real_store._warm_scoring_points_cache = lambda: warm_events.append("warm")
+            real_store._tx = tracked_tx
+            res = real_store.apply_ci_v4_event({
+                "event_id": "ev-warm-1",
+                "job_id": "nonexistent-job",
+                "event_type": "completed",
+                "verdict": "accepted",
+            })
+            self.assertTrue(res["ok"])
+            self.assertEqual(warm_events[:2], ["warm", "tx"])
+
 
 if __name__ == "__main__":
     unittest.main()

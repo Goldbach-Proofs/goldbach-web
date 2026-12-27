@@ -376,7 +376,12 @@ def _pooled_open(handler, req):
     conn = None
     can_retry_body = _is_replayable_body(req.data)
     for attempt in range(2):
-        conn, reused = pool.acquire(key, factory)
+        if attempt == 0:
+            conn, reused = pool.acquire(key, factory)
+        else:
+            # Always retry stale keep-alive errors on a genuinely fresh connection
+            # rather than popping another stale idle socket from the pool.
+            conn, reused = factory(), False
         request_phase = True
         try:
             conn.timeout = timeout

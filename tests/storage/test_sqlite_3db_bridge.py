@@ -503,6 +503,106 @@ class BridgeTests(BridgeFixture):
         self.assertEqual(status["counts"]["published"], 2)
         self.assertEqual(status["counts"]["open"], 1)
 
+    def test_ensure_legacy_cut_task_seeded_missing_returns_false_and_open_cut_seeds(self):
+        from deploy.web.control_plane.policy import sha256_text
+        from deploy.web.desk.three_db_lifecycle import Lifecycle
+
+        self.store.three_db_lifecycle = self.desk.three_db_lifecycle
+        self.store.proofs_dir = self.root / "proofs"
+        self.store.proofs_dir.mkdir(exist_ok=True)
+        self.store.task_exists = lambda tid: bool(
+            self.db.execute("SELECT 1 FROM tasks WHERE id=?", (tid,)).fetchone()
+        )
+        self.store._tx = lambda: self.db
+
+        # 1) Missing L-*-cut-* task ID must return False (not raise LifecycleError -> 500)
+        missing_id = "L-goldbach-cut-" + "a" * 24
+        self.assertFalse(bridge.ensure_legacy_cut_task_seeded(self.store, "goldbach", self.desk, missing_id))
+        self.assertIsNone(self.desk.three_db_lifecycle.find_ticket("goldbach", missing_id))
+
+        # 2) Open legacy cut task in three-DB mode must include closing_event and seed cleanly
+        cut_id = "L-goldbach-cut-" + "b" * 24
+        stmt = "theorem cut_open : True := by trivial"
+        stmt_sha = sha256_text(stmt)
+        desc = json.dumps({
+            "id": cut_id,
+            "module": "Conjectures.Cuts.CutB",
+            "file": "lean/Conjectures/Cuts/CutB.lean",
+            "statement": stmt,
+            "role": "lemma",
+        })
+        now = int(time.time())
+        self.db.execute(
+            "INSERT INTO desk_reductions(desk,run,parent,module,state) VALUES('goldbach',7,'g','Conjectures.Cuts.Red7','live')",
+        )
+        self.db.execute(
+            "INSERT INTO cut_premises(desk,run,position,child) VALUES('goldbach',7,0,?)",
+            (cut_id,),
+        )
+        self.db.execute(
+            "INSERT INTO cut_tasks(desk,id,descriptor) VALUES('goldbach',?,?)",
+            (cut_id, desc),
+        )
+        self.db.execute(
+            """INSERT INTO lifecycle_cut_tasks(desk,id,statement_sha256,status,task_rev,closing_event)
+               VALUES('goldbach',?,?,'open',1,NULL)""",
+            (cut_id, stmt_sha),
+        )
+        self.db.commit()
+
+        ticket = self.desk.three_db_lifecycle.ticket("goldbach", cut_id)
+        self.assertIsNone(ticket["closing_event"])
+        self.assertEqual(ticket["source"], "cut")
+
+        # When closing_event is set, seeding must return False without crashing
+        self.db.execute(
+            "UPDATE lifecycle_cut_tasks SET closing_event='ev-close-1' WHERE desk='goldbach' AND id=?",
+            (cut_id,),
+        )
+        self.db.commit()
+        self.assertFalse(bridge.ensure_legacy_cut_task_seeded(self.store, "goldbach", self.desk, cut_id))
+        self.assertFalse(self.store.task_exists(cut_id))
+
+        # Clear closing_event -> open cut task seeds cleanly into PlatformStore.tasks
+        self.db.execute(
+            "UPDATE lifecycle_cut_tasks SET closing_event=NULL WHERE desk='goldbach' AND id=?",
+            (cut_id,),
+        )
+        self.db.commit()
+        self.assertTrue(bridge.ensure_legacy_cut_task_seeded(self.store, "goldbach", self.desk, cut_id))
+        self.assertTrue(self.store.task_exists(cut_id))
+
+        # 3) Concurrent disappearance between find_ticket and _tx recheck returns False cleanly
+        cut_id2 = "L-goldbach-cut-" + "c" * 24
+        desc2 = json.dumps({
+            "id": cut_id2,
+            "module": "Conjectures.Cuts.CutC",
+            "file": "lean/Conjectures/Cuts/CutC.lean",
+            "statement": stmt,
+            "role": "lemma",
+        })
+        self.db.execute(
+            "INSERT INTO cut_premises(desk,run,position,child) VALUES('goldbach',7,1,?)",
+            (cut_id2,),
+        )
+        self.db.execute("INSERT INTO cut_tasks(desk,id,descriptor) VALUES('goldbach',?,?)", (cut_id2, desc2))
+        self.db.execute(
+            """INSERT INTO lifecycle_cut_tasks(desk,id,statement_sha256,status,task_rev,closing_event)
+               VALUES('goldbach',?,?,'open',1,NULL)""",
+            (cut_id2, stmt_sha),
+        )
+        self.db.commit()
+        real_find = Lifecycle._find_task
+        calls = {"n": 0}
+        def _disappear_on_second(db, desk, gap):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return None
+            return real_find(db, desk, gap)
+        with patch.object(Lifecycle, "_find_task", staticmethod(_disappear_on_second)):
+            self.assertFalse(bridge.ensure_legacy_cut_task_seeded(self.store, "goldbach", self.desk, cut_id2))
+        self.assertFalse(self.store.task_exists(cut_id2))
+
 
 if __name__ == "__main__":
     unittest.main()

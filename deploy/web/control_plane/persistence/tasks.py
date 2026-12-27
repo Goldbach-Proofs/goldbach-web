@@ -5,6 +5,7 @@ import graphlib
 import json
 import secrets
 import sqlite3
+import threading
 import time
 from typing import Any
 
@@ -24,17 +25,33 @@ class TaskMixin:
             raise StoreError("invalid_points_base", str(exc), status=400) from exc
 
     @staticmethod
+    def _stamp_settled_meta(raw_meta: str | None, settled_at: int | None, *, clear: bool = False) -> str:
+        try:
+            meta = json.loads(raw_meta or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except (TypeError, ValueError):
+            meta = {}
+        if clear:
+            meta.pop("settled_at", None)
+        elif settled_at is not None and int(settled_at) > 0:
+            meta.setdefault("settled_at", int(settled_at))
+        return json.dumps(meta, ensure_ascii=False)
+
+    @staticmethod
     def _calc_task_points(
         points_base: Any,
         opened_at: Any,
         status: str,
         updated_at: Any,
         now: int,
+        *,
+        settled_at: Any = None,
     ) -> int:
         base = int(points_base or 1)
         opened = int(opened_at or now)
         if status != "open":
-            effective_now = int(updated_at or opened)
+            effective_now = int(settled_at or updated_at or opened)
         else:
             effective_now = now
         return max(1, base) + max(0, effective_now - opened) // _task_reads.POINT_STEP_SECONDS
@@ -44,7 +61,24 @@ class TaskMixin:
         keys = row.keys()
         status = row["status"] if "status" in keys else "open"
         updated_at = row["updated_at"] if "updated_at" in keys else None
-        return TaskMixin._calc_task_points(row["points_base"], row["opened_at"], status, updated_at, now)
+        settled_at = None
+        if status != "open":
+            if "_settled_at" in keys and row["_settled_at"]:
+                settled_at = row["_settled_at"]
+            elif "_proof_verified_at" in keys and row["_proof_verified_at"]:
+                settled_at = row["_proof_verified_at"]
+            elif "metadata_json" in keys:
+                raw_meta = row["metadata_json"] or ""
+                if "settled_at" in raw_meta:
+                    try:
+                        val = json.loads(raw_meta).get("settled_at")
+                        if isinstance(val, int) and val > 0:
+                            settled_at = val
+                    except (TypeError, ValueError, AttributeError):
+                        pass
+        return TaskMixin._calc_task_points(
+            row["points_base"], row["opened_at"], status, updated_at, now, settled_at=settled_at,
+        )
 
     @staticmethod
     def _task_readiness(rank: int) -> str:
@@ -53,13 +87,17 @@ class TaskMixin:
     def _catalogue_features(self, db):
         # Standalone stores install both features in SCHEMA_SQL. Older migrated
         # cores may omit either, so probe them together on the existing reader.
-        if self.three_db_lifecycle is None:
+        if self.three_db_lifecycle is None or getattr(self, "_catalogue_features_ready", False):
             return True, True
         tables = {r[0] for r in db.execute("""
             SELECT name FROM sqlite_master WHERE type='table' AND name IN
                 ('task_hard_flags', 'actor_hard_flag_permissions', 'task_ratings')
         """)}
-        return {"task_hard_flags", "actor_hard_flag_permissions"} <= tables, "task_ratings" in tables
+        flags = {"task_hard_flags", "actor_hard_flag_permissions"} <= tables
+        ratings = "task_ratings" in tables
+        if flags and ratings:
+            self._catalogue_features_ready = True
+        return flags, ratings
 
     def _hydrate_task(self, row: dict[str, Any], topologies, *, now: int | None = None) -> dict[str, Any]:
         deps = json.loads(row["depends_on_json"] or "[]")
@@ -123,6 +161,91 @@ class TaskMixin:
                 {**task_dict, "track": card["track"]}, desk_slug=row["desk"],
             )
         return task_dict
+
+    def _battle_topology_cache_state(self):
+        lock = getattr(self, "_battle_topology_lock", None)
+        cache = getattr(self, "_battle_topology_cache", None)
+        if lock is None or cache is None:
+            return None, None
+        return lock, cache
+
+    def _load_public_battle_graph_on_conn(self, db, rows):
+        desks = task_ratings.public_battle_desks(rows)
+        if not desks:
+            return ({}, [], {})
+        lock, cache = self._battle_topology_cache_state()
+        nested = getattr(self, "_tx_thread", None) == threading.get_ident()
+        if nested or lock is None:
+            return ({}, task_ratings.public_battle_rows_for_desks(db, desks), {})
+
+        if hasattr(db, "pg"):
+            fps = task_ratings.public_battle_fingerprints_pg(db, desks)
+            cached = {}
+            missing = []
+            with lock:
+                for desk in desks:
+                    entry = cache.get(desk)
+                    if entry is not None and entry[0] == fps[desk]:
+                        cached[desk] = entry[1]
+                    else:
+                        missing.append(desk)
+            if not missing:
+                return (cached, [], {})
+            graph = task_ratings.public_battle_rows_for_desks(db, missing)
+            # Re-check fingerprints under READ COMMITTED before marking entries
+            # cacheable so a concurrent mutation between fingerprint and row read
+            # cannot poison the shared topology cache.
+            fps_after = task_ratings.public_battle_fingerprints_pg(db, missing)
+            cacheable = {
+                desk: fps[desk]
+                for desk in missing
+                if fps_after.get(desk) == fps[desk]
+            }
+            return (cached, graph, cacheable)
+
+        if db is not getattr(self, "_conn", None):
+            # Detached SQLite readers open fresh connections where PRAGMA data_version
+            # starts at 1 every time; skip shared caching on those readers.
+            return ({}, task_ratings.public_battle_rows_for_desks(db, desks), {})
+
+        try:
+            db_ver = int(db.execute("PRAGMA data_version").fetchone()[0])
+            changes = int(getattr(db, "total_changes", 0) or 0)
+        except (IndexError, TypeError, ValueError, sqlite3.Error):
+            return ({}, task_ratings.public_battle_rows_for_desks(db, desks), {})
+        token = ("sqlite", id(db), getattr(self, "_write_epoch", 0), changes, db_ver)
+        cached = {}
+        missing = []
+        with lock:
+            for desk in desks:
+                entry = cache.get(desk)
+                if entry is not None and entry[0] == token:
+                    cached[desk] = entry[1]
+                else:
+                    missing.append(desk)
+        if not missing:
+            return (cached, [], {})
+        graph = task_ratings.public_battle_rows_for_desks(db, missing)
+        return (cached, graph, {desk: token for desk in missing})
+
+    def _resolve_public_battle_topologies(self, plan):
+        cached, graph, cacheable = plan
+        if not graph and not cacheable:
+            return cached
+        built = task_ratings.public_battle_topologies(graph)
+        topologies = dict(cached)
+        for desk in cacheable:
+            topologies.setdefault(desk, ({}, {}))
+        topologies.update(built)
+        lock, cache = self._battle_topology_cache_state()
+        if lock is not None and cacheable:
+            with lock:
+                current_epoch = getattr(self, "_write_epoch", 0)
+                for desk, token in cacheable.items():
+                    if token[0] == "sqlite" and token[2] != current_epoch:
+                        continue
+                    cache[desk] = (token, topologies[desk])
+        return topologies
 
     def list_tasks(
         self,
@@ -196,8 +319,8 @@ class TaskMixin:
                 flags=flags, ratings=ratings, summary=summary, desk=desk,
                 exclude_challenges=exclude_challenges,
             )
-            graph = [] if summary else task_ratings.public_battle_rows(db, rows)
-        topologies = task_ratings.public_battle_topologies(graph)
+            battle_plan = ({}, [], {}) if summary else self._load_public_battle_graph_on_conn(db, rows)
+        topologies = {} if summary else self._resolve_public_battle_topologies(battle_plan)
         page = {row["id"]: dict(row) for row in rows}
         for task_id in page_ids:
             row = page.get(task_id)
@@ -236,8 +359,8 @@ class TaskMixin:
                 impact_score.task_impact(db, row["desk"], task_id, row["statement_sha256"])
                 if has_proof else None
             )
-            graph = task_ratings.public_battle_rows(db, rows)
-        task = self._hydrate_task(row, task_ratings.public_battle_topologies(graph))
+            battle_plan = self._load_public_battle_graph_on_conn(db, rows)
+        task = self._hydrate_task(row, self._resolve_public_battle_topologies(battle_plan))
         task["reductions"] = cuts
         task["verified_proof"] = (
             {key: row["_proof_" + key] for key in _task_reads.PROOF_FIELDS}
@@ -258,8 +381,8 @@ class TaskMixin:
                 db, ["t.visibility='public'", "d.visibility='public'"], [],
                 page_ids=ids, flags=flags, ratings=ratings, detail=True,
             )
-            graph = task_ratings.public_battle_rows(db, rows)
-        topologies = task_ratings.public_battle_topologies(graph)
+            battle_plan = self._load_public_battle_graph_on_conn(db, rows)
+        topologies = self._resolve_public_battle_topologies(battle_plan)
         now = int(time.time())
         return {row["id"]: self._hydrate_task(dict(row), topologies, now=now) for row in rows}
 
@@ -686,6 +809,8 @@ class TaskMixin:
                 if "depends_on" in patch and row["origin"] == "seed":
                     meta["deps_overridden"] = True
             now = int(time.time())
+            if row["status"] != "open" and row["updated_at"]:
+                meta.setdefault("settled_at", int(row["updated_at"]))
             reset_opened = (
                 row["status"] == "open"
                 and visibility == "public"
@@ -807,7 +932,7 @@ class TaskMixin:
         with self._tx():
             for tid in clean_ids:
                 row = self._conn.execute(
-                    "SELECT id, desk, visibility, status FROM tasks WHERE id = ?", (tid,)
+                    "SELECT id, desk, visibility, status, updated_at, metadata_json FROM tasks WHERE id = ?", (tid,)
                 ).fetchone()
                 if not row:
                     raise StoreError("task_not_found", f"task {tid!r} not found", status=404)
@@ -824,6 +949,12 @@ class TaskMixin:
                         (vis, now, now, tid),
                     )
                     self._sync_task_opening_locked(row["desk"], tid, now)
+                elif row["status"] != "open" and row["updated_at"]:
+                    meta_json = self._stamp_settled_meta(row["metadata_json"], row["updated_at"])
+                    self._conn.execute(
+                        "UPDATE tasks SET visibility = ?, metadata_json = ?, updated_at = ? WHERE id = ?",
+                        (vis, meta_json, now, tid),
+                    )
                 else:
                     self._conn.execute(
                         "UPDATE tasks SET visibility = ?, updated_at = ? WHERE id = ?",
@@ -856,7 +987,9 @@ class TaskMixin:
         is_admin: bool = False,
     ) -> dict[str, Any]:
         with self._tx():
-            row = self._conn.execute("SELECT status, origin FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            row = self._conn.execute(
+                "SELECT status, origin, updated_at, metadata_json FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
             if not row:
                 raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
             if row["origin"] == "seed" and not is_admin:
@@ -866,9 +999,15 @@ class TaskMixin:
             new_status = "closed" if closed else "open"
             if self.three_db_lifecycle is not None and row["status"] != new_status:
                 self._check_task_idle_locked(task_id)
+            now = int(time.time())
+            meta_json = self._stamp_settled_meta(
+                row["metadata_json"],
+                (row["updated_at"] if row["status"] == "closed" and row["updated_at"] else now) if closed else None,
+                clear=not closed,
+            )
             self._conn.execute(
-                "UPDATE tasks SET status=?, closed_reason=?, updated_at=? WHERE id=?",
-                (new_status, reason if closed else "", int(time.time()), task_id),
+                "UPDATE tasks SET status=?, closed_reason=?, metadata_json=?, updated_at=? WHERE id=?",
+                (new_status, reason if closed else "", meta_json, now, task_id),
             )
             self._audit_locked("task.close" if closed else "task.reopen", actor_handle, task_id, {"reason": reason})
         return self.get_task(task_id, can_view_reserve=True)

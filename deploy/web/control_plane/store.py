@@ -126,9 +126,17 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self.stage_desk_upsert = None
         self._vault_lock = threading.Lock()
         self._verified_index_cache: tuple[vault._FileVersion, bytes, str] | None = None
+        self._verified_index_state: tuple[vault._FileVersion, list[str], list[bytes]] | None = None
         self._pending_counts_lock = threading.Lock()
         self._pending_counts_cache: tuple[float, int, dict[str, dict[str, int]]] | None = None
         self._overview_cache: dict[str, tuple[float, tuple, dict[str, Any]]] = {}
+        self._battle_topology_lock = threading.Lock()
+        self._battle_topology_cache: dict[str, tuple[tuple, tuple]] = {}
+        self._scoring_cache_lock = threading.Lock()
+        self._scoring_tiers_cache: tuple[float, dict[str, Any], dict[str, Any]] | None = None
+        self._cp_points_cache: dict[str, tuple[float, int]] = {}
+        self._cp_impact_totals_cache: tuple[float, dict[str, Any]] | None = None
+        self._catalogue_features_ready: bool = False
         self._rating_board = RatingBoard()
         self._write_epoch: int = 0
         # isolation_level=None => autocommit mode so every transaction is explicitly BEGIN IMMEDIATE / COMMIT / ROLLBACK
@@ -204,6 +212,12 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._write_epoch += 1
         self._pending_counts_cache = None
         self._overview_cache = {}
+        with self._battle_topology_lock:
+            self._battle_topology_cache.clear()
+        with self._scoring_cache_lock:
+            self._scoring_tiers_cache = None
+            self._cp_points_cache.clear()
+            self._cp_impact_totals_cache = None
 
     @contextmanager
     def _read_core(self, *, short: bool = False):
@@ -507,9 +521,21 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             row = self._conn.execute("SELECT * FROM routes WHERE desk=? AND id=?", (desk, route_id)).fetchone()
             if not row:
                 raise StoreError("route_not_found", f"route {desk}/{route_id} not found", status=404)
+            now = int(time.time())
+            settled_rows = self._conn.execute(
+                "SELECT id, updated_at, metadata_json FROM tasks WHERE desk=? AND route_id=? AND status != 'open'",
+                (desk, route_id),
+            ).fetchall()
+            for sr in settled_rows:
+                if sr["updated_at"]:
+                    meta_json = self._stamp_settled_meta(sr["metadata_json"], sr["updated_at"])
+                    self._conn.execute(
+                        "UPDATE tasks SET metadata_json=? WHERE id=?",
+                        (meta_json, sr["id"]),
+                    )
             reassigned = self._conn.execute(
                 "UPDATE tasks SET route_id='default', updated_at=? WHERE desk=? AND route_id=?",
-                (int(time.time()), desk, route_id),
+                (now, desk, route_id),
             ).rowcount
             self._conn.execute("DELETE FROM routes WHERE desk=? AND id=?", (desk, route_id))
             self._audit_locked(
@@ -1433,6 +1459,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
 
         post_commit_writes: list[tuple[Path, bytes | Path]] = []
         rebuild_index = False
+        added_verified_modules: dict[str, str] = {}
 
         payload = json.loads(job["payload_json"])
         outcome: dict[str, Any] = {"job_id": job_id, "kind": job["kind"], "verdict": verdict}
@@ -1511,7 +1538,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     else:
                         # Stage & record verified cut proof ONLY after premise checks pass
                         entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(
-                            sub, manifest, now, ci_backend=job_ci_backend
+                            sub, manifest, now, ci_backend=job_ci_backend, recorded_modules=added_verified_modules
                         )
                         created_children = self._register_cut_locked(sub, task, norm_children, child_descs, decl_name, now)
                         post_commit_writes.extend(writes)
@@ -1523,7 +1550,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     from . import scoring_tiers
 
                     entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(
-                        sub, manifest, now, ci_backend=job_ci_backend
+                        sub, manifest, now, ci_backend=job_ci_backend, recorded_modules=added_verified_modules
                     )
                     raw_points = self._task_points(task, now)
                     tier_cfg, _ = scoring_tiers.get_config_on_conn(self._conn)
@@ -1536,14 +1563,15 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     )
                     points_awarded = int(tier_eval["expected_points"])
                     outcome["scoring_preview"] = tier_eval
+                    settled_meta = self._stamp_settled_meta(task["metadata_json"], now)
                     self._conn.execute(
                         """
                         UPDATE tasks
                         SET status='proved', resolved_module=?, resolved_sha256=?,
-                            resolved_decl=?, canonical_submission_id=?, updated_at=?
+                            resolved_decl=?, canonical_submission_id=?, metadata_json=?, updated_at=?
                         WHERE id=? AND status='open'
                         """,
-                        (sub["module"], entry_sha, decl_name, sub_id, now, task["id"]),
+                        (sub["module"], entry_sha, decl_name, sub_id, settled_meta, now, task["id"]),
                     )
                     self._supersede_pending_hard_flags_locked(task["id"], now)
                     sup_cur = self._conn.execute(
@@ -1567,7 +1595,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     from . import scoring_tiers
 
                     entry_sha, decl_name, writes = self._prepare_and_record_proof_locked(
-                        sub, manifest, now, ci_backend=job_ci_backend
+                        sub, manifest, now, ci_backend=job_ci_backend, recorded_modules=added_verified_modules
                     )
                     raw_points = self._task_points(task, now)
                     tier_cfg, _ = scoring_tiers.get_config_on_conn(self._conn)
@@ -1583,14 +1611,15 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     if self.three_db_lifecycle is not None and not payload.get("desk_submission_id"):
                         from .three_db import record_native_refutation
                         record_native_refutation(self._conn, task, sub, job_id, entry_sha, now)
+                    settled_meta = self._stamp_settled_meta(task["metadata_json"], now)
                     self._conn.execute(
                         """
                         UPDATE tasks
                         SET status='refuted', resolved_module=?, resolved_sha256=?,
-                            resolved_decl=?, canonical_submission_id=?, updated_at=?
+                            resolved_decl=?, canonical_submission_id=?, metadata_json=?, updated_at=?
                         WHERE id=? AND status='open'
                         """,
-                        (sub["module"], entry_sha, decl_name, sub_id, now, task["id"]),
+                        (sub["module"], entry_sha, decl_name, sub_id, settled_meta, now, task["id"]),
                     )
                     self._supersede_pending_hard_flags_locked(task["id"], now)
                     affected_parents = [
@@ -1711,14 +1740,20 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                             "UPDATE reductions SET state='superseded' WHERE parent_id=? AND id!=? AND state='live'",
                             (parent_id, red_id),
                         )
+                    parent_meta_row = self._conn.execute(
+                        "SELECT metadata_json FROM tasks WHERE id=?", (parent_id,)
+                    ).fetchone()
+                    settled_meta = self._stamp_settled_meta(
+                        parent_meta_row["metadata_json"] if parent_meta_row else "{}", now,
+                    )
                     self._conn.execute(
                         """
                         UPDATE tasks
                         SET status='proved', resolved_module=?, resolved_sha256=?,
-                            resolved_decl=?, canonical_submission_id=?, updated_at=?
+                            resolved_decl=?, canonical_submission_id=?, metadata_json=?, updated_at=?
                         WHERE id=? AND status='open'
                         """,
-                        (asm_mod, sha, decl, sub_ref, now, parent_id),
+                        (asm_mod, sha, decl, sub_ref, settled_meta, now, parent_id),
                     )
                     self._supersede_pending_hard_flags_locked(parent_id, now)
                     outcome["parent_id"] = parent_id
@@ -1726,6 +1761,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     if is_legacy_asm:
                         outcome["legacy_assembly"] = True
                     post_commit_writes.append((asm_dest, asm_src))
+                    added_verified_modules[asm_mod] = sha
                     rebuild_index = True
                     self._check_ready_assemblies_locked(parent_id, now)
 
@@ -1744,6 +1780,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                       policy.sha256_file(data) if isinstance(data, Path) else policy.sha256_bytes(data))
                      for dest, data in post_commit_writes]
             queue_bound_job(self._conn, job, outcome["verdict"], now, files=files)
+        if rebuild_index and added_verified_modules:
+            outcome["_verified_index_added"] = added_verified_modules
         return outcome, post_commit_writes, rebuild_index
 
     def _cancel_competing_submissions_locked(
@@ -1977,7 +2015,13 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             return res
 
     def _prepare_and_record_proof_locked(
-        self, sub: sqlite3.Row, manifest: dict[str, Any], now: int, *, ci_backend: str = "v3"
+        self,
+        sub: sqlite3.Row,
+        manifest: dict[str, Any],
+        now: int,
+        *,
+        ci_backend: str = "v3",
+        recorded_modules: dict[str, str] | None = None,
     ) -> tuple[str, str, list[tuple[Path, bytes | Path]]]:
         """Validate submission files, insert immutable verified_proofs rows, return deferred disk writes."""
         sub_dir = self.submissions_dir / sub["id"]
@@ -2023,6 +2067,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 if entry:
                     entry_sha, entry_decl = sha, decl
                 rows.append((mod, f["path"], sha, decl, json.dumps(files if entry else [f])))
+                if recorded_modules is not None:
+                    recorded_modules[mod] = sha
             except Exception:
                 # A database rejection of an earlier file still takes precedence.
                 # The enclosing transaction rolls back the entire bundle either way.
@@ -2188,6 +2234,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 """, (job["desk"], job_id))
             body = {"verdict": "rejected", "diagnostic": diagnostic, "manifest": {}, "elapsed_ms": 0}
             outcome, post_commit_writes, rebuild_index = self._complete_job_locked(job, body=body, now=now)
+        added_verified = outcome.pop("_verified_index_added", None)
         if post_commit_writes or rebuild_index:
             for dest, data in post_commit_writes:
                 if isinstance(data, Path):
@@ -2195,7 +2242,10 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 else:
                     vault.atomic_write_bytes(dest, data)
             if rebuild_index:
-                self._rebuild_verified_index()
+                if added_verified:
+                    self._publish_verified_index_updates(added_verified)
+                else:
+                    self._rebuild_verified_index()
         if job["kind"] == "verify" and job["target_id"]:
             self.prune_submission_precompiled(str(job["target_id"]))
         return outcome
@@ -2268,6 +2318,21 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         rebuild_index = False
         cancelled_result: dict[str, Any] | None = None
         prune_sub_id = ""
+
+        # On cold PG startup, warm the sitewide scoring-points cache BEFORE entering self._tx()
+        # so an accepted prove/refute settlement inside _complete_job_locked never falls back to {}
+        # and awards un-diminished raw points to L2-L4 contributors.
+        if (
+            event_type == "completed"
+            and sub_idx is None
+            and str(payload.get("verdict") or "").strip().lower() == "accepted"
+        ):
+            warm_fn = getattr(self, "_warm_scoring_points_cache", None)
+            if callable(warm_fn):
+                try:
+                    warm_fn()
+                except Exception:
+                    LOG.warning("Pre-tx scoring points warm-up failed", exc_info=True)
 
         # Duplicates and unknown jobs are read-only. A fresh receipt still
         # counts as a write, even when the job is already terminal.
@@ -2485,6 +2550,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 self.prune_submission_precompiled(prune_sub_id)
             return cancelled_result
 
+        added_verified = outcome.pop("_verified_index_added", None)
         if post_commit_writes or rebuild_index:
             for dest, data in post_commit_writes:
                 if isinstance(data, Path):
@@ -2492,7 +2558,10 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 else:
                     vault.atomic_write_bytes(dest, data)
             if rebuild_index:
-                self._rebuild_verified_index()
+                if added_verified:
+                    self._publish_verified_index_updates(added_verified)
+                else:
+                    self._rebuild_verified_index()
         if prune_sub_id:
             self.prune_submission_precompiled(prune_sub_id)
 
@@ -2537,6 +2606,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         failed_retention_seconds: int | None = None,
         olean_retention_seconds: int = 3600,
         limit: int = 500,
+        should_stop: Callable[[], bool] | None = None,
     ) -> dict[str, int]:
         """Reclaim disk under submissions/ for confirmed terminal submissions without touching active jobs."""
         if failed_retention_seconds is None:
@@ -2569,7 +2639,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         max_removals = max(1, int(limit))
 
         for start in range(0, len(candidates), 200):
-            if stats["dirs_removed"] >= max_removals:
+            if stats["dirs_removed"] >= max_removals or (should_stop is not None and should_stop()):
                 break
             batch = candidates[start:start + 200]
             marks = ",".join("?" for _ in batch)
@@ -2592,6 +2662,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 }
 
             for row in sub_rows:
+                if should_stop is not None and should_stop():
+                    return stats
                 sub_id = str(row["id"])
                 if sub_id in active_ids:
                     continue
@@ -2809,7 +2881,16 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 out.append(row_out)
             return out
 
-    def _cp_contributor_points_on_conn(self, db: Any, handle: str) -> int:
+    def _scoring_cache_ttl(self) -> float:
+        raw = os.getenv("GOLDBACH_SCORING_POINTS_CACHE_TTL")
+        if raw is not None and raw.strip() != "":
+            try:
+                return max(0.0, float(raw))
+            except ValueError:
+                pass
+        return 30.0 if getattr(self._conn, "pg", None) is not None else 0.0
+
+    def _cp_contributor_points_on_conn(self, db: Any, handle: str, *, impact_totals: dict[str, Any] | None = None) -> int:
         from fractions import Fraction
 
         norm = str(handle or "").strip().lower()
@@ -2824,7 +2905,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             (norm,),
         ).fetchone()
         pts = Fraction(int(row["pts"] or 0) if row else 0)
-        if _conn_has_hard_flag_tables(db):
+        if getattr(self, "_catalogue_features_ready", False) or _conn_has_hard_flag_tables(db):
             hf_row = db.execute(
                 """
                 SELECT COALESCE(SUM(points_awarded), 0) AS pts
@@ -2834,7 +2915,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 (norm,),
             ).fetchone()
             pts += Fraction(int(hf_row["pts"] or 0) if hf_row else 0)
-        imp = impact_score.handle_totals(db, int(time.time())).get(norm)
+        totals = impact_score.handle_totals(db, int(time.time())) if impact_totals is None else impact_totals
+        imp = totals.get(norm)
         if imp is not None:
             pts += Fraction(imp["total"])
         return max(0, int(pts))
@@ -2851,8 +2933,43 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         return max(cp_pts, desk_pts)
 
     def get_contributor_total_points(self, *, handle: str = "", github_uid: int | None = None) -> int:
-        with self._read_core(short=True) as db:
-            cp_pts = self._cp_contributor_points_on_conn(db, handle)
+        norm = str(handle or "").strip().lower()
+        ttl = self._scoring_cache_ttl() if self._tx_thread != threading.get_ident() else 0.0
+        cp_pts: int | None = None
+        if norm and ttl > 0.0:
+            now_mono = time.monotonic()
+            with self._scoring_cache_lock:
+                cached = self._cp_points_cache.get(norm)
+                if cached is not None and now_mono < cached[0]:
+                    cp_pts = cached[1]
+        if cp_pts is None:
+            if not norm:
+                cp_pts = 0
+            elif ttl > 0.0:
+                now_mono = time.monotonic()
+                impact_totals = None
+                with self._scoring_cache_lock:
+                    imp_cached = self._cp_impact_totals_cache
+                    if imp_cached is not None and now_mono < imp_cached[0]:
+                        impact_totals = imp_cached[1]
+                start_epoch = self._write_epoch
+                with self._read_core(short=True) as db:
+                    if impact_totals is None:
+                        impact_totals = impact_score.handle_totals(db, int(time.time()))
+                        done_mono = time.monotonic()
+                        with self._scoring_cache_lock:
+                            if self._write_epoch == start_epoch:
+                                self._cp_impact_totals_cache = (done_mono + ttl, impact_totals)
+                    cp_pts = self._cp_contributor_points_on_conn(db, norm, impact_totals=impact_totals)
+                done_mono = time.monotonic()
+                with self._scoring_cache_lock:
+                    if self._write_epoch == start_epoch:
+                        if len(self._cp_points_cache) >= 4096:
+                            self._cp_points_cache.clear()
+                        self._cp_points_cache[norm] = (done_mono + ttl, cp_pts)
+            else:
+                with self._read_core(short=True) as db:
+                    cp_pts = self._cp_contributor_points_on_conn(db, norm)
         desk_pts = 0
         if self.contributor_points_fn is not None:
             try:

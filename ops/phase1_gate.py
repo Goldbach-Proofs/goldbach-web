@@ -441,7 +441,12 @@ class Gate:
     def prepare_standby(self, doc):
         root = writer.working_root(self.binding.parent, doc)
         identity = tuple(writer.file_identity(root, doc))
-        return self.standby(json.dumps(doc, sort_keys=True), identity, writer.key_digest(self.binding.parent))
+        key = (json.dumps(doc, sort_keys=True), identity, writer.key_digest(self.binding.parent))
+        cached = self.standby(*key)
+        if cached.expires <= time.monotonic() or self._asset_cache is None:
+            self.standby.cache_clear()
+            cached = self.standby(*key)
+        return cached
 
     @lru_cache(maxsize=1)
     def standby(self, binding, identity, key_digest):
