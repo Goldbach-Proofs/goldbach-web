@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1000" height="1000" viewBox="0 0 1000 1000" role="img" aria-labelledby="title desc">
+<title id="title">Goldbach's Conjecture — Pelican emblem</title>
+<desc id="desc">An imaginary mathematical breakthrough celebrated in a circular academic emblem. Entirely editable vector paths.</desc>
+<defs>
+
+
+
+
+ <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#ffe3a0"/><stop offset=".45" stop-color="#cf9b46"/><stop offset="1" stop-color="#a36c30"/></linearGradient>
+ <linearGradient id="cream" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#fffdf0"/><stop offset=".6" stop-color="#f5e8cc"/><stop offset="1" stop-color="#d8bb92"/></linearGradient>
+ <linearGradient id="beak" x2="0" y2="1"><stop stop-color="#ffdc78"/><stop offset=".48" stop-color="#efa746"/><stop offset="1" stop-color="#c6712e"/></linearGradient>
+ <linearGradient id="pouch" x2=".3" y2="1"><stop stop-color="#ffd783"/><stop offset="1" stop-color="#df873b"/></linearGradient>
+ <linearGradient id="robe" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#3d5361"/><stop offset=".53" stop-color="#263c48"/><stop offset="1" stop-color="#15272e"/></linearGradient>
+ <linearGradient id="red" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#b55448"/><stop offset="1" stop-color="#6e2834"/></linearGradient>
+
+
+ <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(28)"><path d="M0 0V7" stroke="#664e43" stroke-width=".7" opacity=".22"/></pattern>
+
+ <g id="star"><path d="M0-11Q2-2 11 0Q2 2 0 11Q-2 2-11 0Q-2-2 0-11Z" fill="#c28c3b"/></g>
+ <g id="laurel" fill="#d7b16a" stroke="#c7984d" stroke-width=".7"><path d="M0 0Q32-16 50-58" fill="none" stroke-width="1.7"/><path d="M9-6Q-12-9-14-23Q4-22 9-6M18-13Q3-26 7-38Q22-30 18-13M27-24Q17-41 24-51Q36-39 27-24M36-37Q31-55 42-64Q48-47 36-37M44-49Q43-67 54-74Q58-56 44-49M9-6Q25-20 36-11Q25-1 9-6M19-15Q35-30 46-23Q36-10 19-15M29-27Q43-45 55-39Q47-24 29-27M40-42Q52-57 64-52Q56-38 40-42"/></g>
+
+
+
+ <radialGradient id="field" cx=".43" cy=".32" r=".8"><stop stop-color="#31564d"/><stop offset="1" stop-color="#14332e"/></radialGradient>
+ <linearGradient id="rim" x1="0" y1="0" x2=".7" y2="1"><stop stop-color="#293f49"/><stop offset="1" stop-color="#142a33"/></linearGradient>
+ <clipPath id="medalclip"><circle cx="500" cy="500" r="377"/></clipPath>
+ <path id="toptype" d="M94 500 A406 406 0 0 1 906 500"/>
+ <path id="bottomtype" d="M62 500 A438 438 0 0 0 938 500"/>
+</defs>
+<!-- Round emblem on a transparent square canvas -->
+<circle cx="500" cy="500" r="474" fill="#162c31"/>
+<circle cx="500" cy="500" r="465" fill="url(#rim)" stroke="#d2ab64" stroke-width="5"/>
+<circle cx="500" cy="500" r="451" fill="none" stroke="#ac854a" stroke-width="1.5"/>
+<circle cx="500" cy="500" r="388" fill="#0e2c27" stroke="#dcb777" stroke-width="3.5"/>
+<circle cx="500" cy="500" r="377" fill="url(#field)" stroke="#af8d52" stroke-width="1.5"/>
+<g clip-path="url(#medalclip)">
+ <circle cx="500" cy="500" r="354" fill="none" stroke="#cbb47a" stroke-width="1.2" opacity=".2"/>
+ <circle cx="500" cy="500" r="326" fill="none" stroke="#cbb47a" stroke-width="1.2" opacity=".12"/>
+ <g stroke="#e4cb91" stroke-width="1.4" opacity=".19" fill="none">
+ <path d="M168 456L198 373L265 323M667 185L722 238L760 304M687 542L788 493L822 424"/>
+ <circle cx="198" cy="373" r="3"/><circle cx="722" cy="238" r="3"/><circle cx="788" cy="493" r="3"/>
+ </g>
+ <g fill="#dfbc77" opacity=".85">
+ <use xlink:href="#star" transform="translate(275 221) scale(.85)"/>
+ <use xlink:href="#star" transform="translate(698 213) scale(1.1)"/>
+ <use xlink:href="#star" transform="translate(798 290) scale(.55)"/>
+ <use xlink:href="#star" transform="translate(190 443) scale(.5)"/>
+ <use xlink:href="#star" transform="translate(759 514) scale(.6)"/>
+ </g>
+ <!-- Character retained and reframed as a mascot bust -->
+ <g transform="translate(95 1) scale(1.16)">
+
+<g stroke="#594338" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round">
+ <path d="M159 556Q113 550 71 573Q98 584 117 602L75 617Q113 645 171 645Z" fill="#576165"/><path d="M83 575Q116 579 145 605M86 617Q124 613 151 628" fill="none" stroke="#313e43" stroke-width="2"/>
+ <!-- legs and webbed feet -->
+ <path d="M245 657L237 717Q226 730 198 735Q178 739 164 752Q182 754 207 752Q227 749 242 749L260 757Q267 752 259 739Q255 728 264 711L278 658Z" fill="url(#beak)"/>
+ <path d="M326 663L335 718Q348 729 376 735Q398 740 413 752Q388 754 369 750L345 749L326 757Q320 749 325 738Q326 726 314 710L298 666Z" fill="url(#beak)"/>
+ <path d="M177 748Q211 742 236 739M260 749L245 736M399 748Q368 741 343 737M328 748L337 737" fill="none" stroke="#a96737" stroke-width="1.5"/>
+ <!-- robe underlayer -->
+ <path d="M180 455Q125 482 112 551Q99 625 119 698L88 739Q167 752 215 717L288 691Q345 735 422 731L397 684Q425 593 390 502Q353 449 305 442Z" fill="url(#robe)"/>
+ <path d="M128 695Q156 675 159 590M395 680Q368 640 376 591M109 724Q152 731 198 708M312 694Q357 720 409 719" fill="none" stroke="#59717a" stroke-width="2"/>
+ <!-- main body -->
+ <path d="M203 437Q145 477 150 558Q155 643 229 685Q269 704 311 691Q369 669 380 597Q390 520 337 463L292 430Z" fill="url(#cream)"/>
+ <path d="M211 627Q240 662 277 672Q305 662 329 640Q312 681 278 685Q237 678 211 627Z" fill="#e2c7a0" stroke="none"/>
+ <!-- waistcoat -->
+ <path d="M221 463L276 487L327 463L349 590L307 632L277 611L248 633L210 593Z" fill="#89715c"/>
+ <path d="M221 463L276 487L327 463L349 590L307 632L277 611L248 633L210 593Z" fill="url(#hatch)" stroke="none"/>
+ <path d="M275 491L277 611M242 598L261 592M295 592L317 598" stroke="#594338" fill="none" stroke-width="1.5"/>
+ <g fill="url(#gold)" stroke="#785332" stroke-width="1.5"><circle cx="283" cy="531" r="5.5"/><circle cx="284" cy="554" r="5.5"/><circle cx="284" cy="577" r="5.5"/></g>
+ <!-- raised wing sleeve -->
+ <path d="M337 478Q388 448 424 415Q449 388 472 359L515 394Q490 462 454 503Q416 556 368 562Z" fill="url(#robe)"/>
+ <path d="M387 519Q448 478 474 408" fill="none" stroke="#69818a" stroke-width="2.5"/>
+ <path d="M466 365L515 394L507 412L452 381Z" fill="#9c7042"/><path d="M464 368L512 397M457 378L508 407" stroke="#e5c17a" fill="none" stroke-width="2"/>
+ <!-- raised feathered wing -->
+ <path d="M456 376Q466 333 503 300Q528 277 553 265Q571 258 568 273Q560 289 539 306Q572 281 585 282Q601 281 590 297L556 327Q580 308 592 316Q599 323 586 336L553 361Q576 348 580 357Q582 369 557 384Q540 399 519 401Q489 398 456 376Z" fill="url(#cream)"/>
+ <path d="M468 371Q484 332 534 299M486 380Q527 354 556 327M500 387Q531 379 553 361M522 394Q540 389 552 382" stroke="#b68f67" stroke-width="1.7" fill="none"/>
+ <path d="M478 365Q497 336 524 322Q515 351 493 369Z" fill="#fff9e8" stroke="none"/>
+ <!-- chalk stick between feathers -->
+ <path d="M545 306L590 256Q594 253 599 258L601 261L555 313Z" fill="#f9e9cb" stroke="#967c64" stroke-width="1.5"/>
+ <path d="M555 307L597 260" stroke="#fffdf1" stroke-width="2"/>
+ <path d="M536 319Q546 303 558 300Q568 302 563 311L547 330" fill="url(#cream)"/>
+ <!-- neck and head, long pelican silhouette -->
+ <path d="M211 474Q183 444 184 410Q184 375 204 341Q220 314 200 291Q174 270 177 235Q179 201 203 184Q201 173 186 170Q208 162 229 174Q223 157 208 148Q243 150 256 173Q268 157 278 151Q280 168 277 177Q319 178 339 208Q357 234 343 263Q333 285 308 300Q287 316 286 344Q286 377 314 414Q331 439 327 469L280 497Z" fill="url(#cream)"/>
+ <path d="M187 233Q191 202 222 188Q207 202 208 221Q216 206 233 197Q224 219 228 232" fill="none" stroke="#c0a17e" stroke-width="1.7"/>
+ <path d="M203 296Q231 307 239 337Q248 367 222 418Q218 445 241 470L224 471Q199 442 201 419Q199 391 221 346Q231 322 203 296Z" fill="#dcc39f" stroke="none"/>
+ <path d="M271 311Q262 343 269 371Q275 394 288 409" stroke="#c1a17e" stroke-width="1.5" fill="none"/>
+ <!-- head feather highlights -->
+ <path d="M202 194Q230 175 263 186Q239 186 220 204Z" fill="#fffef1" stroke="none"/>
+ <!-- bill, big elastic pelican pouch -->
+ <path d="M310 244Q349 244 381 259Q431 279 476 274Q489 272 493 280Q472 300 446 318Q407 348 368 335Q335 324 314 296Q301 278 301 258Z" fill="url(#pouch)" stroke="#87522f" stroke-width="2.7"/>
+ <path d="M317 252Q361 263 391 274Q440 288 484 278Q462 295 438 305Q397 313 358 292Q336 280 317 266Z" fill="#71372e" stroke="#85482c" stroke-width="1.5"/>
+ <path d="M360 291Q390 287 418 307Q390 311 360 291Z" fill="#d27a66" stroke="none"/>
+ <path d="M313 229Q339 222 379 240Q422 253 476 248Q499 248 511 267Q501 263 488 268Q458 277 414 275Q355 274 311 252Q302 242 313 229Z" fill="url(#beak)" stroke="#925c31" stroke-width="2.4"/>
+ <path d="M329 233Q359 231 384 244Q432 260 484 254Q497 254 505 261" fill="none" stroke="#ffe5a2" stroke-width="3.3"/>
+ <path d="M337 242Q345 238 351 244Q344 246 337 242Z" fill="#88562e" stroke="none"/>
+ <path d="M333 287Q351 317 378 323Q411 333 450 307" fill="none" stroke="#f7c36f" stroke-width="2.6"/>
+ <!-- eyes and glasses -->
+ <path d="M256 229Q254 208 270 202Q285 201 292 220" fill="#fffdf2" stroke="#8e7054" stroke-width="1.6"/>
+ <ellipse cx="276" cy="221" rx="8" ry="12" fill="#705237" stroke="#3e342b" stroke-width="1.1"/><ellipse cx="279" cy="221" rx="4.6" ry="8.5" fill="#252f2d" stroke="none"/><circle cx="280" cy="217" r="2.8" fill="#fffdf3" stroke="none"/>
+ <path d="M304 220Q306 204 317 205Q330 208 330 224" fill="#fffdf2" stroke="#8e7054" stroke-width="1.4"/><ellipse cx="322" cy="217" rx="5.5" ry="8" fill="#4d3c2c" stroke="none"/><circle cx="323" cy="214" r="2" fill="#fffdf3" stroke="none"/>
+ <path d="M253 199Q267 190 281 195M307 195Q316 191 325 198" fill="none" stroke="#79553e" stroke-width="3"/>
+ <g fill="none" stroke="#473a31" stroke-width="3.2"><ellipse cx="272" cy="224" rx="28" ry="30" transform="rotate(-9 272 224)"/><ellipse cx="319" cy="220" rx="19" ry="25" transform="rotate(-9 319 220)"/><path d="M299 218Q304 214 305 217M244 222L200 209"/></g>
+ <path d="M251 213Q257 202 268 199M308 206Q313 200 320 199" fill="none" stroke="#e2b66c" stroke-width="2"/>
+ <!-- shirt collar and bow -->
+ <path d="M208 446L274 471L321 441L327 471L299 504L276 487L245 505L208 475Z" fill="#fff8e4"/>
+ <path d="M274 472L246 456Q235 451 236 467L240 486Q242 495 253 490L274 480Q282 491 288 481L313 492Q321 494 322 482L320 462Q318 454 309 458L287 471Z" fill="url(#red)" stroke="#623641" stroke-width="2.2"/>
+ <path d="M245 464Q261 469 275 476M313 465L289 476" stroke="#d48974" stroke-width="1.4" fill="none"/><rect x="273" y="466" width="17" height="20" rx="6" fill="#963d43" stroke="#64323a" stroke-width="1.6"/>
+ <!-- tailored lapels -->
+ <path d="M195 443Q151 453 131 487L173 512L151 530Q175 588 215 625L206 553L227 489Z" fill="url(#robe)"/>
+ <path d="M325 446Q358 453 378 478L352 510L374 527Q359 579 332 616L341 552L320 489Z" fill="url(#robe)"/>
+ <path d="M194 448L222 489L202 552L211 602M327 451L324 489L345 552L336 603" fill="none" stroke="#d3af68" stroke-width="2.2"/>
+ <!-- lower left wing with layered feather scallops -->
+ <path d="M180 501Q125 480 105 531Q83 589 129 642Q149 665 169 652Q183 663 197 647Q212 650 222 632Q238 635 243 616Q252 595 232 562Q214 526 180 501Z" fill="url(#cream)"/>
+ <path d="M111 536Q135 507 165 515Q185 522 185 535Q181 552 156 564Q128 579 110 566" fill="#f8edda" stroke="#bea17e" stroke-width="1.5"/>
+ <path d="M119 578Q146 578 183 550Q198 539 207 554Q214 572 189 593Q158 618 134 615" fill="#f5e7ce" stroke="#bda17e" stroke-width="1.5"/>
+ <path d="M137 619Q160 626 191 601Q213 581 222 591Q235 607 212 631Q188 653 169 646" fill="#eddbbb" stroke="#bda17e" stroke-width="1.5"/>
+ <path d="M115 549Q137 530 155 532M132 589Q153 582 170 570M155 628Q175 624 189 611" fill="none" stroke="#fff8e7" stroke-width="3"/>
+ <!-- medallion -->
+ <path d="M195 496L205 523L224 504" fill="none" stroke="#b88d51" stroke-width="2"/><circle cx="205" cy="521" r="22" fill="#62422f" stroke="#e8c57c" stroke-width="2"/><circle cx="205" cy="521" r="18" fill="url(#gold)" stroke="#936332" stroke-width="1"/><circle cx="205" cy="521" r="14" fill="none" stroke="#fff0ac" stroke-width="1"/><text x="205" y="529" text-anchor="middle" font-family="Georgia,serif" font-size="23" fill="#5f402b" stroke="none">π</text>
+ <!-- gold embroidery on robe -->
+ <g stroke="none" transform="translate(147 710) rotate(18) scale(.63)"><use href="#laurel" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#laurel"/></g>
+ <g stroke="none" transform="translate(384 708) rotate(-18) scale(-.6 .6)"><use href="#laurel" xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#laurel"/></g>
+</g>
+
+ </g>
+ <!-- A circular, dark-green lower field separates the formula from the character -->
+ <path d="M100 734 Q500 609 900 734 V925H100Z" fill="#102b28"/>
+ <path d="M100 734 Q500 609 900 734" fill="none" stroke="#d6b476" stroke-width="2.5"/>
+</g>
+<!-- Outer ring typography -->
+<g font-family="Georgia, 'DejaVu Serif', serif" text-anchor="middle" fill="#f7e0ad">
+ <text font-size="49" font-weight="bold" letter-spacing="5"><textPath xlink:href="#toptype" startOffset="50%">GOLDBACH</textPath></text>
+ <text font-size="37" font-weight="bold" letter-spacing="5"><textPath xlink:href="#bottomtype" startOffset="50%">CONJECTURE</textPath></text>
+</g>
+<!-- Symmetrical laurel ornaments on the ring -->
+<g fill="#d7b16a">
+ <use xlink:href="#laurel" transform="translate(82 554) rotate(-18) scale(.88)"/>
+ <use xlink:href="#laurel" transform="translate(918 554) rotate(18) scale(-.88 .88)"/>
+</g>
+<g fill="#f2d79b"><path d="M80 444l7 11-7 11-7-11zM920 444l7 11-7 11-7-11z"/></g>
+<!-- Central formula cartouche -->
+<path d="M243 689L206 710L218 756L281 750L719 750L782 756L794 710L757 689Z" fill="#122b32" stroke="#b18a4e" stroke-width="2.5" stroke-linejoin="round"/>
+<path d="M222 679Q500 644 778 679L764 766Q500 744 236 766Z" fill="url(#rim)" stroke="#e3bf7d" stroke-width="3.5"/>
+<path d="M234 690Q500 658 766 690M245 753Q500 733 755 753" fill="none" stroke="#ad8b53" stroke-width="1.2"/>
+<g text-anchor="middle" fill="#ffedc7" font-family="Georgia, 'DejaVu Serif', serif">
+ <text x="500" y="731" font-size="64" font-style="italic">2n = p + q</text>
+ <text x="500" y="809" font-size="28" letter-spacing="5">Q.E.D.</text>
+</g>
+<g fill="none" stroke="#d8b36f" stroke-width="2"><path d="M354 798H412M607 798H646"/><rect x="574" y="789" width="14" height="14"/></g>
+</svg>
