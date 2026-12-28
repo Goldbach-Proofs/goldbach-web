@@ -12,7 +12,7 @@ from .errors import StoreError
 from .project import Project, require
 from .project_bridge import (register_pull, record_review, next_command, mark_verified, task_issue,
                              issue_status, validate_body)
-from .project_github import GitHub, snapshot
+from .project_github import GitHub, compatible_base, snapshot
 
 LOG = logging.getLogger(__name__)
 
@@ -214,30 +214,37 @@ class Worker:
             if cmd["action"] == "validate_specification":
                 project.verify(n, head, True)
                 return
-            if cmd["action"] == "merge":
-                if p["kind"] == "implementation" and (not receipt or receipt["base"] != base):
+        if cmd["action"] == "merge":
+            eligible = p["kind"] == "proposal" or (receipt and receipt["head"] == head
+                       and compatible_base(api, receipt["base"], base, self.cfg["root"]))
+            with self.transaction() as project:
+                require(project.get("pr", n) == p, "stale_revision")
+                if not eligible:
                     p["state"] = "ci"
                     project.save("pr", n, p)
                     return
                 project.save("intent", n, dict(head=head, base=base))
-        if cmd["action"] == "merge":
             reply = api(f"pulls/{n}/merge", "PUT", dict(sha=head, merge_method="squash"))
             require(reply["merged"], "merge_failed")
             return self.finish(api(f"pulls/{n}"))
         check = cmd["check"]
-        if not receipt or (receipt["head"], receipt["base"], receipt["review"]) != (head, base, check["external_id"]):
-            created = api("check-runs", "POST", check)
-            require(created["app"]["id"] == api.app_id, "wrong_app")
-            result = api("actions/workflows/project-desk.yml/dispatches", "POST",
-                         dict(ref="main", inputs=cmd["inputs"]))
-            with self.transaction() as project:
-                project.save("dispatch", n, dict(head=head, base=base, review=check["external_id"],
-                                                  run=result["workflow_run_id"]))
-            return
-        run = api("actions/runs/" + str(receipt["run"]))
-        if run["status"] == "completed":
-            with self.transaction() as project:
-                mark_verified(project, n, head, run, receipt["run"], base)
+        if receipt and (receipt["head"], receipt["review"]) == (head, check["external_id"]):
+            run = api("actions/runs/" + str(receipt["run"]))
+            if run["status"] != "completed":
+                return
+            original = receipt["base"]
+            if original == base or (run["head_sha"] == original and
+                                    compatible_base(api, original, base, self.cfg["root"])):
+                with self.transaction() as project:
+                    mark_verified(project, n, head, run, receipt["run"], original)
+                return
+        created = api("check-runs", "POST", check)
+        require(created["app"]["id"] == api.app_id, "wrong_app")
+        result = api("actions/workflows/project-desk.yml/dispatches", "POST",
+                     dict(ref="main", inputs=cmd["inputs"]))
+        with self.transaction() as project:
+            project.save("dispatch", n, dict(head=head, base=base, review=check["external_id"],
+                                              run=result["workflow_run_id"]))
 
     def finish(self, pr):
         api = self.api
