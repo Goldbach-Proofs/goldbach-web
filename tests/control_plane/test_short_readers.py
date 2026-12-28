@@ -49,6 +49,27 @@ class ShortReaderTests(unittest.TestCase):
             self.assertEqual(Project(store._conn, "other", cfg, 120).rows("member"), [])
         self.assertEqual(progress(store, "liuxiv", 120)[0]["goal"], "Define F")
         self.assertEqual(progress(store, "other", 120), [])
+        with store._tx():
+            db = store._conn
+            db.execute("INSERT INTO main.desks(slug,title_zh,title_en,created_at) VALUES('liuxiv','','',1)")
+            project = Project(db, "liuxiv", dict(cfg, phase="active"), 130)
+            project.review(12, "a"*40, 44, "approve", "checked definition")
+            project.verify(12, "a"*40, True)
+            project.merged(12, "a"*40, 23)
+            task = project.claim(43, "T000001")
+            project.register(13, "b"*40, 43, [task["directory"]+"Field.lean"],
+                             dict(kind="implementation", id=task["id"], revision=task["revision"]))
+            project.review(13, "b"*40, 44, "approve", "checked Lean implementation")
+            project.verify(13, "b"*40, True)
+            project.merged(13, "b"*40, 23)
+        with store._tx():
+            db = store._conn
+            project = Project(db, "liuxiv", dict(cfg, phase="active"), 140)
+            project.merged(13, "b"*40, 23)
+            awards = db.execute("SELECT github_uid,points FROM main.point_adjustments "
+                                "WHERE desk='liuxiv' ORDER BY id")
+            self.assertEqual([tuple(r) for r in awards], [(42, 1), (44, 1), (43, 1), (44, 1)])
+        self.assertEqual(progress(store, "liuxiv", 140)[0]["state"], "done")
 
     def start(self, *, postgres=False):
         self.parent = Path(self.enterContext(TemporaryDirectory()))

@@ -46,7 +46,33 @@ class Worker:
             p = register_pull(project, pr, files, spec)
             return dict(project=self.slug, pr=number, state=p["state"], head=p["sha"])
 
+    def activate(self):
+        # Verify the real installation before exposing claims. No network calls
+        # under the core writer lock or on the web application's startup path.
+        self.api.check_installation()
+        with self.store._tx():
+            db = self.store._conn
+            require(db.execute("SELECT 1 FROM main.desks WHERE slug=? AND visibility='public'",
+                               (self.slug,)).fetchone(), "unpublished_desk")
+            Project(db, self.slug, self.cfg, int(time.time()))
+        if not self.stop.is_set():
+            self.cfg["phase"] = "active"
+
     def loop(self):
+        try:
+            while not self.stop.is_set():
+                try:
+                    self.activate()
+                    break
+                except Exception as exc:
+                    LOG.warning("Project %s in preview, integration unavailable (%s)",
+                                self.slug, type(exc).__name__)
+                    self.stop.wait(90)
+            self.poll()
+        finally:
+            self.cfg["phase"] = "preview"
+
+    def poll(self):
         while not self.stop.wait(30):
             try:
                 with self.transaction() as project:
@@ -246,11 +272,14 @@ def start_workers(store, origin):
     workers = {}
     if not origin or origin != os.environ.get("GOLDBACH_PROJECT_WORKER_ORIGIN"):
         return workers
+    enabled = {name.strip() for name in os.environ.get("GOLDBACH_ACTIVE_PROJECTS", "").split(",")}
     for slug, cfg in PROJECTS.items():
-        if cfg["phase"] == "active":
+        if slug not in enabled:
+            continue
+        try:
             worker = Worker(store, slug, cfg, GitHub(cfg["repository"]))
-            with worker.transaction():
-                pass
-            workers[slug] = worker
             worker.thread.start()
+            workers[slug] = worker
+        except (KeyError, ValueError, RuntimeError) as exc:
+            LOG.warning("Project %s remains in preview (%s)", slug, type(exc).__name__)
     return workers

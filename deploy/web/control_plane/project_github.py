@@ -10,6 +10,10 @@ import urllib.request
 from .project import require
 
 
+PERMISSIONS = {"contents": "write", "pull_requests": "read", "checks": "write",
+               "actions": "write", "issues": "write"}
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
@@ -45,14 +49,22 @@ class GitHub:
         self.lock = threading.Lock()
         self.refresh = 0
 
+    def check_installation(self):
+        workflow = self("actions/workflows/project-desk.yml")
+        require(workflow["path"] == ".github/workflows/project-desk.yml"
+                and workflow["state"] == "active", "inactive_verifier")
+        main = self("git/ref/heads/main")
+        require(main.get("ref") == "refs/heads/main" and main["object"]["type"] == "commit", "missing_main")
+
     def __call__(self, path, method="GET", data=None):
         with self.lock:
             now = int(time.time())
             if now >= self.refresh:
                 auth = jwt(self.app_id, os.environ["GOLDBACH_PROJECT_KEY_B64"], now)
                 reply = request(f"app/installations/{self.installation}/access_tokens", auth,
-                                "POST", {"repositories": [self.repo.split("/")[1]]})
+                                "POST", {"repositories": [self.repo.split("/")[1]], "permissions": PERMISSIONS})
                 require([r["full_name"] for r in reply["repositories"]] == [self.repo], "wrong_repository")
+                require(all(reply["permissions"].get(k) == v for k, v in PERMISSIONS.items()), "missing_permissions")
                 self.token = reply["token"]
                 self.refresh = now + 3000
         return request(f"repos/{self.repo}/{path}", self.token, method, data)
