@@ -24,6 +24,32 @@ requires_pg = unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL
 
 
 class ShortReaderTests(unittest.TestCase):
+    @requires_pg
+    def test_project_join_with_restricted_postgres_role(self):
+        from deploy.web.control_plane.project import Project
+        from deploy.web.control_plane.routes.projects import progress
+        from deploy.web.projects import PROJECTS
+
+        store = self.start(postgres=True)
+        cfg = PROJECTS["liuxiv"]
+        with store._tx():
+            db = store._conn
+            self.assertFalse(db.execute("SELECT has_schema_privilege(current_schema(), 'CREATE')").fetchone()[0])
+            project = Project(db, "liuxiv", cfg, 100)
+            self.assertEqual(project.join(42, "First")["role"], "architect")
+            project.join(43, "Second")
+            project.join(44, "Third")
+            spec = project.work(42)["template"]
+            spec.update(goal="Define F", location="Section 1", acceptance="Check F")
+            project.register(12, "a"*40, 42, ["research/projects/liuxiv/tasks/T000001.json"], spec)
+        with store._tx():
+            project = Project(store._conn, "liuxiv", cfg, 120)
+            self.assertEqual(project.renew(42)["role"], "architect")
+            self.assertEqual(project.work(44)["pr"]["number"], 12)
+            self.assertEqual(Project(store._conn, "other", cfg, 120).rows("member"), [])
+        self.assertEqual(progress(store, "liuxiv", 120)[0]["goal"], "Define F")
+        self.assertEqual(progress(store, "other", 120), [])
+
     def start(self, *, postgres=False):
         self.parent = Path(self.enterContext(TemporaryDirectory()))
         self.work = self.parent / "work"
