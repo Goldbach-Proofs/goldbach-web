@@ -168,9 +168,11 @@ class DonationTests(unittest.TestCase):
         with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "1"}):
             html = donations.board(self.path, "zh", now=self.now)
             html_en = donations.board(self.path, "en", now=self.now)
-        self.assertIn("社区捐赠公开", html)
+        self.assertIn("爱发电捐赠榜", html)
+        self.assertIn("前往捐赠", html)
+        self.assertIn("感谢您支持科研事业！", html)
         self.assertNotIn("donations-figures", html)
-        self.assertNotIn("累计捐赠", html)
+        self.assertIn("累计捐赠", html)
         self.assertIn("陈牧之", html)
         self.assertIn("一只素数", html)
         self.assertNotIn("王小明", html)
@@ -190,6 +192,7 @@ class DonationTests(unittest.TestCase):
         self.assertIn('class="msg"', html)
         self.assertIn(donations.AFDIAN_URL, html)
         self.assertIn("Community donations", html_en)
+        self.assertIn("Thank you for supporting scientific research!", html_en)
 
     def test_hidden_amount_directive_is_honoured(self):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -228,9 +231,38 @@ class DonationTests(unittest.TestCase):
         self.assertEqual(first["html"].count("<li"), 10)
         self.assertEqual((third["page"], third["html"].count("<li")), (3, 5))
         self.assertEqual(beyond["page"], 3)
-        self.assertIn("共 25 笔", first["count_label"])
+        self.assertIn("共 25 位支持者", first["count_label"])
+        self.assertIn('data-rank="21"', third['html'])
         self.assertIn("加载更多（还有 15 条）", first["more_label"])
         self.assertEqual(third["more_label"], "")
+
+    def test_rank_by_public_paid_total_before_pagination(self):
+        orders = [
+            order('202611302359590001', 'c'*32, '1000.01'),
+            order('202612010000000002', 'b'*32, '10'),
+            order('202612060000000003', 'a'*32, '5.01'),
+            order('202612060100000004', 'a'*32, '5'),
+            order('202612060200000005', 'b'*32, '9.99'),
+            order('202612060300000006', 'c'*32, '9.99'),
+            order('202612060400000007', 'd'*32, '9000', remark='隐藏金额'),
+            order('202612060500000008', 'e'*32, '8000', remark='匿名'),
+            order('202612060600000009', 'b'*32, '5000', status=1),
+        ]
+        with closing(sqlite3.connect(self.path)) as db, db:
+            donations.store_orders(db, orders, source='api', confirmed=True, now=self.now)
+            donations.store_sponsors(db, [{'user': {'user_id': x*32, 'name': x}} for x in 'abcde'])
+        def panel(tab, page=1):
+            return donations.panel(self.path, 'zh', tab, page, size=2, now=self.now, structured=True)['items']
+        for tab, names, best in [('today', 'acb', '¥10.01'), ('month', 'bac', '¥19.99'),
+                                 ('cumulative', 'cba', '¥1,010')]:
+            rows = panel(tab) + panel(tab, 2) + panel(tab, 3)
+            self.assertEqual([r['name'] for r in rows[:3]], list(names))
+            self.assertEqual([r.get('rank') for r in rows], [1, 2, 3, None, None])
+            self.assertEqual(rows[0]['amount'], best)
+            self.assertTrue(all(r['amount'] is None for r in rows[3:]))
+            self.assertTrue(rows[-1]['anonymous'])
+        self.assertEqual([r['name'] for r in panel('all')], ['d', 'c'])
+        self.assertTrue(all('rank' not in r for r in panel('all')))
 
     def test_panel_search_excludes_anonymous_and_groups_them_last(self):
         orders = [order(self.day + f"09000{i:07d}", f"{i + 1:032x}", "5.00") for i in range(3)]
@@ -329,6 +361,9 @@ class DonationTests(unittest.TestCase):
         self.assertEqual(handler.response[0], 200)
         self.assertEqual(handler.response[1]["count_label"], "共 1 位支持者")
         self.assertIn("Alice", handler.response[1]["html"])
+        handler._get_api_donations(urlsplit("/api/frontend/donations?tab=cumulative"), structured=True)
+        self.assertEqual(handler.response[0], 200)
+        self.assertEqual(handler.response[1]["items"][0]["rank"], 1)
         for broken in ("/api/donations?tab=all&page=0", "/api/donations?tab=all&evil=1",
                        "/api/donations?tab=nope", "/api/donations?tab=all&q=" + "x" * 41,
                        "/api/donations?tab=all&page=1&page=2"):
@@ -359,7 +394,7 @@ class DonationTests(unittest.TestCase):
         with patch.dict(os.environ, {"GOLDBACH_DONATIONS": "1"}):
             for prefix in ("", "../../"):
                 html = disclosure(app, "zh", prefix)
-                self.assertIn("社区捐赠公开", html)
+                self.assertIn("爱发电捐赠榜", html)
                 self.assertIn(f'data-donations-api="{prefix}api/donations"', html)
 
     def test_sync_confirms_pending_and_purges_test_orders(self):
