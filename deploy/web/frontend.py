@@ -18,6 +18,7 @@ else:
 
 from . import community, community_showcase, community_submissions, image_cdn, library, my_proofs, pages
 from .prompts import render_home_prompt
+from .projects import PROJECTS
 
 
 def _groups(lang):
@@ -105,6 +106,8 @@ def desk(app, slug, lang):
         prompt=render_home_prompt(app.PUBLIC_SITE, slug, lang),
         routes=[],
     )
+    if slug in PROJECTS:
+        result["project"] = PROJECTS[slug]
     # The main desk already receives its track graph from /api/overview.
     if slug != "goldbach":
         for key, title, description, tasks, feeds in app.desk_routes(slug, lang):
