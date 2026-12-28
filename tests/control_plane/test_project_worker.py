@@ -19,6 +19,8 @@ class API:
         self.actions = []
         self.issues = []
         self.base = "c"*40
+        self.run_status = "completed"
+        self.upstream = dict(status="added", filename="lean/Conjectures/Other/Result.lean")
         self.repo = dict(full_name=PROJECTS["liuxiv"]["repository"])
 
     def prepare(self, n, uid, path, data, body=""):
@@ -74,11 +76,18 @@ class API:
             return dict(app=dict(id=self.app_id))
         if path == "actions/workflows/project-desk.yml/dispatches":
             assert data["ref"] == "main" and data["inputs"]["head"] == self.head
+            self.dispatched = self.pr["base"]["sha"]
             return dict(workflow_run_id=55)
+        if path.startswith("compare/"):
+            after = self.pr["base"]["sha"]
+            assert path == f"compare/{self.dispatched}...{after}"
+            return dict(status="ahead", total_commits=1, commits=[dict(sha=after)],
+                        base_commit=dict(sha=self.dispatched), merge_base_commit=dict(sha=self.dispatched),
+                        files=[self.upstream])
         if path == "actions/runs/55":
             return dict(id=55, event="workflow_dispatch", repository=self.repo, head_branch="main",
-                        head_sha=self.base, path=".github/workflows/project-desk.yml",
-                        display_title=f"Project PR {n} at {self.head}", status="completed", conclusion="success")
+                        head_sha=self.dispatched, path=".github/workflows/project-desk.yml",
+                        display_title=f"Project PR {n} at {self.head}", status=self.run_status, conclusion="success")
         raise AssertionError(path)
 
 
@@ -154,6 +163,47 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(p.get("task", "T000001")["state"], "done")
             self.assertEqual(len(p.rows("credit")), 4)
             self.assertEqual(p.db.execute("SELECT SUM(points) FROM point_adjustments").fetchone()[0], 4)
+
+    def reviewed_implementation(self):
+        w, api = self.worker, self.api
+        w.submit(1, 10)
+        api.approve()
+        w.sync(10)
+        w.sync(10)
+        with w.transaction() as p:
+            task = p.claim(2, "T000001")
+        api.prepare(11, 2, task["directory"]+"Basic.lean", {}, "Closes #20")
+        w.submit(2, 11)
+        api.approve()
+        w.sync(11)
+
+    def test_other_desks_do_not_starve_running_verification(self):
+        self.reviewed_implementation()
+        w, api = self.worker, self.api
+        api.pr["base"]["sha"] = "d"*40
+        api.run_status = "in_progress"
+        w.sync(11)
+        api.run_status = "completed"
+        w.sync(11)
+        api.pr["base"]["sha"] = "e"*40
+        w.sync(11)
+        self.assertEqual(api.actions.count("check-runs"), 1)
+        self.assertTrue(api.pr["merged"])
+
+    def test_unrelated_edits_and_project_changes_require_a_new_run(self):
+        self.reviewed_implementation()
+        w, api = self.worker, self.api
+        api.pr["base"]["sha"] = "d"*40
+        api.upstream["status"] = "modified"
+        w.sync(11)
+        self.assertEqual(api.actions.count("check-runs"), 2)
+        w.sync(11)
+        api.pr["base"]["sha"] = "e"*40
+        api.upstream.update(status="added", filename="lean/Conjectures/Liuxiv/Other.lean")
+        w.sync(11)
+        w.sync(11)
+        self.assertEqual(api.actions.count("check-runs"), 3)
+        self.assertFalse(api.pr["merged"])
 
     def test_revoke_before_merge_and_revise(self):
         w, api = self.worker, self.api

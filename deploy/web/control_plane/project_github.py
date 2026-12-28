@@ -70,6 +70,29 @@ class GitHub:
         return request(f"repos/{self.repo}/{path}", self.token, method, data)
 
 
+def compatible_base(read, original, current, root):
+    """Match the project gate and reconciler. Only tolerate other desks' new Lean modules."""
+    if original == current:
+        return True
+    if not all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (original, current)):
+        return False
+    diff = read(f"compare/{original}...{current}")
+    files, commits = diff.get("files") or [], diff.get("commits") or []
+    # A compare response may omit files beyond 300 or commits beyond 250.
+    if not (diff.get("status") == "ahead" and 0 < len(files) < 300 and
+            diff.get("total_commits") == len(commits) < 250 and commits and
+            diff["base_commit"]["sha"] == diff["merge_base_commit"]["sha"] == original and
+            commits[-1]["sha"] == current):
+        return False
+    for change in files:
+        path = change.get("filename", "")
+        if (change.get("status") != "added" or change.get("previous_filename") or
+                not re.fullmatch(r"lean/Conjectures/[A-Za-z][A-Za-z0-9_]*/(?:[A-Za-z][A-Za-z0-9_]*/)*[A-Za-z][A-Za-z0-9_]*\.lean", path)
+                or path.casefold().startswith(root.casefold() + "/")):
+            return False
+    return True
+
+
 def snapshot(api, slug, root, pr, uid):
     """Read only regular additions from the exact PR tree, including modes absent from /files."""
     n, head = pr["number"], pr["head"]["sha"]
