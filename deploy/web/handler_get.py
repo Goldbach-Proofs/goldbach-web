@@ -537,7 +537,7 @@ class GetRoutesMixin:
         lang = params.get("lang", ["zh"])[0]
         page = params.get("page", ["1"])[0]
         query = params.get("q", [""])[0]
-        if (tab not in {"today", "month", "all"} or lang not in {"zh", "en"}
+        if (tab not in donations.TEXT["zh"]["tabs"] or lang not in {"zh", "en"}
                 or not re.fullmatch(r"[1-9][0-9]{0,2}", page) or len(query) > 40):
             return self.reply(400, b'{"error":"invalid donations query"}')
         if not donations.enabled():

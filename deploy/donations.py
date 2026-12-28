@@ -10,7 +10,7 @@ Webhook 只做实时提示（`confirmed=0`），后台「发送测试」的假�
 - `verify_webhook()` + `rsa_verify()`：用爱发电公钥做 RSA PKCS#1 v1.5 / SHA-256 验签，零第三方依赖。
 - `store_orders()` / `store_sponsors()`：按订单号与用户 ID 幂等写入。
 - `sync()`：分页调用 `query-order` / `query-sponsor`，确认新订单并补昵称；`start()` 在配置凭据后启动后台对账线程。
-- `board()`：渲染榜单区块（合计、今日、本月、全部支持者），昵称与留言一律转义。
+- `board()`：渲染今日、本月、累计捐赠榜与全部支持者目录，昵称与留言一律转义。
 """
 
 import base64
@@ -77,14 +77,14 @@ _ORDER_NO = re.compile(r"[0-9A-Za-z]{8,64}")
 
 TEXT = {
     "zh": {
-        "title": "社区捐赠公开",
+        "title": "爱发电捐赠榜",
         "sub": "用于网站服务器和判题 CI 服务运维",
         "source": "爱发电",
-        "cta": "捐赠支持",
+        "cta": "前往捐赠",
         "usage_title": "资金用途",
         "usage": "全部捐赠将用于网站服务器、CDN、判题 CI 服务器、域名与存储等服务器运营费用",
         "tabs_label": "捐赠记录切换",
-        "tabs": {"today": "今日捐赠", "month": "本月", "all": "全部支持者"},
+        "tabs": {"today": "今日捐赠", "month": "本月捐赠", "cumulative": "累计捐赠", "all": "全部支持者"},
         "sync": "每 5 分钟从爱发电同步",
         "anon": "匿名支持者",
         "anon_initial": "匿",
@@ -97,15 +97,16 @@ TEXT = {
         "search_label": "搜索支持者昵称",
         "total_count": "共 {n} 位支持者",
         "found": "找到 {n} 位",
-        "payments_count": "共 {n} 笔",
         "load_more": "加载更多（还有 {n} 条）",
         "all_empty": ("还没有支持者", "第一笔捐赠会显示在这里。"),
         "no_result_title": "没有找到「{q}」",
         "no_result_text": "昵称来自爱发电，支持模糊匹配；匿名支持者无法检索。",
         "empty_today": ("今天还没有捐赠", "第一笔会显示在这里。"),
         "empty_month": ("本月还没有捐赠", "第一笔会显示在这里。"),
-        "note": "<b>金额为爱发电订单实付金额（CNY），默认公开。</b>订单备注写 <code>隐藏金额</code> 可隐藏本人金额，"
-                "写 <code>匿名</code> 不显示昵称，写 <code>公开留言</code> 可公开留言。数据可在爱发电主页核对。",
+        "note": "今日、本月和累计榜按同一账号的实付总额从高到低排列，以北京时间为准。匿名或隐藏金额的支持者不参与排名。"
+                "<b>金额为爱发电订单实付金额（CNY），默认公开。</b>订单备注写 <code>隐藏金额</code> 可隐藏本人金额，"
+                "写 <code>匿名</code> 不显示昵称，写 <code>公开留言</code> 可公开留言。数据可在爱发电主页核对。"
+                "<b>感谢您支持科研事业！</b>",
     },
     "en": {
         "title": "Community donations",
@@ -115,7 +116,7 @@ TEXT = {
         "usage_title": "Where donations go",
         "usage": "All donations go to server operating costs: website servers, CDN, judging CI servers, domain and storage.",
         "tabs_label": "Donation records",
-        "tabs": {"today": "Today", "month": "This month", "all": "All supporters"},
+        "tabs": {"today": "Today", "month": "This month", "cumulative": "All time", "all": "All supporters"},
         "sync": "Synced from Afdian every 5 minutes",
         "anon": "Anonymous supporter",
         "anon_initial": "A",
@@ -128,16 +129,17 @@ TEXT = {
         "search_label": "Search supporter nickname",
         "total_count": "{n} supporters",
         "found": "{n} found",
-        "payments_count": "{n} payments",
         "load_more": "Load more ({n} left)",
         "all_empty": ("No supporters yet", "The first donation will show up here."),
         "no_result_title": "No match for “{q}”",
         "no_result_text": "Nicknames come from Afdian and match partially. Anonymous supporters cannot be searched.",
         "empty_today": ("No donations today yet", "The first one will show up here."),
         "empty_month": ("No donations this month yet", "The first one will show up here."),
-        "note": "<b>Amounts are paid amounts in CNY from Afdian orders and are public by default.</b> Add "
+        "note": "Rankings use the total paid per account for each period (Beijing time). Anonymous and private totals are unranked. "
+                "<b>Amounts are paid amounts in CNY from Afdian orders and are public by default.</b> Add "
                 "<code>隐藏金额</code> to the order note to hide your amount, <code>匿名</code> to hide your nickname, "
-                "and <code>公开留言</code> to share your message. Figures can be checked on the Afdian page.",
+                "and <code>公开留言</code> to share your message. Figures can be checked on the Afdian page. "
+                "<b>Thank you for supporting scientific research!</b>",
     },
 }
 
@@ -537,24 +539,12 @@ def _directives(remark):
     return "匿名" in text, hidden, message
 
 
-def _entry(row, T, *, with_date):
-    """Apply display directives before either HTML or JSON serialization."""
-    anonymous, hidden, message = _directives(row["remark"])
-    anonymous = anonymous or not row["name"]
-    name = T["anon"] if anonymous else row["name"]
-    return {
-        "name": name, "anonymous": anonymous,
-        "initial": T["anon_initial"] if anonymous else name[:1].upper(),
-        "message": message, "amount": None if hidden else "¥" + _yuan(row["total_cents"]),
-        "time": _clock(row["created_at"], "%m-%d %H:%M" if with_date else "%H:%M"),
-    }
-
-
-def _supporter(row, T):
+def _supporter(row, T, tab):
     name = row["name"] or T["unknown_name"]
+    stamp = {"today": "%H:%M", "month": "%m-%d %H:%M"}.get(tab, "%m-%d")
     return {
         "name": name, "initial": name[:1].upper(), "anonymous": False,
-        "subtitle": T["supporter_sub"].format(n=row["payments"], last=_clock(row["last_at"], "%m-%d")),
+        "subtitle": T["supporter_sub"].format(n=row["payments"], last=_clock(row["last_at"], stamp)),
         "amount": None if row["hide_amount"] else "¥" + _yuan(row["cents"]),
     }
 
@@ -580,7 +570,8 @@ def _entry_html(item, T):
         who += f'<span class="sub">{escape(item["subtitle"])}</span>'
     hidden = item["amount"] is None
     amount = T["hidden_amount"] if hidden else item["amount"]
-    return (f'<li {attrs}>{stamp}'
+    rank = f' data-rank="{item["rank"]}"' if "rank" in item else ""
+    return (f'<li {attrs}{rank}>{stamp}'
             f'<span class="avatar{" anon" if item["anonymous"] else ""}" aria-hidden="true">{escape(item["initial"])}</span>'
             f'<div class="who">{who}</div>'
             f'<div class="amount{" hidden" if hidden else ""}"><strong>{amount}</strong></div></li>')
@@ -597,7 +588,7 @@ def _orders_total(db, since):
 
 
 def _orders_page(db, since, page, size):
-    """One page of paid orders, newest first; the page window is pushed into SQLite."""
+    """Keep the chronological order sample used by the three-DB migration comparison."""
     return db.execute(
         """SELECT o.total_cents, o.remark, o.created_at, s.name
            FROM afdian_orders o LEFT JOIN afdian_sponsors s ON s.user_id=o.user_id
@@ -606,17 +597,25 @@ def _orders_page(db, since, page, size):
         (since, size, (page - 1) * size)).fetchall()
 
 
-def _supporters(db):
+def _supporters(db, since=0):
     """Aggregate paid orders per donor, most recent first, split into named and anonymous."""
     rows = db.execute(
         """SELECT o.user_id, SUM(o.total_cents) AS cents, COUNT(*) AS payments, MAX(o.created_at) AS last_at,
                   MAX(CASE WHEN o.remark LIKE '%匿名%' THEN 1 ELSE 0 END) AS anonymous,
                   MAX(CASE WHEN (o.remark LIKE '%隐藏金额%' OR o.remark LIKE '%匿名%')
-                            AND o.remark NOT LIKE '%公开金额%' THEN 1 ELSE 0 END) AS hide_amount, s.name
+                            AND o.remark NOT LIKE '%公开金额%' THEN 1 ELSE 0 END) AS hide_amount, s.name,
+                  (SELECT m.remark FROM afdian_orders m WHERE m.user_id=o.user_id
+                   AND m.confirmed=1 AND m.status=2 AND m.created_at>=? AND m.remark LIKE '%公开留言%'
+                   ORDER BY m.created_at DESC, m.out_trade_no DESC LIMIT 1) AS public_note
            FROM afdian_orders o LEFT JOIN afdian_sponsors s ON s.user_id=o.user_id
-           WHERE o.confirmed=1 AND o.status=2
-           GROUP BY o.user_id, s.name ORDER BY last_at DESC, o.user_id""").fetchall()
+           WHERE o.confirmed=1 AND o.status=2 AND o.created_at>=?
+           GROUP BY o.user_id, s.name ORDER BY last_at DESC, o.user_id""", (since, since)).fetchall()
     return [row for row in rows if not row["anonymous"]], [row for row in rows if row["anonymous"]]
+
+
+def _public_supporters(db, since):
+    named, anonymous = _supporters(db, since)
+    return (dict(row, message=_directives(row["public_note"])[2]) for row in named), anonymous
 
 
 def _panel(db, T, tab, page, query, now, size, *, path, structured=False):
@@ -626,33 +625,29 @@ def _panel(db, T, tab, page, query, now, size, *, path, structured=False):
     start_month = int(today.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
     data = {"tab": tab, "page": page, "pages": 1, "total": 0, "empty": True,
             "count_label": "", "more_label": "", "empty_title": "", "empty_text": ""}
-    if tab == "all":
-        rows, named, anonymous, page, pages = supporter_index.page(db, path, _supporters, query, page, size)
-        total = named + int(bool(anonymous))
-        count = named + anonymous
-        items = [_supporter(row, T) for row in rows]
-        if anonymous and page == pages:
-            items.append(_anon_group(anonymous, T))
-        data.update({
-            "pages": pages, "total": total, "empty": total == 0,
-            "count_label": (T["found"] if query else T["total_count"]).format(n=count),
-            "empty_title": T["no_result_title"].format(q=query) if query else T["all_empty"][0],
-            "empty_text": T["no_result_text"] if query else T["all_empty"][1],
-        })
-    else:
-        since = start_today if tab == "today" else start_month
-        count = db.execute("SELECT COUNT(*) FROM afdian_orders "
-                           "WHERE confirmed=1 AND status=2 AND created_at>=?", (since,)).fetchone()[0]
-        pages = max(1, -(-count // size))
-        page = min(page, pages)
-        rows = _orders_page(db, since, page, size)
-        items = [_entry(row, T, with_date=(tab == "month")) for row in rows]
-        empty = T["empty_today"] if tab == "today" else T["empty_month"]
-        data.update({
-            "pages": pages, "total": count, "empty": count == 0,
-            "count_label": T["payments_count"].format(n=count),
-            "empty_title": empty[0], "empty_text": empty[1],
-        })
+    ranked = tab != "all"
+    since = {"today": start_today, "month": start_month}.get(tab, 0)
+    rows, named, anonymous, page, pages = supporter_index.page(
+        db, path, _public_supporters, query if not ranked else "", page, size, since=since, ranked=ranked)
+    total = named + int(bool(anonymous))
+    items = []
+    for position, row in enumerate(rows, (page - 1) * size + 1):
+        item = _supporter(row, T, tab)
+        if ranked and not row["hide_amount"]:
+            item["rank"] = position
+        if ranked and row["message"]:
+            item["message"] = row["message"]
+        items.append(item)
+    if anonymous and page == pages:
+        items.append(_anon_group(anonymous, T))
+    searching = not ranked and query
+    empty = T.get("empty_" + tab, T["all_empty"])
+    data.update({
+        "pages": pages, "total": total, "empty": total == 0,
+        "count_label": (T["found"] if searching else T["total_count"]).format(n=named + anonymous),
+        "empty_title": T["no_result_title"].format(q=query) if searching else empty[0],
+        "empty_text": T["no_result_text"] if searching else empty[1],
+    })
     if structured:
         data["items"] = items
     else:
@@ -721,10 +716,10 @@ def board(path, lang, *, now=None, size=PAGE_SIZE, prefix=""):
         db.row_factory = sqlite3.Row
         panels = "".join(
             _panel_html(_panel(db, T, tab, 1, "", now, size, path=path), T, tab=tab, search=search if tab == "all" else "")
-            for tab in ("today", "month", "all"))
+            for tab in T["tabs"])
     tabs = "".join(
         f'<button type="button" data-donations-tab="{key}" aria-pressed="{"true" if key == "today" else "false"}">'
-        f'{escape(T["tabs"][key])}</button>' for key in ("today", "month", "all"))
+        f'{escape(T["tabs"][key])}</button>' for key in T["tabs"])
     return (
         f'<section class="donations" id="donations" aria-labelledby="donations-title" '
         f'data-donations-api="{prefix}api/donations">'
