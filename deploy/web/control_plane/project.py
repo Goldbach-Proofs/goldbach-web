@@ -85,20 +85,33 @@ class Project:
         role = m["role"]
         tasks = self.rows("task")
         result = dict(m, project=self.slug, phase=self.config["phase"],
+                      repository=self.config["repository"],
                       instructions=dict(zip(("zh", "en"), GUIDES[role])))
+        if role != "reviewer":
+            result["submit_after_each_push"] = f"goldbach-cli project submit {self.slug} <PR_NUMBER>"
+            result["pulls"] = [dict(pr=p["number"], state=p["state"], head=p["sha"])
+                               for p in self.rows("pr") if p["author"] == uid and p["state"] != "merged"]
         if role == "architect":
             result.update(action="propose", papers=self.config["papers"],
-                          path=f"research/projects/{self.slug}/tasks/")
+                          path=f"research/projects/{self.slug}/tasks/TNNNNNN.json",
+                          template=dict(kind="proposal", id="T000001", source=self.config["papers"][0]["url"],
+                                        location="", goal="", dependencies=[], acceptance=""),
+                          existing=[dict(id=t["id"], goal=t["goal"], state=t["state"],
+                                         dependencies=t["dependencies"], issue=t["issue"]) for t in tasks])
         elif role == "developer":
             mine = next((t for t in tasks if t.get("owner") == uid and t["state"] == "claimed"
                          and t["until"] > self.now), None)
             available = [t for t in tasks if self.ready(t)]
             result.update(action="implement" if mine else ("claim" if available else "wait"),
                           task=mine, ready=available[:20])
+            if mine:
+                result["required_pr_body"] = f"Closes #{mine['issue']}"
         else:
             pending = [p for p in self.rows("pr") if p["state"] == "review" and p["author"] != uid
                        and str(uid) not in p["reviews"]]
             result.update(action="review" if pending else "wait", pr=pending[0] if pending else None)
+            if pending and pending[0]["kind"] == "implementation":
+                result["approved_task"] = self.get("task", pending[0]["task"])
         return result
 
     def ready(self, t):
@@ -138,9 +151,9 @@ class Project:
         require(kind in ("proposal", "implementation"))
         if old:
             require((old["author"], old["kind"], old["task"]) == (uid, kind, task))
-            if old["sha"] == sha:
+            if old["sha"] == sha and old["state"] != "outdated":
                 return old
-            require(old["state"] != "merged" and sha not in old["history"], "stale_revision")
+            require(old["state"] not in ("closed", "merged") and sha not in old["history"], "stale_revision")
         t = self.get("task", task)
         if kind == "proposal":
             self.member(uid, "architect")
@@ -150,7 +163,8 @@ class Project:
             deps = spec.get("dependencies")
             require(isinstance(deps, list) and all(isinstance(d, str) and self.get("task", d)
                                                    for d in deps), "unknown_dependency")
-            require(not any(p["task"] == task and p["number"] != number for p in self.rows("pr")))
+            require(not any(p["task"] == task and p["number"] != number and p["state"] != "closed"
+                            for p in self.rows("pr")))
         else:
             self.member(uid, "developer")
             require(t and t["state"] == "claimed" and t["owner"] == uid and t["until"] > self.now)
@@ -159,7 +173,7 @@ class Project:
                                           r"[A-Za-z][A-Za-z0-9_]*\.lean", path) for path in files), "invalid_path")
             t["delivery"] = number
             self.save("task", task, t)
-        history = old["history"] + [old["sha"]] if old else []
+        history = old["history"] + ([old["sha"]] if old["sha"] != sha else []) if old else []
         return self.save("pr", number, dict(number=number, task=task, sha=sha, author=uid, kind=kind,
                          state="review", spec=spec, reviews={}, history=history, files=files))
 

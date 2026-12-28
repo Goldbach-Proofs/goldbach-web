@@ -28,10 +28,18 @@ def participant(req: Request, slug: str, action: str):
     if not uid:
         raise StoreError("github_required", "Sign in with your linked GitHub account", status=403)
     data = req.read_json()
-    if set(data) != ({"task"} if action == "claim" else set()):
+    if not isinstance(data, dict) or set(data) != {"claim": {"task"}, "submit": {"pr"}}.get(action, set()):
         raise StoreError("invalid_fields", "Unexpected project fields")
-    if action == "claim" and cfg["phase"] != "active":
+    if action in ("claim", "submit") and cfg["phase"] != "active":
         raise StoreError("preview", "Claiming is disabled in preview", status=409)
+    if action in ("claim", "submit") and slug not in req.plane.project_workers:
+        raise StoreError("offline", "Project integration offline", status=503)
+    if action == "submit":
+        try:
+            result = req.plane.project_workers[slug].submit(uid, data["pr"])
+        except (ValueError, OSError, KeyError) as exc:
+            raise StoreError("github_error", "Unable to validate GitHub PR", status=422) from exc
+        return req.send_json(200, result)
     with req.store._tx():
         project = Project(req.store._conn, slug, cfg, int(time.time()))
         if action == "join":

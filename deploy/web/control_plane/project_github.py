@@ -1,0 +1,95 @@
+"""Repository-scoped GitHub App transport. No participant URLs or tokens."""
+import base64
+import json
+import os
+import re
+import threading
+import time
+import urllib.request
+
+from .project import require
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def request(path, token, method="GET", data=None):
+    req = urllib.request.Request("https://api.github.com/" + path,
+        data=None if data is None else json.dumps(data).encode(), method=method,
+        headers={"Accept": "application/vnd.github+json", "Content-Type": "application/json",
+                 "X-GitHub-Api-Version": "2026-03-10", "Authorization": "Bearer " + token})
+    with urllib.request.build_opener(NoRedirect()).open(req, timeout=15) as response:
+        return json.load(response)
+
+
+def jwt(app_id, key, now):
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    def encode(raw):
+        return base64.urlsafe_b64encode(raw).rstrip(b"=")
+
+    claims = dict(iss=str(app_id), iat=now-60, exp=now+480)
+    msg = encode(b'{"alg":"RS256","typ":"JWT"}') + b"." + encode(json.dumps(claims).encode())
+    signer = serialization.load_pem_private_key(base64.b64decode(key, validate=True), password=None)
+    return (msg + b"." + encode(signer.sign(msg, padding.PKCS1v15(), hashes.SHA256()))).decode()
+
+
+class GitHub:
+    def __init__(self, repo):
+        self.repo = repo
+        self.app_id = int(os.environ["GOLDBACH_PROJECT_APP_ID"])
+        self.installation = int(os.environ["GOLDBACH_PROJECT_INSTALLATION_ID"])
+        self.lock = threading.Lock()
+        self.refresh = 0
+
+    def __call__(self, path, method="GET", data=None):
+        with self.lock:
+            now = int(time.time())
+            if now >= self.refresh:
+                auth = jwt(self.app_id, os.environ["GOLDBACH_PROJECT_KEY_B64"], now)
+                reply = request(f"app/installations/{self.installation}/access_tokens", auth,
+                                "POST", {"repositories": [self.repo.split("/")[1]]})
+                require([r["full_name"] for r in reply["repositories"]] == [self.repo], "wrong_repository")
+                self.token = reply["token"]
+                self.refresh = now + 3000
+        return request(f"repos/{self.repo}/{path}", self.token, method, data)
+
+
+def snapshot(api, slug, root, pr, uid):
+    """Read only regular additions from the exact PR tree, including modes absent from /files."""
+    n, head = pr["number"], pr["head"]["sha"]
+    require(pr["user"]["id"] == uid and pr["base"]["ref"] == "main" and
+            pr["state"] == "open" and not pr["draft"], "wrong_author_or_base")
+    require(0 < pr["changed_files"] <= 100 and re.fullmatch("[0-9a-f]{40}", head), "invalid_size_or_head")
+    files = api(f"pulls/{n}/files?per_page=100")
+    require(len(files) == pr["changed_files"] and all(i["status"] == "added" for i in files), "not_append_only")
+    proposal = len(files) == 1 and re.fullmatch(
+        rf"research/projects/{re.escape(slug)}/tasks/T[0-9]{{6,12}}\.json", files[0]["filename"])
+    trees = {}
+    for item in files:
+        path = item["filename"]
+        require(proposal or (path.startswith(root+"/Contributors/") and path.endswith(".lean")), "invalid_path")
+        tree = head
+        for part in path.split("/"):
+            if tree not in trees:
+                require(len(trees) < 40, "too_many_directories")
+                result = api("git/trees/" + tree)
+                require(not result["truncated"], "incomplete_tree")
+                trees[tree] = {i["path"]: i for i in result["tree"]}
+            entry = trees[tree].get(part)
+            require(entry, "stale_revision")
+            tree = entry["sha"]
+        require(tree == item["sha"] and entry["mode"] == "100644", "not_regular_file")
+        item["mode"] = entry["mode"]
+    spec = None
+    if proposal:
+        require(entry["size"] <= 24000, "spec_too_large")
+        blob = api("git/blobs/" + tree)
+        require(blob["encoding"] == "base64" and blob["sha"] == tree)
+        spec = json.loads(base64.b64decode(blob["content"]))
+        require(isinstance(spec, dict) and spec.get("kind") == "proposal", "invalid_spec")
+    require(api(f"pulls/{n}")["head"]["sha"] == head, "stale_revision")
+    return files, spec

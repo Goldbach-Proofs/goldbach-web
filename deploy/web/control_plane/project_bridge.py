@@ -20,8 +20,10 @@ def register_pull(project, pr, files, spec):
     require(len({f.casefold() for f in paths}) == len(paths), "ambiguous_path")
     if spec.get("kind") == "implementation":
         t = project.get("task", spec.get("id"))
-        links = re.findall(r"(?im)^Closes #([1-9][0-9]*)[ \t]*\r?$", pr.get("body") or "")
-        require(t and links == [str(t["issue"])], "wrong_issue")
+        require(t and (pr.get("body") or "").strip() == f"Closes #{t['issue']}", "wrong_issue")
+    else:
+        require(not re.search(r"(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s+",
+                              pr.get("body") or ""), "unexpected_issue_link")
     return project.register(pr["number"], pr["head"]["sha"], pr["user"]["id"], paths, spec)
 
 
