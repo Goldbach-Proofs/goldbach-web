@@ -22,28 +22,57 @@ def require(condition, code="invalid_transition"):
         raise StoreError(code, code.replace("_", " "), status=409)
 
 
+def _prefix(slug, kind):
+    return f"project:v1:{slug}:{kind}:"
+
+
+def entries(db, slug, kind):
+    if getattr(db, "pg", None) is not None:
+        # Match the impact ledger's indexed range and guard against collation differences.
+        root = _prefix(slug, kind)
+        prefix = root + "a:"
+        rows = db.execute(
+            "SELECT value_json FROM main.control_plane_settings WHERE key>=? AND key<? "
+            "AND substr(key,1,?)=? ORDER BY key", (prefix, root+"b:", len(prefix), prefix))
+    else:
+        rows = db.execute("SELECT payload FROM project_entries WHERE project=? AND kind=? ORDER BY key_id",
+                          (slug, kind))
+    return [json.loads(r[0]) for r in rows.fetchall()]
+
+
 class Project:
     """Run each command inside one core write transaction. Keep task desks untouched."""
 
     def __init__(self, db, slug, config, now):
         self.db, self.slug, self.config, self.now = db, slug, config, now
-        db.execute(DDL)
-        # Serialize competing claims and callbacks on PostgreSQL, scoped to this project.
-        if db.in_transaction:
-            self.save("lock", "writer", 1)
+        # PostgreSQL's runtime role has DML only. Its existing writer transaction
+        # already takes the core advisory lock. Preserve legacy SQLite project data.
+        self.pg = getattr(db, "pg", None) is not None
+        if not self.pg:
+            db.execute(DDL)
 
     def get(self, kind, key):
-        row = self.db.execute(
-            "SELECT payload FROM project_entries WHERE project=? AND kind=? AND key_id=?",
-            (self.slug, kind, str(key))).fetchone()
+        if self.pg:
+            row = self.db.execute("SELECT value_json FROM main.control_plane_settings WHERE key=?",
+                                  (_prefix(self.slug, kind)+"a:"+str(key),)).fetchone()
+        else:
+            row = self.db.execute(
+                "SELECT payload FROM project_entries WHERE project=? AND kind=? AND key_id=?",
+                (self.slug, kind, str(key))).fetchone()
         return json.loads(row[0]) if row else None
 
     def rows(self, kind):
-        return [json.loads(row[0]) for row in self.db.execute(
-            "SELECT payload FROM project_entries WHERE project=? AND kind=? ORDER BY key_id",
-            (self.slug, kind)).fetchall()]
+        return entries(self.db, self.slug, kind)
 
     def save(self, kind, key, value):
+        if self.pg:
+            self.db.execute(
+                """INSERT INTO main.control_plane_settings(key,value_json,note,updated_by,updated_at)
+                   VALUES(?,?,?,'project_desk',?) ON CONFLICT(key) DO UPDATE SET
+                   value_json=excluded.value_json, updated_by=excluded.updated_by, updated_at=excluded.updated_at""",
+                (_prefix(self.slug, kind)+"a:"+str(key), json.dumps(value, ensure_ascii=False),
+                 f"{self.slug} {kind}", self.now))
+            return value
         self.db.execute(
             "INSERT INTO project_entries(project,kind,key_id,payload) VALUES(?,?,?,?) "
             "ON CONFLICT(project,kind,key_id) DO UPDATE SET payload=excluded.payload",
