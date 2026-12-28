@@ -1,5 +1,6 @@
 """Opt-in PR reconciliation. No GitHub network calls inside a database transaction."""
 from contextlib import contextmanager
+from datetime import datetime
 import logging
 import os
 import threading
@@ -9,7 +10,8 @@ import uuid
 from ..projects import PROJECTS
 from .errors import StoreError
 from .project import Project, require
-from .project_bridge import register_pull, record_review, next_command, mark_verified, task_issue
+from .project_bridge import (register_pull, record_review, next_command, mark_verified, task_issue,
+                             issue_status, validate_body)
 from .project_github import GitHub, snapshot
 
 LOG = logging.getLogger(__name__)
@@ -58,23 +60,75 @@ class Worker:
                     except Exception as exc:
                         LOG.warning("Project %s PR %s deferred (%s)", self.slug, number,
                                     exc.code if isinstance(exc, StoreError) else type(exc).__name__)
+                self.sync_issues()
             except Exception as exc:
                 LOG.warning("Project %s poll deferred (%s)", self.slug, type(exc).__name__)
 
-    def sync(self, n):
-        # Only one server replica may execute external writes for this PR.
+    @contextmanager
+    def lease(self, n):
+        # Only one server replica may execute external writes for this PR or issue.
         owner = uuid.uuid4().hex
         with self.transaction() as project:
             lease = project.get("worker", n)
-            if lease and lease["until"] > project.now:
-                return
-            project.save("worker", n, dict(owner=owner, until=project.now+300))
+            acquired = not lease or lease["until"] <= project.now
+            if acquired:
+                project.save("worker", n, dict(owner=owner, until=project.now+300))
+        if not acquired:
+            yield False
+            return
         try:
-            self._sync(n)
+            yield True
         finally:
             with self.transaction() as project:
                 if project.get("worker", n)["owner"] == owner:
                     project.save("worker", n, dict(owner=owner, until=0))
+
+    def sync(self, n):
+        with self.lease(n) as acquired:
+            if acquired:
+                self._sync(n)
+
+    def sync_issues(self):
+        with self.transaction() as project:
+            last = {m["id"]: m["status"] for m in project.rows("issue_sync")}
+            pending = [t for t in project.rows("task") if t.get("proposal")
+                       and last.get(t["id"]) != issue_status(project, t)]
+        for t in pending:
+            if self.stop.is_set():
+                return
+            try:
+                with self.lease(t["id"]) as acquired:
+                    if not acquired:
+                        continue
+                    with self.transaction() as project:
+                        task = project.get("task", t["id"])
+                        status = issue_status(project, task)
+                        if (project.get("issue_sync", t["id"]) or {}).get("status") == status:
+                            continue
+                    self.update_issue(task, status)
+            except Exception as exc:
+                LOG.warning("Project %s issue %s deferred (%s)", self.slug, t["issue"],
+                            exc.code if isinstance(exc, StoreError) else type(exc).__name__)
+
+    def update_issue(self, task, status):
+        path = f"issues/{task['issue']}"
+        issue = self.api(path)
+        marker = f"<!-- project:{self.slug}/{task['id']}@{task['revision']} -->"
+        text = issue.get("body") or ""
+        require("pull_request" not in issue and issue["number"] == task["issue"]
+                and (issue.get("performed_via_github_app") or {}).get("id") == self.api.app_id
+                and text.startswith(marker + "\n"), "wrong_issue")
+        start, end = "\n\n<!-- project-status -->\n", "\n<!-- /project-status -->"
+        require(text.count(start) == text.count(end) <= 1, "invalid_status_markers")
+        prefix, _, rest = text.partition(start)
+        previous, _, suffix = rest.partition(end)
+        require(start not in text or (end in rest and "\n" not in previous), "invalid_status_markers")
+        updated = prefix + start + "**Status** · " + status + end + suffix
+        if updated != text:
+            response = self.api(path, "PATCH", dict(body=updated))
+            require(response.get("body") == updated, "issue_sync_failed")
+        with self.transaction() as project:
+            project.save("issue_sync", task["id"], dict(id=task["id"], status=status))
 
     def _sync(self, n):
         api = self.api
@@ -105,17 +159,20 @@ class Worker:
         reviews = api(f"pulls/{n}/reviews?per_page=100")
         require(len(reviews) < 100, "incomplete_review_history")
         latest = {}
-        for review in sorted(reviews, key=lambda r: r["id"]):
+        for review in sorted(reviews, key=lambda r: (r.get("submitted_at") or "", r["id"])):
             if review["state"] in ("APPROVED", "DISMISSED", "CHANGES_REQUESTED"):
-                latest[review["user"]["id"]] = review
+                submitted = int(datetime.fromisoformat(review["submitted_at"].replace("Z", "+00:00")).timestamp())
+                latest[review["user"]["id"]] = dict(review, submitted=submitted)
         with self.transaction() as project:
             p = project.get("pr", n)
             require(p["sha"] == head, "stale_revision")
+            validate_body(project, pr, p["spec"])
             for uid, r in latest.items():
                 if uid == p["author"] or r["commit_id"] != head:
                     continue
                 m = project.get("member", uid)
                 if r["state"] == "DISMISSED" or (m and m["role"] == "reviewer" and
+                        max(p["registered"], m["joined"]) <= r["submitted"] < m["expires"] and
                         m["expires"] > project.now and (r.get("body") or "").strip()):
                     record_review(project, n, r)
             p = project.get("pr", n)
@@ -128,9 +185,6 @@ class Worker:
                         and r["commit_id"] == head, "review_required")
             cmd = next_command(project, n)
             receipt = project.get("dispatch", n)
-            if p["kind"] == "implementation":
-                task = project.get("task", p["task"])
-                require((pr.get("body") or "").strip() == f"Closes #{task['issue']}", "wrong_issue")
             if cmd["action"] == "validate_specification":
                 project.verify(n, head, True)
                 return

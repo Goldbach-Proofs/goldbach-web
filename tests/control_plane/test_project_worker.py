@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -36,7 +37,8 @@ class API:
         self.file = dict(status="added", filename=path, sha=tree)
 
     def approve(self):
-        self.reviews.append(dict(id=10, user=dict(id=3), commit_id=self.head, body="verified", state="APPROVED"))
+        self.reviews.append(dict(id=10, user=dict(id=3), commit_id=self.head, body="verified", state="APPROVED",
+                                 submitted_at=datetime.now(timezone.utc).isoformat()))
 
     def __call__(self, path, method="GET", data=None):
         n = self.pr["number"]
@@ -117,10 +119,21 @@ class WorkerTest(unittest.TestCase):
         w.sync(10)
         self.assertEqual(len(api.issues), 1)
         self.assertIn(self.source, api.issues[0]["body"])
+        w.sync_issues()
+        self.assertIn("Ready to claim", api.issues[0]["body"])
+        api.issues[0]["body"] += "\nHuman notes"
         with w.transaction() as p:
             task = p.claim(2, "T000001")
+        w.sync_issues()
+        self.assertIn("Claimed by `Member-2`", api.issues[0]["body"])
+        self.assertNotIn("Ready to claim", api.issues[0]["body"])
+        writes = len(api.actions)
+        w.sync_issues()
+        self.assertEqual(writes, len(api.actions))
         api.prepare(11, 2, task["directory"]+"Basic.lean", {}, "Closes #20")
         w.submit(2, 11)
+        w.sync_issues()
+        self.assertIn("Implementation in #11", api.issues[0]["body"])
         with w.transaction() as p:
             self.assertEqual(p.work(3)["approved_task"]["revision"], task["revision"])
         w.sync(11)
@@ -132,6 +145,10 @@ class WorkerTest(unittest.TestCase):
         w.sync(11)
         w.sync(11)
         self.assertEqual(api.issues[0]["state"], "closed")
+        w.sync_issues()
+        self.assertIn("Merged in #11", api.issues[0]["body"])
+        self.assertTrue(api.issues[0]["body"].endswith("\nHuman notes"))
+        self.assertEqual(api.issues[0]["body"].count("<!-- project-status -->"), 1)
         with w.transaction() as p:
             self.assertEqual(p.get("task", "T000001")["state"], "done")
             self.assertEqual(len(p.rows("credit")), 4)
@@ -149,6 +166,43 @@ class WorkerTest(unittest.TestCase):
         with w.transaction() as p:
             self.assertEqual(p.get("pr", 10)["state"], "outdated")
         self.assertFalse(api.actions)
+
+    def test_approval_must_follow_registration_and_body_is_rechecked(self):
+        w, api = self.worker, self.api
+        w.submit(1, 10)
+        api.approve()
+        api.reviews[0]["submitted_at"] = "2020-01-01T00:00:00Z"
+        w.sync(10)
+        with w.transaction() as p:
+            self.assertEqual(p.get("pr", 10)["state"], "review")
+        api.approve()
+        api.reviews[-1]["id"] = 9
+        w.sync(10)
+        with w.transaction() as p:
+            self.assertEqual(p.get("pr", 10)["state"], "verified")
+        api.pr["body"] = "Closes #999"
+        with self.assertRaises(StoreError):
+            w.sync(10)
+        self.assertFalse(api.actions)
+
+    def test_expired_claim_and_foreign_issue(self):
+        w, api = self.worker, self.api
+        w.submit(1, 10)
+        api.approve()
+        w.sync(10)
+        w.sync(10)
+        with w.transaction() as p:
+            task = p.claim(2, "T000001")
+        w.sync_issues()
+        self.assertIn("Claimed by", api.issues[0]["body"])
+        with patch("deploy.web.control_plane.project_worker.time.time", return_value=task["until"]+1):
+            w.sync_issues()
+            self.assertIn("Ready to claim", api.issues[0]["body"])
+        api.issues[0]["performed_via_github_app"] = dict(id=9000)
+        writes = len(api.actions)
+        with self.assertRaises(StoreError):
+            w.update_issue(task, "Claimed by someone else")
+        self.assertEqual(len(api.actions), writes)
 
     def test_preview_off(self):
         with patch.dict("os.environ", GOLDBACH_PROJECT_WORKER_ORIGIN="https://staging.goldbach.tech"):

@@ -149,6 +149,32 @@ class ProjectTest(unittest.TestCase):
                 self.assertIn(role, render_join_guide(None, "liuxiv", lang))
             self.assertNotIn("project join", render_home_prompt(None, "langlands", lang))
 
+    def test_rejoin_to_revise_and_first_valid_approval(self):
+        from deploy.web.control_plane.project_bridge import record_review
+        self.roles()
+        p = self.p
+        p.register(5, "a"*40, 1, self.path, self.spec)
+        p.now += LEASE + 1
+        self.assertEqual(p.join(4, "Other")["role"], "architect")
+        self.assertEqual(p.join(1, "Person-1")["role"], "architect")
+        p.join(2, "Person-2")
+        p.join(3, "Person-3")
+        reviewers = [3]
+        for uid in range(5, 15):
+            if p.join(uid, f"Person-{uid}")["role"] == "reviewer":
+                reviewers.append(uid)
+                break
+        self.assertEqual(len(reviewers), 2)
+        approval = dict(id=17, user=dict(id=3), commit_id="a"*40, body="checked", submitted=100, state="APPROVED")
+        record_review(p, 5, approval)
+        record_review(p, 5, dict(approval, user=dict(id=reviewers[1]), submitted=105, id=12))
+        record_review(p, 5, dict(approval, state="DISMISSED"))
+        self.assertEqual(p.get("pr", 5)["state"], "ci")
+        record_review(p, 5, dict(approval, submitted=110, id=18))
+        p.verify(5, "a"*40, True)
+        p.merged(5, "a"*40, 7)
+        self.assertEqual({c["uid"] for c in p.rows("credit")}, {1, reviewers[1]})
+
     def test_identity_and_concurrent_join(self):
         def join(i):
             with self.store._tx():
