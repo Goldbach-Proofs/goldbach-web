@@ -82,6 +82,28 @@ class ProjectTest(unittest.TestCase):
         with self.assertRaises(StoreError):
             p.renew(2)
 
+    def test_architect_numbering_is_stable_and_separates_pending_work(self):
+        self.roles()
+        p = self.p
+        for uid in range(4, 24):
+            if p.join(uid, f"User-{uid}")["role"] == "architect":
+                break
+        first = p.work(1)
+        other = p.work(uid)
+        self.assertEqual(first["path"], self.path[0])
+        self.assertEqual(first, p.work(1))
+        self.assertEqual(other["template"]["id"], "T000002")
+        with self.assertRaisesRegex(StoreError, "reserved proposal"):
+            p.register(5, "a"*40, uid, self.path, self.spec)
+        p.register(5, "a"*40, 1, self.path, self.spec)
+        self.assertEqual(p.work(1)["template"]["id"], "T000003")
+        self.assertEqual(p.work(uid)["pending"][0]["goal"], self.spec["goal"])
+        p.review(5, "a"*40, 3, "changes", "clarify assumptions")
+        revise = p.work(1)
+        self.assertEqual(revise["action"], "revise")
+        self.assertEqual(revise["revise_pr"], 5)
+        self.assertEqual(revise["template"], self.spec)
+
     def test_public_progress(self):
         self.publish()
         p = self.p
