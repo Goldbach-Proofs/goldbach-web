@@ -10,7 +10,7 @@ import re
 from collections.abc import Callable
 
 from ..errors import StoreError
-from . import desks, exchange, general, hard_flags, ratings, submissions, tasks, tokens
+from . import desks, exchange, general, hard_flags, projects, ratings, submissions, tasks, tokens
 from .request import Request
 
 _EXACT: dict[str, dict[str, Callable[[Request], None]]] = {
@@ -71,6 +71,7 @@ _EXACT: dict[str, dict[str, Callable[[Request], None]]] = {
 
 _PATTERNS: dict[str, tuple[tuple[re.Pattern[str], Callable[..., None]], ...]] = {
     "GET": (
+        (re.compile(r"/api/v1/projects/([a-z0-9-]+)"), projects.overview),
         (re.compile(r"(?s:/api/v1/console/.*)"), general.console_view),
         (re.compile(r"/api/v1/desks/([^/]+)"), desks.get_desk),
         (re.compile(r"/api/v1/tasks/([^/]+)"), tasks.get_task),
@@ -81,6 +82,7 @@ _PATTERNS: dict[str, tuple[tuple[re.Pattern[str], Callable[..., None]], ...]] = 
         (re.compile(r"/api/v1/tasks/([^/]+)/rating"), ratings.get_rating),
     ),
     "POST": (
+        (re.compile(r"/api/v1/projects/([a-z0-9-]+)/(join|work|heartbeat|claim|submit)"), projects.participant),
         (re.compile(r"/api/v1/tasks/([^/]+)/move"), tasks.move_task),
         (re.compile(r"/api/v1/tasks/([^/]+)/visibility"), tasks.change_visibility),
         (re.compile(r"/api/v1/tasks/([^/]+)/delete"), tasks.delete_task),

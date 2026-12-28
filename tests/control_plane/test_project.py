@@ -1,0 +1,250 @@
+import concurrent.futures
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+from deploy.web.control_plane.errors import StoreError
+from deploy.web.control_plane.project import Project, LEASE
+from deploy.web.control_plane.routes import projects
+from deploy.web.control_plane.store import PlatformStore
+from deploy.web.projects import PROJECTS
+from deploy.web.prompts import render_join_guide, render_home_prompt
+
+
+class ProjectTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = PlatformStore(tmp.name)
+        self.addCleanup(self.store.close)
+        self.cfg = PROJECTS["liuxiv"]
+        self.p = Project(self.store._conn, "liuxiv", self.cfg, 100)
+        self.spec = dict(kind="proposal", id="T000001", dependencies=[], goal="prove", location="25.1",
+                         source=self.cfg["papers"][0]["url"], acceptance="all cases")
+        self.path = ["research/projects/liuxiv/tasks/T000001.json"]
+
+    def roles(self):
+        for i, role in enumerate(("architect", "developer", "reviewer"), 1):
+            self.assertEqual(self.p.join(i, f"Person-{i}")["role"], role)
+
+    def publish(self):
+        self.roles()
+        p = self.p
+        p.register(5, "a"*40, 1, self.path, self.spec)
+        with self.assertRaises(StoreError):
+            p.verify(5, "a"*40, True)
+        with self.assertRaises(StoreError):
+            p.review(5, "a"*40, 1, "approve", "self")
+        p.review(5, "a"*40, 3, "approve", "checked source")
+        p.verify(5, "a"*40, True)
+        p.merged(5, "a"*40, 7)
+        self.assertEqual(p.work(2)["action"], "claim")
+
+    def test_full_cycle(self):
+        self.publish()
+        p = self.p
+        t = p.claim(2, "T000001")
+        with self.assertRaises(StoreError):
+            p.claim(2, "T000001")
+        spec = dict(kind="implementation", id=t["id"], revision=t["revision"])
+        for bad in ("../Test.lean", "A.txt", "File.lean/B.lean", "A.lean/../B.lean"):
+            with self.assertRaises(StoreError):
+                p.register(8, "b"*40, 2, [t["directory"]+bad], spec)
+        files = [t["directory"] + "Test.lean"]
+        with self.assertRaises(StoreError):
+            p.register(8, "b"*40, 2, files, dict(spec, revision="0"*40))
+        p.register(8, "b"*40, 2, files, spec)
+        p.review(8, "b"*40, 3, "approve", "checked")
+        p.register(8, "c"*40, 2, files, spec)
+        for sha in ("b"*40, "c"*40):
+            with self.assertRaises(StoreError):
+                p.verify(8, sha, True)
+        p.review(8, "c"*40, 3, "changes", "missing case")
+        with self.assertRaises(StoreError):
+            p.verify(8, "c"*40, True)
+        p.register(8, "d"*40, 2, files, spec)
+        p.review(8, "d"*40, 3, "approve", "all cases")
+        p.verify(8, "d"*40, True)
+        for _ in range(2):
+            p.merged(8, "d"*40, 7)
+        self.assertEqual(p.get("task", t["id"])["state"], "done")
+        self.assertEqual(sum(c["points"] for c in p.rows("credit")), 4)
+
+    def test_dependencies_and_expiry(self):
+        self.publish()
+        p = self.p
+        self.assertFalse(p.ready(dict(state="published", dependencies=["T000001"])))
+        t = p.claim(2, "T000001")
+        p.now += LEASE + 1
+        self.assertTrue(p.ready(t))
+        with self.assertRaises(StoreError):
+            p.renew(2)
+
+    def test_public_progress(self):
+        self.publish()
+        p = self.p
+        p.register(9, "b"*40, 1, [self.path[0].replace("T000001", "T000002")],
+                   dict(self.spec, id="T000002", dependencies=["T000001"]))
+        self.assertEqual(projects.progress(self.store, p.slug, 100)[1]["state"], "review")
+        p.review(9, "b"*40, 3, "approve", "private evidence")
+        p.verify(9, "b"*40, True)
+        p.merged(9, "b"*40, 10)
+        p.claim(2, "T000001")
+        rows = projects.progress(self.store, p.slug, 100)
+        self.assertEqual([r["state"] for r in rows], ["claimed", "blocked"])
+        self.assertEqual(rows[1]["waiting"], ["T000001"])
+        self.assertNotIn("owner", rows[0])
+        self.assertNotIn("private evidence", str(rows))
+        self.assertEqual(projects.progress(self.store, p.slug, 100+LEASE)[0]["state"], "ready")
+        self.assertFalse(projects.progress(self.store, "other", 100))
+
+    def test_wallet_and_retry(self):
+        from deploy.web.desk.scoring import ScoringMixin
+        with sqlite3.connect(":memory:", isolation_level=None) as db:
+            schema = Path(__file__).resolve().parents[1] / "fixtures" / "core-staging-schema.sql"
+            db.executescript(schema.read_text(encoding="utf-8"))
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("INSERT INTO desks(slug,title_zh,title_en,created_at) VALUES ('liuxiv','','',1)")
+            db.execute("BEGIN IMMEDIATE")
+            self.p = p = Project(db, "liuxiv", dict(self.cfg, phase="active"), 100)
+            self.publish()
+            db.commit()
+            self.assertEqual(len(ScoringMixin()._site_credits(db, 100, 1).fetchall()), 1)
+            self.assertEqual(len(ScoringMixin()._site_credits(db, 100, 3).fetchall()), 1)
+            with self.assertRaises(StoreError):
+                p.merged(5, "a"*40, 7)
+            db.execute("BEGIN IMMEDIATE")
+            t = p.claim(2, "T000001")
+            p.register(8, "b"*40, 2, [t["directory"]+"Main.lean"],
+                       dict(kind="implementation", id=t["id"], revision=t["revision"]))
+            p.review(8, "b"*40, 3, "approve", "checked")
+            p.verify(8, "b"*40, True)
+            db.commit()
+            db.execute("""CREATE TRIGGER interrupt_award BEFORE INSERT ON point_adjustments
+                        WHEN NEW.github_uid=3 BEGIN SELECT RAISE(ABORT, 'offline'); END""")
+            with self.assertRaises(sqlite3.IntegrityError), db:
+                db.execute("BEGIN IMMEDIATE")
+                p.merged(8, "b"*40, 7)
+            self.assertEqual(p.get("pr", 8)["state"], "verified")
+            self.assertFalse(p.get("credit", "8/2"))
+            self.assertFalse(ScoringMixin()._site_credits(db, 100, 2).fetchall())
+            db.execute("DROP TRIGGER interrupt_award")
+            for _ in range(2):
+                db.execute("BEGIN IMMEDIATE")
+                p.merged(8, "b"*40, 7)
+                db.commit()
+            self.assertEqual(db.execute("SELECT desk,github_uid,points FROM point_adjustments ORDER BY id").fetchall(),
+                             [("liuxiv", i, 1) for i in [1, 3, 2, 3]])
+            self.assertTrue(all(c["settled"] for c in p.rows("credit")))
+
+    def test_isolation(self):
+        self.roles()
+        other = Project(self.store._conn, "second", self.cfg, 100)
+        self.assertEqual(other.rows("member"), [])
+        for lang in ("en", "zh"):
+            self.assertIn("project join liuxiv", render_home_prompt(None, "liuxiv", lang))
+            for role in self.cfg["weights"]:
+                self.assertIn(role, render_join_guide(None, "liuxiv", lang))
+            self.assertNotIn("project join", render_home_prompt(None, "langlands", lang))
+
+    def test_rejoin_to_revise_and_first_valid_approval(self):
+        from deploy.web.control_plane.project_bridge import record_review
+        self.roles()
+        p = self.p
+        p.register(5, "a"*40, 1, self.path, self.spec)
+        p.now += LEASE + 1
+        self.assertEqual(p.join(4, "Other")["role"], "architect")
+        self.assertEqual(p.join(1, "Person-1")["role"], "architect")
+        p.join(2, "Person-2")
+        p.join(3, "Person-3")
+        reviewers = [3]
+        for uid in range(5, 15):
+            if p.join(uid, f"Person-{uid}")["role"] == "reviewer":
+                reviewers.append(uid)
+                break
+        self.assertEqual(len(reviewers), 2)
+        approval = dict(id=17, user=dict(id=3), commit_id="a"*40, body="checked", submitted=100, state="APPROVED")
+        record_review(p, 5, approval)
+        record_review(p, 5, dict(approval, user=dict(id=reviewers[1]), submitted=105, id=12))
+        record_review(p, 5, dict(approval, state="DISMISSED"))
+        self.assertEqual(p.get("pr", 5)["state"], "ci")
+        record_review(p, 5, dict(approval, submitted=110, id=18))
+        p.verify(5, "a"*40, True)
+        p.merged(5, "a"*40, 7)
+        self.assertEqual({c["uid"] for c in p.rows("credit")}, {1, reviewers[1]})
+
+    def test_identity_and_concurrent_join(self):
+        def join(i):
+            with self.store._tx():
+                return self.p.join(42, "Agent")
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            responses = list(pool.map(join, range(8)))
+        self.assertEqual(len(self.p.rows("member")), 1)
+        self.assertTrue(all(r == responses[0] for r in responses))
+        req = Mock(store=self.store)
+        req.read_json.return_value = {"role": "reviewer"}
+        req.plane._authenticate_hard_flag_user.return_value = {"github_uid": 42, "handle": "Agent"}
+        with self.assertRaises(StoreError):
+            projects.participant(req, "liuxiv", "join")
+        req.read_json.return_value = {}
+        projects.participant(req, "liuxiv", "join")
+        self.assertEqual(req.send_json.call_args.args[1]["role"], "architect")
+        with self.assertRaises(StoreError):
+            projects.participant(req, "goldbach", "join")
+
+    def test_github_bridge(self):
+        import json
+        from deploy.web.control_plane.project_bridge import (
+            register_pull, record_review, next_command, mark_verified, task_issue,
+        )
+        p = self.p
+        self.roles()
+        repo = {"full_name": self.cfg["repository"]}
+        proposal = dict(number=5, head=dict(sha="a"*40), user=dict(id=1), state="open",
+                        draft=False, base=dict(repo=repo, ref="main"), changed_files=1)
+        file = dict(filename=self.path[0], mode="100644", status="added")
+        review = dict(id=42, user=dict(id=3), commit_id="a"*40, state="APPROVED", body="Checked criteria")
+        for mode in ("120000", "100755"):
+            with self.assertRaises(StoreError):
+                register_pull(p, proposal, [dict(file, mode=mode)], self.spec)
+        register_pull(p, proposal, [file], self.spec)
+        record_review(p, 5, dict(review, id=41, state="DISMISSED"))
+        self.assertIsNone(record_review(p, 5, dict(review, id=41)))
+        self.assertIsNone(record_review(p, 5, dict(review, state="COMMENTED")))
+        with self.assertRaises(StoreError):
+            next_command(p, 5)
+        record_review(p, 5, review)
+        self.assertEqual(next_command(p, 5)["action"], "validate_specification")
+        p.verify(5, "a"*40, True)
+        with self.assertRaises(StoreError):
+            task_issue(p, 5, dict(proposal, merged=False))
+        announcement = task_issue(p, 5, dict(proposal, merged=True))
+        self.assertIn(self.spec["source"], announcement["body"])
+        self.assertIn(self.spec["acceptance"], announcement["body"])
+        p.merged(5, "a"*40, 7)
+        t = p.claim(2, "T000001")
+        pr = dict(proposal, number=9, head=dict(sha="b"*40), user=dict(id=2), body="Closes #7")
+        src = dict(file, filename=t["directory"]+"Basic.lean")
+        spec = dict(kind="implementation", id=t["id"], revision=t["revision"])
+        with self.assertRaises(StoreError):
+            register_pull(p, dict(pr, body="Closes #8"), [src], spec)
+        register_pull(p, pr, [src], spec)
+        approval = dict(review, id=43, commit_id="b"*40)
+        record_review(p, 9, approval)
+        record_review(p, 9, dict(approval, state="DISMISSED"))
+        with self.assertRaises(StoreError):
+            next_command(p, 9)
+        self.assertIsNone(record_review(p, 9, approval))
+        record_review(p, 9, dict(approval, id=44))
+        command = next_command(p, 9)
+        self.assertEqual(json.loads(command["check"]["external_id"])["review"], 44)
+        self.assertEqual(command["inputs"]["directory"], t["directory"])
+        run = dict(id=17, event="workflow_dispatch", repository=repo, head_branch="main", head_sha="base",
+                   path=".github/workflows/project-desk.yml", display_title="Project PR 9 at "+"b"*40,
+                   status="completed", conclusion="success")
+        with self.assertRaises(StoreError):
+            mark_verified(p, 9, "b"*40, run, 99, "base")
+        mark_verified(p, 9, "b"*40, run, 17, "base")
+        self.assertEqual(next_command(p, 9)["action"], "merge")

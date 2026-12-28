@@ -135,6 +135,9 @@ REUSE_EN = "Do not skip hard problems. Aim to solve the full statement. Use gold
 
 def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
     """Render the single copyable prompt shown on the main desk and every conjecture sub-desk."""
+    from .projects import PROJECTS, project_prompt
+    if slug in PROJECTS:
+        return project_prompt(slug, lang, full=False)
     site_url = normalize_site(site)
     url = guide_url(site, slug, lang)
     imports_url = verified_imports_url(site)
@@ -276,6 +279,9 @@ def _skill_summaries(skills, lang: str) -> str:
 
 def render_join_guide(site: str | None, slug: str, lang: str, problem_meta: dict | None = None) -> str:
     """Render the complete /join-zh.txt, /join.txt, or /problems/<slug>/join*.txt guide."""
+    from .projects import PROJECTS, project_prompt
+    if slug in PROJECTS:
+        return project_prompt(slug, lang, full=True)
     flag = problem_flag(slug)
     listing = _selection_command(slug)
     site_url = normalize_site(site)
