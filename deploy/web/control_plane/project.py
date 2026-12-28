@@ -28,6 +28,9 @@ class Project:
     def __init__(self, db, slug, config, now):
         self.db, self.slug, self.config, self.now = db, slug, config, now
         db.execute(DDL)
+        # Serialize competing claims and callbacks on PostgreSQL, scoped to this project.
+        if db.in_transaction:
+            self.save("lock", "writer", 1)
 
     def get(self, kind, key):
         row = self.db.execute(
@@ -62,13 +65,19 @@ class Project:
         active = [m["role"] for m in members if m["expires"] > self.now]
         weights = self.config["weights"]
         role = min(weights, key=lambda r: active.count(r) / weights[r])
+        # Keep the original developer available for fixes while a PR is outstanding.
+        for task in self.rows("task"):
+            if task.get("owner") == uid and task["state"] == "claimed" and task.get("delivery"):
+                role = "developer"
+                task["until"] = self.now + LEASE
+                self.save("task", task["id"], task)
         name = handle.replace("-", "_")
         if not name[0].isalpha():
             name = "U" + name
         taken = {m["directory"].casefold() for m in members}
         if name.casefold() in taken:
             name += "__" + str(uid)
-        return self.save("member", uid, dict(uid=uid, role=role, expires=self.now + LEASE,
+        return self.save("member", uid, dict(uid=uid, handle=handle, role=role, expires=self.now + LEASE,
                          directory=old["directory"] if old else name))
 
     def work(self, uid):
@@ -76,20 +85,33 @@ class Project:
         role = m["role"]
         tasks = self.rows("task")
         result = dict(m, project=self.slug, phase=self.config["phase"],
+                      repository=self.config["repository"],
                       instructions=dict(zip(("zh", "en"), GUIDES[role])))
+        if role != "reviewer":
+            result["submit_after_each_push"] = f"goldbach-cli project submit {self.slug} <PR_NUMBER>"
+            result["pulls"] = [dict(pr=p["number"], state=p["state"], head=p["sha"])
+                               for p in self.rows("pr") if p["author"] == uid and p["state"] != "merged"]
         if role == "architect":
             result.update(action="propose", papers=self.config["papers"],
-                          path=f"research/projects/{self.slug}/tasks/")
+                          path=f"research/projects/{self.slug}/tasks/TNNNNNN.json",
+                          template=dict(kind="proposal", id="T000001", source=self.config["papers"][0]["url"],
+                                        location="", goal="", dependencies=[], acceptance=""),
+                          existing=[dict(id=t["id"], goal=t["goal"], state=t["state"],
+                                         dependencies=t["dependencies"], issue=t["issue"]) for t in tasks])
         elif role == "developer":
             mine = next((t for t in tasks if t.get("owner") == uid and t["state"] == "claimed"
                          and t["until"] > self.now), None)
             available = [t for t in tasks if self.ready(t)]
             result.update(action="implement" if mine else ("claim" if available else "wait"),
                           task=mine, ready=available[:20])
+            if mine:
+                result["required_pr_body"] = f"Closes #{mine['issue']}"
         else:
             pending = [p for p in self.rows("pr") if p["state"] == "review" and p["author"] != uid
                        and str(uid) not in p["reviews"]]
             result.update(action="review" if pending else "wait", pr=pending[0] if pending else None)
+            if pending and pending[0]["kind"] == "implementation":
+                result["approved_task"] = self.get("task", pending[0]["task"])
         return result
 
     def ready(self, t):
@@ -129,9 +151,9 @@ class Project:
         require(kind in ("proposal", "implementation"))
         if old:
             require((old["author"], old["kind"], old["task"]) == (uid, kind, task))
-            if old["sha"] == sha:
+            if old["sha"] == sha and old["state"] != "outdated":
                 return old
-            require(old["state"] != "merged" and sha not in old["history"], "stale_revision")
+            require(old["state"] not in ("closed", "merged") and sha not in old["history"], "stale_revision")
         t = self.get("task", task)
         if kind == "proposal":
             self.member(uid, "architect")
@@ -141,7 +163,8 @@ class Project:
             deps = spec.get("dependencies")
             require(isinstance(deps, list) and all(isinstance(d, str) and self.get("task", d)
                                                    for d in deps), "unknown_dependency")
-            require(not any(p["task"] == task and p["number"] != number for p in self.rows("pr")))
+            require(not any(p["task"] == task and p["number"] != number and p["state"] != "closed"
+                            for p in self.rows("pr")))
         else:
             self.member(uid, "developer")
             require(t and t["state"] == "claimed" and t["owner"] == uid and t["until"] > self.now)
@@ -150,13 +173,13 @@ class Project:
                                           r"[A-Za-z][A-Za-z0-9_]*\.lean", path) for path in files), "invalid_path")
             t["delivery"] = number
             self.save("task", task, t)
-        history = old["history"] + [old["sha"]] if old else []
+        history = old["history"] + ([old["sha"]] if old["sha"] != sha else []) if old else []
         return self.save("pr", number, dict(number=number, task=task, sha=sha, author=uid, kind=kind,
                          state="review", spec=spec, reviews={}, history=history, files=files))
 
     def review(self, number, sha, uid, decision, evidence):
         p = self.get("pr", number)
-        require(p and p["sha"] == sha and p["state"] in ("review", "changes", "ci"), "stale_revision")
+        require(p and p["sha"] == sha and p["state"] in ("review", "changes", "ci", "verified"), "stale_revision")
         require(uid != p["author"], "self_review")
         self.member(uid, "reviewer")
         require(decision in ("approve", "changes") and isinstance(evidence, str) and evidence.strip())
@@ -172,6 +195,8 @@ class Project:
         return self.save("pr", number, p)
 
     def merged(self, number, sha, issue):
+        live = self.config["phase"] == "active"
+        require(not live or self.db.in_transaction, "transaction_required")
         p = self.get("pr", number)
         require(p and p["sha"] == sha and p["state"] in ("verified", "merged"))
         if p["state"] == "merged":
@@ -186,6 +211,23 @@ class Project:
             t.update(state="done", files=p["files"])
         self.save("task", p["task"], t)
         for uid in (p["author"], int(next(iter(p["reviews"])))):
-            self.save("credit", f"{number}/{uid}", dict(uid=uid, pr=number, points=1))
+            role = "review" if uid != p["author"] else p["kind"]
+            if live:
+                self._award(p, uid, role)
+            self.save("credit", f"{number}/{uid}", dict(uid=uid, pr=number, points=1,
+                      role=role, settled=live, at=self.now))
         p["state"] = "merged"
         return self.save("pr", number, p)
+
+    def _award(self, pr, uid, role):
+        # Share the same core transaction and per-desk ID allocator as other awards.
+        # GitHub PR numbers are unrelated to the existing Lean run_id namespace.
+        try:
+            from ...proofmesh_receiver import insert_point_adjustment
+        except ImportError:
+            from proofmesh_receiver import insert_point_adjustment
+        member = self.get("member", uid)
+        require(member and member.get("handle"), "github_required")
+        reason = f"project:{self.slug}:{role}:{self.config['repository']}#{pr['number']}@{pr['sha']}"
+        insert_point_adjustment(self.db, dict(desk=self.slug, gap=pr["task"]),
+                                member["handle"], uid, 1, reason, None, self.now)

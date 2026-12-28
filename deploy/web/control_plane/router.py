@@ -95,7 +95,10 @@ class ControlPlane:
             on_event_applied=self._handle_ci_v4_event_outcome,
             on_archived_applied=self._handle_ci_v4_archived_outcome,
         )
+        self.project_workers = {}
         if start_ci_v4_dispatcher:
+            from .project_worker import start_workers
+            self.project_workers = start_workers(store, self.public_origin)
             self.ci_v4_dispatcher.start()
 
     def dispatch_mode(self) -> str:
@@ -394,6 +397,10 @@ class ControlPlane:
 
     def close(self) -> None:
         # Drain any running dispatch and background refresh before allowing maintenance to copy the database.
+        for worker in self.project_workers.values():
+            worker.stop.set()
+        for worker in self.project_workers.values():
+            worker.thread.join()
         self.ci_v4_dispatcher.stop(timeout=None)
         stop_points_refresh = getattr(self.store, "_stop_scoring_points_refresh", None)
         if callable(stop_points_refresh):

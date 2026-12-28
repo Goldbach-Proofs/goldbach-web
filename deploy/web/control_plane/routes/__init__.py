@@ -82,7 +82,7 @@ _PATTERNS: dict[str, tuple[tuple[re.Pattern[str], Callable[..., None]], ...]] = 
         (re.compile(r"/api/v1/tasks/([^/]+)/rating"), ratings.get_rating),
     ),
     "POST": (
-        (re.compile(r"/api/v1/projects/([a-z0-9-]+)/(join|work|heartbeat|claim)"), projects.participant),
+        (re.compile(r"/api/v1/projects/([a-z0-9-]+)/(join|work|heartbeat|claim|submit)"), projects.participant),
         (re.compile(r"/api/v1/tasks/([^/]+)/move"), tasks.move_task),
         (re.compile(r"/api/v1/tasks/([^/]+)/visibility"), tasks.change_visibility),
         (re.compile(r"/api/v1/tasks/([^/]+)/delete"), tasks.delete_task),
