@@ -23,7 +23,8 @@ class ResearchTest(unittest.TestCase):
         from unittest.mock import Mock, patch
         from deploy.web import library
 
-        handler = Mock()
+        handler = Mock(headers={})
+        handler.public_conditional.side_effect = lambda body, mime, **kw: (200, body.decode(), mime)
         handler.reply.side_effect = lambda status, data, mime, **kw: (status, data.decode(), mime)
 
         def get(path):
@@ -60,3 +61,24 @@ class ResearchTest(unittest.TestCase):
             for path in ("/research/entry-en", "/llms.txt", "/llms-full.txt", "/research/index.json"):
                 self.assertNotIn("Result 0", get(path))
             self.assertEqual(index.respond(handler, "/papers/30")[0], 404)
+
+    def test_bandwidth_and_session_boundaries(self):
+        import gzip
+        from unittest.mock import Mock, patch
+        from deploy.web import library
+
+        handler = Mock(headers={"Accept-Encoding": "gzip"})
+        rows = [dict(id="1", title="Public", abstract="x" * 2000)]
+        with patch.object(library, "public", return_value={"papers": rows}):
+            index.respond(handler, "/papers")
+            args, opts = handler.public_conditional.call_args
+            self.assertEqual(opts["cache"], "public, no-cache")
+            self.assertTrue(opts["vary"])
+            self.assertEqual(gzip.decompress(args[0]).count(b"x" * 2000), 1)
+            handler.headers.update({"Cookie": "a=b", "Accept-Encoding": "gzip;q=0"})
+            index.respond(handler, "/papers")
+            opts = handler.public_conditional.call_args.kwargs
+            self.assertEqual(opts["cache"], "private, no-cache")
+            self.assertIsNone(opts["encoding"])
+            index.respond(handler, "/research/entry-en")
+            self.assertEqual(handler.reply.call_args.kwargs["cache"], "no-store")

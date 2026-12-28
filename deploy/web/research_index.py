@@ -1,5 +1,7 @@
 """Public, script-free views of the published research catalogue."""
+import gzip
 import json
+from functools import lru_cache
 import re
 from html import escape
 from urllib.parse import urlsplit
@@ -57,7 +59,7 @@ def rating(p, en):
             "社区管理员评级（不代表同行评审或获奖）：") + p["grade"]
 
 
-def work(p, base):
+def work(p, base, *, detail=False):
     source = p["source"]
     kind = {"arxiv": "ScholarlyArticle", "hexagon": "ScholarlyArticle",
             "github": "SoftwareSourceCode"}.get(source, "CreativeWork")
@@ -67,7 +69,7 @@ def work(p, base):
         return {"@type": "Thing" if name.startswith("@") or name.endswith(" contributors")
                 or name == "Anon." else "Person", "name": name}
     fields = {"@type": kind, "url": base + "/" + p["id"], "headline": p["title"],
-              "abstract": p["abstract"], "author": [author(a) for a in p["authors"]],
+              "abstract": p["abstract"] if detail else None, "author": [author(a) for a in p["authors"]],
               "datePublished": p["date"], "sameAs": p["original"], "version": p["version"],
               "isPartOf": {"@type": "CollectionPage", "url": base},
               "identifier": [{"@type": "PropertyValue", "propertyID": k, "value": v}
@@ -92,7 +94,7 @@ def page(rows, item, en, *, fragment=False):
     meta = ""
     body = ""
     if item:
-        schema = {"@context": "https://schema.org", **work(item, base)}
+        schema = {"@context": "https://schema.org", **work(item, base, detail=True)}
         if schema["@type"] == "ScholarlyArticle":
             for key, value in [("title", title), ("pdf_url", item["pdf"]), ("doi", item["doi"]),
                                ("arxiv_id", item["external_id"] if item["source"] == "arxiv" else ""), ("publication_date", item["date"]),
@@ -122,7 +124,7 @@ def page(rows, item, en, *, fragment=False):
         elif p["original"]:
             body += f'<a href="{escape(p["original"])}">{tr("原文", "Original")}</a>'
         body += "</article>"
-    structured = json.dumps(schema, ensure_ascii=False).replace("<", r"\u003c")
+    structured = json.dumps(schema, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
     content = f"""<nav><a href="/?lang={lang}">Goldbach Proofs</a>　<a href="{base}">{heading}</a>　
 <a href="{SITE}{tr('/en','')}/papers{suffix}">{tr('English','中文')}</a></nav>
 <main><small>GOLDBACH PROOFS　/　RESEARCH</small><h1>{escape(title)}</h1><p>{intro}</p>{body}</main>
@@ -154,11 +156,31 @@ article p{{white-space:pre-wrap}}footer{{padding-bottom:3rem}}small{{letter-spac
 <body>{content}</body></html>"""
 
 
+@lru_cache(maxsize=8)
+def compressed_catalogue(body):
+    return gzip.compress(body, compresslevel=6, mtime=0)
+
+
 def respond(handler, path):
     from . import library
+    from .board import accepts_gzip
 
     def send(data, mime="text/plain"):
-        return handler.reply(200, data.encode(), mime, cache="no-store")
+        body = data.encode()
+        # SSI needs an unconditional, uncompressed fragment even on a client cache hit.
+        if path.startswith("/research/entry-"):
+            return handler.reply(200, body, mime, cache="no-store")
+        headers = handler.headers
+        cache = ("private, no-cache" if headers.get("Cookie") or headers.get("Authorization")
+                 else "public, no-cache")
+        encoding = None
+        if len(body) >= 1024 and accepts_gzip(headers.get("Accept-Encoding", "")):
+            encoding = "gzip"
+            if path in {"/papers", "/en/papers", "/research/index.json", "/llms-full.txt", "/sitemap.xml"}:
+                body = compressed_catalogue(body)
+            else:
+                body = gzip.compress(body, compresslevel=5, mtime=0)
+        return handler.public_conditional(body, mime, encoding=encoding, cache=cache, vary=True)
 
     if path == "/robots.txt":
         return send(f"User-agent: *\nAllow: /\nSitemap: {SITE}/sitemap.xml\n")
@@ -172,7 +194,7 @@ def respond(handler, path):
         return send(f"# Goldbach Proofs\n\nResearch catalogue: {SITE}/en/papers\nCredit the listed authors and cite original works alongside catalogue links.\n\n" +
                     "\n\n".join(markdown(p) if "-full" in path else f'- [{p["title"]}]({p["permalink"]}.md)' for p in rows))
     if path == "/research/index.json":
-        return send(json.dumps(rows, ensure_ascii=False), "application/json")
+        return send(json.dumps(rows, ensure_ascii=False, separators=(",", ":")), "application/json")
     if path.startswith("/research/entry-"):
         return send(page(rows, None, path.endswith("-en"), fragment=True), "text/html")
     ident, _, ext = path.split("/")[-1].partition(".")
@@ -180,7 +202,7 @@ def respond(handler, path):
     if ident != "papers" and not item:
         return handler.reply(404, b"Not found", "text/plain")
     if ext == "json":
-        return send(json.dumps(item, ensure_ascii=False), "application/json")
+        return send(json.dumps(item, ensure_ascii=False, separators=(",", ":")), "application/json")
     if ext == "md":
         return send(markdown(item), "text/markdown")
     if ext == "bib":
