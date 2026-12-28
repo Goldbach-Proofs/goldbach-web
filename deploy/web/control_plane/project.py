@@ -115,6 +115,22 @@ class Project:
         return self.save("member", uid, dict(uid=uid, handle=handle, role=role, joined=self.now, expires=self.now + LEASE,
                          directory=old["directory"] if old else name))
 
+    def proposal_id(self, uid):
+        """Reserve a stable draft number inside the same transaction as work()."""
+        draft = self.get("draft", uid)
+        if draft:
+            return draft
+        serial = self.get("serial", "proposal") or 0
+        used = {r["task"] for r in self.rows("pr")}
+        while True:
+            serial += 1
+            task = f"T{serial:06d}"
+            if task not in used and not self.get("task", task) and not self.get("reserved", task):
+                break
+        self.save("serial", "proposal", serial)
+        self.save("reserved", task, uid)
+        return self.save("draft", uid, task)
+
     def work(self, uid):
         m = self.member(uid)
         role = m["role"]
@@ -127,12 +143,22 @@ class Project:
             result["pulls"] = [dict(pr=p["number"], state=p["state"], head=p["sha"])
                                for p in self.rows("pr") if p["author"] == uid and p["state"] != "merged"]
         if role == "architect":
-            result.update(action="propose", papers=self.config["papers"],
-                          path=f"research/projects/{self.slug}/tasks/TNNNNNN.json",
-                          template=dict(kind="proposal", id="T000001", source=self.config["papers"][0]["url"],
-                                        location="", goal="", dependencies=[], acceptance=""),
+            proposals = [r for r in self.rows("pr") if r["kind"] == "proposal"
+                         and r["state"] not in ("merged", "closed")]
+            mine = next((r for r in proposals if r["author"] == uid
+                         and r["state"] in ("changes", "outdated", "failed")), None)
+            task = mine["task"] if mine else self.proposal_id(uid)
+            result.update(action="revise" if mine else "propose", papers=self.config["papers"],
+                          path=f"research/projects/{self.slug}/tasks/{task}.json",
+                          template=mine["spec"] if mine else dict(kind="proposal", id=task,
+                                        source=self.config["papers"][0]["url"], location="",
+                                        goal="", dependencies=[], acceptance=""),
+                          pending=[dict(id=r["task"], goal=r["spec"]["goal"], pr=r["number"],
+                                        state=r["state"]) for r in proposals],
                           existing=[dict(id=t["id"], goal=t["goal"], state=t["state"],
                                          dependencies=t["dependencies"], issue=t["issue"]) for t in tasks])
+            if mine:
+                result["revise_pr"] = mine["number"]
         elif role == "developer":
             mine = next((t for t in tasks if t.get("owner") == uid and t["state"] == "claimed"
                          and t["until"] > self.now), None)
@@ -192,6 +218,7 @@ class Project:
         t = self.get("task", task)
         if kind == "proposal":
             self.member(uid, "architect")
+            require(self.get("reserved", task) in (None, uid), "reserved_proposal")
             require(not t and files == [f"research/projects/{self.slug}/tasks/{task}.json"])
             require(spec.get("source") in [p["url"] for p in self.config["papers"]])
             require(all(isinstance(spec.get(k), str) and spec[k].strip() for k in ("goal", "location", "acceptance")))
@@ -200,6 +227,8 @@ class Project:
                                                    for d in deps), "unknown_dependency")
             require(not any(p["task"] == task and p["number"] != number and p["state"] != "closed"
                             for p in self.rows("pr")))
+            if self.get("draft", uid) == task:
+                self.save("draft", uid, None)
         else:
             self.member(uid, "developer")
             require(t and t["state"] == "claimed" and t["owner"] == uid and t["until"] > self.now)

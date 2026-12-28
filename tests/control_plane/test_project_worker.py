@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from deploy.web.control_plane.errors import StoreError
+from deploy.web.control_plane.project_github import GitHub, PERMISSIONS
 from deploy.web.control_plane.project_worker import Worker, start_workers
 from deploy.web.projects import PROJECTS
 
@@ -208,3 +209,46 @@ class WorkerTest(unittest.TestCase):
         with patch.dict("os.environ", GOLDBACH_PROJECT_WORKER_ORIGIN="https://staging.goldbach.tech"):
             self.assertEqual(start_workers(None, "https://staging.goldbach.tech"), {})
             self.assertEqual(start_workers(None, "https://www.goldbach.tech"), {})
+
+    def test_explicit_activation_requires_origin_project_and_healthy_workflow(self):
+        origin = "https://www.goldbach.tech"
+        selected = dict(PROJECTS["liuxiv"], phase="preview")
+        other = dict(selected)
+        with patch.dict(PROJECTS, {"liuxiv": selected, "second": other}, clear=True), \
+             patch.dict("os.environ", GOLDBACH_PROJECT_WORKER_ORIGIN=origin,
+                        GOLDBACH_ACTIVE_PROJECTS="liuxiv", GOLDBACH_PROJECT_APP_ID="27",
+                        GOLDBACH_PROJECT_INSTALLATION_ID="31"), \
+             patch("threading.Thread.start"):
+            self.assertEqual(start_workers(None, "https://staging.goldbach.tech"), {})
+            workers = start_workers(self.worker.store, origin)
+            self.assertEqual(list(workers), ["liuxiv"])
+            worker = workers["liuxiv"]
+            self.assertEqual(selected["phase"], "preview")
+            with patch.object(GitHub, "__call__", return_value={"state": "disabled_manually",
+                                                               "path": ".github/workflows/project-desk.yml"}):
+                with self.assertRaises(StoreError):
+                    worker.activate()
+            self.assertEqual(selected["phase"], "preview")
+            with patch.object(GitHub, "__call__", side_effect=[
+                {"state": "active", "path": ".github/workflows/project-desk.yml"},
+                {"ref": "refs/heads/main", "object": {"type": "commit"}},
+            ]):
+                worker.activate()
+            self.assertEqual(selected["phase"], "active")
+            self.assertEqual(other["phase"], "preview")
+            worker.stop.set()
+            worker.loop()
+            self.assertEqual(selected["phase"], "preview")
+
+    def test_installation_token_scope_is_checked(self):
+        with patch.dict("os.environ", GOLDBACH_PROJECT_APP_ID="27", GOLDBACH_PROJECT_INSTALLATION_ID="31",
+                        GOLDBACH_PROJECT_KEY_B64="fixture"), \
+             patch("deploy.web.control_plane.project_github.jwt", return_value="fixture"), \
+             patch("deploy.web.control_plane.project_github.request") as request:
+            api = GitHub("org/repo")
+            for repos, permissions in [(["org/repo", "org/other"], PERMISSIONS), (["org/repo"], {})]:
+                request.return_value = dict(repositories=[dict(full_name=r) for r in repos], permissions=permissions)
+                with self.assertRaises(StoreError):
+                    api.check_installation()
+                self.assertEqual(request.call_args.args[-1], dict(repositories=["repo"], permissions=PERMISSIONS))
+            self.assertEqual(api.refresh, 0)
