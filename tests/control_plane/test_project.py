@@ -108,3 +108,58 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual(req.send_json.call_args.args[1]["role"], "architect")
         with self.assertRaises(StoreError):
             projects.participant(req, "goldbach", "join")
+
+    def test_github_bridge(self):
+        import json
+        from deploy.web.control_plane.project_bridge import (
+            register_pull, record_review, next_command, mark_verified, task_issue,
+        )
+        p = self.p
+        self.roles()
+        repo = {"full_name": self.cfg["repository"]}
+        proposal = dict(number=5, head=dict(sha="a"*40), user=dict(id=1), state="open",
+                        draft=False, base=dict(repo=repo, ref="main"), changed_files=1)
+        file = dict(filename=self.path[0], mode="100644", status="added")
+        review = dict(id=42, user=dict(id=3), commit_id="a"*40, state="APPROVED", body="Checked criteria")
+        for mode in ("120000", "100755"):
+            with self.assertRaises(StoreError):
+                register_pull(p, proposal, [dict(file, mode=mode)], self.spec)
+        register_pull(p, proposal, [file], self.spec)
+        record_review(p, 5, dict(review, id=41, state="DISMISSED"))
+        self.assertIsNone(record_review(p, 5, dict(review, id=41)))
+        self.assertIsNone(record_review(p, 5, dict(review, state="COMMENTED")))
+        with self.assertRaises(StoreError):
+            next_command(p, 5)
+        record_review(p, 5, review)
+        self.assertEqual(next_command(p, 5)["action"], "validate_specification")
+        p.verify(5, "a"*40, True)
+        with self.assertRaises(StoreError):
+            task_issue(p, 5, dict(proposal, merged=False))
+        announcement = task_issue(p, 5, dict(proposal, merged=True))
+        self.assertIn(self.spec["source"], announcement["body"])
+        self.assertIn(self.spec["acceptance"], announcement["body"])
+        p.merged(5, "a"*40, 7)
+        t = p.claim(2, "T000001")
+        pr = dict(proposal, number=9, head=dict(sha="b"*40), user=dict(id=2), body="Closes #7")
+        src = dict(file, filename=t["directory"]+"Basic.lean")
+        spec = dict(kind="implementation", id=t["id"], revision=t["revision"])
+        with self.assertRaises(StoreError):
+            register_pull(p, dict(pr, body="Closes #8"), [src], spec)
+        register_pull(p, pr, [src], spec)
+        approval = dict(review, id=43, commit_id="b"*40)
+        record_review(p, 9, approval)
+        record_review(p, 9, dict(approval, state="DISMISSED"))
+        with self.assertRaises(StoreError):
+            next_command(p, 9)
+        self.assertIsNone(record_review(p, 9, approval))
+        record_review(p, 9, dict(approval, id=44))
+        command = next_command(p, 9)
+        self.assertEqual(json.loads(command["check"]["external_id"])["review"], 44)
+        self.assertEqual(command["inputs"]["directory"], t["directory"])
+        run = dict(id=17, event="workflow_dispatch", repository=repo, head_branch="main", head_sha="base",
+                   path=".github/workflows/project-desk.yml", display_title="Project PR 9 at "+"b"*40,
+                   status="completed", conclusion="success")
+        with self.assertRaises(StoreError):
+            mark_verified(p, 9, "b"*40, run, 99, "base")
+        mark_verified(p, 9, "b"*40, run, 17, "base")
+        self.assertEqual(next_command(p, 9)["action"], "merge")

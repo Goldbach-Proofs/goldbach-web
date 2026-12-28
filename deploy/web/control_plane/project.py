@@ -62,6 +62,12 @@ class Project:
         active = [m["role"] for m in members if m["expires"] > self.now]
         weights = self.config["weights"]
         role = min(weights, key=lambda r: active.count(r) / weights[r])
+        # Keep the original developer available for fixes while a PR is outstanding.
+        for task in self.rows("task"):
+            if task.get("owner") == uid and task["state"] == "claimed" and task.get("delivery"):
+                role = "developer"
+                task["until"] = self.now + LEASE
+                self.save("task", task["id"], task)
         name = handle.replace("-", "_")
         if not name[0].isalpha():
             name = "U" + name
@@ -156,7 +162,7 @@ class Project:
 
     def review(self, number, sha, uid, decision, evidence):
         p = self.get("pr", number)
-        require(p and p["sha"] == sha and p["state"] in ("review", "changes", "ci"), "stale_revision")
+        require(p and p["sha"] == sha and p["state"] in ("review", "changes", "ci", "verified"), "stale_revision")
         require(uid != p["author"], "self_review")
         self.member(uid, "reviewer")
         require(decision in ("approve", "changes") and isinstance(evidence, str) and evidence.strip())
