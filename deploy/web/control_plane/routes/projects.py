@@ -1,10 +1,9 @@
 """Only opted-in desks expose project endpoints. Participants cannot send CI or review events."""
-import json
 import time
 
 from ...projects import PROJECTS, project_prompt
 from ..errors import StoreError
-from ..project import Project
+from ..project import Project, entries
 from .request import Request
 
 
@@ -17,15 +16,8 @@ def config(req, slug):
 
 def progress(store, slug, now):
     with store._read_core() as db:
-        rows = db.execute("""SELECT kind,payload FROM project_entries
-                          WHERE project=? AND kind IN ('task','pr') ORDER BY key_id""", (slug,)).fetchall()
-    tasks, pulls = {}, {}
-    for kind, payload in rows:
-        item = json.loads(payload)
-        if kind == "task":
-            tasks[item["id"]] = item
-        elif item["state"] not in ("closed", "merged"):
-            pulls[item["task"]] = item
+        tasks = {t["id"]: t for t in entries(db, slug, "task")}
+        pulls = {p["task"]: p for p in entries(db, slug, "pr") if p["state"] not in ("closed", "merged")}
     result = []
     for key in sorted(set(tasks) | set(pulls)):
         task, pr = tasks.get(key), pulls.get(key)
