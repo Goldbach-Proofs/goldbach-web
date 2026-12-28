@@ -195,6 +195,8 @@ def start_workers(store, origin):
     for slug, cfg in PROJECTS.items():
         if cfg["phase"] == "active":
             worker = Worker(store, slug, cfg, GitHub(cfg["repository"]))
+            with worker.transaction():
+                pass
             workers[slug] = worker
             worker.thread.start()
     return workers

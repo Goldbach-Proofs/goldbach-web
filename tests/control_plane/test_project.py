@@ -82,6 +82,24 @@ class ProjectTest(unittest.TestCase):
         with self.assertRaises(StoreError):
             p.renew(2)
 
+    def test_public_progress(self):
+        self.publish()
+        p = self.p
+        p.register(9, "b"*40, 1, [self.path[0].replace("T000001", "T000002")],
+                   dict(self.spec, id="T000002", dependencies=["T000001"]))
+        self.assertEqual(projects.progress(self.store, p.slug, 100)[1]["state"], "review")
+        p.review(9, "b"*40, 3, "approve", "private evidence")
+        p.verify(9, "b"*40, True)
+        p.merged(9, "b"*40, 10)
+        p.claim(2, "T000001")
+        rows = projects.progress(self.store, p.slug, 100)
+        self.assertEqual([r["state"] for r in rows], ["claimed", "blocked"])
+        self.assertEqual(rows[1]["waiting"], ["T000001"])
+        self.assertNotIn("owner", rows[0])
+        self.assertNotIn("private evidence", str(rows))
+        self.assertEqual(projects.progress(self.store, p.slug, 100+LEASE)[0]["state"], "ready")
+        self.assertFalse(projects.progress(self.store, "other", 100))
+
     def test_wallet_and_retry(self):
         from deploy.web.desk.scoring import ScoringMixin
         with sqlite3.connect(":memory:", isolation_level=None) as db:
