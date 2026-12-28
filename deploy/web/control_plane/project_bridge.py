@@ -6,7 +6,7 @@ commands for the installation worker, never for the participant-facing API.
 import json
 import re
 
-from .project import require
+from .project import first_approval, require
 
 
 def register_pull(project, pr, files, spec):
@@ -18,13 +18,17 @@ def register_pull(project, pr, files, spec):
     ), "not_append_only")
     paths = [item["filename"] for item in files]
     require(len({f.casefold() for f in paths}) == len(paths), "ambiguous_path")
+    validate_body(project, pr, spec)
+    return project.register(pr["number"], pr["head"]["sha"], pr["user"]["id"], paths, spec)
+
+
+def validate_body(project, pr, spec):
     if spec.get("kind") == "implementation":
         t = project.get("task", spec.get("id"))
         require(t and (pr.get("body") or "").strip() == f"Closes #{t['issue']}", "wrong_issue")
     else:
         require(not re.search(r"(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s+",
                               pr.get("body") or ""), "unexpected_issue_link")
-    return project.register(pr["number"], pr["head"]["sha"], pr["user"]["id"], paths, spec)
 
 
 def record_review(project, number, review):
@@ -34,24 +38,26 @@ def record_review(project, number, review):
     p = project.get("pr", number)
     uid = review["user"]["id"]
     require(p and review["commit_id"] == p["sha"], "stale_revision")
-    if review["id"] <= p.get("dismissed_through", {}).get(str(uid), 0):
+    order = (review.get("submitted", 0), review["id"])
+    if order <= tuple(p.get("dismissed_order", {}).get(str(uid), [0, 0])):
         return None
     previous = p["reviews"].get(str(uid))
-    if previous and previous["id"] > review["id"]:
+    if previous and (previous.get("submitted", 0), previous["id"]) > order:
         return None
     if previous and previous["id"] == review["id"] and review["state"] != "DISMISSED":
         return None
     if review["state"] == "DISMISSED":
         if p["state"] == "merged":
             return None
-        p.setdefault("dismissed_through", {})[str(uid)] = review["id"]
+        p.setdefault("dismissed_order", {})[str(uid)] = order
         if previous:
             del p["reviews"][str(uid)]
-            p["state"] = "review"
+            p["state"] = ("review" if not p["reviews"] else
+                          "changes" if any(r["decision"] == "changes" for r in p["reviews"].values()) else "ci")
         return project.save("pr", number, p)
     decision = "approve" if review["state"] == "APPROVED" else "changes"
     p = project.review(number, p["sha"], uid, decision, review.get("body"))
-    p["reviews"][str(uid)]["id"] = review["id"]
+    p["reviews"][str(uid)].update(id=review["id"], submitted=order[0])
     return project.save("pr", number, p)
 
 
@@ -68,9 +74,24 @@ def task_issue(project, number, merged):
     marker = f"<!-- project:{project.slug}/{p['task']}@{p['sha']} -->"
     body = "\n\n".join([marker, spec["source"], spec["location"], "## Goal", spec["goal"],
                          "## Dependencies", deps or "None", "## Acceptance", spec["acceptance"],
-                         f"Approved in #{number} @ `{p['sha']}`"])
+                         f"Approved in #{number} @ `{p['sha']}`",
+                         f"Claim after all dependencies merge with `goldbach-cli project claim {project.slug} {p['task']}`."])
     return dict(title=f"[{project.slug}] {p['task']} " + " ".join(spec["goal"].split())[:140],
                 body=body)
+
+
+def issue_status(project, task):
+    """Only publish GitHub-visible information. The website remains the claim authority."""
+    if task["state"] == "done":
+        return f"Merged in #{task['delivery']}"
+    if task.get("delivery"):
+        return f"Implementation in #{task['delivery']}"
+    if task["state"] == "claimed" and task["until"] > project.now:
+        member = project.get("member", task["owner"])
+        return f"Claimed by `{member['handle']}`"
+    waiting = [project.get("task", dep) for dep in task["dependencies"]]
+    pending = [f"#{t['issue']}" for t in waiting if t["state"] != "done"]
+    return "Waiting for " + ", ".join(pending) if pending else "Ready to claim"
 
 
 def next_command(project, number):
@@ -82,7 +103,7 @@ def next_command(project, number):
         return dict(data, action="merge", sha=p["sha"])
     if p["kind"] == "proposal":
         return dict(data, action="validate_specification", spec=p["spec"])
-    uid = next(iter(p["reviews"]))
+    uid = first_approval(p)
     task = project.get("task", p["task"])
     require(task["revision"] == p["spec"]["revision"] and task["delivery"] == number)
     receipt = dict(pr=number, reviewer=int(uid), review=p["reviews"][uid]["id"], directory=task["directory"])

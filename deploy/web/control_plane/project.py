@@ -65,6 +65,10 @@ class Project:
         active = [m["role"] for m in members if m["expires"] > self.now]
         weights = self.config["weights"]
         role = min(weights, key=lambda r: active.count(r) / weights[r])
+        # An architect with a pending revision must be able to resubmit after expiry.
+        if any(p["author"] == uid and p["kind"] == "proposal" and p["state"] not in ("merged", "closed")
+               for p in self.rows("pr")):
+            role = "architect"
         # Keep the original developer available for fixes while a PR is outstanding.
         for task in self.rows("task"):
             if task.get("owner") == uid and task["state"] == "claimed" and task.get("delivery"):
@@ -77,7 +81,9 @@ class Project:
         taken = {m["directory"].casefold() for m in members}
         if name.casefold() in taken:
             name += "__" + str(uid)
-        return self.save("member", uid, dict(uid=uid, handle=handle, role=role, expires=self.now + LEASE,
+            while name.casefold() in taken:
+                name += "_"
+        return self.save("member", uid, dict(uid=uid, handle=handle, role=role, joined=self.now, expires=self.now + LEASE,
                          directory=old["directory"] if old else name))
 
     def work(self, uid):
@@ -175,7 +181,7 @@ class Project:
             self.save("task", task, t)
         history = old["history"] + ([old["sha"]] if old["sha"] != sha else []) if old else []
         return self.save("pr", number, dict(number=number, task=task, sha=sha, author=uid, kind=kind,
-                         state="review", spec=spec, reviews={}, history=history, files=files))
+                         state="review", registered=self.now, spec=spec, reviews={}, history=history, files=files))
 
     def review(self, number, sha, uid, decision, evidence):
         p = self.get("pr", number)
@@ -204,13 +210,13 @@ class Project:
         if p["kind"] == "proposal":
             require(type(issue) is int and issue > 0)
             t = {k: p["spec"][k] for k in ("id", "source", "location", "goal", "dependencies", "acceptance")}
-            t.update(state="published", revision=sha, issue=issue)
+            t.update(state="published", revision=sha, issue=issue, proposal=number)
         else:
             t = self.get("task", p["task"])
             require(t["delivery"] == number and t["issue"] == issue)
             t.update(state="done", files=p["files"])
         self.save("task", p["task"], t)
-        for uid in (p["author"], int(next(iter(p["reviews"])))):
+        for uid in (p["author"], int(first_approval(p))):
             role = "review" if uid != p["author"] else p["kind"]
             if live:
                 self._award(p, uid, role)
@@ -231,3 +237,9 @@ class Project:
         reason = f"project:{self.slug}:{role}:{self.config['repository']}#{pr['number']}@{pr['sha']}"
         insert_point_adjustment(self.db, dict(desk=self.slug, gap=pr["task"]),
                                 member["handle"], uid, 1, reason, None, self.now)
+
+
+def first_approval(pr):
+    """Review ids can be allocated when a draft opens, before submission."""
+    return min(pr["reviews"], key=lambda uid: (pr["reviews"][uid].get("submitted", 0),
+                                                pr["reviews"][uid].get("id", 0)))
