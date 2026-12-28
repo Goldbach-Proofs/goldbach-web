@@ -216,7 +216,7 @@ def _insert_task(db, slug, gap, route, opened, verified, now):
             and gap.get('role') in (None, 'lemma', 'target', 'conditional', 'endpoint'),
             '任务状态或角色无效: ' + key)
     try:
-        points_base = policy.validate_task_points_base(gap.get('points_base'), is_admin=True)
+        points_base = policy.validate_task_points_base(gap.get('points_base'))
     except (ValueError, PermissionError) as exc:
         raise ValueError(f'任务初始积分无效: {key}: {exc}') from exc
     require(not gap.get('proved') or module in verified, '任务缺少验证证据: ' + key)

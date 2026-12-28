@@ -990,7 +990,7 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         st, pol = self._call("GET", "/api/v1/policy")
         self.assertEqual(st, 200, pol)
         self.assertEqual(pol["default_task_points_base"], 1)
-        self.assertEqual(pol["publish_max_task_points_base"], 500)
+        self.assertEqual(pol["publish_max_task_points_base"], 100_000)
         self.assertEqual(pol["max_task_points_base"], 100_000)
 
         # Invalid values (non-int, bool, out-of-range) rejected with 400
@@ -1010,8 +1010,7 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
             self.assertEqual(st, 400, f"expected 400 for points_base={bad!r}, got {st} {err}")
             self.assertEqual(err["error"], "invalid_points_base")
 
-        # Publish-only member can set points_base up to 500 (including async check_statement flow),
-        # but > 500 is forbidden (403)
+        # Publishers share the global cap, including asynchronous statement checks.
         st, err = self._call(
             "POST",
             "/api/v1/tasks",
@@ -1019,12 +1018,12 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
                 "desk": "goldbach",
                 "id": "L-goldbach-pub-overcap",
                 "statement": "∀ n : Nat, n + 7 = 7 + n",
-                "points_base": 501,
+                "points_base": 100_001,
             },
             token=self.member_tok,
         )
-        self.assertEqual(st, 403, err)
-        self.assertEqual(err["error"], "forbidden")
+        self.assertEqual(st, 400, err)
+        self.assertEqual(err["error"], "invalid_points_base")
 
         st, queued = self._call(
             "POST",
@@ -1033,7 +1032,7 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
                 "desk": "goldbach",
                 "id": "L-goldbach-pub-pts",
                 "statement": "∀ n : Nat, n + 8 = 8 + n",
-                "points_base": 500,
+                "points_base": 100_000,
             },
             token=self.member_tok,
         )
@@ -1060,9 +1059,9 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertEqual(done["verdict"], "accepted")
         st_g, task_pub = self._call("GET", "/api/v1/tasks/L-goldbach-pub-pts")
         self.assertEqual(st_g, 200, task_pub)
-        self.assertEqual(task_pub["points_base"], 500)
-        self.assertGreaterEqual(task_pub["points"], 500)
-        self.assertEqual(self.goldbach_desk.gaps["L-goldbach-pub-pts"]["points_base"], 500)
+        self.assertEqual(task_pub["points_base"], 100_000)
+        self.assertGreaterEqual(task_pub["points"], 100_000)
+        self.assertEqual(self.goldbach_desk.gaps["L-goldbach-pub-pts"]["points_base"], 100_000)
 
         # Admin can publish up to 100000 and PATCH open task points_base
         st, created = self._call(
@@ -1080,6 +1079,14 @@ class ControlPlaneGovernanceTests(unittest.TestCase):
         self.assertEqual(st, 201, created)
         self.assertEqual(created["tasks"][0]["points_base"], 5000)
         self.assertEqual(self.goldbach_desk.gaps["L-goldbach-admin-pts"]["points_base"], 5000)
+
+        st, patched = self._call(
+            "PATCH",
+            "/api/v1/tasks/L-goldbach-pub-pts",
+            {"points_base": 1200},
+            token=self.member_tok,
+        )
+        self.assertEqual(st, 403, patched)
 
         st, patched = self._call(
             "PATCH",

@@ -16,11 +16,9 @@ from .tokens import DEFAULT_PRIORITY_QUEUE_LEVEL
 
 
 class TaskMixin:
-    def _validate_task_points_base(self, raw: Any, *, is_admin: bool = False) -> int:
+    def _validate_task_points_base(self, raw: Any) -> int:
         try:
-            return policy.validate_task_points_base(raw, is_admin=is_admin)
-        except PermissionError as exc:
-            raise StoreError("forbidden", str(exc), status=403) from exc
+            return policy.validate_task_points_base(raw)
         except ValueError as exc:
             raise StoreError("invalid_points_base", str(exc), status=400) from exc
 
@@ -519,7 +517,7 @@ class TaskMixin:
                 brief_val = meta_brief if isinstance(meta_brief, dict) else {"zh": raw.get("brief_zh", ""), "en": raw.get("brief_en", "")}
             source_val = raw.get("source") if "source" in raw else raw_meta.get("source", "")
             program_val = raw.get("program") if "program" in raw else raw_meta.get("program", "")
-            points_base = self._validate_task_points_base(raw.get("points_base"), is_admin=is_admin)
+            points_base = self._validate_task_points_base(raw.get("points_base"))
             batch_ids.add(tid)
             batch_mods.add(module.casefold())
             batch_files.add(file_path.casefold())
@@ -756,7 +754,7 @@ class TaskMixin:
                         f"cannot change points_base on settled task {task_id!r} (status={row['status']})",
                         status=409,
                     )
-                points_base = self._validate_task_points_base(patch["points_base"], is_admin=is_admin)
+                points_base = self._validate_task_points_base(patch["points_base"])
             if "plain_statement" in patch:
                 meta["plain_statement"] = patch["plain_statement"]
                 if row["origin"] == "seed":

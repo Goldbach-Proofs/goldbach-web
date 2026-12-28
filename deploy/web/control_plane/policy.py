@@ -154,7 +154,6 @@ MAX_DESK_SLUG_LENGTH = 32
 MAX_DESK_MATERIALS = 16
 MAX_DYNAMIC_DESKS = 128
 DEFAULT_TASK_POINTS_BASE = 1
-PUBLISH_MAX_TASK_POINTS_BASE = 500
 MAX_TASK_POINTS_BASE = 100_000
 HARD_FLAG_REASON_MIN_CHARS = 4
 HARD_FLAG_REASON_MAX_CHARS = 15
@@ -850,13 +849,12 @@ def build_problem_doc_from_desk(desk: dict[str, Any]) -> dict[str, Any]:
     return doc
 
 
-def validate_task_points_base(raw: Any, *, is_admin: bool = False) -> int:
+def validate_task_points_base(raw: Any) -> int:
     """Validate optional initial task points (`points_base`).
 
     Returns an integer in [1, MAX_TASK_POINTS_BASE].
     Raises:
         ValueError: when the value is not a strict integer or outside [1, MAX_TASK_POINTS_BASE].
-        PermissionError: when a non-admin publisher exceeds PUBLISH_MAX_TASK_POINTS_BASE.
     """
     if raw is None:
         return DEFAULT_TASK_POINTS_BASE
@@ -867,10 +865,6 @@ def validate_task_points_base(raw: Any, *, is_admin: bool = False) -> int:
     if raw < DEFAULT_TASK_POINTS_BASE or raw > MAX_TASK_POINTS_BASE:
         raise ValueError(
             f"points_base must be between {DEFAULT_TASK_POINTS_BASE} and {MAX_TASK_POINTS_BASE}"
-        )
-    if not is_admin and raw > PUBLISH_MAX_TASK_POINTS_BASE:
-        raise PermissionError(
-            f"points_base above {PUBLISH_MAX_TASK_POINTS_BASE} requires admin scope"
         )
     return raw
 
@@ -1129,7 +1123,7 @@ def export_policy_document(
         "max_desk_materials": MAX_DESK_MATERIALS,
         "max_dynamic_desks": MAX_DYNAMIC_DESKS,
         "default_task_points_base": DEFAULT_TASK_POINTS_BASE,
-        "publish_max_task_points_base": PUBLISH_MAX_TASK_POINTS_BASE,
+        "publish_max_task_points_base": MAX_TASK_POINTS_BASE,
         "max_task_points_base": MAX_TASK_POINTS_BASE,
         "reserved_desk_slugs": sorted(RESERVED_DESK_SLUGS),
         "desk_launch_scope": "publish",
