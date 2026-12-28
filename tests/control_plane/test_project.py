@@ -1,4 +1,6 @@
 import concurrent.futures
+from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import Mock
@@ -79,6 +81,45 @@ class ProjectTest(unittest.TestCase):
         self.assertTrue(p.ready(t))
         with self.assertRaises(StoreError):
             p.renew(2)
+
+    def test_wallet_and_retry(self):
+        from deploy.web.desk.scoring import ScoringMixin
+        with sqlite3.connect(":memory:", isolation_level=None) as db:
+            schema = Path(__file__).resolve().parents[1] / "fixtures" / "core-staging-schema.sql"
+            db.executescript(schema.read_text(encoding="utf-8"))
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("INSERT INTO desks(slug,title_zh,title_en,created_at) VALUES ('liuxiv','','',1)")
+            db.execute("BEGIN IMMEDIATE")
+            self.p = p = Project(db, "liuxiv", dict(self.cfg, phase="active"), 100)
+            self.publish()
+            db.commit()
+            self.assertEqual(len(ScoringMixin()._site_credits(db, 100, 1).fetchall()), 1)
+            self.assertEqual(len(ScoringMixin()._site_credits(db, 100, 3).fetchall()), 1)
+            with self.assertRaises(StoreError):
+                p.merged(5, "a"*40, 7)
+            db.execute("BEGIN IMMEDIATE")
+            t = p.claim(2, "T000001")
+            p.register(8, "b"*40, 2, [t["directory"]+"Main.lean"],
+                       dict(kind="implementation", id=t["id"], revision=t["revision"]))
+            p.review(8, "b"*40, 3, "approve", "checked")
+            p.verify(8, "b"*40, True)
+            db.commit()
+            db.execute("""CREATE TRIGGER interrupt_award BEFORE INSERT ON point_adjustments
+                        WHEN NEW.github_uid=3 BEGIN SELECT RAISE(ABORT, 'offline'); END""")
+            with self.assertRaises(sqlite3.IntegrityError), db:
+                db.execute("BEGIN IMMEDIATE")
+                p.merged(8, "b"*40, 7)
+            self.assertEqual(p.get("pr", 8)["state"], "verified")
+            self.assertFalse(p.get("credit", "8/2"))
+            self.assertFalse(ScoringMixin()._site_credits(db, 100, 2).fetchall())
+            db.execute("DROP TRIGGER interrupt_award")
+            for _ in range(2):
+                db.execute("BEGIN IMMEDIATE")
+                p.merged(8, "b"*40, 7)
+                db.commit()
+            self.assertEqual(db.execute("SELECT desk,github_uid,points FROM point_adjustments ORDER BY id").fetchall(),
+                             [("liuxiv", i, 1) for i in [1, 3, 2, 3]])
+            self.assertTrue(all(c["settled"] for c in p.rows("credit")))
 
     def test_isolation(self):
         self.roles()

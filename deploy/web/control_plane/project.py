@@ -28,6 +28,9 @@ class Project:
     def __init__(self, db, slug, config, now):
         self.db, self.slug, self.config, self.now = db, slug, config, now
         db.execute(DDL)
+        # Serialize competing claims and callbacks on PostgreSQL, scoped to this project.
+        if db.in_transaction:
+            self.save("lock", "writer", 1)
 
     def get(self, kind, key):
         row = self.db.execute(
@@ -74,7 +77,7 @@ class Project:
         taken = {m["directory"].casefold() for m in members}
         if name.casefold() in taken:
             name += "__" + str(uid)
-        return self.save("member", uid, dict(uid=uid, role=role, expires=self.now + LEASE,
+        return self.save("member", uid, dict(uid=uid, handle=handle, role=role, expires=self.now + LEASE,
                          directory=old["directory"] if old else name))
 
     def work(self, uid):
@@ -178,6 +181,8 @@ class Project:
         return self.save("pr", number, p)
 
     def merged(self, number, sha, issue):
+        live = self.config["phase"] == "active"
+        require(not live or self.db.in_transaction, "transaction_required")
         p = self.get("pr", number)
         require(p and p["sha"] == sha and p["state"] in ("verified", "merged"))
         if p["state"] == "merged":
@@ -192,6 +197,23 @@ class Project:
             t.update(state="done", files=p["files"])
         self.save("task", p["task"], t)
         for uid in (p["author"], int(next(iter(p["reviews"])))):
-            self.save("credit", f"{number}/{uid}", dict(uid=uid, pr=number, points=1))
+            role = "review" if uid != p["author"] else p["kind"]
+            if live:
+                self._award(p, uid, role)
+            self.save("credit", f"{number}/{uid}", dict(uid=uid, pr=number, points=1,
+                      role=role, settled=live, at=self.now))
         p["state"] = "merged"
         return self.save("pr", number, p)
+
+    def _award(self, pr, uid, role):
+        # Share the same core transaction and per-desk ID allocator as other awards.
+        # GitHub PR numbers are unrelated to the existing Lean run_id namespace.
+        try:
+            from ...proofmesh_receiver import insert_point_adjustment
+        except ImportError:
+            from proofmesh_receiver import insert_point_adjustment
+        member = self.get("member", uid)
+        require(member and member.get("handle"), "github_required")
+        reason = f"project:{self.slug}:{role}:{self.config['repository']}#{pr['number']}@{pr['sha']}"
+        insert_point_adjustment(self.db, dict(desk=self.slug, gap=pr["task"]),
+                                member["handle"], uid, 1, reason, None, self.now)
