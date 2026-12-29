@@ -18,9 +18,9 @@ def lane(row):
 
 def card(row):
     keys = ("id", "module", "state", "kind", "claimant", "architect", "pr", "ci_phase", "paper_id", "archived",
-            "reward", "earned", "blocking", "parent", "split_parent", "split_pr", "children_done")
+            "reward", "earned", "blocking")
     return dict({k: row[k] for k in keys if k in row},
-                child_count=len(row.get("children", [])), goal=row["goal"][:140], waiting_count=len(row["waiting"]),
+                goal=row["goal"][:140], waiting_count=len(row["waiting"]),
                 has_job=bool(row.get("ci_job")))
 
 

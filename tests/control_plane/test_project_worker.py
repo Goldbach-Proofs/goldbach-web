@@ -166,59 +166,32 @@ class WorkerTest(unittest.TestCase):
         with w.transaction() as p:
             self.assertEqual(sorted(c["uid"] for c in p.rows("credit")), [1, 1, 2, 2])
 
-    def test_split_with_siblings_then_reclaim_original_signature(self):
+    def test_reward_clock_pays_once_after_native_verification(self):
         w, api = self.worker, self.api
         w.submit(1, 10)
         api.approve()
         w.sync(10)
         w.sync(10)
         with w.transaction() as p:
-            parent = p.get("task", "T000001")
-            parent["published_at"] -= 9 * 180
-            p.save("task", parent["id"], parent)
-            p.claim(2, parent["id"])
-            work = p.work(2)
-            spec = work["split_template"]
-            spec.update(module="FiniteFields", plan=PLAN, goal="field", acceptance="exact", location="§1")
-            child = dict(module="FinitePlaces", plan=PLAN, goal="place", acceptance="full",
-                         location="§2", source=self.source, dependencies=[], after=["FiniteFields"])
-            spec["split"].update(reason="CI time", additional=[child], weights=[2, 5, 3])
-        api.prepare(12, 2, work["path"], spec)
-        w.submit(2, 12)
-        w.sync(12)
+            t = p.get("task", "T000001")
+            t["published_at"] -= 9 * 180
+            p.save("task", t["id"], t)
+            task = p.claim(2, t["id"])
+            self.assertEqual(task["locked"], 10)
+        api.prepare(11, 2, task["single_file"], {}, "Task: liuxiv/T000001"+REPORT)
+        w.submit(2, 11)
         with w.transaction() as p:
-            self.assertFalse(p.work(1)["ready"])
-            self.assertEqual(p.work(3)["split_review"]["parent"]["id"], parent["id"])
-            with self.assertRaisesRegex(StoreError, "split in review"):
-                p.register(13, "d"*40, 2, [], dict(kind="implementation", id=parent["id"]))
+            pr = p.get("pr", 11)
+            pr["review_start"] -= 900
+            p.save("pr", 11, pr)
         api.approve()
-        w.sync(12)
-        w.sync(12)
-        self.assertFalse(api.jobs)
+        for _ in range(4):
+            w.sync(11)
         with w.transaction() as p:
-            first, second = p.get("task", parent["id"])["children"]
-            self.assertEqual(p.get("task", second)["dependencies"], [first])
-            self.assertEqual([p.get("task", k)["base_points"] for k in (first, second, parent["id"])], [2,5,3])
-            with self.assertRaisesRegex(StoreError, "not ready"):
-                p.claim(1, parent["id"])
-        for n, key in enumerate((first, second, parent["id"]), 20):
-            with w.transaction() as p:
-                self.assertEqual([t["id"] for t in p.work(2)["ready"]], [key])
-                task = p.claim(2, key)
-                if key == parent["id"]:
-                    self.assertEqual(task["revision"], parent["revision"])
-                    self.assertEqual(task["plan"], parent["plan"])
-                    self.assertEqual(len(p.work(2)["dependency_imports"]), 2)
-            api.prepare(n, 2, task["single_file"], {}, "Task: liuxiv/" + key + REPORT)
-            w.submit(2, n)
-            api.approve()
-            for _ in range(4):
-                w.sync(n)
-        with w.transaction() as p:
-            self.assertEqual(p.get("task", parent["id"])["state"], "done")
-            self.assertEqual(sum(r["points"] for r in p.rows("credit") if r["role"] == "implementation"), 10)
-            self.assertEqual(p.db.execute("SELECT sum(points) FROM point_adjustments").fetchone()[0], 17)
-        self.assertEqual(len(api.jobs), 3)
+            self.assertEqual(p.get("credit", "11/2")["points"], 10)
+            self.assertEqual(p.get("credit", "11/3")["points"], 2)
+            self.assertEqual(p.db.execute("SELECT sum(points) FROM point_adjustments").fetchone()[0], 14)
+        self.assertEqual(len(api.jobs), 1)
 
     def test_complete_cycle(self):
         w, api = self.worker, self.api

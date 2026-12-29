@@ -145,19 +145,16 @@ class Project:
         draft = self.get("draft", uid)
         if draft:
             return draft
-        return self.save("draft", uid, self.next_id(uid))
-
-    def next_id(self, uid):
         serial = self.get("serial", "proposal") or 0
         used = {r["task"] for r in self.rows("pr")}
         while True:
             serial += 1
             task = f"T{serial:06d}"
-            if task not in used and not self.get("task", task) and not self.get("reserved", task) and not self.get("task", task):
+            if task not in used and not self.get("task", task) and not self.get("reserved", task):
                 break
         self.save("serial", "proposal", serial)
         self.save("reserved", task, uid)
-        return task
+        return self.save("draft", uid, task)
 
     def work(self, uid):
         m = self.member(uid)
@@ -180,7 +177,7 @@ class Project:
         actions = []
         if revision:
             actions.append("revise")
-        if mine and not mine.get("split_pr"):
+        if mine:
             actions.append("implement")
         if reviews:
             actions.append("review")
@@ -211,19 +208,13 @@ class Project:
                       task=mine, ready=ready,
                       board=f"https://www.goldbach.tech/problems/?project={self.slug}#project-progress",
                       review_queue=[dict(pr=p["number"], kind=p["kind"], task=p["task"], head=p["sha"],
-                                         reward=rewards.review(p, self.now), split_parent=(p["spec"].get("split") or {}).get("parent"))
+                                         reward=rewards.review(p, self.now))
                                     for p in reviews],
                       pr=reviews[0] if reviews else None)
         if revision:
             result["revise_pr"] = revision["number"]
-        if reviews and reviews[0]["spec"].get("split"):
-            result["split_review"] = dict(parent=display[reviews[0]["spec"]["split"]["parent"]],
-                                          proposal=reviews[0]["spec"])
         if mine:
             result["task"] = display[mine["id"]]
-            if not mine.get("delivery") and not mine.get("split_pr") and not revision:
-                result["split_template"] = dict(result["template"], split=dict(
-                    parent=mine["id"], revision=mine["revision"], reason="", additional=[], weights=[1, 1]))
             result["dependency_imports"] = [line for d in mine["dependencies"] for line in imports(self.get("task", d))]
             result["required_pr_body"] = pr_body(self.slug, mine)
         if reviews and reviews[0]["kind"] == "implementation":
@@ -231,8 +222,6 @@ class Project:
         return result
 
     def ready(self, t):
-        if t.get("split_pr"):
-            return False
         if t["state"] == "claimed" and t["until"] <= self.now:
             return not t.get("delivery")
         return t["state"] == "published" and all(
@@ -267,12 +256,9 @@ class Project:
         old = self.get("pr", number)
         kind = spec.get("kind")
         require(kind in ("proposal", "implementation"))
-        require("split" not in spec or (kind == "proposal" and isinstance(spec["split"], dict)
-                                       and bool(spec["split"])), "invalid_split")
+        require("split" not in spec, "unsupported_proposal_field")
         if old:
             require((old["author"], old["kind"], old["task"]) == (uid, kind, task))
-            require((old["spec"].get("split") or {}).get("parent") ==
-                    (spec.get("split") or {}).get("parent"), "split_parent_changed")
             if old["sha"] == sha and kind == "implementation":
                 require(old["spec"].get("report") == spec.get("report"), "report_requires_new_commit")
             if old["sha"] == sha and old["state"] != "outdated":
@@ -298,26 +284,19 @@ class Project:
                 validate_plan(spec.get("plan"))
             module = spec.get("module")
             require(valid_module(module), "invalid_module")
+            require(not any(p["kind"] == "proposal" and p["state"] != "closed" and p["number"] != number
+                            and p["spec"]["module"].casefold() == module.casefold()
+                            for p in self.rows("pr")), "module_taken")
             deps = spec.get("dependencies")
             require(isinstance(deps, list) and all(isinstance(d, str) and self.get("task", d)
                                                    for d in deps), "unknown_dependency")
             require(not any(p["task"] == task and p["number"] != number and p["state"] != "closed"
                             for p in self.rows("pr")))
-            parent = self.validate_split(spec, number, uid) if spec.get("split") else None
-            names = [item["module"].casefold() for item in rewards.parts(spec)]
-            require(len(names) == len(set(names)) and
-                    not any(item["module"].casefold() in names for p in self.rows("pr")
-                            if p["kind"] == "proposal" and p["state"] != "closed" and p["number"] != number
-                            for item in rewards.parts(p["spec"])), "module_taken")
-            if parent:
-                parent["split_pr"] = number
-                self.save("task", parent["id"], parent)
             if self.get("draft", uid) == task:
                 self.save("draft", uid, None)
         else:
             self.member(uid)
             require(t and t["state"] == "claimed" and t["owner"] == uid and t["until"] > self.now)
-            require(not t.get("split_pr"), "split_in_review")
             require(t.get("delivery", number) == number and spec.get("revision") == t["revision"])
             require(files == [t["single_file"]] or files and all(re.fullmatch(re.escape(t["directory"]) + r"(?:[A-Za-z][A-Za-z0-9_]*/)*"
                                           r"[A-Za-z][A-Za-z0-9_]*\.lean", path) for path in files), "invalid_path")
@@ -330,59 +309,6 @@ class Project:
                 previous.append(entry)
         return self.save("pr", number, dict(rejections=previous, review_start=self.now, number=number, task=task, sha=sha, author=uid, kind=kind,
                          state="review", registered=self.now, spec=spec, reviews={}, history=history, files=files))
-
-    def validate_split(self, spec, number, uid):
-        split = spec["split"]
-        key = split.get("parent")
-        parent = self.get("task", key) if isinstance(key, str) else None
-        require(parent and parent["state"] == "claimed" and parent["owner"] == uid
-                and parent["revision"] == split.get("revision") and not parent.get("delivery")
-                and parent.get("split_pr", number) == number
-                and (parent["until"] > self.now or parent.get("split_pr") == number), "split_not_owned")
-        extra, weights = split.get("additional"), split.get("weights")
-        require(isinstance(split.get("reason"), str) and split["reason"].strip()
-                and isinstance(extra, list) and isinstance(weights, list) and len(weights) == len(extra) + 2
-                and all(type(w) is int and 0 < w <= 1000000 for w in weights), "invalid_split")
-        earlier = set()
-        for part in rewards.parts(spec):
-            require(isinstance(part, dict) and valid_module(part.get("module"))
-                    and (part is spec or not ({"id", "kind", "split"} & part.keys()))
-                    and part.get("source") == spec["source"] and all(
-                        isinstance(part.get(k), str) and part[k].strip() for k in ("goal", "location", "acceptance"))
-                    and not any(p["id"] in part["location"] for p in self.config.get("archive", ())),
-                    "invalid_split_child")
-            validate_plan(part.get("plan"))
-            # New edges only point to completed work or earlier siblings. No back edges.
-            deps, after = part.get("dependencies"), part.get("after", [])
-            require(isinstance(deps, list) and all(isinstance(d, str) and
-                    (self.get("task", d) or {}).get("state") == "done" for d in deps)
-                    and isinstance(after, list) and all(isinstance(m, str) and m in earlier for m in after),
-                    "split_dependency")
-            earlier.add(part["module"])
-        return parent
-
-    def publish_split(self, p):
-        spec = p["spec"]
-        parent = self.validate_split(spec, p["number"], p["author"])
-        parts = rewards.parts(spec)
-        points = rewards.allocate(parent.get("locked", 1), spec["split"]["weights"])
-        ids = {}
-        for i, item in enumerate(parts):
-            key = p["task"] if i == 0 else self.next_id(p["author"])
-            child = {k: item[k] for k in ("module", "goal", "source", "location", "plan", "acceptance")}
-            deps = [*parent["dependencies"], *item["dependencies"], *(ids[m] for m in item.get("after", []))]
-            child.update(id=key, parent=parent["id"], dependencies=list(dict.fromkeys(deps)),
-                         state="published", base_points=points[i], published_at=self.now,
-                         proposal=p["number"], revision=p["sha"], issue=None)
-            self.save("task", key, child)
-            ids[item["module"]] = key
-        parent["dependencies"].extend(ids.values())
-        parent.setdefault("children", []).extend(ids.values())
-        for key in ("split_pr", "locked", "ready_since", "owner", "until"):
-            parent.pop(key, None)
-        parent.update(state="published", base_points=points[-1], wait_seconds=0)
-        self.save("task", parent["id"], parent)
-        return self.get("task", p["task"])
 
     def review(self, number, sha, uid, decision, evidence, submitted=None):
         p = self.get("pr", number)
@@ -411,9 +337,7 @@ class Project:
         if p["state"] == "merged":
             return p
         require_approval(p)
-        if p["spec"].get("split"):
-            t = self.publish_split(p)
-        elif p["kind"] == "proposal":
+        if p["kind"] == "proposal":
             require(issue is None or (type(issue) is int and issue > 0))
             t = {k: p["spec"][k] for k in ("id", "source", "location", "module", "goal", "dependencies", "acceptance")}
             if "plan" in p["spec"]:

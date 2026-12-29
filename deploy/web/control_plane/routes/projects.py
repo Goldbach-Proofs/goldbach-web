@@ -40,7 +40,7 @@ def progress(store, slug, now):
                        revision=task["revision"])
             if task["state"] == "done":
                 row.update(files=task["files"], imports=imports(task), pr=task["delivery"])
-            elif task["state"] == "published" or (task["until"] <= now and not task.get("delivery") and not task.get("split_pr")):
+            elif task["state"] == "published" or (task["until"] <= now and not task.get("delivery")):
                 row["state"] = "blocked" if row["waiting"] else "ready"
         if pr:
             row.update(pr=pr["number"], kind=pr["kind"], state=pr["state"])

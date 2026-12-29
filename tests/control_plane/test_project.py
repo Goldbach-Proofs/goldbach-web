@@ -272,22 +272,13 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual({c["role"]: c["points"] for c in p.rows("credit") if c["pr"] == 8},
                          {"implementation": 3, "changes": 2, "review": 1})
 
-    def test_split_guards_and_conservation(self):
-        from deploy.web.project_rewards import allocate
-        self.publish()
-        p = self.p
-        p.claim(2, "T000001")
-        work = p.work(2)
-        s = work["split_template"]
-        s.update(module="PrimeField", location="p1", goal="foo", acceptance="bar", plan=PLAN)
-        split = dict(s["split"], reason="CI time")
-        for bad in [dict(split, weights=[0,1]), dict(split, parent="T000100"), dict(split, revision="0"*40)]:
-            with self.assertRaises(StoreError):
-                p.register(6, "b"*40, 2, [work["path"]], dict(s, split=bad))
-        with self.assertRaisesRegex(StoreError, "split dependency"):
-            p.register(6, "b"*40, 2, [work["path"]], dict(s, split=split, dependencies=["T000001"]))
-        for total in (1, 2, 11, 137):
-            self.assertEqual(sum(allocate(total, [1,3,7])), total)
+    def test_one_proposal_one_task(self):
+        self.roles()
+        work = self.p.work(1)
+        self.assertNotIn("split_template", work)
+        with self.assertRaisesRegex(StoreError, "unsupported proposal field"):
+            self.p.register(5, "a"*40, 1, self.path, dict(self.spec, split={"parent":"T000001"}))
+        self.assertFalse(self.p.rows("task"))
 
     def test_legacy_lease_can_propose_claim_and_review_simultaneously(self):
         self.publish()

@@ -131,12 +131,6 @@ class Worker:
             if p["sha"] != head or pr["draft"] or (pr["state"] == "closed" and not pr["merged"]):
                 p["state"] = "closed" if pr["state"] == "closed" else "outdated"
                 project.save("pr", n, p)
-                if p["state"] == "closed" and p["spec"].get("split"):
-                    t = project.get("task", p["spec"]["split"]["parent"])
-                    if t.get("split_pr") == n:
-                        t.pop("split_pr")
-                        t["ready_since"] = project.now
-                        project.save("task", t["id"], t)
                 if p["state"] == "closed" and p["kind"] == "implementation":
                     t = project.get("task", p["task"])
                     if t.get("delivery") == n:
@@ -217,12 +211,8 @@ class Worker:
                 and compatible_base(api, receipt["base"], base, self.cfg["root"], module))
             if eligible:
                 check_available(api, base, self.cfg["root"], module)
-                for part in project_rewards.parts(p["spec"])[1:]:
-                    check_available(api, base, self.cfg["root"], part["module"])
             with self.transaction() as project:
                 require(project.get("pr", n) == p, "stale_revision")
-                if p["spec"].get("split"):
-                    project.validate_split(p["spec"], n, p["author"])
                 if not eligible:
                     project.save("dispatch", n, {})
                     p["state"] = "ci"

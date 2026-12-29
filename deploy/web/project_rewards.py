@@ -31,8 +31,8 @@ def initialize(project):
 def development(t, tasks, now):
     elapsed = t.get("wait_seconds", 0)
     start = t.get("ready_since", t.get("published_at", now))
-    running = t["state"] == "published" and not t.get("split_pr")
-    if t["state"] == "claimed" and not t.get("delivery") and not t.get("split_pr"):
+    running = t["state"] == "published"
+    if t["state"] == "claimed" and not t.get("delivery"):
         running = t["until"] <= now
         start = max(start, t["until"])
     for dep in t["dependencies"]:
@@ -41,7 +41,7 @@ def development(t, tasks, now):
         start = max(start, tasks[dep].get("completed_at", 0))
     if running:
         elapsed += max(0, now - start)
-    points = t.get("base_points", 1) + elapsed // DEVELOP
+    points = 1 + elapsed // DEVELOP
     if not running:
         points = t.get("locked", points)
     return dict(points=points, seconds=elapsed, step=DEVELOP if running else 0, pool="development")
@@ -92,13 +92,6 @@ def enrich(rows, tasks, pulls, now):
         row["blocking"] = len(seen)
         if t:
             row["created"] = t.get("published_at", 0)
-            if t.get("parent"):
-                row["parent"] = t["parent"]
-            if t.get("children"):
-                row["children"] = t["children"]
-                row["children_done"] = sum(tasks[d]["state"] == "done" for d in t["children"])
-            if t.get("split_pr"):
-                row["split_pr"] = t["split_pr"]
             if t["state"] == "done":
                 if "locked" in t:
                     row["earned"] = t["locked"]
@@ -107,26 +100,6 @@ def enrich(rows, tasks, pulls, now):
             row["reward"] = row["development"]
         elif pr:
             row["created"] = pr["registered"]
-            split = pr["spec"].get("split")
-            if split:
-                row["split_parent"] = split["parent"]
-                row["split_reason"] = split["reason"]
-                row["weights"] = split["weights"]
-                row["split_modules"] = [s["module"] for s in parts(pr["spec"])]
         if pr and pr["state"] == "review":
             row["reward"] = review(pr, now)
     return rows
-
-
-def parts(spec):
-    return [spec, *spec["split"]["additional"]] if spec.get("split") else [spec]
-
-
-def allocate(total, weights):
-    """Largest remainders keep every point, including when total < number of parts."""
-    units = sum(weights)
-    shares = [total * w // units for w in weights]
-    order = sorted(range(len(weights)), key=lambda i: -(total * weights[i] % units))
-    for i in order[:total - sum(shares)]:
-        shares[i] += 1
-    return shares
