@@ -829,15 +829,14 @@ class ControlPlane:
             handler.reply(status, raw, "application/json")
 
     @staticmethod
-    def _send_conditional_json(
+    def _send_conditional_raw_json(
         handler: Any,
-        payload: Any,
+        raw: bytes,
+        etag: str,
         *,
         cache: str = "private, no-cache",
         vary: str = "Accept-Encoding, Authorization, X-Goldbach-Auth",
     ) -> None:
-        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
         headers = getattr(handler, "headers", None)
         inm = headers.get("If-None-Match", "") if headers is not None else ""
         validators = {
@@ -855,6 +854,18 @@ class ControlPlane:
             handler.reply(200, raw, "application/json", cache=cache, etag=etag, vary=vary)
         except TypeError:
             handler.reply(200, raw, "application/json")
+
+    @staticmethod
+    def _send_conditional_json(
+        handler: Any,
+        payload: Any,
+        *,
+        cache: str = "private, no-cache",
+        vary: str = "Accept-Encoding, Authorization, X-Goldbach-Auth",
+    ) -> None:
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+        ControlPlane._send_conditional_raw_json(handler, raw, etag, cache=cache, vary=vary)
 
     def _console_view(
         self, path: str, require_auth: Callable[[str], dict[str, Any]], query: console.Query,

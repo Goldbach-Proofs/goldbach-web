@@ -22,18 +22,22 @@ KIND = "desk.lifecycle.v1"
 TRANSITIONS = {"close": ("open", "closing", "closed"), "reopen": ("closed", "opening", "open")}
 
 
-# A bounded number of concurrent preflight queries keeps the single SQLite
-# writer from competing with an entire burst of readers. Other processes still
-# synchronize through SQLite locks and task versions.
+# A bounded number of concurrent preflight queries keeps a single SQLite core
+# writer from competing with an entire burst of readers. PostgreSQL core uses
+# a pooled connection backend, so it can run more concurrent preflight reads
+# while activity.sqlite3 still serializes its brief lease update.
+DISPLAY_SLOTS_SQLITE = 4
+DISPLAY_SLOTS_PG = 16
 _DISPLAY_SLOTS = WeakValueDictionary()
 _DISPLAY_LOCK = Lock()
 
 
-def _display_slots(workspace):
+def _display_slots(workspace, *, limit=DISPLAY_SLOTS_SQLITE):
+    key = (workspace, limit) if limit != DISPLAY_SLOTS_SQLITE else workspace
     with _DISPLAY_LOCK:
-        semaphore = _DISPLAY_SLOTS.get(workspace)
+        semaphore = _DISPLAY_SLOTS.get(key)
         if semaphore is None:
-            semaphore = _DISPLAY_SLOTS[workspace] = BoundedSemaphore(4)
+            semaphore = _DISPLAY_SLOTS[key] = BoundedSemaphore(limit)
         return semaphore
 
 
@@ -300,10 +304,16 @@ class Lifecycle:
         self.core_path, self.activity_path = _paths(directory)
         self._checkpoint = checkpoint or (lambda point: None)
         self._workspace = None
+        core_is_pg = False
         for path in (self.core_path, self.activity_path):
             with self._db(path) as db:
+                if path is self.core_path and hasattr(db, "pg"):
+                    core_is_pg = True
                 self._workspace = self._identity(db)
-        self._slots = _display_slots(self._workspace)
+        self._slots = _display_slots(
+            self._workspace,
+            limit=DISPLAY_SLOTS_PG if core_is_pg else DISPLAY_SLOTS_SQLITE,
+        )
         self._display_reads = DisplayReads()
 
     @staticmethod
