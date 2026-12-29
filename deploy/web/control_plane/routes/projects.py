@@ -1,5 +1,4 @@
 """Only opted-in desks expose project endpoints. Participants cannot send CI or review events."""
-import json
 import time
 
 from ...projects import PROJECTS, project_prompt
@@ -18,9 +17,10 @@ def config(req, slug):
 def progress(store, slug, now):
     with store._read_core() as db:
         tasks = {t["id"]: t for t in entries(db, slug, "task")}
-        pulls = {p["task"]: p for p in entries(db, slug, "pr") if p["state"] not in ("closed", "merged")}
-        runs = {(json.loads(r["review"])["pr"], r["head"]): r["run"]
-                for r in entries(db, slug, "dispatch") if r.get("run")}
+        all_prs = {p["number"]: p for p in entries(db, slug, "pr")}
+        pulls = {p["task"]: p for p in all_prs.values() if p["state"] not in ("closed", "merged")}
+        handles = {m["uid"]: m["handle"] for m in entries(db, slug, "member")}
+        jobs = {(r["pr"], r["head"]): r for r in entries(db, slug, "dispatch") if r.get("job_id")}
     result = []
     for key in sorted(set(tasks) | set(pulls)):
         task, pr = tasks.get(key), pulls.get(key)
@@ -34,15 +34,28 @@ def progress(store, slug, now):
             row["report"] = pr["spec"]["report"]
         row["waiting"] = [d for d in row["dependencies"] if tasks[d]["state"] != "done"]
         if task:
-            row.update(issue=task["issue"], state=task["state"])
+            row.update(issue=task.get("issue"), state=task["state"], proposal=task.get("proposal"),
+                       revision=task["revision"])
             if task["state"] == "done":
                 row.update(files=task["files"], imports=imports(task), pr=task["delivery"])
             elif task["state"] == "published" or (task["until"] <= now and not task.get("delivery")):
                 row["state"] = "blocked" if row["waiting"] else "ready"
         if pr:
             row.update(pr=pr["number"], kind=pr["kind"], state=pr["state"])
-            if pr["kind"] == "implementation" and pr["state"] in ("ci", "verified", "failed"):
-                row["ci_run"] = runs.get((pr["number"], pr["sha"]))
+            if pr.get("reason"):
+                row["reason"] = pr["reason"]
+        proposal = all_prs.get(row.get("proposal")) or (pr if not task else None)
+        if proposal:
+            row["architect"] = handles.get(proposal["author"])
+        if task and row["state"] not in ("ready", "blocked"):
+            row["claimant"] = handles.get(task.get("owner"))
+        current = pr or all_prs.get(row.get("pr"))
+        if current:
+            row["reviewers"] = [handles[int(uid)] for uid, review in current["reviews"].items()
+                                if int(uid) in handles and review["decision"] == "approve"]
+            receipt = jobs.get((current["number"], current["sha"]))
+            if receipt and current["state"] in ("ci", "verified", "merged", "failed"):
+                row.update(ci_job=receipt["job_id"], ci_phase=receipt.get("phase"))
         result.append(row)
     return result
 

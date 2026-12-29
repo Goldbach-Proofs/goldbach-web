@@ -11,8 +11,7 @@ from ..projects import CI_LIMITS
 from .project import require, valid_module
 
 
-PERMISSIONS = {"contents": "write", "pull_requests": "read", "checks": "write",
-               "actions": "write", "issues": "write"}
+PERMISSIONS = {"contents": "write", "pull_requests": "read"}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -49,26 +48,8 @@ class GitHub:
         self.installation = int(os.environ["GOLDBACH_PROJECT_INSTALLATION_ID"])
         self.lock = threading.Lock()
         self.refresh = 0
-        self.bot_id = None
-
-    def issue_bot_id(self):
-        # Issues can omit performed_via_github_app. Resolve the bot once via
-        # the signed app identity, never from a contributor-supplied login.
-        with self.lock:
-            if self.bot_id is None:
-                auth = jwt(self.app_id, os.environ["GOLDBACH_PROJECT_KEY_B64"], int(time.time()))
-                app = request("app", auth)
-                require(app["id"] == self.app_id and re.fullmatch(r"[a-zA-Z0-9-]+", app["slug"]), "wrong_app")
-                bot = request("users/" + app["slug"] + "%5Bbot%5D", self.token)
-                require(bot["type"] == "Bot" and bot["login"] == app["slug"] + "[bot]"
-                        and type(bot["id"]) is int and bot["id"] > 0, "wrong_bot")
-                self.bot_id = bot["id"]
-            return self.bot_id
 
     def check_installation(self):
-        workflow = self("actions/workflows/project-desk.yml")
-        require(workflow["path"] == ".github/workflows/project-desk.yml"
-                and workflow["state"] == "active", "inactive_verifier")
         main_revision(self)
 
     def __call__(self, path, method="GET", data=None):
@@ -91,8 +72,8 @@ def main_revision(read):
     return main["object"]["sha"]
 
 
-def compatible_base(read, original, current, root):
-    """Match the project gate and reconciler. Allow unrelated Lean additions and new task notices."""
+def compatible_base(read, original, current, root, module):
+    """Match the project gate and reconciler. Allow only disjoint module and notice additions."""
     if original == current:
         return True
     if not all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (original, current)):
@@ -109,11 +90,16 @@ def compatible_base(read, original, current, root):
         path = change.get("filename", "")
         if change.get("status") != "added" or change.get("previous_filename"):
             return False
-        if re.fullmatch(r"research/projects/[a-z0-9-]+/tasks/T[0-9]{6}\.json", path):
+        if re.fullmatch(r"research/projects/[a-z0-9-]+/tasks/T[0-9]{6,12}\.json", path):
             continue
-        if (not re.fullmatch(r"lean/Conjectures/[A-Za-z][A-Za-z0-9_]*/(?:[A-Za-z][A-Za-z0-9_]*/)*[A-Za-z][A-Za-z0-9_]*\.lean", path)
-                or path.casefold().startswith(root.casefold() + "/")):
+        if not re.fullmatch(r"lean/Conjectures/[A-Za-z][A-Za-z0-9_]*/(?:[A-Za-z][A-Za-z0-9_]*/)*[A-Za-z][A-Za-z0-9_]*\.lean", path):
             return False
+        # An added sibling cannot change the compiled import closure. Protect
+        # both Foo.lean and Foo/... even on case-insensitive filesystems.
+        if path.casefold().startswith(root.casefold() + "/"):
+            top = path[len(root)+1:].split("/", 1)[0].casefold()
+            if not path.startswith(root + "/") or top in (module.casefold(), module.casefold()+".lean"):
+                return False
     return True
 
 

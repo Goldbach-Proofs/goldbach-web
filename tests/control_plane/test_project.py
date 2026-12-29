@@ -119,7 +119,7 @@ class ProjectTest(unittest.TestCase):
         p.verify(5, "a"*40, True)
         p.merged(5, "a"*40, 7)
         p.claim(2, "T000001")
-        self.assertEqual(p.work(2)["required_pr_body"], "Closes #7")
+        self.assertEqual(p.work(2)["required_pr_body"], "Task: liuxiv/T000001")
 
     def test_project_directory_flag_is_opt_in(self):
         from deploy.web import frontend
@@ -333,7 +333,7 @@ class ProjectTest(unittest.TestCase):
     def test_github_bridge(self):
         import json
         from deploy.web.control_plane.project_bridge import (
-            register_pull, record_review, next_command, mark_verified, task_issue,
+            register_pull, record_review, next_command,
         )
         p = self.p
         self.roles()
@@ -354,11 +354,6 @@ class ProjectTest(unittest.TestCase):
         record_review(p, 5, review)
         self.assertEqual(next_command(p, 5)["action"], "validate_specification")
         p.verify(5, "a"*40, True)
-        with self.assertRaises(StoreError):
-            task_issue(p, 5, dict(proposal, merged=False))
-        announcement = task_issue(p, 5, dict(proposal, merged=True))
-        self.assertIn(self.spec["source"], announcement["body"])
-        self.assertIn(self.spec["acceptance"], announcement["body"])
         p.merged(5, "a"*40, 7)
         t = p.claim(2, "T000001")
         pr = dict(proposal, number=9, head=dict(sha="b"*40), user=dict(id=2), body="Closes #7"+REPORT)
@@ -366,7 +361,7 @@ class ProjectTest(unittest.TestCase):
         spec = dict(kind="implementation", id=t["id"], revision=t["revision"])
         with self.assertRaises(StoreError):
             register_pull(p, dict(pr, body="Closes #8"), [src], spec)
-        for body in ("Closes #7", p.work(2)["required_pr_body"], "Closes #7"+REPORT+"\nFixes #8"):
+        for body in ("Closes #7", p.work(2)["required_pr_body"], "Task: liuxiv/T000001"+REPORT+"\nFixes #8"):
             with self.subTest(body=body), self.assertRaises(StoreError):
                 register_pull(p, dict(pr, body=body), [src], spec)
         register_pull(p, pr, [src], spec)
@@ -379,12 +374,7 @@ class ProjectTest(unittest.TestCase):
         self.assertIsNone(record_review(p, 9, approval))
         record_review(p, 9, dict(approval, id=44))
         command = next_command(p, 9)
-        self.assertEqual(json.loads(command["check"]["external_id"])["review"], 44)
-        self.assertEqual(command["inputs"]["directory"], t["directory"])
-        run = dict(id=17, event="workflow_dispatch", repository=repo, head_branch="main", head_sha="base",
-                   path=".github/workflows/project-desk.yml", display_title="Project PR 9 at "+"b"*40,
-                   status="completed", conclusion="success")
-        with self.assertRaises(StoreError):
-            mark_verified(p, 9, "b"*40, run, 99, "base")
-        mark_verified(p, 9, "b"*40, run, 17, "base")
+        self.assertEqual(command["review"], 44)
+        self.assertEqual(command["module"], t["module"])
+        p.verify(9, "b"*40, True)
         self.assertEqual(next_command(p, 9)["action"], "merge")

@@ -10,15 +10,17 @@ import uuid
 from ..projects import PROJECTS
 from .errors import StoreError
 from .project import Project, require
-from .project_bridge import (register_pull, record_review, next_command, mark_verified, task_issue,
-                             issue_status, validate_body)
+from . import project_ci
+from .ci_v4 import CiV4Client
+from .project_bridge import register_pull, record_review, next_command, validate_body
 from .project_github import GitHub, check_available, compatible_base, main_revision, snapshot
 
 LOG = logging.getLogger(__name__)
 
 
 class Worker:
-    def __init__(self, store, slug, cfg, api):
+    def __init__(self, store, slug, cfg, api, ci=None):
+        self.ci = ci or CiV4Client()
         self.store, self.slug, self.cfg, self.api = store, slug, cfg, api
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.loop, daemon=True, name="project-"+slug)
@@ -86,13 +88,12 @@ class Worker:
                     except Exception as exc:
                         LOG.warning("Project %s PR %s deferred (%s)", self.slug, number,
                                     exc.code if isinstance(exc, StoreError) else type(exc).__name__)
-                self.sync_issues()
             except Exception as exc:
                 LOG.warning("Project %s poll deferred (%s)", self.slug, type(exc).__name__)
 
     @contextmanager
     def lease(self, n):
-        # Only one server replica may execute external writes for this PR or issue.
+        # Only one server replica may execute external writes for this PR.
         owner = uuid.uuid4().hex
         with self.transaction() as project:
             lease = project.get("worker", n)
@@ -113,56 +114,6 @@ class Worker:
         with self.lease(n) as acquired:
             if acquired:
                 self._sync(n)
-
-    def sync_issues(self):
-        with self.transaction() as project:
-            last = {m["id"]: m["status"] for m in project.rows("issue_sync")}
-            pending = [t for t in project.rows("task") if t.get("proposal")
-                       and last.get(t["id"]) != issue_status(project, t)]
-        for t in pending:
-            if self.stop.is_set():
-                return
-            try:
-                with self.lease(t["id"]) as acquired:
-                    if not acquired:
-                        continue
-                    with self.transaction() as project:
-                        task = project.get("task", t["id"])
-                        status = issue_status(project, task)
-                        if (project.get("issue_sync", t["id"]) or {}).get("status") == status:
-                            continue
-                    self.update_issue(task, status)
-            except Exception as exc:
-                LOG.warning("Project %s issue %s deferred (%s)", self.slug, t["issue"],
-                            exc.code if isinstance(exc, StoreError) else type(exc).__name__)
-
-    def owns_issue(self, issue):
-        if "pull_request" in issue:
-            return False
-        app = issue.get("performed_via_github_app")
-        if app is not None:
-            return app.get("id") == self.api.app_id
-        user = issue.get("user") or {}
-        return user.get("type") == "Bot" and user.get("id") == self.api.issue_bot_id()
-
-    def update_issue(self, task, status):
-        path = f"issues/{task['issue']}"
-        issue = self.api(path)
-        marker = f"<!-- project:{self.slug}/{task['id']}@{task['revision']} -->"
-        text = issue.get("body") or ""
-        require(issue["number"] == task["issue"] and self.owns_issue(issue)
-                and text.startswith(marker + "\n"), "wrong_issue")
-        start, end = "\n\n<!-- project-status -->\n", "\n<!-- /project-status -->"
-        require(text.count(start) == text.count(end) <= 1, "invalid_status_markers")
-        prefix, _, rest = text.partition(start)
-        previous, _, suffix = rest.partition(end)
-        require(start not in text or (end in rest and "\n" not in previous), "invalid_status_markers")
-        updated = prefix + start + "**Status** · " + status + end + suffix
-        if updated != text:
-            response = self.api(path, "PATCH", dict(body=updated))
-            require(response.get("body") == updated, "issue_sync_failed")
-        with self.transaction() as project:
-            project.save("issue_sync", task["id"], dict(id=task["id"], status=status))
 
     def _sync(self, n):
         api = self.api
@@ -186,6 +137,10 @@ class Worker:
                         t.update(state="published", owner=None)
                         project.save("task", p["task"], t)
                 return
+            if p["state"] == "failed" and (project.get("dispatch", n) or {}).get("run"):
+                # Recheck failed legacy runs once on the native verifier.
+                p["state"] = "ci"
+                project.save("pr", n, p)
             if p["state"] in ("failed", "outdated"):
                 return
         if pr["merged"]:
@@ -231,13 +186,17 @@ class Worker:
         # GitHub keeps the PR's original base snapshot even after main advances.
         base = main_revision(api)
         if cmd["action"] == "merge":
-            if p["kind"] == "proposal":
-                check_available(api, base, self.cfg["root"], p["spec"]["module"])
-            eligible = p["kind"] == "proposal" or (receipt and receipt.get("run") and receipt["head"] == head
-                       and compatible_base(api, receipt["base"], base, self.cfg["root"]))
+            module = p["spec"]["module"] if p["kind"] == "proposal" else cmd["module"]
+            eligible = p["kind"] == "proposal" or (
+                receipt and receipt.get("job_id") and receipt.get("phase") == "accepted"
+                and receipt["head"] == head and receipt["review"] == cmd["review"]
+                and compatible_base(api, receipt["base"], base, self.cfg["root"], module))
+            if eligible:
+                check_available(api, base, self.cfg["root"], module)
             with self.transaction() as project:
                 require(project.get("pr", n) == p, "stale_revision")
                 if not eligible:
+                    project.save("dispatch", n, {})
                     p["state"] = "ci"
                     project.save("pr", n, p)
                     return
@@ -245,32 +204,32 @@ class Worker:
             reply = api(f"pulls/{n}/merge", "PUT", dict(sha=head, merge_method="squash"))
             require(reply["merged"], "merge_failed")
             return self.finish(api(f"pulls/{n}"))
-        check = cmd["check"]
-        same_review = receipt and (receipt["head"], receipt["review"]) == (head, check["external_id"])
-        if same_review and receipt.get("run"):
-            run = api("actions/runs/" + str(receipt["run"]))
-            if run["status"] != "completed":
+        same = receipt and receipt.get("head") == head and receipt.get("review") == cmd["review"]
+        if same and receipt.get("job_id") and not receipt.get("retry"):
+            result = project_ci.inspect(self.ci, receipt)
+            if result.get("phase") == "accepted" and not compatible_base(
+                    api, result["base"], base, self.cfg["root"], cmd["module"]):
+                result.update(retry=True, phase="waiting_for_main")
+        else:
+            if same and receipt.get("retry_after", 0) > time.time():
                 return
-            original = receipt["base"]
-            if run["head_sha"] == original and compatible_base(api, original, base, self.cfg["root"]):
-                with self.transaction() as project:
-                    mark_verified(project, n, head, run, receipt["run"], original)
-                return
-        # A disabled workflow can reject dispatch after accepting the review check.
-        # Persist the check so retries do not flood the PR. A check alone never verifies a proof.
-        if not same_review or receipt.get("run"):
-            created = api("check-runs", "POST", check)
-            require(created["app"]["id"] == api.app_id, "wrong_app")
-            with self.transaction() as project:
-                project.save("dispatch", n, dict(head=head, base=base, review=check["external_id"], run=None))
-        result = api("actions/workflows/project-desk.yml/dispatches", "POST",
-                     dict(ref="main", inputs=cmd["inputs"]))
+            attempt = receipt.get("attempt", 0) + 1 if same else 1
+            result = project_ci.submit(self.ci, api, self.cfg, self.slug, pr, p, cmd, base, attempt)
         with self.transaction() as project:
-            project.save("dispatch", n, dict(head=head, base=base, review=check["external_id"],
-                                              run=result["workflow_run_id"]))
+            require(project.get("pr", n) == p and project.get("dispatch", n) == receipt, "stale_revision")
+            if result.get("retry"):
+                result.update(head=head, review=cmd["review"],
+                              retry_after=project.now + min(1800, 60 * 2**min(5, result["attempt"] - 1)))
+            elif result.get("error"):
+                p["reason"] = result["error"]
+                project.save("pr", n, p)
+                project.verify(n, head, False)
+            elif result.get("phase") == "accepted" and result.get("base"):
+                project.verify(n, head, True)
+            if result != receipt:
+                project.save("dispatch", n, result)
 
     def finish(self, pr):
-        api = self.api
         n, head = pr["number"], pr["head"]["sha"]
         require(pr["merged"] and pr["base"]["ref"] == "main" and
                 pr["base"]["repo"]["full_name"] == self.cfg["repository"], "invalid_merge")
@@ -278,24 +237,7 @@ class Worker:
             p = project.get("pr", n)
             require(p["state"] == "verified" and p["sha"] == head and
                     (project.get("intent", n) or {}).get("head") == head, "unverified_merge")
-            if p["kind"] == "proposal":
-                body = task_issue(project, n, pr)
-            else:
-                issue = project.get("task", p["task"])["issue"]
-        if p["kind"] == "proposal":
-            marker = body["body"].splitlines()[0]
-            recent = api("issues?state=all&per_page=100&sort=updated&direction=desc")
-            found = next((i for i in recent if (i.get("body") or "").startswith(marker)
-                          and self.owns_issue(i)), None)
-            if not found:
-                found = api("issues", "POST", body)
-            issue = found["number"]
-        else:
-            current = api(f"issues/{issue}")
-            if current["state"] != "closed":
-                api(f"issues/{issue}", "PATCH", dict(state="closed", state_reason="completed"))
-        with self.transaction() as project:
-            project.merged(n, head, issue)
+            project.merged(n, head)
 
 
 def start_workers(store, origin):

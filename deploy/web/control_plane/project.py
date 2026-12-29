@@ -50,8 +50,8 @@ def validate_plan(plan):
 REPORT_FIELDS = ("Declarations", "Alignment", "Checks")
 
 
-def pr_body(task):
-    body = f"Closes #{task['issue']}"
+def pr_body(slug, task):
+    body = f"Task: {slug}/{task['id']}"
     if task.get("plan"):
         body += "".join(f"\n\n## {field}\n..." for field in REPORT_FIELDS)
     return body
@@ -197,7 +197,8 @@ class Project:
                                     pr=p["number"], state=p["state"]) for p in proposals],
                       existing=[dict(id=t["id"], module=t["module"], goal=t["goal"], state=t["state"],
                                      dependencies=t["dependencies"], issue=t["issue"]) for t in tasks],
-                      task=mine, ready=ready[:20],
+                      task=mine, ready=ready,
+                      board=f"https://www.goldbach.tech/problems/?project={self.slug}#project-progress",
                       review_queue=[dict(pr=p["number"], kind=p["kind"], task=p["task"], head=p["sha"])
                                     for p in reviews],
                       pr=reviews[0] if reviews else None)
@@ -205,7 +206,7 @@ class Project:
             result["revise_pr"] = revision["number"]
         if mine:
             result["dependency_imports"] = [line for d in mine["dependencies"] for line in imports(self.get("task", d))]
-            result["required_pr_body"] = pr_body(mine)
+            result["required_pr_body"] = pr_body(self.slug, mine)
         if reviews and reviews[0]["kind"] == "implementation":
             result["approved_task"] = self.get("task", reviews[0]["task"])
         return result
@@ -302,7 +303,7 @@ class Project:
         p["state"] = "verified" if success else "failed"
         return self.save("pr", number, p)
 
-    def merged(self, number, sha, issue):
+    def merged(self, number, sha, issue=None):
         live = self.config["phase"] == "active"
         require(not live or self.db.in_transaction, "transaction_required")
         p = self.get("pr", number)
@@ -311,14 +312,14 @@ class Project:
             return p
         require_approval(p)
         if p["kind"] == "proposal":
-            require(type(issue) is int and issue > 0)
+            require(issue is None or (type(issue) is int and issue > 0))
             t = {k: p["spec"][k] for k in ("id", "source", "location", "module", "goal", "dependencies", "acceptance")}
             if "plan" in p["spec"]:
                 t["plan"] = p["spec"]["plan"]
             t.update(state="published", revision=sha, issue=issue, proposal=number)
         else:
             t = self.get("task", p["task"])
-            require(t["delivery"] == number and t["issue"] == issue)
+            require(t["delivery"] == number and (issue is None or t["issue"] == issue))
             t.update(state="done", files=p["files"])
             if "report" in p["spec"]:
                 t["report"] = p["spec"]["report"]
