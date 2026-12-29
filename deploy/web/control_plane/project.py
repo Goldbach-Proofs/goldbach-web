@@ -6,7 +6,7 @@ import re
 
 from ..projects import CI_LIMITS, GUIDES, roadmap_text, task_view, reward_guide
 from .errors import StoreError
-from .. import project_rewards as rewards
+from .. import project_rewards as rewards, project_claims as claims
 
 DDL = """CREATE TABLE IF NOT EXISTS project_entries (
     project TEXT NOT NULL,
@@ -133,10 +133,7 @@ class Project:
         if old and old["expires"] > self.now:
             return self.member(uid)
         require(type(uid) is int and uid > 0 and re.fullmatch(r"[A-Za-z0-9-]{1,39}", handle), "github_required")
-        for task in self.rows("task"):
-            if task.get("owner") == uid and task["state"] == "claimed" and task.get("delivery"):
-                task["until"] = self.now + LEASE
-                self.save("task", task["id"], task)
+        self.extend_claim(uid, self.now + LEASE)
         return self.save("member", uid, dict(uid=uid, handle=handle, roles=list(GUIDES),
                                              joined=self.now, expires=self.now + LEASE))
 
@@ -163,13 +160,24 @@ class Project:
         revision = next((p for p in proposals if p["author"] == uid
                          and p["state"] in ("changes", "outdated", "failed")), None)
         draft = revision["task"] if revision else self.proposal_id(uid)
-        mine = next((t for t in tasks if t.get("owner") == uid and t["state"] == "claimed"
-                     and t["until"] > self.now), None)
-        # Only project into a working view after computing ownership and eligibility.
+        mine = next((t for t in tasks if claims.find(t, uid, self.now)), None)
         display = {t["id"]: task_view(self.slug, self.config, t) for t in tasks}
-        active = {p["task"]: p for p in pulls if p["state"] not in ("merged", "closed")}
-        rewards.enrich(display.values(), {t["id"]: t for t in tasks}, active, self.now)
-        ready = [display[t["id"]] for t in tasks if self.ready(t)]
+        # Developer suggestions always quote the task bounty, even during another PR's review.
+        rewards.enrich(display.values(), {t["id"]: t for t in tasks}, {}, self.now)
+        ready = []
+        for t in tasks:
+            row = display[t["id"]]
+            if t["state"] == "done":
+                continue
+            for k in ("claims", "owner", "until", "delivery"):
+                row.pop(k, None)
+            row.update(claims.summary(t, self.now))
+            if not row["claim_count"]:
+                row["state"] = "published"
+            if t is mine:
+                row.update(claims.find(t, uid, self.now))
+            elif self.ready(t):
+                ready.append(row)
         ready.sort(key=lambda t: (-t["reward"]["points"], -t["blocking"], t["id"]))
         reviews = sorted((p for p in pulls if p["state"] == "review" and p["author"] != uid
                           and str(uid) not in p["reviews"]), key=lambda p: (-rewards.review(p, self.now)["points"], p["registered"], p["number"]))
@@ -194,7 +202,7 @@ class Project:
                                     for i, lang in enumerate(("zh", "en"))},
                       actions=actions, action=actions[0], papers=self.config["papers"], ci_limits=CI_LIMITS,
                       submit_after_each_push=f"goldbach-cli project submit {self.slug} <PR_NUMBER>",
-                      pulls=[dict(pr=p["number"], state=p["state"], head=p["sha"], reason=p.get("reason"))
+                      pulls=[dict(pr=p["number"], state=p["state"], head=p["sha"], reason=p.get("reason"), winner_pr=p.get("winner_pr"))
                              for p in pulls if p["author"] == uid and p["state"] != "merged"],
                       path=f"research/projects/{self.slug}/tasks/{draft}.json",
                       template=revision["spec"] if revision else dict(kind="proposal", id=draft,
@@ -222,30 +230,40 @@ class Project:
         return result
 
     def ready(self, t):
-        if t["state"] == "claimed" and t["until"] <= self.now:
-            return not t.get("delivery")
-        return t["state"] == "published" and all(
-            self.get("task", dep)["state"] == "done" for dep in t["dependencies"])
+        return (t["state"] in ("published", "claimed")
+                and len(claims.active(t, self.now)) < claims.LIMIT
+                and all(self.get("task", dep)["state"] == "done" for dep in t["dependencies"]))
 
     def claim(self, uid, task):
         m = self.member(uid)
         t = self.get("task", task)
         require(t and self.ready(t), "not_ready")
-        require(not any(x.get("owner") == uid and x["state"] == "claimed" and
-                        (x["until"] > self.now or x.get("delivery")) for x in self.rows("task")), "already_busy")
+        require(not any(claims.find(x, uid, self.now) for x in self.rows("task")), "already_busy")
         stem = f"{self.config['root']}/{t['module']}"
-        clock = rewards.development(t, {d: self.get("task", d) for d in t["dependencies"]}, self.now)
-        t.update(locked=clock["points"], wait_seconds=clock["seconds"])
-        t.update(state="claimed", owner=uid, directory=stem+"/", single_file=stem+".lean", until=m["expires"])
-        return self.save("task", task, t)
+        items = claims.active(t, self.now)
+        if not items:
+            clock = rewards.development(t, {d: self.get("task", d) for d in t["dependencies"]}, self.now)
+            t.update(locked=clock["points"], wait_seconds=clock["seconds"])
+        t.update(directory=stem+"/", single_file=stem+".lean")
+        slot = dict(owner=uid, until=m["expires"])
+        claims.update(t, items + [slot], self.now)
+        self.save("task", task, t)
+        return dict(t, **slot)
+
+    def extend_claim(self, uid, expires):
+        for t in self.rows("task"):
+            items = claims.active(t, self.now)
+            for slot in items:
+                if slot["owner"] == uid:
+                    slot["until"] = expires
+                    claims.update(t, items, self.now)
+                    self.save("task", t["id"], t)
+                    return
 
     def renew(self, uid):
         m = self.member(uid)
         m["expires"] = self.now + LEASE
-        for t in self.rows("task"):
-            if t.get("owner") == uid and t["state"] == "claimed" and t["until"] > self.now:
-                t["until"] = m["expires"]
-                self.save("task", t["id"], t)
+        self.extend_claim(uid, m["expires"])
         return self.save("member", uid, m)
 
     def register(self, number, sha, uid, files, spec):
@@ -296,11 +314,14 @@ class Project:
                 self.save("draft", uid, None)
         else:
             self.member(uid)
-            require(t and t["state"] == "claimed" and t["owner"] == uid and t["until"] > self.now)
-            require(t.get("delivery", number) == number and spec.get("revision") == t["revision"])
+            items = claims.active(t, self.now) if t else []
+            slot = next((s for s in items if s["owner"] == uid), None)
+            require(slot and slot["until"] > self.now)
+            require(slot.get("delivery", number) == number and spec.get("revision") == t["revision"])
             require(files == [t["single_file"]] or files and all(re.fullmatch(re.escape(t["directory"]) + r"(?:[A-Za-z][A-Za-z0-9_]*/)*"
                                           r"[A-Za-z][A-Za-z0-9_]*\.lean", path) for path in files), "invalid_path")
-            t["delivery"] = number
+            slot["delivery"] = number
+            claims.update(t, items, self.now)
             self.save("task", task, t)
         history = old["history"] + ([old["sha"]] if old["sha"] != sha else []) if old else []
         previous = list(old.get("rejections", [])) if old else []
@@ -345,8 +366,17 @@ class Project:
             t.update(state="published", published_at=self.now, revision=sha, issue=issue, proposal=number)
         else:
             t = self.get("task", p["task"])
-            require(t["delivery"] == number and (issue is None or t["issue"] == issue))
-            t.update(state="done", completed_at=self.now, files=p["files"])
+            winner = claims.find(t, p["author"], self.now)
+            require(winner and winner.get("delivery") == number and (issue is None or t["issue"] == issue))
+            for slot in claims.slots(t):
+                other = slot.get("delivery")
+                if other and other != number:
+                    candidate = self.get("pr", other)
+                    require(candidate["task"] == p["task"] and candidate["kind"] == "implementation")
+                    candidate.update(state="closed", reason="task_already_merged", winner_pr=number)
+                    self.save("pr", other, candidate)
+            t.pop("claims", None)
+            t.update(winner, state="done", completed_at=self.now, files=p["files"])
             if "report" in p["spec"]:
                 t["report"] = p["spec"]["report"]
         self.save("task", p["task"], t)

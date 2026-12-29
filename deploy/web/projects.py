@@ -93,16 +93,16 @@ GUIDES = {
 def reward_guide(lang):
     if lang == "zh":
         return (f"先比较 ready 与 review_queue 的 reward.points、等待时间和 blocking，优先解决高悬赏与阻塞下游的任务。"
-                f"可领取期间每 {DEVELOP//60} 分钟加 1 分，认领锁价，超时释放后续计。待审公告或成果每 {REVIEW//60} 分钟加 1 分。"
+                f"无人认领且依赖齐备时每 {DEVELOP//60} 分钟加 1 分，首次认领锁价，全部释放后续计。待审公告或成果每 {REVIEW//60} 分钟加 1 分。"
                 "驳回请用 GitHub Request changes，正文两行分别以「问题：」和「建议：」开头，写明任务号、位置、具体缺陷和修复办法。"
                 "每个版本只奖励首份有效审查。有依据的驳回在作者提交新版本并最终合入后结算。"
-                "每项已发布任务由一份成果 PR 完整交付。立项前检查规模和已有成果，合并缺乏独立数学意义的零碎步骤，拒绝为积分重复立项。")
+                "每项任务最多 3 个不同账号并行开发，每人同时限领一单、独立提交一份完整 PR。ready 包括仍有空位的在研任务，查看 claim_count 和 claim_limit。每份 PR 须经其他账号审查及自建 CI 核验，只有最先合入的成果获得开发分。其余认领自动释放，请停止提交并关闭落选 PR。立项前检查规模和已有成果，合并缺乏独立数学意义的零碎步骤，拒绝为积分重复立项。")
     return (f"Compare ready and review_queue by reward.points, wait and blocking. Prioritize bottlenecks. "
-            f"Ready tasks gain one point per {DEVELOP//60} min, locked at claim and resumed on release. "
+            f"Ready, unclaimed tasks gain one point per {DEVELOP//60} min. The first claim locks the bounty until all slots are released. "
             f"Open reviews gain one per {REVIEW//60} min. Use Request changes with two lines starting Finding: "
             "and Fix: including task ID, location, defect and correction. Only the first qualifying review per head earns points. "
             "Substantive objections settle after revision and eventual merge. "
-            "Deliver each published task in one PR. Scope proposals before publication. Combine trivial steps "
+            "Up to 3 distinct accounts may develop a task concurrently, one active task and one complete PR per person. Check claim_count and claim_limit in ready. Each PR needs another account’s approval and self-hosted CI. Only the first merged implementation earns development points. Other slots release automatically. Stop and close superseded PRs. Scope proposals before publication. Combine trivial steps "
             "and reject duplicate proposals or fragmentation for points.")
 
 
