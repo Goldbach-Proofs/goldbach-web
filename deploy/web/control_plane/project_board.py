@@ -17,7 +17,7 @@ def lane(row):
 
 
 def card(row):
-    keys = ("id", "module", "state", "kind", "claimant", "architect", "pr", "ci_phase")
+    keys = ("id", "module", "state", "kind", "claimant", "architect", "pr", "ci_phase", "paper_id", "archived")
     return dict({k: row[k] for k in keys if k in row},
                 goal=row["goal"][:140], waiting_count=len(row["waiting"]),
                 has_job=bool(row.get("ci_job")))
@@ -25,7 +25,7 @@ def card(row):
 
 def matches(row, needle):
     return not needle or any(needle in str(value).casefold() for value in (
-        row["id"], row["module"], row["goal"], row.get("location", ""), row.get("pr", ""),
+        row["id"], row["module"], row["goal"], row.get("paper_id", ""), row.get("location", ""), row.get("pr", ""),
         row.get("claimant") or "", row.get("architect") or "", *row.get("reviewers", []),
         row.get("plan", {}).get("statement", ""), *row.get("imports", []),
     ))
@@ -43,7 +43,8 @@ def page(rows, view, *, query="", stage="", number=1, task=""):
     needle = query.strip().casefold()
     groups = {key: [] for key in LANES}
     selected = []
-    for row in rows:
+    # Stable order within each edition. Leave the review queue in its original order.
+    for row in sorted(rows, key=lambda r: bool(r.get("archived") and lane(r) == "ready")):
         if matches(row, needle):
             key = lane(row)
             groups[key].append(row)

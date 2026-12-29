@@ -10,6 +10,16 @@ class BoardPageTests(unittest.TestCase):
                           goal="x"*10000, report="y"*10000, plan={"statement": f"theorem target{i}"})
                      for i in range(1, 43)]
 
+    def test_current_paper_first_without_losing_legacy_cards(self):
+        for row in self.rows:
+            row.update(archived=True, paper_id="2612.0205v1")
+        self.rows[-1].update(archived=False, paper_id="2612.0205v2")
+        for view in ("board", "columns", "lane", "list"):
+            first = page(self.rows, view, stage="ready")["progress"]
+            self.assertEqual(first[0]["paper_id"], "2612.0205v2")
+            self.assertEqual(first[1]["id"], "T000001")
+        self.assertEqual(page(self.rows, "list", query="v1")["board"]["total"], 41)
+
     def test_projection_and_detail(self):
         first = page(self.rows, "board")
         self.assertEqual(first["board"]["total"], 42)

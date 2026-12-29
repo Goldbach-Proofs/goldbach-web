@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 
-from ..projects import CI_LIMITS, GUIDES
+from ..projects import CI_LIMITS, GUIDES, paper_reference, roadmap_text
 from .errors import StoreError
 
 DDL = """CREATE TABLE IF NOT EXISTS project_entries (
@@ -164,7 +164,8 @@ class Project:
         draft = revision["task"] if revision else self.proposal_id(uid)
         mine = next((t for t in tasks if t.get("owner") == uid and t["state"] == "claimed"
                      and t["until"] > self.now), None)
-        ready = [t for t in tasks if self.ready(t)]
+        ready = [dict(t, **paper_reference(self.config, t)) for t in tasks if self.ready(t)]
+        ready.sort(key=lambda t: t.get("archived", False))
         reviews = sorted((p for p in pulls if p["state"] == "review" and p["author"] != uid
                           and str(uid) not in p["reviews"]), key=lambda p: (p["registered"], p["number"]))
         # action is a suggestion for clients that expect a single next step, never a permission.
@@ -183,7 +184,8 @@ class Project:
                       repository=self.config["repository"], root=self.config["root"],
                       module_index=[dict(id=t["id"], module=t["module"], goal=t["goal"], imports=imports(t))
                                     for t in tasks if t["state"] == "done"],
-                      instructions={lang: "\n".join(role+" · "+pair[i] for role, pair in GUIDES.items())
+                      instructions={lang: "\n".join(filter(None, [roadmap_text(self.slug, lang),
+                                              *(role+" · "+pair[i] for role, pair in GUIDES.items())]))
                                     for i, lang in enumerate(("zh", "en"))},
                       actions=actions, action=actions[0], papers=self.config["papers"], ci_limits=CI_LIMITS,
                       submit_after_each_push=f"goldbach-cli project submit {self.slug} <PR_NUMBER>",
@@ -205,10 +207,12 @@ class Project:
         if revision:
             result["revise_pr"] = revision["number"]
         if mine:
+            result["task"] = dict(mine, **paper_reference(self.config, mine))
             result["dependency_imports"] = [line for d in mine["dependencies"] for line in imports(self.get("task", d))]
             result["required_pr_body"] = pr_body(self.slug, mine)
         if reviews and reviews[0]["kind"] == "implementation":
-            result["approved_task"] = self.get("task", reviews[0]["task"])
+            approved = self.get("task", reviews[0]["task"])
+            result["approved_task"] = dict(approved, **paper_reference(self.config, approved))
         return result
 
     def ready(self, t):
@@ -256,8 +260,16 @@ class Project:
             self.member(uid)
             require(self.get("reserved", task) in (None, uid), "reserved_proposal")
             require(not t and files == [f"research/projects/{self.slug}/tasks/{task}.json"])
-            require(spec.get("source") in [p["url"] for p in self.config["papers"]])
+            # A registered proposal can keep its original citation while being revised.
+            source = spec.get("source")
+            require(source in [p["url"] for p in self.config["papers"]] or
+                    (old and source == old["spec"]["source"] and
+                     any(source == p["original"] for p in self.config.get("archive", ()))),
+                    "use_current_paper_url_from_template")
             require(all(isinstance(spec.get(k), str) and spec[k].strip() for k in ("goal", "location", "acceptance")))
+            if source in [p["url"] for p in self.config["papers"]]:
+                require(not any(p["id"] in spec["location"] for p in self.config.get("archive", ())),
+                        "cite_current_paper_in_location")
             # Keep already-registered legacy announcements revisable during rollout.
             if not old or "plan" in old["spec"] or "plan" in spec:
                 validate_plan(spec.get("plan"))
