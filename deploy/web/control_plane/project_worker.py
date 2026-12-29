@@ -205,7 +205,10 @@ class Worker:
             require(reply["merged"], "merge_failed")
             return self.finish(api(f"pulls/{n}"))
         same = receipt and receipt.get("head") == head and receipt.get("review") == cmd["review"]
-        if same and receipt.get("job_id") and not receipt.get("retry"):
+        # Reconcile receipts recorded before the v4 status/phase distinction
+        # was made explicit. An accepted job should never need another build.
+        legacy_retry = same and receipt.get("phase") == "retry" and "terminal_status" not in receipt
+        if same and receipt.get("job_id") and (legacy_retry or not receipt.get("retry")):
             result = project_ci.inspect(self.ci, receipt)
             if result.get("phase") == "accepted" and not compatible_base(
                     api, result["base"], base, self.cfg["root"], cmd["module"]):

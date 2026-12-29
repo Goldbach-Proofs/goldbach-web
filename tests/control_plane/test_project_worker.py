@@ -21,7 +21,7 @@ class API:
         self.actions = []
         self.jobs = []
         self.base = "c"*40
-        self.run_status = "completed"
+        self.run_status = "accepted"
         self.upstream = dict(status="added", filename="lean/Conjectures/Other/Result.lean")
         self.repo = dict(full_name=PROJECTS["liuxiv"]["repository"])
 
@@ -88,7 +88,8 @@ class API:
     def get_job(self, job_id):
         assert job_id == self.jobs[-1]["job_id"]
         return 200, dict(self.jobs[-1], status=self.run_status, target_main_sha=self.dispatched,
-                         worker_id="std", verdict="accepted" if self.run_status == "completed" else None)
+                         worker_id="std", phase="completed" if self.run_status == "accepted" else "compiling",
+                         verdict="accepted" if self.run_status == "accepted" else None)
 
 
 
@@ -219,13 +220,23 @@ class WorkerTest(unittest.TestCase):
         self.assertFalse(api.pr["merged"])
         self.assertEqual(len(api.jobs), 2)
 
+    def test_native_status_and_phase_recover_without_duplicate_build(self):
+        self.reviewed_implementation()
+        w, api = self.worker, self.api
+        with w.transaction() as p:
+            p.save("dispatch", 11, dict(p.get("dispatch", 11), phase="retry", retry=True))
+        w.sync(11)
+        w.sync(11)
+        self.assertTrue(api.pr["merged"])
+        self.assertEqual(len(api.jobs), 1)
+
     def test_other_desks_do_not_starve_running_verification(self):
         self.reviewed_implementation()
         w, api = self.worker, self.api
         api.base = "d"*40
-        api.run_status = "in_progress"
+        api.run_status = "running"
         w.sync(11)
-        api.run_status = "completed"
+        api.run_status = "accepted"
         w.sync(11)
         api.base = "e"*40
         w.sync(11)
