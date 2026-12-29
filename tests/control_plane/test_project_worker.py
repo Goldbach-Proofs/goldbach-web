@@ -166,6 +166,33 @@ class WorkerTest(unittest.TestCase):
         with w.transaction() as p:
             self.assertEqual(sorted(c["uid"] for c in p.rows("credit")), [1, 1, 2, 2])
 
+    def test_reward_clock_pays_once_after_native_verification(self):
+        w, api = self.worker, self.api
+        w.submit(1, 10)
+        api.approve()
+        w.sync(10)
+        w.sync(10)
+        with w.transaction() as p:
+            t = p.get("task", "T000001")
+            t["published_at"] -= 9 * 180
+            p.save("task", t["id"], t)
+            task = p.claim(2, t["id"])
+            self.assertEqual(task["locked"], 10)
+        api.prepare(11, 2, task["single_file"], {}, "Task: liuxiv/T000001"+REPORT)
+        w.submit(2, 11)
+        with w.transaction() as p:
+            pr = p.get("pr", 11)
+            pr["review_start"] -= 900
+            p.save("pr", 11, pr)
+        api.approve()
+        for _ in range(4):
+            w.sync(11)
+        with w.transaction() as p:
+            self.assertEqual(p.get("credit", "11/2")["points"], 10)
+            self.assertEqual(p.get("credit", "11/3")["points"], 2)
+            self.assertEqual(p.db.execute("SELECT sum(points) FROM point_adjustments").fetchone()[0], 14)
+        self.assertEqual(len(api.jobs), 1)
+
     def test_complete_cycle(self):
         w, api = self.worker, self.api
         with self.assertRaises(StoreError):

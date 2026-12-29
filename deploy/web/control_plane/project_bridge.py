@@ -67,11 +67,14 @@ def record_review(project, number, review):
         p.setdefault("dismissed_order", {})[str(uid)] = order
         if previous:
             del p["reviews"][str(uid)]
+            if not p["reviews"]:
+                paused = p.pop("review_stop", project.now)
+                p["review_start"] = project.now - max(0, paused - p.get("review_start", p["registered"]))
             p["state"] = ("review" if not p["reviews"] else
                           "changes" if any(r["decision"] == "changes" for r in p["reviews"].values()) else "ci")
         return project.save("pr", number, p)
     decision = "approve" if review["state"] == "APPROVED" else "changes"
-    p = project.review(number, p["sha"], uid, decision, review.get("body"))
+    p = project.review(number, p["sha"], uid, decision, review.get("body"), submitted=order[0])
     p["reviews"][str(uid)].update(id=review["id"], submitted=order[0])
     return project.save("pr", number, p)
 

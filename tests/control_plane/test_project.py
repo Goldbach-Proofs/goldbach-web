@@ -240,6 +240,46 @@ class ProjectTest(unittest.TestCase):
         with self.assertRaises(StoreError):
             p.renew(2)
 
+    def test_ready_clock_resumes_and_review_stops_at_submission(self):
+        from deploy.web.control_plane.project_bridge import record_review
+        self.publish()
+        p = self.p
+        p.now += 179
+        self.assertEqual(p.work(2)["ready"][0]["reward"]["points"], 1)
+        p.now += 1
+        t = p.claim(2, "T000001")
+        self.assertEqual(t["locked"], 2)
+        p.now = t["until"] + 180
+        for i in (1, 2, 3):
+            p.join(i, f"Person-{i}")
+        self.assertEqual(p.work(2)["ready"][0]["reward"]["points"], 3)
+        t = p.claim(2, t["id"])
+        spec = dict(kind="implementation", id=t["id"], revision=t["revision"])
+        p.register(8, "b"*40, 2, [t["single_file"]], spec)
+        start = p.now
+        p.now += 950
+        self.assertEqual(p.work(3)["review_queue"][0]["reward"]["points"], 2)
+        record_review(p, 8, dict(id=9, user=dict(id=1), commit_id="b"*40, submitted=start+901,
+                      state="CHANGES_REQUESTED", body="Finding: T000001 declaration misses the field hypothesis\n"
+                      "Fix: restore the exact field constraint"))
+        p.register(8, "c"*40, 2, [t["single_file"]], spec)
+        p.now += 1801
+        record_review(p, 8, dict(id=10, user=dict(id=3), commit_id="c"*40, submitted=start+950+899,
+                                 state="APPROVED", body="verified correction"))
+        p.verify(8, "c"*40, True)
+        for _ in range(2):
+            p.merged(8, "c"*40, 7)
+        self.assertEqual({c["role"]: c["points"] for c in p.rows("credit") if c["pr"] == 8},
+                         {"implementation": 3, "changes": 2, "review": 1})
+
+    def test_one_proposal_one_task(self):
+        self.roles()
+        work = self.p.work(1)
+        self.assertNotIn("split_template", work)
+        with self.assertRaisesRegex(StoreError, "unsupported proposal field"):
+            self.p.register(5, "a"*40, 1, self.path, dict(self.spec, split={"parent":"T000001"}))
+        self.assertFalse(self.p.rows("task"))
+
     def test_legacy_lease_can_propose_claim_and_review_simultaneously(self):
         self.publish()
         p = self.p
