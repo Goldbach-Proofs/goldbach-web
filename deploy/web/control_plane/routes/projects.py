@@ -1,7 +1,7 @@
 """Only opted-in desks expose project endpoints. Participants cannot send CI or review events."""
 import time
 
-from ...projects import PROJECTS, ROADMAPS, paper_reference, project_prompt
+from ...projects import PROJECTS, ROADMAPS, project_prompt, task_view
 from ..errors import StoreError
 from ..project_board import page
 from ..project import Project, entries, imports
@@ -27,8 +27,6 @@ def progress(store, slug, now):
         task, pr = tasks.get(key), pulls.get(key)
         spec = task or pr["spec"]
         row = {k: spec[k] for k in ("id", "goal", "module", "location", "source", "dependencies", "acceptance")}
-        if slug in PROJECTS:
-            row.update(paper_reference(PROJECTS[slug], spec))
         if spec.get("plan"):
             row["plan"] = spec["plan"]
         if task and task.get("report"):
@@ -61,7 +59,7 @@ def progress(store, slug, now):
             receipt = jobs.get((current["number"], current["sha"]))
             if receipt and current["state"] in ("ci", "verified", "merged", "failed"):
                 row.update(ci_job=receipt["job_id"], ci_phase=receipt.get("phase"))
-        result.append(row)
+        result.append(task_view(slug, PROJECTS[slug], row) if slug in PROJECTS else row)
     return result
 
 
