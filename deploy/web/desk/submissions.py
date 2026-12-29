@@ -29,7 +29,8 @@ from ..logging_util import emit_event
 from .models import agent_metadata
 from .protocol import (
     HEAD,
-    NETWORK_HOURLY_LIMIT,
+    DIRECT_ACCOUNT_HOURLY_LIMIT,
+    DIRECT_NETWORK_HOURLY_LIMIT,
     RELEASE_REASONS,
     SHA256_HEX,
     SUBMISSION_SECONDS,
@@ -610,11 +611,27 @@ class SubmissionsMixin:
                     return error(409, "task_version_changed")
                 # A direct submission enters the existing verification table only at submit time.
                 # The inner registration and ticket issue commit together or both roll back.
-                limit = conn.execute("""
-                    SELECT count(*) FROM goldbach_leases WHERE ip_key=? AND claimed_at>?
-                """, (ip_key, now - 3600)).fetchone()[0]
-                if limit >= NETWORK_HOURLY_LIMIT:
-                    return error(429, "network_submission_limit")
+                # Only count committed direct registrations. Same-key retries take
+                # the existing-lease path and never need another slot. The Nth most
+                # recent row determines the first free slot, even above the cap.
+                account = conn.execute("""
+                    SELECT claimed_at FROM goldbach_leases
+                    WHERE github_uid=? AND direct_submission=1 AND claimed_at>?
+                    ORDER BY claimed_at DESC LIMIT 1 OFFSET ?
+                """, (uid, now - 3600, DIRECT_ACCOUNT_HOURLY_LIMIT - 1)).fetchone()
+                network = conn.execute("""
+                    SELECT claimed_at FROM goldbach_leases
+                    WHERE ip_key=? AND direct_submission=1 AND claimed_at>?
+                    ORDER BY claimed_at DESC LIMIT 1 OFFSET ?
+                """, (ip_key, now - 3600, DIRECT_NETWORK_HOURLY_LIMIT - 1)).fetchone()
+                if account or network:
+                    retry_at = max(row[0] for row in (account, network) if row) + 3600
+                    by_account = account and (not network or account[0] >= network[0])
+                    return 429, dict(
+                        error="account_submission_limit" if by_account else "network_submission_limit",
+                        limit=DIRECT_ACCOUNT_HOURLY_LIMIT if by_account else DIRECT_NETWORK_HOURLY_LIMIT,
+                        window_seconds=3600, retry_at=retry_at, retry_after_seconds=retry_at - now,
+                    )
                 pool = self.reward_pool(conn, gap, allocate=True) if result["kind"] != "cut" else None
                 conn.execute("""
                     INSERT INTO goldbach_leases(token_hash,gap,statement_sha256,handle,github_uid,ip_key,

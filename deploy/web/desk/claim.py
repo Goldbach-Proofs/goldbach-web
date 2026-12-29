@@ -466,7 +466,7 @@ class ClaimMixin:
             if fleet is None and sum(lease["ip_key"] == ip_key for lease in active) >= NETWORK_ACTIVE_LIMIT:
                 return error(429, "network_active_limit")
             if conn.execute(
-                "SELECT COUNT(*) FROM goldbach_leases WHERE ip_key = ? AND claimed_at > ?",
+                "SELECT COUNT(*) FROM goldbach_leases WHERE ip_key = ? AND claimed_at > ? AND direct_submission = 0",
                 (ip_key, now - 3600),
             ).fetchone()[0] >= (4 * FLEET_ACTIVE_LIMIT if fleet else NETWORK_HOURLY_LIMIT):
                 return error(429, "network_claim_limit")
