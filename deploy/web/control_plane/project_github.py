@@ -7,7 +7,7 @@ import threading
 import time
 import urllib.request
 
-from .project import require
+from .project import require, valid_module
 
 
 PERMISSIONS = {"contents": "write", "pull_requests": "read", "checks": "write",
@@ -93,6 +93,24 @@ def compatible_base(read, original, current, root):
     return True
 
 
+def check_available(api, base, root, module):
+    """Check existing modules including historic files outside the project registry."""
+    require(valid_module(module), "invalid_module")
+    tree = base
+    for part in [*root.split("/"), None]:
+        listing = api("git/trees/" + tree)
+        require(not listing["truncated"], "incomplete_tree")
+        if part is None:
+            names = {entry["path"].casefold() for entry in listing["tree"]}
+            require(names.isdisjoint({module.casefold(), module.casefold()+".lean"}), "module_taken")
+            return
+        entry = next((e for e in listing["tree"] if e["path"] == part), None)
+        if not entry:
+            return
+        require(entry["mode"] == "040000", "invalid_root")
+        tree = entry["sha"]
+
+
 def snapshot(api, slug, root, pr, uid):
     """Read only regular additions from the exact PR tree, including modes absent from /files."""
     n, head = pr["number"], pr["head"]["sha"]
@@ -106,7 +124,7 @@ def snapshot(api, slug, root, pr, uid):
     trees = {}
     for item in files:
         path = item["filename"]
-        require(proposal or (path.startswith(root+"/Contributors/") and path.endswith(".lean")), "invalid_path")
+        require(proposal or (path.startswith(root+"/") and path.endswith(".lean")), "invalid_path")
         tree = head
         for part in path.split("/"):
             if tree not in trees:
@@ -126,5 +144,7 @@ def snapshot(api, slug, root, pr, uid):
         require(blob["encoding"] == "base64" and blob["sha"] == tree)
         spec = json.loads(base64.b64decode(blob["content"]))
         require(isinstance(spec, dict) and spec.get("kind") == "proposal", "invalid_spec")
+    module = spec.get("module") if proposal else files[0]["filename"][len(root)+1:].split("/")[0].removesuffix(".lean")
+    check_available(api, pr["base"]["sha"], root, module)
     require(api(f"pulls/{n}")["head"]["sha"] == head, "stale_revision")
     return files, spec

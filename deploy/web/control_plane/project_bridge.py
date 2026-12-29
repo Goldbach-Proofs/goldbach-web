@@ -72,11 +72,11 @@ def task_issue(project, number, merged):
     spec = p["spec"]
     deps = ", ".join("#" + str(project.get("task", dep)["issue"]) for dep in spec["dependencies"])
     marker = f"<!-- project:{project.slug}/{p['task']}@{p['sha']} -->"
-    body = "\n\n".join([marker, spec["source"], spec["location"], "## Goal", spec["goal"],
+    body = "\n\n".join([marker, spec["source"], spec["location"], f"## Lean module\n`{spec['module']}`", "## Goal", spec["goal"],
                          "## Dependencies", deps or "None", "## Acceptance", spec["acceptance"],
                          f"Approved in #{number} @ `{p['sha']}`",
                          f"Claim after all dependencies merge with `goldbach-cli project claim {project.slug} {p['task']}`."])
-    return dict(title=f"[{project.slug}] {p['task']} " + " ".join(spec["goal"].split())[:140],
+    return dict(title=f"[{project.slug}] {p['task']} {spec['module']} " + " ".join(spec["goal"].split())[:140],
                 body=body)
 
 
@@ -106,10 +106,12 @@ def next_command(project, number):
     uid = first_approval(p)
     task = project.get("task", p["task"])
     require(task["revision"] == p["spec"]["revision"] and task["delivery"] == number)
-    receipt = dict(pr=number, reviewer=int(uid), review=p["reviews"][uid]["id"], directory=task["directory"])
+    # Keep the existing workflow input name and bind it to the reviewed file or folder.
+    target = task["single_file"] if p["files"] == [task["single_file"]] else task["directory"]
+    receipt = dict(pr=number, reviewer=int(uid), review=p["reviews"][uid]["id"], directory=target)
     return dict(data, action="verify", check=dict(name="Project / Peer review", head_sha=p["sha"],
                 external_id=json.dumps(receipt, separators=(",", ":")), status="completed", conclusion="success"),
-                workflow="project-desk.yml", inputs=dict(pr=str(number), head=p["sha"], directory=task["directory"]))
+                workflow="project-desk.yml", inputs=dict(pr=str(number), head=p["sha"], directory=target))
 
 
 def mark_verified(project, number, head, run, expected_run_id, base):

@@ -24,7 +24,7 @@ class API:
         self.repo = dict(full_name=PROJECTS["liuxiv"]["repository"])
 
     def prepare(self, n, uid, path, data, body=""):
-        self.tree = {}
+        self.tree = {self.base: dict(tree=[], truncated=False)}
         self.content = base64.b64encode(json.dumps(data).encode()).decode()
         self.path = path
         self.head = f"{n:040x}"
@@ -76,6 +76,8 @@ class API:
             return dict(app=dict(id=self.app_id))
         if path == "actions/workflows/project-desk.yml/dispatches":
             assert data["ref"] == "main" and data["inputs"]["head"] == self.head
+            self.assert_target = data["inputs"]["directory"]
+            assert self.path == self.assert_target or (self.assert_target.endswith("/") and self.path.startswith(self.assert_target))
             self.dispatched = self.pr["base"]["sha"]
             return dict(workflow_run_id=55)
         if path.startswith("compare/"):
@@ -110,9 +112,19 @@ class WorkerTest(unittest.TestCase):
             for i in (1,2,3):
                 p.join(i, f"Member-{i}")
             spec = p.work(1)["template"]
-            spec.update(location="Section 2", goal="definition", acceptance="exact signature")
+            spec.update(module="GlobalFunctionField", location="Section 2", goal="definition", acceptance="exact signature")
             self.source = spec["source"]
             self.api.prepare(10, 1, "research/projects/liuxiv/tasks/T000001.json", spec)
+
+    def test_repository_collision(self):
+        api = self.api
+        api.tree[api.base] = dict(tree=[dict(path="lean", mode="040000", sha="L")], truncated=False)
+        api.tree["L"] = dict(tree=[dict(path="Conjectures", mode="040000", sha="C")], truncated=False)
+        api.tree["C"] = dict(tree=[dict(path="Liuxiv", mode="040000", sha="D")], truncated=False)
+        for name in ("globalfunctionfield.lean", "GlobalFunctionField"):
+            api.tree["D"] = dict(tree=[dict(path=name)], truncated=False)
+            with self.assertRaisesRegex(StoreError, "module taken"):
+                self.worker.submit(1, 10)
 
     def test_complete_cycle(self):
         w, api = self.worker, self.api
@@ -129,6 +141,7 @@ class WorkerTest(unittest.TestCase):
         w.sync(10)
         self.assertEqual(len(api.issues), 1)
         self.assertIn(self.source, api.issues[0]["body"])
+        self.assertIn("GlobalFunctionField", api.issues[0]["title"])
         w.sync_issues()
         self.assertIn("Ready to claim", api.issues[0]["body"])
         api.issues[0]["body"] += "\nHuman notes"
@@ -140,7 +153,7 @@ class WorkerTest(unittest.TestCase):
         writes = len(api.actions)
         w.sync_issues()
         self.assertEqual(writes, len(api.actions))
-        api.prepare(11, 2, task["directory"]+"Basic.lean", {}, "Closes #20")
+        api.prepare(11, 2, task["single_file"], {}, "Closes #20")
         w.submit(2, 11)
         w.sync_issues()
         self.assertIn("Implementation in #11", api.issues[0]["body"])

@@ -22,6 +22,22 @@ def require(condition, code="invalid_transition"):
         raise StoreError(code, code.replace("_", " "), status=409)
 
 
+def valid_module(name):
+    """Basic shape only. Independent review checks the mathematical meaning."""
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Z][A-Za-z0-9]{2,79}", name):
+        return False
+    return bool(re.search(r"[a-z].*[a-z]", name)) and not re.fullmatch(
+        r"(?i)(?:test|temp|tmp|demo|example|foo|bar|baz|newfolder|folder|file|module|proof|"
+        r"task|solution|submission|contributor[s]?|main|basic|untitled|placeholder|todo|aux|con|nul|prn)[0-9]*", name)
+
+
+def imports(task):
+    if task["state"] != "done":
+        return []
+    return ["import " + f.removeprefix("lean/").removesuffix(".lean").replace("/", ".")
+            for f in sorted(task["files"])]
+
+
 def _prefix(slug, kind):
     return f"project:v1:{slug}:{kind}:"
 
@@ -104,16 +120,7 @@ class Project:
                 role = "developer"
                 task["until"] = self.now + LEASE
                 self.save("task", task["id"], task)
-        name = handle.replace("-", "_")
-        if not name[0].isalpha():
-            name = "U" + name
-        taken = {m["directory"].casefold() for m in members}
-        if name.casefold() in taken:
-            name += "__" + str(uid)
-            while name.casefold() in taken:
-                name += "_"
-        return self.save("member", uid, dict(uid=uid, handle=handle, role=role, joined=self.now, expires=self.now + LEASE,
-                         directory=old["directory"] if old else name))
+        return self.save("member", uid, dict(uid=uid, handle=handle, role=role, joined=self.now, expires=self.now + LEASE))
 
     def proposal_id(self, uid):
         """Reserve a stable draft number inside the same transaction as work()."""
@@ -136,7 +143,9 @@ class Project:
         role = m["role"]
         tasks = self.rows("task")
         result = dict(m, project=self.slug, phase=self.config["phase"],
-                      repository=self.config["repository"],
+                      repository=self.config["repository"], root=self.config["root"],
+                      module_index=[dict(id=t["id"], module=t["module"], goal=t["goal"], imports=imports(t))
+                                    for t in tasks if t["state"] == "done"],
                       instructions=dict(zip(("zh", "en"), GUIDES[role])))
         if role != "reviewer":
             result["submit_after_each_push"] = f"goldbach-cli project submit {self.slug} <PR_NUMBER>"
@@ -152,10 +161,10 @@ class Project:
                           path=f"research/projects/{self.slug}/tasks/{task}.json",
                           template=mine["spec"] if mine else dict(kind="proposal", id=task,
                                         source=self.config["papers"][0]["url"], location="",
-                                        goal="", dependencies=[], acceptance=""),
-                          pending=[dict(id=r["task"], goal=r["spec"]["goal"], pr=r["number"],
+                                        module="", goal="", dependencies=[], acceptance=""),
+                          pending=[dict(id=r["task"], module=r["spec"]["module"], goal=r["spec"]["goal"], pr=r["number"],
                                         state=r["state"]) for r in proposals],
-                          existing=[dict(id=t["id"], goal=t["goal"], state=t["state"],
+                          existing=[dict(id=t["id"], module=t["module"], goal=t["goal"], state=t["state"],
                                          dependencies=t["dependencies"], issue=t["issue"]) for t in tasks])
             if mine:
                 result["revise_pr"] = mine["number"]
@@ -166,6 +175,8 @@ class Project:
             result.update(action="implement" if mine else ("claim" if available else "wait"),
                           task=mine, ready=available[:20])
             if mine:
+                result["dependency_imports"] = [line for d in mine["dependencies"]
+                                                for line in imports(self.get("task", d))]
                 result["required_pr_body"] = f"Closes #{mine['issue']}"
         else:
             pending = [p for p in self.rows("pr") if p["state"] == "review" and p["author"] != uid
@@ -187,10 +198,8 @@ class Project:
         require(t and self.ready(t), "not_ready")
         require(not any(x.get("owner") == uid and x["state"] == "claimed" and
                         (x["until"] > self.now or x.get("delivery")) for x in self.rows("task")), "already_busy")
-        serial = (self.get("serial", uid) or 0) + 1
-        self.save("serial", uid, serial)
-        directory = f"{self.config['root']}/Contributors/{m['directory']}/S{serial:06d}/"
-        t.update(state="claimed", owner=uid, directory=directory, until=m["expires"])
+        stem = f"{self.config['root']}/{t['module']}"
+        t.update(state="claimed", owner=uid, directory=stem+"/", single_file=stem+".lean", until=m["expires"])
         return self.save("task", task, t)
 
     def renew(self, uid):
@@ -222,6 +231,11 @@ class Project:
             require(not t and files == [f"research/projects/{self.slug}/tasks/{task}.json"])
             require(spec.get("source") in [p["url"] for p in self.config["papers"]])
             require(all(isinstance(spec.get(k), str) and spec[k].strip() for k in ("goal", "location", "acceptance")))
+            module = spec.get("module")
+            require(valid_module(module), "invalid_module")
+            require(not any(p["kind"] == "proposal" and p["state"] != "closed" and p["number"] != number
+                            and p["spec"]["module"].casefold() == module.casefold()
+                            for p in self.rows("pr")), "module_taken")
             deps = spec.get("dependencies")
             require(isinstance(deps, list) and all(isinstance(d, str) and self.get("task", d)
                                                    for d in deps), "unknown_dependency")
@@ -233,7 +247,7 @@ class Project:
             self.member(uid, "developer")
             require(t and t["state"] == "claimed" and t["owner"] == uid and t["until"] > self.now)
             require(t.get("delivery", number) == number and spec.get("revision") == t["revision"])
-            require(files and all(re.fullmatch(re.escape(t["directory"]) + r"(?:[A-Za-z][A-Za-z0-9_]*/)*"
+            require(files == [t["single_file"]] or files and all(re.fullmatch(re.escape(t["directory"]) + r"(?:[A-Za-z][A-Za-z0-9_]*/)*"
                                           r"[A-Za-z][A-Za-z0-9_]*\.lean", path) for path in files), "invalid_path")
             t["delivery"] = number
             self.save("task", task, t)
@@ -267,7 +281,7 @@ class Project:
             return p
         if p["kind"] == "proposal":
             require(type(issue) is int and issue > 0)
-            t = {k: p["spec"][k] for k in ("id", "source", "location", "goal", "dependencies", "acceptance")}
+            t = {k: p["spec"][k] for k in ("id", "source", "location", "module", "goal", "dependencies", "acceptance")}
             t.update(state="published", revision=sha, issue=issue, proposal=number)
         else:
             t = self.get("task", p["task"])

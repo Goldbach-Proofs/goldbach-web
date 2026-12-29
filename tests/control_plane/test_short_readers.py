@@ -40,7 +40,7 @@ class ShortReaderTests(unittest.TestCase):
             project.join(43, "Second")
             project.join(44, "Third")
             spec = project.work(42)["template"]
-            spec.update(goal="Define F", location="Section 1", acceptance="Check F")
+            spec.update(module="GlobalFunctionField", goal="Define F", location="Section 1", acceptance="Check F")
             project.register(12, "a"*40, 42, ["research/projects/liuxiv/tasks/T000001.json"], spec)
         with store._tx():
             project = Project(store._conn, "liuxiv", cfg, 120)
