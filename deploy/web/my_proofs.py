@@ -378,7 +378,8 @@ def build(app: Any, *, handle: str, state: str, page: int = 1, limit: int = DEFA
         if entry.get("power") is not None:
             item["power"] = int(entry["power"])
         items.append(item)
-    _apply_share_card_ratings(app, items, page_tasks)
+    if share_stats is None:
+        _apply_share_card_ratings(app, items, page_tasks)
     return {
         "state": state,
         "handle": handle,

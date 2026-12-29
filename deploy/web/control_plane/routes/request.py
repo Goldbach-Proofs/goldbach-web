@@ -46,12 +46,12 @@ class Request:
     def ensure_legacy_task(self, task_id: str) -> bool:
         if not task_id or self.app_view is None or not hasattr(self.app_view, "gap_desk"):
             return False
+        desk = self.app_view.gap_desk(task_id)
+        if desk is None:
+            return False
         if self.store.task_exists(task_id):
             return False
-        desk = self.app_view.gap_desk(task_id)
-        if desk is not None:
-            return bool(bridge.ensure_legacy_cut_task_seeded(self.store, desk.slug, desk, task_id))
-        return False
+        return bool(bridge.ensure_legacy_cut_task_seeded(self.store, desk.slug, desk, task_id))
 
     def deletion_reason(self, body: dict[str, Any]) -> str:
         # Only DELETE accepts a query fallback. Older POST aliases use JSON alone.

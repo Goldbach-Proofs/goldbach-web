@@ -1,5 +1,6 @@
 """Rankings snapshots, Zhihu profile enrichment, and contributor share-card payloads."""
 
+from collections import OrderedDict
 from functools import lru_cache
 from html import unescape
 from pathlib import Path
@@ -21,6 +22,8 @@ RANKINGS_TTL = 10
 RANKINGS_STALE_MAX = 60
 SHARE_SUMMARY_TTL = 15
 SHARE_SUMMARY_STALE_MAX = 60
+HANDLE_CARD_RATINGS_TTL = 30
+HANDLE_CARD_RATINGS_MAX = 256
 
 _SHARE_SUMMARY_INIT_LOCK = Lock()
 _CARD_RARITIES = frozenset({"EX", "C", *battle_ratings.VALID_RARITIES})
@@ -832,8 +835,7 @@ def _share_site_summary(cache, public, snapshot, overview_counts, snap_cache, si
         return summary
 
 
-def handle_card_ratings(cache, public, snapshot, handle, *, overview_counts=None, site_rankings=None):
-    """Return share-card totals, card summary and per-gap ratings for one handle."""
+def _build_handle_card_ratings(cache, public, snapshot, handle, *, overview_counts=None, site_rankings=None):
     key = handle.lower()
     snap_cache = {}
     summary = _share_site_summary(cache, public, snapshot, overview_counts, snap_cache, site_rankings)
@@ -871,6 +873,62 @@ def handle_card_ratings(cache, public, snapshot, handle, *, overview_counts=None
         "credited": credited,
         "ratings": ratings,
     }
+
+
+def handle_card_ratings(cache, public, snapshot, handle, *, overview_counts=None, site_rankings=None):
+    """Return share-card totals, card summary and per-gap ratings for one handle."""
+    if cache is None or not isinstance(getattr(cache, "verdict_gen", None), dict):
+        return _build_handle_card_ratings(
+            cache, public, snapshot, handle, overview_counts=overview_counts, site_rankings=site_rankings,
+        )
+    refresh_lock = getattr(cache, "refresh_lock", None) or _SHARE_SUMMARY_INIT_LOCK
+    key = handle.lower()
+    now = time.monotonic()
+    with refresh_lock:
+        summary_key = _share_summary_key(cache, public, overview_counts, site_rankings)
+        cache_key = (key, summary_key)
+        store_map = getattr(cache, "_handle_card_ratings_cache", None)
+        if isinstance(store_map, OrderedDict):
+            entry = store_map.get(cache_key)
+            if entry is not None and entry[0] > now:
+                store_map.move_to_end(cache_key)
+                return entry[1]
+        locks_map = getattr(cache, "_handle_card_ratings_locks", None)
+        if not isinstance(locks_map, dict):
+            locks_map = {}
+            cache._handle_card_ratings_locks = locks_map
+        handle_lock = locks_map.get(key)
+        if handle_lock is None:
+            handle_lock = Lock()
+            locks_map[key] = handle_lock
+
+    with handle_lock:
+        now = time.monotonic()
+        with refresh_lock:
+            summary_key = _share_summary_key(cache, public, overview_counts, site_rankings)
+            cache_key = (key, summary_key)
+            store_map = getattr(cache, "_handle_card_ratings_cache", None)
+            if isinstance(store_map, OrderedDict):
+                entry = store_map.get(cache_key)
+                if entry is not None and entry[0] > now:
+                    store_map.move_to_end(cache_key)
+                    return entry[1]
+        result = _build_handle_card_ratings(
+            cache, public, snapshot, handle, overview_counts=overview_counts, site_rankings=site_rankings,
+        )
+        now_done = time.monotonic()
+        with refresh_lock:
+            current_key = _share_summary_key(cache, public, overview_counts, site_rankings)
+            if current_key == summary_key:
+                store_map = getattr(cache, "_handle_card_ratings_cache", None)
+                if not isinstance(store_map, OrderedDict):
+                    store_map = OrderedDict()
+                    cache._handle_card_ratings_cache = store_map
+                store_map[cache_key] = (now_done + HANDLE_CARD_RATINGS_TTL, result)
+                store_map.move_to_end(cache_key)
+                while len(store_map) > HANDLE_CARD_RATINGS_MAX:
+                    store_map.popitem(last=False)
+        return result
 
 
 def share_card_payload(cache, public, snapshot, identity, lang, *, overview_counts=None, site_rankings=None):

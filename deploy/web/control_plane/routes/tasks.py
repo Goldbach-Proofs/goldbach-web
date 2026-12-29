@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from .. import bridge, console, scoring_tiers
+import time
+
+from .. import _task_reads, bridge, console, scoring_tiers
 from ..errors import StoreError
 from .request import Request
 
@@ -44,15 +46,53 @@ def list_tasks(req: Request) -> None:
             },
         )
         return
+    desk = req.param("desk") or None
+    status = req.param("status", "open")
+    ready_only = req.param("ready_only") in ("1", "true", "yes")
+    exclude_challenges = req.param("exclude_challenges") in ("1", "true", "yes")
+    sort = (req.param("sort", "points_desc") or "points_desc").strip().lower()
+    query = req.param("q") or req.param("query") or None
+    eff_vis = req_vis if can_view_reserve else "public"
+    if (
+        not for_console
+        and eff_vis == "public"
+        and not access["can_view_reserve"]
+        and not access["can_view_deleted"]
+        and callable(getattr(type(req.store), "get_cached_public_task_list_json", None))
+        and callable(getattr(type(req.plane), "_send_conditional_raw_json", None))
+    ):
+        point_bucket = int(time.time()) // _task_reads.POINT_STEP_SECONDS
+        cache_key = (
+            desk, status, ready_only, exclude_challenges, sort, summary, query,
+            max(1, min(200, limit)), max(0, offset), point_bucket,
+        )
+        raw, etag = req.store.get_cached_public_task_list_json(
+            cache_key,
+            lambda: req.store.list_tasks(
+                desk=desk,
+                status=status,
+                ready_only=ready_only,
+                exclude_challenges=exclude_challenges,
+                sort=sort,
+                summary=summary,
+                query=query,
+                visibility="public",
+                **access,
+                limit=limit,
+                offset=offset,
+            ),
+        )
+        req.plane._send_conditional_raw_json(req.handler, raw, etag)
+        return
     res = req.store.list_tasks(
-        desk=req.param("desk") or None,
-        status=req.param("status", "open"),
-        ready_only=req.param("ready_only") in ("1", "true", "yes"),
-        exclude_challenges=req.param("exclude_challenges") in ("1", "true", "yes"),
-        sort=(req.param("sort", "points_desc") or "points_desc").strip().lower(),
+        desk=desk,
+        status=status,
+        ready_only=ready_only,
+        exclude_challenges=exclude_challenges,
+        sort=sort,
         summary=summary,
-        query=req.param("q") or req.param("query") or None,
-        visibility=req_vis if can_view_reserve else "public",
+        query=query,
+        visibility=eff_vis,
         **access,
         limit=limit,
         offset=offset,
@@ -66,13 +106,38 @@ def list_tasks(req: Request) -> None:
 
 def get_task(req: Request, task_id: str) -> None:
     access = req.task_access()
-    try:
-        task_res = req.store.get_task(task_id, **access)
-    except StoreError as exc:
-        if exc.status == 404 and req.ensure_legacy_task(task_id):
+    raw_bytes: bytes | None = None
+    if (
+        not access["can_view_reserve"]
+        and not access["can_view_deleted"]
+        and callable(getattr(type(req.store), "get_cached_public_task_detail", None))
+    ):
+        point_bucket = int(time.time()) // _task_reads.POINT_STEP_SECONDS
+
+        def _load_public_task():
+            try:
+                return req.store.get_task(task_id, **access)
+            except StoreError as exc:
+                if exc.status == 404 and req.ensure_legacy_task(task_id):
+                    return req.store.get_task(task_id, **access)
+                if exc.status == 404:
+                    return None
+                raise
+
+        cached_task, raw_bytes = req.store.get_cached_public_task_detail(
+            task_id, point_bucket, _load_public_task
+        )
+        if cached_task is None:
+            raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
+        task_res = cached_task
+    else:
+        try:
             task_res = req.store.get_task(task_id, **access)
-        else:
-            raise
+        except StoreError as exc:
+            if exc.status == 404 and req.ensure_legacy_task(task_id):
+                task_res = req.store.get_task(task_id, **access)
+            else:
+                raise
     auth_handle, auth_uid = req.optional_contributor_identity()
     preview_handle = auth_handle or req.param("handle")
     preview_uid = auth_uid if auth_handle else None
@@ -87,6 +152,11 @@ def get_task(req: Request, task_id: str) -> None:
         task_res["scoring_preview"] = sp
         if sp.get("reduced") and sp.get("warning"):
             task_res["scoring_warning"] = sp["warning"]
+        req.send_json(200, task_res)
+        return
+    if raw_bytes is not None:
+        req.handler.reply(200, raw_bytes, "application/json")
+        return
     req.send_json(200, task_res)
 
 
