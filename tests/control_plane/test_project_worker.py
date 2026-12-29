@@ -220,6 +220,38 @@ class WorkerTest(unittest.TestCase):
         self.assertFalse(api.pr["merged"])
         self.assertEqual(len(api.jobs), 2)
 
+    def test_retry_exact_compiler_metadata_rejection_once(self):
+        self.reviewed_implementation()
+        w, api = self.worker, self.api
+        with w.transaction() as p:
+            p.verify(11, api.head, False)
+            p.save("dispatch", 11, dict(p.get("dispatch", 11), error="precompiled_policy_violation"))
+        def rejected(_job_id):
+            return 200, dict(api.jobs[-1], status="rejected", verdict="rejected", phase="completed",
+                             error_code="precompiled_policy_violation",
+                             diagnostic="M: unsupported environment extension Lean.Compiler.LCNF.specExtension")
+        with patch.object(api, "get_job", side_effect=rejected):
+            w.sync(11)
+            self.assertEqual(len(api.jobs), 2)
+            w.sync(11)
+            w.sync(11)
+        with w.transaction() as p:
+            self.assertEqual(p.get("pr", 11)["state"], "failed")
+        self.assertEqual(len(api.jobs), 2)
+        self.assertFalse(api.pr["merged"])
+
+    def test_only_recognized_metadata_can_retry(self):
+        from deploy.web.control_plane.project_ci import inspect
+        self.reviewed_implementation()
+        with self.worker.transaction() as p:
+            receipt = p.get("dispatch", 11)
+        for extension, allowed in (("Lean.Meta.congrKindsExt", True), ("custom.extension", False)):
+            result = dict(self.api.jobs[-1], status="rejected", verdict="rejected", phase="completed",
+                          error_code="precompiled_policy_violation",
+                          diagnostic="M: unsupported environment extension " + extension)
+            with patch.object(self.api, "get_job", return_value=(200, result)):
+                self.assertEqual(bool(inspect(self.api, receipt).get("retry")), allowed)
+
     def test_native_status_and_phase_recover_without_duplicate_build(self):
         self.reviewed_implementation()
         w, api = self.worker, self.api

@@ -51,7 +51,8 @@ def submit(ci, api, cfg, slug, pr, p, cmd, base, attempt):
             code = details[0].get("code") if details else None
             if code == "unknown_external_import" and attempt < 3:
                 return dict(retry=True, attempt=attempt)
-            return dict(error=str(code or "static_guard_failed")[:100])
+            return dict(error=str(code or "static_guard_failed")[:100],
+                        line=details[0].get("line") if details else None)
         raise
     require(status in (200, 202) and reply.get("job_id") == job_id, "ci_submission_failed")
     return dict(pr=p["number"], head=p["sha"], review=cmd["review"], job_id=job_id,
@@ -65,6 +66,16 @@ def inspect(ci, receipt):
         job.get(key) == receipt[key] for key in ("job_id", "task_id", "bundle_sha256", "statement_sha256", "module")
     ), "wrong_ci_job")
     result = dict(receipt, phase=job.get("phase") or job["status"])
+    if (job.get("status") == job.get("verdict") == "rejected"
+            and job.get("error_code") == "precompiled_policy_violation"
+            and (job.get("diagnostic") or "").endswith((
+                ": unsupported environment extension Lean.Compiler.LCNF.specExtension",
+                ": unsupported environment extension Lean.Meta.congrKindsExt"))
+            and not receipt.get("compiler_retry")):
+        # Only retry the pinned compiler metadata false positive, once. A
+        # corrected worker must still verify the entire bundle from scratch.
+        result.pop("error", None)
+        return dict(result, phase="retry", retry=True, compiler_retry=True, terminal_status="rejected")
     if job["status"] == "accepted" and job.get("verdict") == "accepted" and job.get("phase") == "completed":
         base = job.get("target_main_sha") or ""
         require(job.get("worker_id") and re.fullmatch("[a-f0-9]{40}", base), "invalid_ci_result")
