@@ -14,7 +14,7 @@ from unittest.mock import patch
 from deploy.web import core_postgres as core
 from deploy.web.control_plane import _rating_board, _task_reads
 from deploy.web.control_plane.router import ControlPlane
-from deploy.web.control_plane.store import PlatformStore
+from deploy.web.control_plane.store import PlatformStore, StoreError
 from deploy.web.core_pool import NoSpareSession, SessionPool
 
 from tests.support import postgres as pg
@@ -307,6 +307,9 @@ class ShortReaderTests(unittest.TestCase):
         with store._tx():
             store._conn.execute(hide)
         self.assertEqual(request(True), [200])
+        # Authenticated GET /api/v1/tasks/<id> uses lock-free read-only token auth so it
+        # does not queue behind unrelated writers holding store._lock, while direct
+        # write-path authenticate_token() still serializes with concurrent revocations.
         checking = Event()
         authenticate = store.authenticate_token
 
@@ -316,10 +319,15 @@ class ShortReaderTests(unittest.TestCase):
 
         with patch.object(store, "authenticate_token", auth), store._lock:
             self.assertEqual(self.worker.submit(request).result(timeout=5), [404])
-            pending = self.worker.submit(request, True)
+            self.assertEqual(self.worker.submit(request, True).result(timeout=5), [200])
+            pending_write_auth = self.worker.submit(store.authenticate_token, token["token"])
             self.assertTrue(checking.wait(5))
             self.assertTrue(store.revoke_token(token["token_id"]))
-        self.assertEqual(pending.result(timeout=5), [404])
+        with self.assertRaises(StoreError) as caught:
+            pending_write_auth.result(timeout=5)
+        self.assertEqual(caught.exception.code, "token_revoked")
+        # Committed revocation is visible immediately on the lock-free read path (no stale auth cache).
+        self.assertEqual(request(True), [404])
 
     @requires_pg
     def test_public_metadata_cannot_include_cuts_added_after_the_task_is_hidden(self):

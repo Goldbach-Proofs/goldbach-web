@@ -179,13 +179,35 @@ class TaskMixin:
             return ({}, task_ratings.public_battle_rows_for_desks(db, desks), {})
 
         if hasattr(db, "pg"):
-            fps = task_ratings.public_battle_fingerprints_pg(db, desks)
+            ttl = float(getattr(self, "_battle_topology_pg_ttl_s", 10.0) or 0.0)
+            start_epoch = getattr(self, "_write_epoch", 0)
+            now_mono = time.monotonic()
             cached = {}
-            missing = []
+            to_verify = []
             with lock:
                 for desk in desks:
                     entry = cache.get(desk)
+                    if (
+                        entry is not None
+                        and len(entry) >= 3
+                        and ttl > 0.0
+                        and now_mono - entry[2] < ttl
+                    ):
+                        cached[desk] = entry[1]
+                    else:
+                        to_verify.append(desk)
+            if not to_verify:
+                return (cached, [], {})
+            fps = task_ratings.public_battle_fingerprints_pg(db, to_verify)
+            missing = []
+            verified_at = time.monotonic()
+            with lock:
+                epoch_unchanged = getattr(self, "_write_epoch", 0) == start_epoch
+                for desk in to_verify:
+                    entry = cache.get(desk)
                     if entry is not None and entry[0] == fps[desk]:
+                        if epoch_unchanged:
+                            cache[desk] = (entry[0], entry[1], verified_at)
                         cached[desk] = entry[1]
                     else:
                         missing.append(desk)
@@ -197,7 +219,7 @@ class TaskMixin:
             # cannot poison the shared topology cache.
             fps_after = task_ratings.public_battle_fingerprints_pg(db, missing)
             cacheable = {
-                desk: fps[desk]
+                desk: (fps[desk], start_epoch, time.monotonic())
                 for desk in missing
                 if fps_after.get(desk) == fps[desk]
             }
@@ -242,9 +264,15 @@ class TaskMixin:
             with lock:
                 current_epoch = getattr(self, "_write_epoch", 0)
                 for desk, token in cacheable.items():
-                    if token[0] == "sqlite" and token[2] != current_epoch:
-                        continue
-                    cache[desk] = (token, topologies[desk])
+                    if isinstance(token, tuple) and len(token) == 3 and isinstance(token[0], tuple) and token[0][0] == "pg":
+                        fp_token, start_epoch, checked_at = token
+                        if start_epoch != current_epoch:
+                            continue
+                        cache[desk] = (fp_token, topologies[desk], checked_at)
+                    else:
+                        if token[0] == "sqlite" and token[2] != current_epoch:
+                            continue
+                        cache[desk] = (token, topologies[desk])
         return topologies
 
     def list_tasks(

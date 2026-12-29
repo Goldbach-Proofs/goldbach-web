@@ -182,6 +182,7 @@ class CatalogueChecks:
         self.assertEqual([row["id"] for row in page["tasks"]], visible)
 
     def test_public_battle_rating_follows_external_visibility_changes(self):
+        self.store._battle_topology_pg_ttl_s = 0.0
         a, b = tid(44), tid(48)
         self.external_write("UPDATE tasks SET depends_on_json='[]' WHERE desk='goldbach'")
         self.external_write("UPDATE tasks SET route_id='alpha', metadata_json=? WHERE id=?",
@@ -196,6 +197,7 @@ class CatalogueChecks:
             self.assertEqual(page["tasks"][0]["battle_rating"], detail)
 
     def test_public_battle_topology_cache_hits_and_invalidates_across_writes(self):
+        self.store._battle_topology_pg_ttl_s = 0.0
         a, b = tid(44), tid(48)
         self.external_write("UPDATE tasks SET depends_on_json='[]' WHERE desk='goldbach'")
         self.external_write("UPDATE tasks SET route_id='alpha', metadata_json=? WHERE id=?",
@@ -579,6 +581,43 @@ class PostgresCatalogueTests(CatalogueChecks, unittest.TestCase):
         scoring_tiers.save_settings(self.store, payload=cfg, actor_handle="admin", note="disable")
         ev3 = scoring_tiers.evaluate_for_store(self.store, handle="alice", task_raw_points=50, kind="prove")
         self.assertFalse(ev3["enabled"])
+
+    def test_postgres_battle_topology_ttl_avoids_per_request_fingerprint_scan(self):
+        a, b = tid(44), tid(48)
+        self.external_write("UPDATE tasks SET depends_on_json='[]' WHERE desk='goldbach'")
+        self.external_write("UPDATE tasks SET route_id='alpha', metadata_json=? WHERE id=?",
+                            json.dumps({"plain_statement": {"en": "x" * 234}}), a)
+        self.external_write("UPDATE tasks SET route_id='beta', visibility='reserve', depends_on_json=? WHERE id=?",
+                            json.dumps([a]), b)
+        mono = [1000.0]
+        with patch("deploy.web.control_plane.persistence.tasks.time.monotonic", side_effect=lambda: mono[0]):
+            base = self.store.get_task(a, can_view_reserve=False)["battle_rating"]
+            self.assertEqual((base["power"], base["rarity"]), (52, "R"))
+            with patch.object(task_ratings, "public_battle_fingerprints_pg",
+                              wraps=task_ratings.public_battle_fingerprints_pg) as fp_spy:
+                # Within the 10s TTL window, repeated reads must NOT re-scan tasks for fingerprints.
+                mono[0] += 5.0
+                self.assertEqual(self.store.get_task(a, can_view_reserve=False)["battle_rating"], base)
+                self.assertEqual(self.store.list_tasks(query=a, limit=1)["tasks"][0]["battle_rating"], base)
+                self.assertEqual(fp_spy.call_count, 0)
+
+                # Local _tx() commit immediately invalidates the topology cache (0ms lag).
+                with self.store._tx():
+                    self.store._conn.execute("UPDATE tasks SET visibility='public' WHERE id=?", (b,))
+                boosted = self.store.get_task(a, can_view_reserve=False)["battle_rating"]
+                self.assertEqual((boosted["power"], boosted["rarity"]), (53, "SR"))
+                self.assertGreater(fp_spy.call_count, 0)
+                fp_spy.reset_mock()
+
+                # External PG mutation converges automatically once TTL elapses.
+                self.external_write("UPDATE tasks SET visibility='reserve' WHERE id=?", b)
+                mono[0] += 5.0
+                self.assertEqual(self.store.get_task(a, can_view_reserve=False)["battle_rating"], boosted)
+                self.assertEqual(fp_spy.call_count, 0)
+                mono[0] += 6.0
+                after_ttl = self.store.get_task(a, can_view_reserve=False)["battle_rating"]
+                self.assertEqual((after_ttl["power"], after_ttl["rarity"]), (52, "R"))
+                self.assertGreater(fp_spy.call_count, 0)
 
 
 if __name__ == "__main__":
