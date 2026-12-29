@@ -955,6 +955,11 @@ ALTER TABLE submissions ADD COLUMN reasoning_effort TEXT;
 ALTER TABLE submissions ADD COLUMN token_usage BIGINT;
 ALTER TABLE submissions ADD COLUMN task_time_ms BIGINT;
 
+-- [submissions-active-state]
+CREATE INDEX IF NOT EXISTS idx_submissions_active_state
+    ON submissions(state, desk, task_id)
+    WHERE state IN ('queued', 'running');
+
 -- [lease-telemetry]
 ALTER TABLE goldbach_leases ADD COLUMN reasoning_effort TEXT;
 ALTER TABLE goldbach_leases ADD COLUMN token_usage BIGINT;

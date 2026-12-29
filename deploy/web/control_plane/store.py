@@ -619,8 +619,9 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 return True
         return False
 
-    def _check_task_compile_error_cooldown_locked(
+    def _check_task_compile_error_cooldown_on(
         self,
+        db: Any,
         *,
         actor: dict[str, Any],
         task_id: str,
@@ -634,7 +635,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         if not actor_id:
             return
         cutoff = now - COMPILE_ERROR_COOLDOWN_WINDOW_SECONDS
-        rows = self._conn.execute(
+        rows = db.execute(
             """
             SELECT s.state, s.diagnostic, COALESCE(s.finished_at, s.created_at) AS ts, j.result_json
             FROM submissions s
@@ -685,6 +686,15 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     "retry_at": retry_at,
                 },
             )
+
+    def _check_task_compile_error_cooldown_locked(
+        self,
+        *,
+        actor: dict[str, Any],
+        task_id: str,
+        now: int,
+    ) -> None:
+        self._check_task_compile_error_cooldown_on(self._conn, actor=actor, task_id=task_id, now=now)
 
     def create_submission(
         self,
@@ -753,22 +763,22 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         written_files: list[Path] = []
 
         try:
-            # Phase 1: short read under self._lock to validate task metadata.
-            with self._lock:
-                row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            # Phase 1: short read off self._lock to validate task metadata.
+            with self._read_core(short=True) as db:
+                row = db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
                 if not row:
                     raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
                 if row["status"] != "open":
                     raise StoreError("task_not_open", f"task {task_id!r} is already {row['status']}", status=409)
 
-                self._check_task_compile_error_cooldown_locked(actor=actor, task_id=task_id, now=now)
+                self._check_task_compile_error_cooldown_on(db, actor=actor, task_id=task_id, now=now)
 
                 desk = row["desk"]
                 active_asm_parents = {
-                    pid for _jid, _dk, pid in self._active_assembly_jobs_locked(desk) if pid
+                    pid for _jid, _dk, pid in self._active_assembly_jobs_on(db, desk) if pid
                 }
                 if active_asm_parents:
-                    native_locked = self._native_assembly_locked_tasks_locked(desk, active_asm_parents)
+                    native_locked = self._native_assembly_locked_tasks_on(db, desk, active_asm_parents)
                     if task_id in native_locked:
                         asm_parent = native_locked[task_id]
                         msg = (
@@ -801,7 +811,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 else:
                     if row["depth"] >= policy.MAX_CUT_DEPTH:
                         raise StoreError("cut_depth_limit", "cut depth limit reached", status=409)
-                    live_cnt = self._conn.execute(
+                    live_cnt = db.execute(
                         "SELECT COUNT(*) FROM reductions WHERE parent_id = ? AND state = 'live'", (task_id,)
                     ).fetchone()[0]
                     if live_cnt >= policy.MAX_LIVE_CUTS_PER_PARENT:
@@ -1129,15 +1139,15 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
     def task_exists(self, task_id: str) -> bool:
         if not task_id:
             return False
-        with self._lock:
-            return self._conn.execute("SELECT 1 FROM tasks WHERE id = ? LIMIT 1", (task_id,)).fetchone() is not None
+        with PlatformStore._read_core(self, short=True) as db:
+            return db.execute("SELECT 1 FROM tasks WHERE id = ? LIMIT 1", (task_id,)).fetchone() is not None
 
     def has_desk_submission(self, desk_submission_id: str) -> bool:
         """Return True if a control-plane job already exists for this Desk submission head."""
         if not desk_submission_id:
             return False
-        with self._lock:
-            row = self._conn.execute(
+        with PlatformStore._read_core(self, short=True) as db:
+            row = db.execute(
                 "SELECT 1 FROM jobs WHERE json_extract(payload_json, '$.desk_submission_id') = ? LIMIT 1",
                 (desk_submission_id,),
             ).fetchone()
@@ -1149,8 +1159,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         # Existing extension purchases remain valid at their original price.
         costs = {"verification_extension": (10, VERIFICATION_EXTENSION_COST),
                  "verification_priority": (VERIFICATION_PRIORITY_COST, VERIFICATION_PRIORITY_COST)}
-        with self._lock:
-            return self._conn.execute("""
+        with PlatformStore._read_core(self, short=True) as db:
+            return db.execute("""
                 SELECT 1 FROM main.point_redemptions
                 WHERE desk=? AND kind=? AND target=? AND cost IN (?, ?)
             """, (desk, kind, job_id, *costs[kind])).fetchone() is not None
@@ -1159,11 +1169,11 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                               purchases: frozenset[str]) -> dict[str, Any] | None:
         from ..desk.wallet import VERIFICATION_EXTENSION_COST, VERIFICATION_EXTENSION_SECONDS, VERIFICATION_PRIORITY_COST, points_ready
 
-        with self._lock:
-            if not points_ready(self._conn):
+        with PlatformStore._read_core(self, short=True) as db:
+            if not points_ready(db):
                 feature = "verification_priority" if "verification_priority" in purchases else "verification_extension"
                 raise StoreError(f"{feature}_unavailable", "points wallet schema is not ready", status=503)
-            rows = self._conn.execute("""
+            rows = db.execute("""
                 SELECT j.id, j.payload_json, r.kind
                 FROM jobs j JOIN main.point_redemptions r ON r.desk=j.desk AND r.target=j.id
                 WHERE j.kind='verify' AND j.ci_backend='v4' AND j.desk=?
@@ -1188,8 +1198,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         """Return the latest CI v4 job metadata for a control-plane submission, or None."""
         if not submission_id:
             return None
-        with self._lock:
-            row = self._conn.execute(
+        with PlatformStore._read_core(self, short=True) as db:
+            row = db.execute(
                 """
                 SELECT id, state, stage, worker_id, ci_backend, ci_v4_dispatched_at
                 FROM jobs
@@ -1204,8 +1214,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         """Return the latest CI v4 job metadata for a Desk receipt/submission id, or None."""
         if not desk_submission_id:
             return None
-        with self._lock:
-            row = self._conn.execute(
+        with PlatformStore._read_core(self, short=True) as db:
+            row = db.execute(
                 """
                 SELECT id, state, stage, worker_id, ci_backend, ci_v4_dispatched_at
                 FROM jobs
@@ -1257,8 +1267,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             return dict(counts.get(desk, {}))
 
     def get_submission(self, submission_id: str, *, viewer: dict[str, Any] | None = None) -> dict[str, Any]:
-        with self._lock:
-            row = _queue_reads.submission_row(self._conn, submission_id, authenticated=bool(viewer))
+        with PlatformStore._read_core(self, short=True) as db:
+            row = _queue_reads.submission_row(db, submission_id, authenticated=bool(viewer))
         privileged = bool(row and viewer and (
             viewer["actor_id"] == row["actor_id"] or "admin" in viewer.get("scopes", ())
         ))
@@ -1431,8 +1441,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
 
     def get_job(self, job_id: str, *, viewer: dict[str, Any] | None = None) -> dict[str, Any]:
         """Never expose lease tokens. Restrict payload/results to owner/admin or a draft publisher."""
-        with self._lock:
-            row = _queue_reads.job_row(self._conn, job_id, authenticated=bool(viewer))
+        with PlatformStore._read_core(self, short=True) as db:
+            row = _queue_reads.job_row(db, job_id, authenticated=bool(viewer))
         scopes = set(viewer.get("scopes", ())) if viewer else set()
         privileged = bool(row and viewer and (
             (row["owner_actor_id"] is not None and viewer["actor_id"] == row["owner_actor_id"])
@@ -2143,8 +2153,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
     def read_submission_files(self, submission_id: str, *, as_paths: bool = False,
                               files_json: str | None = None) -> dict[str, bytes | Path]:
         if files_json is None:
-            with self._lock:
-                row = self._conn.execute("SELECT files_json FROM submissions WHERE id = ?", (submission_id,)).fetchone()
+            with PlatformStore._read_core(self, short=True) as db:
+                row = db.execute("SELECT files_json FROM submissions WHERE id = ?", (submission_id,)).fetchone()
                 if not row:
                     raise StoreError("submission_not_found", f"submission {submission_id!r} not found", status=404)
                 files_json = row["files_json"]
@@ -2741,11 +2751,11 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
     def archived_proof_desks(self, modules: list[str]) -> set[str]:
         """Resolve entry and helper ownership from persisted proofs, never webhook desk hints."""
         desks = set()
-        with self._lock:
+        with PlatformStore._read_core(self, short=True) as db:
             for start in range(0, len(modules), 500):
                 batch = modules[start:start + 500]
                 marks = ",".join("?" for _ in batch)
-                desks.update(row[0] for row in self._conn.execute(
+                desks.update(row[0] for row in db.execute(
                     f"SELECT DISTINCT desk FROM verified_proofs WHERE module IN ({marks})", batch
                 ))
         return desks
@@ -2815,8 +2825,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
 
     def list_workers(self) -> list[dict[str, Any]]:
         now = int(time.time())
-        with self._lock:
-            rows = [dict(r) for r in self._conn.execute("SELECT * FROM workers ORDER BY worker_id ASC").fetchall()]
+        with PlatformStore._read_core(self, short=True) as db:
+            rows = [dict(r) for r in db.execute("SELECT * FROM workers ORDER BY worker_id ASC").fetchall()]
         out = []
         for d in rows:
             d["capabilities"] = json.loads(d.pop("capabilities_json") or "[]")
@@ -2829,13 +2839,14 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
     def rankings(self, limit: int = 50) -> list[dict[str, Any]]:
         from fractions import Fraction
 
-        with self._lock:
-            lim = max(1, min(200, int(limit)))
-            impact_totals = impact_score.handle_totals(self._conn, int(time.time()))
+        lim = max(1, min(200, int(limit)))
+        now = int(time.time())
+        with PlatformStore._read_core(self, short=False) as db:
+            impact_totals = impact_score.handle_totals(db, now)
             limit_sql = "" if impact_totals else "\n                    LIMIT ?"
             params: tuple[Any, ...] = () if impact_totals else (lim,)
-            if _conn_has_hard_flag_tables(self._conn):
-                rows = self._conn.execute(
+            if _conn_has_hard_flag_tables(db):
+                rows = db.execute(
                     f"""
                     WITH entries AS (
                         SELECT handle, points_awarded AS points, 1 AS accepted_count
@@ -2857,7 +2868,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     params,
                 ).fetchall()
             else:
-                rows = self._conn.execute(
+                rows = db.execute(
                     f"""
                     SELECT handle,
                            SUM(points_awarded) AS points,
@@ -2869,59 +2880,59 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     """,
                     params,
                 ).fetchall()
-            if not impact_totals:
-                return [dict(r) for r in rows]
+        if not impact_totals:
+            return [dict(r) for r in rows]
 
-            merged: dict[str, dict[str, Any]] = {}
-            for r in rows:
-                handle = str(r["handle"] or "")
-                key = handle.lower()
-                entry = merged.get(key)
-                if entry is None:
-                    merged[key] = {
-                        "handle": handle,
-                        "points": Fraction(int(r["points"] or 0)),
-                        "accepted_count": int(r["accepted_count"] or 0),
-                        "impact_points": Fraction(0),
-                    }
-                else:
-                    entry["points"] += Fraction(int(r["points"] or 0))
-                    entry["accepted_count"] += int(r["accepted_count"] or 0)
-            for key, item in impact_totals.items():
-                amt = Fraction(item["total"])
-                if amt <= 0:
-                    continue
-                entry = merged.get(key)
-                if entry is None:
-                    merged[key] = {
-                        "handle": item["handle"] or key,
-                        "points": amt,
-                        "accepted_count": 0,
-                        "impact_points": amt,
-                    }
-                else:
-                    entry["points"] += amt
-                    entry["impact_points"] += amt
-
-            ranked = sorted(
-                (
-                    entry for entry in merged.values()
-                    if entry["points"] > 0 or entry["accepted_count"] > 0
-                ),
-                key=lambda e: (-e["points"], -e["accepted_count"], e["handle"]),
-            )[:lim]
-            out: list[dict[str, Any]] = []
-            for entry in ranked:
-                pts = entry["points"]
-                row_out: dict[str, Any] = {
-                    "handle": entry["handle"],
-                    "points": int(pts) if pts.denominator == 1 else float(pts),
-                    "accepted_count": entry["accepted_count"],
+        merged: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            handle = str(r["handle"] or "")
+            key = handle.lower()
+            entry = merged.get(key)
+            if entry is None:
+                merged[key] = {
+                    "handle": handle,
+                    "points": Fraction(int(r["points"] or 0)),
+                    "accepted_count": int(r["accepted_count"] or 0),
+                    "impact_points": Fraction(0),
                 }
-                if entry["impact_points"] > 0:
-                    row_out["impact_points"] = float(entry["impact_points"])
-                out.append(row_out)
-            return out
+            else:
+                entry["points"] += Fraction(int(r["points"] or 0))
+                entry["accepted_count"] += int(r["accepted_count"] or 0)
+        for key, item in impact_totals.items():
+            amt = Fraction(item["total"])
+            if amt <= 0:
+                continue
+            entry = merged.get(key)
+            if entry is None:
+                merged[key] = {
+                    "handle": item["handle"] or key,
+                    "points": amt,
+                    "accepted_count": 0,
+                    "impact_points": amt,
+                }
+            else:
+                entry["points"] += amt
+                entry["impact_points"] += amt
+
+        ranked = sorted(
+            (
+                entry for entry in merged.values()
+                if entry["points"] > 0 or entry["accepted_count"] > 0
+            ),
+            key=lambda e: (-e["points"], -e["accepted_count"], e["handle"]),
+        )[:lim]
+        out: list[dict[str, Any]] = []
+        for entry in ranked:
+            pts = entry["points"]
+            row_out: dict[str, Any] = {
+                "handle": entry["handle"],
+                "points": int(pts) if pts.denominator == 1 else float(pts),
+                "accepted_count": entry["accepted_count"],
+            }
+            if entry["impact_points"] > 0:
+                row_out["impact_points"] = float(entry["impact_points"])
+            out.append(row_out)
+        return out
 
     def _scoring_cache_ttl(self) -> float:
         raw = os.getenv("GOLDBACH_SCORING_POINTS_CACHE_TTL")

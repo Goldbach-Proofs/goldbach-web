@@ -95,6 +95,22 @@ class TelemetrySchemaTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Unsupported Goldbach schema'):
                     read_schema(sl)
 
+    def test_sealed_schema_accepts_only_reviewed_submissions_active_index(self):
+        from ops.sqlite_3db import schema
+
+        with closing(sqlite3.connect(":memory:")) as sl:
+            sl.executescript(LEGACY_DDL.read_text(encoding="utf-8"))
+            read_schema(sl)
+            schema.create_submissions_active_index(sl)
+            objects, _ = read_schema(sl)
+            self.assertIn("idx_submissions_active_state", objects["index"])
+            sl.executescript(
+                "DROP INDEX idx_submissions_active_state;"
+                "CREATE INDEX idx_submissions_active_state ON submissions(state) WHERE state = 'queued';"
+            )
+            with self.assertRaisesRegex(ValueError, "Unsupported Goldbach schema"):
+                read_schema(sl)
+
     def test_standby_validation_rejects_unmigrated_postgres_telemetry(self):
         from ops.phase1_writer import _validate_postgres_telemetry
 
@@ -332,6 +348,19 @@ class PostgresTelemetryTests(unittest.TestCase):
             for table in ("submissions", "goldbach_leases"):
                 self.assertEqual(sl.execute(f"SELECT {TELEMETRY} FROM {table}").fetchall(), [expected])
         self.web_telemetry(*self.import_core(output), expected)
+
+    def test_import_and_export_preserve_submissions_active_index(self):
+        from ops.postgres_core.transfer import pg_has_submissions_active_index
+
+        schema, _ = self.import_core(self.template)
+        self.assertTrue(pg_has_submissions_active_index(self.pg, schema))
+        output = self.template.with_name("with-active-index.sqlite3")
+        export_sqlite(self.template, output, self.pg, schema)
+        with closing(sqlite3.connect(output)) as sl:
+            objects, _ = read_schema(sl)
+            self.assertIn("idx_submissions_active_state", objects["index"])
+        reimported, _ = self.import_core(output)
+        self.assertTrue(pg_has_submissions_active_index(self.pg, reimported))
 
 
 @unittest.skipUnless(TEST_DSN, "requires a disposable PostgreSQL test database")

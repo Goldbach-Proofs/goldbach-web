@@ -346,9 +346,8 @@ def _credits(db, prefix):
             "organization_url": co_url, "logo_url": logo_path, "project_url": AI_WORKS_URL}
 
 
-def coinitiator_lockup(path, lang, prefix, *, placement="hero_colophon"):
+def _coinitiator_lockup_html(credits, lang, *, placement="hero_colophon"):
     zh = lang == "zh"
-    credits = public_credits(path, prefix)
     logo_path, co_url = credits["logo_url"], credits["organization_url"]
     co_name = "知乎科学" if zh else "Zhihu Science"
     initiator_role = "发起团队:" if zh else "Founding team:"
@@ -368,6 +367,10 @@ def coinitiator_lockup(path, lang, prefix, *, placement="hero_colophon"):
         f'{co_content}</a></span>'
         f'</div>'
     )
+
+
+def coinitiator_lockup(path, lang, prefix, *, placement="hero_colophon"):
+    return _coinitiator_lockup_html(public_credits(path, prefix), lang, placement=placement)
 
 
 def author_colophon(path, lang, prefix, *, goldbach=True):
@@ -436,8 +439,20 @@ def invalidate_site_assets(site):
         site._sponsor_assets = None
 
 
-def wall(path, lang, prefix):
-    rows = public_logos(path, prefix)
+def _credits_from_logos(rows):
+    logo_path = None
+    co_url = ZHIHU_SCIENCE_URL
+    for row in rows:
+        if row["name"] == "知乎科学":
+            logo_path = row["logo_url"]
+            if row["website"]:
+                co_url = row["website"]
+            break
+    return {"avatar_url": "", "profile_url": TEAM_URL,
+            "organization_url": co_url, "logo_url": logo_path, "project_url": AI_WORKS_URL}
+
+
+def _wall_html(rows, lang):
     zh = lang == "zh"
     sections = []
     for kind, meta in KINDS.items():
@@ -462,6 +477,27 @@ def wall(path, lang, prefix):
                         f'<a class="text-link" href="{escape(ORIGIN + desk_link(kind, lang))}">'
                         f'{meta["link"][0 if zh else 1]} ↗</a></div>{grid}</section>')
     return "".join(sections)
+
+
+def public_page_sections(path, lang, prefix, *, goldbach=True):
+    """Render hero colophon, footer credit and sponsor wall in one pooled DB checkout."""
+    wall_html = ""
+    credits = _credits(None, prefix)
+    if path:
+        try:
+            with closing(connect_service(path, pooled_read=True)) as db:
+                rows = _logos(db, prefix)
+            credits = _credits_from_logos(rows)
+            wall_html = _wall_html(rows, lang)
+        except sqlite3.Error:
+            pass
+    colophon = f'<div class="hero-colophon">{_coinitiator_lockup_html(credits, lang)}</div>'
+    footer = f'<div class="footer-credit-line">{_coinitiator_lockup_html(credits, lang, placement="footer_colophon")}</div>'
+    return colophon, footer, wall_html
+
+
+def wall(path, lang, prefix):
+    return _wall_html(public_logos(path, prefix), lang)
 
 
 def public_logo(path, ident):

@@ -140,6 +140,36 @@ LECK_OBSERVATION_OBJECTS = frozenset({
     ("index", "idx_leck_observation_received"),
     ("index", "idx_leck_observation_job"),
 })
+SUBMISSIONS_ACTIVE_INDEX_OBJECTS = frozenset({
+    ("index", "idx_submissions_active_state"),
+})
+
+
+def create_submissions_active_index(conn):
+    for statement in _sections()["submissions-active-state"].split(";"):
+        if statement.strip():
+            conn.execute(statement)
+
+
+@lru_cache(maxsize=1)
+def _expected_submissions_active_index():
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE submissions (state TEXT, desk TEXT, task_id TEXT)")
+        create_submissions_active_index(db)
+        return {
+            key: item for key, item in _catalog(db).items()
+            if key in SUBMISSIONS_ACTIVE_INDEX_OBJECTS
+        }
+
+
+def validate_submissions_active_index(conn):
+    actual = {
+        key: item for key, item in _catalog(conn).items()
+        if key in SUBMISSIONS_ACTIVE_INDEX_OBJECTS
+    }
+    if actual and actual != _expected_submissions_active_index():
+        raise ValueError("submissions active-state index schema mismatch")
+    return bool(actual)
 
 
 def create_leck_observation(conn):
@@ -205,7 +235,7 @@ def has_telemetry(conn, table):
 def create_empty(conn, name, *, include_recovery=False, include_click_targets=False, include_account_views=False,
                  include_mirrored_logos=False, include_desk_profiles=False, include_hard_flags=False,
                  include_agent_exchange=False, include_task_ratings=False, include_open_gap=False,
-                 include_telemetry=False, include_client_views=False):
+                 include_telemetry=False, include_client_views=False, include_submissions_active_index=False):
     """Create a schema-only fixture matching the 2026-12-08 source or its dev upgrade."""
     if name not in ALL_SOURCES:
         raise ValueError(f"未知源库 {name}")
@@ -229,6 +259,8 @@ def create_empty(conn, name, *, include_recovery=False, include_click_targets=Fa
             conn.executescript(_sections()["task-ratings"])
         if name == "platform" and include_telemetry:
             conn.executescript(_sections()["submission-telemetry"])
+        if name == "platform" and include_submissions_active_index:
+            conn.executescript(_sections()["submissions-active-state"])
         return
     sections = ["desk", *_history(name)]
     if name != "hash-collision-lab":
@@ -467,6 +499,8 @@ def validate(conn, name):
         sections.append("task-ratings")
     if name == "platform" and has_telemetry(conn, "submissions"):
         sections.append("submission-telemetry")
+    if name == "platform" and ("index", "idx_submissions_active_state") in actual:
+        sections.append("submissions-active-state")
     unopened = False
     if name in ALL_DESKS:
         sections = ["desk"]

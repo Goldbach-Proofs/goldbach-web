@@ -46,8 +46,8 @@ class AssemblyMixin:
             return set()
         placeholders = ",".join("?" for _ in clean)
         cutoff = int(time.time()) - max(0, int(max_age_s))
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_core(short=True) as db:
+            rows = db.execute(
                 f"""
                 SELECT module FROM verified_proofs
                 WHERE module IN ({placeholders})
@@ -246,34 +246,38 @@ class AssemblyMixin:
         opt into reserve visibility after authenticating the submit scope so that a
         known task ID remains answerable while its task or desk is hidden.
         """
-        with self._lock:
-            visibility_clause = (
-                "t.visibility IN ('public', 'reserve') AND d.visibility IN ('public', 'reserve')"
-                if allow_reserved
-                else "t.visibility='public' AND d.visibility='public'"
-            )
-            row = self._conn.execute(
+        visibility_clause = (
+            "t.visibility IN ('public', 'reserve') AND d.visibility IN ('public', 'reserve')"
+            if allow_reserved
+            else "t.visibility='public' AND d.visibility='public'"
+        )
+        with self._read_core(short=True) as db:
+            row = db.execute(
                 f"""SELECT t.desk FROM tasks t JOIN desks d ON d.slug=t.desk
                     WHERE t.id=? AND {visibility_clause}""", (task_id,)
             ).fetchone()
-            return str(row["desk"]) if row else None
+        return str(row["desk"]) if row else None
 
-    def _active_assembly_rows_locked(self, desk: str | None, *, ids_only: bool = False):
+    def _active_assembly_rows_on(self, db: Any, desk: str | None, *, ids_only: bool = False):
         columns = "id" if ids_only else "id, desk, payload_json"
         scope = " AND desk = ?" if desk else ""
-        return self._conn.execute(
+        return db.execute(
             f"SELECT {columns} FROM jobs WHERE kind = 'assembly'{scope} "
             "AND state IN ('queued', 'running') ORDER BY id ASC",
             (desk,) if desk else (),
         ).fetchall()
 
-    def active_assembly_job_ids(self, desk: str) -> tuple[str, ...]:
-        with self._lock:
-            return tuple(str(row["id"]) for row in self._active_assembly_rows_locked(desk, ids_only=True))
+    def _active_assembly_rows_locked(self, desk: str | None, *, ids_only: bool = False):
+        return self._active_assembly_rows_on(self._conn, desk, ids_only=ids_only)
 
-    def _active_assembly_jobs_locked(self, desk: str | None = None) -> list[tuple[str, str, str]]:
+    def active_assembly_job_ids(self, desk: str) -> tuple[str, ...]:
+        with self._read_core(short=True) as db:
+            rows = self._active_assembly_rows_on(db, desk, ids_only=True)
+        return tuple(str(row["id"]) for row in rows)
+
+    def _active_assembly_jobs_on(self, db: Any, desk: str | None = None) -> list[tuple[str, str, str]]:
         out: list[tuple[str, str, str]] = []
-        for r in self._active_assembly_rows_locked(desk):
+        for r in self._active_assembly_rows_on(db, desk):
             try:
                 payload = json.loads(r["payload_json"] or "{}")
             except Exception:
@@ -282,25 +286,28 @@ class AssemblyMixin:
             out.append((str(r["id"]), str(r["desk"] or ""), parent_id))
         return out
 
-    def active_assembly_jobs(self, desk: str | None = None) -> list[tuple[str, str, str]]:
-        with self._lock:
-            return self._active_assembly_jobs_locked(desk)
+    def _active_assembly_jobs_locked(self, desk: str | None = None) -> list[tuple[str, str, str]]:
+        return self._active_assembly_jobs_on(self._conn, desk)
 
-    def _native_assembly_locked_tasks_locked(self, desk: str, parent_ids: set[str]) -> dict[str, str]:
+    def active_assembly_jobs(self, desk: str | None = None) -> list[tuple[str, str, str]]:
+        with self._read_core(short=True) as db:
+            return self._active_assembly_jobs_on(db, desk)
+
+    def _native_assembly_locked_tasks_on(self, db: Any, desk: str, parent_ids: set[str]) -> dict[str, str]:
         """Return {locked_task_id: assembling_parent_id} for native control-plane reductions."""
         locked: dict[str, str] = {pid: pid for pid in parent_ids if pid}
         if not locked:
             return {}
         dyn_ids = {
             str(r["id"])
-            for r in self._conn.execute(
+            for r in db.execute(
                 "SELECT id FROM tasks WHERE desk = ? AND depth > 0", (desk,)
             ).fetchall()
         }
         if not dyn_ids:
             return locked
         live_edges: dict[str, list[str]] = {}
-        for r in self._conn.execute(
+        for r in db.execute(
             """
             SELECT r.parent_id, rp.child_task_id
             FROM reductions r
@@ -350,6 +357,9 @@ class AssemblyMixin:
                 q.extend(live_edges.get(node, ()))
         return locked
 
+    def _native_assembly_locked_tasks_locked(self, desk: str, parent_ids: set[str]) -> dict[str, str]:
+        return self._native_assembly_locked_tasks_on(self._conn, desk, parent_ids)
+
     def native_assembly_locked_tasks(self, desk: str, parent_ids: set[str]) -> dict[str, str]:
-        with self._lock:
-            return self._native_assembly_locked_tasks_locked(desk, parent_ids)
+        with self._read_core(short=True) as db:
+            return self._native_assembly_locked_tasks_on(db, desk, parent_ids)

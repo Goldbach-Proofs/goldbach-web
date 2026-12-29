@@ -20,6 +20,7 @@ from .schema import (
     proofmesh_layout,
     read_schema,
     sqlite_schema,
+    submissions_active_index_ddl,
     table_ddl,
     task_ratings_layout,
 )
@@ -223,6 +224,19 @@ def add_leck_observation_table(pg, schema):
     return tables[0]
 
 
+def pg_has_submissions_active_index(pg, schema):
+    return pg.execute(
+        "SELECT 1 FROM pg_class JOIN pg_namespace n ON relnamespace=n.oid "
+        "WHERE n.nspname=%s AND relname='idx_submissions_active_state' AND relkind='i'",
+        (schema,),
+    ).fetchone() is not None
+
+
+def add_submissions_active_index(pg, schema):
+    if not pg_has_submissions_active_index(pg, schema):
+        pg.execute(index_ddl(submissions_active_index_ddl()))
+
+
 def migrate_leck_observation(pg, schema, web_role, *, generation):
     with pg.transaction():
         select_schema(pg, schema)
@@ -424,6 +438,7 @@ def import_sqlite(source, pg, schema, web_role):
         add_telemetry_columns(pg, schema)
         for ddl in objects["index"].values():
             pg.execute(index_ddl(ddl))
+        add_submissions_active_index(pg, schema)
         for t, c in (("actors", "handle"), ("tasks", "module"), ("tasks", "file")):
             pg.execute(f'CREATE UNIQUE INDEX ON {ident(t)} (lower({ident(c)} COLLATE "C"))')
         for ddl in objects["view"].values():
@@ -567,6 +582,8 @@ def export_sqlite(template, output, pg, schema):
                     if used:
                         sl.execute("DELETE FROM sqlite_sequence WHERE name=?", (t.name,))
                         sl.execute("INSERT INTO sqlite_sequence(name,seq) VALUES (?,?)", (t.name,high))
+            if pg_has_submissions_active_index(pg, schema):
+                objects["index"].setdefault("idx_submissions_active_state", submissions_active_index_ddl())
             for kind in ("index","view","trigger"):
                 for ddl in objects[kind].values():
                     sl.execute(ddl)
