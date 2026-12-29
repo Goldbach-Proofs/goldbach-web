@@ -139,6 +139,63 @@ class ProofPublicationTests(unittest.TestCase):
         self.store.prune_leck_observations()
         self.assertEqual(self.db.execute("SELECT count(*) FROM leck_observation_events").fetchone()[0], 0)
 
+    def test_leck_observation_caches_byte_budget_and_enforces_limit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from deploy.web.control_plane import store as store_mod
+
+        self.submit(0)
+        job_id = self.event["job_id"]
+        base_call = dict(
+            path="shadow", started_at_utc="2026-01-01T00:00:00+00:00",
+            checker_version="0.5.4", worker_version="4.6.0", entry_key="2" * 64,
+            input_manifest="4" * 64, kernel="independent",
+        )
+
+        def make_ev(idx):
+            key = f"{idx:032x}"
+            return dict(
+                job_id=job_id, attempt=1, schema_version=1, kind="started",
+                event_id=f"{key}:started", call=dict(base_call, invocation_key=key),
+            )
+
+        if self.configure_core:
+            with patch.object(core_postgres.Cursor, "execute", autospec=True,
+                              side_effect=core_postgres.Cursor.execute) as calls:
+                for i in (1, 2, 3):
+                    self.assertEqual(self.store.record_leck_observation(make_ev(i)), {"ok": True})
+            sum_scans = [
+                c.args[1] for c in calls.call_args_list
+                if "SUM(" in c.args[1] and "leck_observation_events" in c.args[1]
+            ]
+            # Must also succeed while PlatformStore._lock + PG advisory write lock are held.
+            with ThreadPoolExecutor(1) as pool, self.store._tx():
+                self.assertEqual(
+                    pool.submit(self.store.record_leck_observation, make_ev(4)).result(timeout=5),
+                    {"ok": True},
+                )
+        else:
+            statements = []
+            self.db.set_trace_callback(statements.append)
+            try:
+                for i in (1, 2, 3):
+                    self.assertEqual(self.store.record_leck_observation(make_ev(i)), {"ok": True})
+            finally:
+                self.db.set_trace_callback(None)
+            sum_scans = [s for s in statements if "SUM(" in s and "leck_observation_events" in s]
+        self.assertEqual(len(sum_scans), 1)
+
+        # Budget enforcement still force-refreshes and rejects with 503 when exceeded.
+        with patch.object(store_mod, "LECK_MAX_EVENT_BYTES", 100):
+            with self.assertRaises(StoreError) as caught:
+                self.store.record_leck_observation(make_ev(5))
+            self.assertEqual((caught.exception.status, caught.exception.code), (503, "observation_budget"))
+
+        # Pruning clears the cached byte count cleanly.
+        self.db.execute("UPDATE leck_observation_events SET received_at=1")
+        self.store.prune_leck_observations()
+        self.assertIsNone(self.store._leck_bytes_cache)
+        self.assertEqual(self.store.record_leck_observation(make_ev(6)), {"ok": True})
+
     def test_multifile_callback_batches_sql_and_preserves_each_record(self):
         files = self.submit(64)
         if self.configure_core:

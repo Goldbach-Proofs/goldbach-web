@@ -430,6 +430,40 @@ class ThreeDatabaseQueueTests(unittest.TestCase):
                 store.authenticate_token(token)
                 sync.assert_called_once()
 
+    def test_read_only_token_auth_rechecks_live_state_and_throttles_last_used_at(self):
+        store = self.store
+        issued = store.issue_token("ro-reader", ["submit"])
+        token = issued["token"]
+        tid = issued["token_id"]
+        now_box = [1800000000]
+        with patch("deploy.web.control_plane.persistence.tokens.time.time", side_effect=lambda: now_box[0]):
+            actor = store.authenticate_token_read_only(token, "submit")
+            self.assertEqual(actor["handle"], "ro-reader")
+            first_used = store._conn.execute("SELECT last_used_at FROM api_tokens WHERE id=?", (tid,)).fetchone()[0]
+            self.assertEqual(first_used, 1800000000)
+
+            # Within 300s window: no UPDATE api_tokens and no _tx write epoch bump.
+            now_box[0] += 60
+            epoch = store._write_epoch
+            self.assertEqual(store.try_authenticate_token(token)["handle"], "ro-reader")
+            second_used = store._conn.execute("SELECT last_used_at FROM api_tokens WHERE id=?", (tid,)).fetchone()[0]
+            self.assertEqual(second_used, 1800000000)
+            self.assertEqual(store._write_epoch, epoch)
+
+            # After 300s window: best-effort touch updates last_used_at.
+            now_box[0] += 300
+            self.assertEqual(store.authenticate_token_read_only(token)["handle"], "ro-reader")
+            third_used = store._conn.execute("SELECT last_used_at FROM api_tokens WHERE id=?", (tid,)).fetchone()[0]
+            self.assertEqual(third_used, 1800000360)
+
+            # Immediate revocation detection with zero stale auth cache.
+            with store._tx():
+                store._conn.execute("UPDATE api_tokens SET revoked_at=1 WHERE id=?", (tid,))
+            with self.assertRaises(StoreError) as caught:
+                store.authenticate_token_read_only(token)
+            self.assertEqual(caught.exception.code, "token_revoked")
+            self.assertIsNone(store.try_authenticate_token(token))
+
 
 @unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL database")
 class PostgresQueueTests(unittest.TestCase):
@@ -533,6 +567,40 @@ class PostgresQueueTests(unittest.TestCase):
         self.assertEqual(store.list_pending_ci_v4_jobs(), [])
         self.assertEqual(store.pending_v3_only_counts("goldbach"), {})
         self.assertEqual(store.list_submissions(public_only=True), [])
+
+    def test_postgres_read_only_token_auth_runs_while_writer_lock_is_held(self):
+        import psycopg
+        store = self.store
+        issued = store.issue_token("pg-ro-reader", ["submit"])
+        token = issued["token"]
+        tid = issued["token_id"]
+        now_box = [1800000000]
+        with patch("deploy.web.control_plane.persistence.tokens.time.time", side_effect=lambda: now_box[0]):
+            # Hold PlatformStore._lock AND schema-wide PG advisory write lock via _tx().
+            with ThreadPoolExecutor(1) as pool, store._tx():
+                actor = pool.submit(store.authenticate_token_read_only, token, "submit").result(timeout=5)
+                self.assertEqual(actor["handle"], "pg-ro-reader")
+                opt = pool.submit(store.try_authenticate_token, token).result(timeout=5)
+                self.assertEqual(opt["handle"], "pg-ro-reader")
+            # Best-effort unlocked PG touch still recorded last_used_at without touching _tx().
+            first_used = store._conn.execute("SELECT last_used_at FROM api_tokens WHERE id=?", (tid,)).fetchone()[0]
+            self.assertEqual(first_used, 1800000000)
+
+            # Within 300s, does not rewrite last_used_at.
+            now_box[0] += 120
+            self.assertEqual(store.authenticate_token_read_only(token)["handle"], "pg-ro-reader")
+            self.assertEqual(
+                store._conn.execute("SELECT last_used_at FROM api_tokens WHERE id=?", (tid,)).fetchone()[0],
+                1800000000,
+            )
+
+            # Immediate external revocation is seen immediately on the lock-free read path.
+            with psycopg.connect(pg.TEST_DSN, autocommit=True) as other:
+                other.execute(f"SET search_path TO {ident(self.schema)}")
+                other.execute("UPDATE api_tokens SET revoked_at=1 WHERE id=%s", (tid,))
+            with self.assertRaises(StoreError) as caught:
+                store.authenticate_token_read_only(token)
+            self.assertEqual(caught.exception.code, "token_revoked")
 
     def test_task_collision_and_import_array_on_core_adapter(self):
         store = self.store

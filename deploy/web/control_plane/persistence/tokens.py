@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import secrets
+import sqlite3
+import threading
 import time
 from typing import Any
 
@@ -263,6 +265,104 @@ class TokenMixin:
             out.append(d)
         return out
 
+    TOKEN_READ_TOUCH_INTERVAL_S = 300
+
+    @staticmethod
+    def _validate_token_row(row: Any, *, now: int, required_scope: str | None = None) -> dict[str, Any]:
+        if not row:
+            raise StoreError("invalid_token", "invalid bearer token", status=401)
+        if row["revoked_at"] is not None:
+            raise StoreError("token_revoked", "token has been revoked", status=401)
+        if row["expires_at"] is not None and row["expires_at"] < now:
+            raise StoreError("token_expired", "token has expired", status=401)
+        if row["banned"]:
+            raise StoreError("actor_banned", row["ban_reason"] or "account banned", status=403)
+        scopes = {s for s in row["scopes"].split(",") if s}
+        if required_scope:
+            if required_scope == "super_admin":
+                allowed = "super_admin" in scopes
+            else:
+                allowed = required_scope in scopes or bool(scopes & {"admin", "super_admin"})
+            if not allowed:
+                raise StoreError("forbidden", f"token lacks required scope {required_scope!r}", status=403)
+        return {
+            "token_id": row["token_id"],
+            "actor_id": row["actor_id"],
+            "handle": row["handle"],
+            "display_name": row["display_name"],
+            "scopes": sorted(scopes),
+        }
+
+    def _touch_token_last_used_best_effort(self, token_id: str, now: int) -> None:
+        cutoff = now - self.TOKEN_READ_TOUCH_INTERVAL_S
+        if (
+            getattr(self._conn, "pg", None) is not None
+            and getattr(self, "three_db_lifecycle", None) is not None
+            and getattr(self, "_tx_thread", None) != threading.get_ident()
+        ):
+            try:
+                with self._pg_pooled_write_conn() as db:
+                    with db:
+                        db.execute("BEGIN")
+                        db.execute("SET LOCAL lock_timeout = '50ms'")
+                        db.execute(
+                            "UPDATE api_tokens SET last_used_at = ? WHERE id = ? "
+                            "AND (last_used_at IS NULL OR last_used_at <= ?)",
+                            (now, token_id, cutoff),
+                        )
+            except (sqlite3.Error, ValueError, RuntimeError):
+                pass
+            return
+        if self._lock.acquire(blocking=False):
+            try:
+                if getattr(self._conn, "in_transaction", False):
+                    return
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    self._conn.execute(
+                        "UPDATE api_tokens SET last_used_at = ? WHERE id = ? "
+                        "AND (last_used_at IS NULL OR last_used_at <= ?)",
+                        (now, token_id, cutoff),
+                    )
+                    if self._conn.in_transaction:
+                        self._conn.execute("COMMIT")
+                except BaseException:
+                    if self._conn.in_transaction:
+                        self._conn.execute("ROLLBACK")
+                    raise
+            except sqlite3.Error:
+                pass
+            finally:
+                self._lock.release()
+
+    def authenticate_token_read_only(self, raw_token: str, required_scope: str | None = None) -> dict[str, Any]:
+        """Authenticate a bearer token on the lock-free read path without acquiring the global write lock.
+
+        Always reads fresh committed revocation, ban, expiry, and scope state from the DB.
+        Throttles `last_used_at` updates to at most once per TOKEN_READ_TOUCH_INTERVAL_S
+        via a best-effort non-blocking update so high-QPS GET endpoints never serialize on
+        PlatformStore._lock or the schema-wide PostgreSQL advisory write lock.
+        """
+        if not raw_token:
+            raise StoreError("auth_required", "missing bearer token", status=401)
+        token_hash = policy.sha256_text(raw_token.strip())
+        now = int(time.time())
+        with self._read_core(short=True) as db:
+            row = db.execute(
+                """
+                SELECT t.id AS token_id, t.actor_id, t.scopes, t.expires_at, t.revoked_at,
+                       t.last_used_at, a.handle, a.display_name, a.banned, a.ban_reason
+                FROM api_tokens t JOIN actors a ON a.id = t.actor_id
+                WHERE t.token_hash = ?
+                """,
+                (token_hash,),
+            ).fetchone()
+        actor = self._validate_token_row(row, now=now, required_scope=required_scope)
+        last_used = row["last_used_at"]
+        if last_used is None or now - int(last_used) >= self.TOKEN_READ_TOUCH_INTERVAL_S:
+            self._touch_token_last_used_best_effort(row["token_id"], now)
+        return actor
+
     def authenticate_token(self, raw_token: str, required_scope: str | None = None) -> dict[str, Any]:
         if not raw_token:
             raise StoreError("auth_required", "missing bearer token", status=401)
@@ -288,37 +388,16 @@ class TokenMixin:
                 """,
                 (token_hash,),
             ).fetchone()
-            if not row:
-                raise StoreError("invalid_token", "invalid bearer token", status=401)
-            if row["revoked_at"] is not None:
-                raise StoreError("token_revoked", "token has been revoked", status=401)
-            if row["expires_at"] is not None and row["expires_at"] < now:
-                raise StoreError("token_expired", "token has expired", status=401)
-            if row["banned"]:
-                raise StoreError("actor_banned", row["ban_reason"] or "account banned", status=403)
-            scopes = {s for s in row["scopes"].split(",") if s}
-            if required_scope:
-                if required_scope == "super_admin":
-                    allowed = "super_admin" in scopes
-                else:
-                    allowed = required_scope in scopes or bool(scopes & {"admin", "super_admin"})
-                if not allowed:
-                    raise StoreError("forbidden", f"token lacks required scope {required_scope!r}", status=403)
+            actor = self._validate_token_row(row, now=now, required_scope=required_scope)
             touched = row["last_used_at"] != now or not row["writer_active"]
             if touched:
                 self._conn.execute("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (now, row["token_id"]))
-            return {
-                "token_id": row["token_id"],
-                "actor_id": row["actor_id"],
-                "handle": row["handle"],
-                "display_name": row["display_name"],
-                "scopes": sorted(scopes),
-            }
+            return actor
 
     def try_authenticate_token(self, raw_token: str) -> dict[str, Any] | None:
         if not raw_token:
             return None
         try:
-            return self.authenticate_token(raw_token)
+            return self.authenticate_token_read_only(raw_token)
         except StoreError:
             return None
