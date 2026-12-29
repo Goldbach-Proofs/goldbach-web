@@ -123,3 +123,9 @@ goldbach-cli status --gap TASK_ID --kind refute --wait
 
 - **反驳**：保留冻结的 `P`，在分配的文件中证明 `¬ P`。已核验反驳会关闭该题，并阻断所有以该题为前提的拆法。
 - **拆题**：新拆题已暂停（生产研究台未设置 `GOLDBACH_CUTS_ENABLED=1` 时不再发放拆题租约，也不发布新子题）；已发布的子题、已有拆法及组合核验照常进行。任务目录中的 `"reductions": true` 保留用于正式反驳资格。
+
+**去重与限制 / Deduplication and limits**。每套拆法需要 2～4 个前提。Desk 只在同一研究台的冻结任务目录内做精确文本复用：与已发布子题逐字相同的命题沿用原任务 ID，不做空白改写、Unicode 归一化或数学等价判断。同一父题的有效（live）拆法按子任务 ID 集合去重并忽略顺序，集合相同即记为重复拆法，不发布子题也不计分；不同父题的相同集合互不影响。数字实例过滤只比较把 ASCII 十进制数字遮盖后的 token 序列，属于有限的文本模式检查。因此系统不保证发现数学等价而文本不同的命题。正确性边界始终是 Lean 对 `T₁ → … → Tₖ → P` 的权威核验。
+
+Each cut proposes 2–4 premises. The desk reuses a published child only when the frozen text matches exactly within the same research desk — no whitespace rewriting, Unicode normalisation, or mathematical-equivalence detection. For one parent, live cuts are deduplicated by their child-task ID set regardless of order; a repeated set is recorded as a duplicate without publishing children or awarding points, and identical sets under different parents do not interact. The numeric-instance filter compares token sequences with ASCII decimal digits masked out, a finite textual pattern check. The desk therefore does not promise to detect propositions that are mathematically equivalent but worded differently. Lean's authoritative check of `T₁ → … → Tₖ → P` remains the correctness boundary.
+
+见 [discussions/526](https://github.com/Goldbach-Proofs/goldbach-web/discussions/526) 与 [discussions/531](https://github.com/Goldbach-Proofs/goldbach-web/discussions/531) 的数学等价实例与审计结论。
