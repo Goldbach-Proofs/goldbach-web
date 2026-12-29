@@ -10,6 +10,7 @@ from deploy.web.control_plane.errors import StoreError
 from deploy.web.control_plane.project_github import GitHub, PERMISSIONS
 from deploy.web.control_plane.project_worker import Worker, start_workers
 from deploy.web.projects import PROJECTS
+from tests.control_plane.project_fixtures import PLAN, REPORT
 
 
 class API:
@@ -47,6 +48,8 @@ class API:
         n = self.pr["number"]
         if method != "GET":
             self.actions.append(path)
+        if path == "git/ref/heads/main":
+            return dict(ref="refs/heads/main", object=dict(type="commit", sha=self.base))
         if path == f"pulls/{n}":
             return self.pr
         if path == f"pulls/{n}/files?per_page=100":
@@ -78,10 +81,12 @@ class API:
             assert data["ref"] == "main" and data["inputs"]["head"] == self.head
             self.assert_target = data["inputs"]["directory"]
             assert self.path == self.assert_target or (self.assert_target.endswith("/") and self.path.startswith(self.assert_target))
-            self.dispatched = self.pr["base"]["sha"]
+            if getattr(self, "disabled", False):
+                raise RuntimeError("Actions disabled")
+            self.dispatched = self.base
             return dict(workflow_run_id=55)
         if path.startswith("compare/"):
-            after = self.pr["base"]["sha"]
+            after = self.base
             assert path == f"compare/{self.dispatched}...{after}"
             return dict(status="ahead", total_commits=1, commits=[dict(sha=after)],
                         base_commit=dict(sha=self.dispatched), merge_base_commit=dict(sha=self.dispatched),
@@ -112,7 +117,7 @@ class WorkerTest(unittest.TestCase):
             for i in (1,2,3):
                 p.join(i, f"Member-{i}")
             spec = p.work(1)["template"]
-            spec.update(module="GlobalFunctionField", location="Section 2", goal="definition", acceptance="exact signature")
+            spec.update(plan=PLAN, module="GlobalFunctionField", location="Section 2", goal="definition", acceptance="exact signature")
             self.source = spec["source"]
             self.api.prepare(10, 1, "research/projects/liuxiv/tasks/T000001.json", spec)
 
@@ -148,7 +153,7 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(len(api.issues), 1)
         with w.transaction() as p:
             task = p.claim(2, "T000001")
-        api.prepare(11, 2, task["single_file"], {}, "Closes #20")
+        api.prepare(11, 2, task["single_file"], {}, "Closes #20"+REPORT)
         w.submit(2, 11)
         api.approve()
         review = api.reviews[0]
@@ -181,6 +186,7 @@ class WorkerTest(unittest.TestCase):
         w.sync(10)
         self.assertEqual(len(api.issues), 1)
         self.assertIn(self.source, api.issues[0]["body"])
+        self.assertIn(PLAN["statement"], api.issues[0]["body"])
         self.assertIn("GlobalFunctionField", api.issues[0]["title"])
         w.sync_issues()
         self.assertIn("Ready to claim", api.issues[0]["body"])
@@ -193,7 +199,7 @@ class WorkerTest(unittest.TestCase):
         writes = len(api.actions)
         w.sync_issues()
         self.assertEqual(writes, len(api.actions))
-        api.prepare(11, 2, task["single_file"], {}, "Closes #20")
+        api.prepare(11, 2, task["single_file"], {}, "Closes #20"+REPORT)
         w.submit(2, 11)
         w.sync_issues()
         self.assertIn("Implementation in #11", api.issues[0]["body"])
@@ -214,6 +220,7 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(api.issues[0]["body"].count("<!-- project-status -->"), 1)
         with w.transaction() as p:
             self.assertEqual(p.get("task", "T000001")["state"], "done")
+            self.assertEqual(p.get("task", "T000001")["report"], REPORT.strip())
             self.assertEqual(len(p.rows("credit")), 4)
             self.assertEqual(p.db.execute("SELECT SUM(points) FROM point_adjustments").fetchone()[0], 4)
 
@@ -225,20 +232,45 @@ class WorkerTest(unittest.TestCase):
         w.sync(10)
         with w.transaction() as p:
             task = p.claim(2, "T000001")
-        api.prepare(11, 2, task["directory"]+"Basic.lean", {}, "Closes #20")
+        api.prepare(11, 2, task["directory"]+"Basic.lean", {}, "Closes #20"+REPORT)
         w.submit(2, 11)
         api.approve()
         w.sync(11)
 
+    def test_dispatch_retry_reuses_review_check_and_never_merges_without_run(self):
+        w, api = self.worker, self.api
+        api.disabled = True
+        with self.assertRaisesRegex(RuntimeError, "Actions disabled"):
+            self.reviewed_implementation()
+        with w.transaction() as p:
+            self.assertIsNone(p.get("dispatch", 11)["run"])
+            self.assertEqual(p.get("pr", 11)["state"], "ci")
+        api.disabled = False
+        w.sync(11)
+        self.assertFalse(api.pr["merged"])
+        self.assertEqual(api.actions.count("check-runs"), 1)
+        with w.transaction() as p:
+            self.assertEqual(p.get("dispatch", 11)["run"], 55)
+
     def test_other_desks_do_not_starve_running_verification(self):
         self.reviewed_implementation()
         w, api = self.worker, self.api
-        api.pr["base"]["sha"] = "d"*40
+        api.base = "d"*40
         api.run_status = "in_progress"
         w.sync(11)
         api.run_status = "completed"
         w.sync(11)
-        api.pr["base"]["sha"] = "e"*40
+        api.base = "e"*40
+        w.sync(11)
+        self.assertEqual(api.actions.count("check-runs"), 1)
+        self.assertTrue(api.pr["merged"])
+
+    def test_stale_pr_base_does_not_override_live_main(self):
+        self.reviewed_implementation()
+        w, api = self.worker, self.api
+        api.base = "e"*40
+        api.upstream["filename"] = "research/projects/liuxiv/tasks/T000012.json"
+        w.sync(11)
         w.sync(11)
         self.assertEqual(api.actions.count("check-runs"), 1)
         self.assertTrue(api.pr["merged"])
@@ -246,17 +278,28 @@ class WorkerTest(unittest.TestCase):
     def test_unrelated_edits_and_project_changes_require_a_new_run(self):
         self.reviewed_implementation()
         w, api = self.worker, self.api
-        api.pr["base"]["sha"] = "d"*40
+        api.base = "d"*40
         api.upstream["status"] = "modified"
         w.sync(11)
         self.assertEqual(api.actions.count("check-runs"), 2)
         w.sync(11)
-        api.pr["base"]["sha"] = "e"*40
+        api.base = "e"*40
         api.upstream.update(status="added", filename="lean/Conjectures/Liuxiv/Other.lean")
         w.sync(11)
         w.sync(11)
         self.assertEqual(api.actions.count("check-runs"), 3)
         self.assertFalse(api.pr["merged"])
+
+    def test_report_edit_invalidates_the_approved_head(self):
+        self.reviewed_implementation()
+        w, api = self.worker, self.api
+        api.pr["body"] += " altered"
+        w.sync(11)
+        with w.transaction() as p:
+            self.assertEqual(p.get("pr", 11)["state"], "outdated")
+        self.assertFalse(api.pr["merged"])
+        with self.assertRaisesRegex(StoreError, "report requires new commit"):
+            w.submit(2, 11)
 
     def test_revoke_before_merge_and_revise(self):
         w, api = self.worker, self.api
@@ -334,7 +377,7 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(selected["phase"], "preview")
             with patch.object(GitHub, "__call__", side_effect=[
                 {"state": "active", "path": ".github/workflows/project-desk.yml"},
-                {"ref": "refs/heads/main", "object": {"type": "commit"}},
+                {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "c"*40}},
             ]):
                 worker.activate()
             self.assertEqual(selected["phase"], "active")

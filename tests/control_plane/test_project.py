@@ -11,6 +11,7 @@ from deploy.web.control_plane.routes import projects
 from deploy.web.control_plane.store import PlatformStore
 from deploy.web.projects import PROJECTS
 from deploy.web.prompts import render_join_guide, render_home_prompt
+from tests.control_plane.project_fixtures import PLAN, REPORT
 
 
 class ProjectTest(unittest.TestCase):
@@ -21,7 +22,7 @@ class ProjectTest(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.cfg = PROJECTS["liuxiv"]
         self.p = Project(self.store._conn, "liuxiv", self.cfg, 100)
-        self.spec = dict(kind="proposal", id="T000001", module="GlobalFunctionField", dependencies=[], goal="prove", location="25.1",
+        self.spec = dict(kind="proposal", plan=PLAN, id="T000001", module="GlobalFunctionField", dependencies=[], goal="prove", location="25.1",
                          source=self.cfg["papers"][0]["url"], acceptance="all cases")
         self.path = ["research/projects/liuxiv/tasks/T000001.json"]
 
@@ -91,6 +92,44 @@ class ProjectTest(unittest.TestCase):
         p.merged(9, "c"*40, 10)
         p.claim(2, draft["template"]["id"])
         self.assertEqual(p.work(2)["dependency_imports"], expected)
+
+    def test_plans_must_cover_the_paper_and_fit_the_project_runner(self):
+        self.roles()
+        p = self.p
+        for change in (dict(paper_analysis=""), dict(paper_estimate=""), dict(statement=" "),
+                       dict(lean_lines=0), dict(files=True), dict(files=101), dict(modules=1025), dict(files=6), dict(compile_minutes=46),
+                       dict(replay_minutes=46)):
+            with self.subTest(change=change), self.assertRaises(StoreError):
+                p.register(5, "a"*40, 1, self.path, dict(self.spec, plan=dict(PLAN, **change)))
+        with self.assertRaisesRegex(StoreError, "missing project plan"):
+            p.register(5, "a"*40, 1, self.path, {k:v for k,v in self.spec.items() if k != "plan"})
+        self.publish()
+        self.assertEqual(projects.progress(self.store, p.slug, 100)[0]["plan"], PLAN)
+        self.assertEqual(p.work(2)["ci_limits"]["files"], 100)
+        p.claim(2, "T000001")
+        self.assertIn("## Alignment", p.work(2)["required_pr_body"])
+
+    def test_legacy_proposal_and_implementation_still_work(self):
+        self.roles()
+        p = self.p
+        old = p.register(5, "a"*40, 1, self.path, self.spec)
+        old["spec"].pop("plan")
+        p.save("pr", 5, old)
+        p.review(5, "a"*40, 3, "approve", "verified")
+        p.verify(5, "a"*40, True)
+        p.merged(5, "a"*40, 7)
+        p.claim(2, "T000001")
+        self.assertEqual(p.work(2)["required_pr_body"], "Closes #7")
+
+    def test_project_directory_flag_is_opt_in(self):
+        from deploy.web import frontend
+        from unittest.mock import patch
+        app = Mock(PROBLEMS={"liuxiv": frontend.pages.GOLDBACH_PROFILE, "ordinary": frontend.pages.GOLDBACH_PROFILE})
+        with patch.object(frontend.pages, "hidden_desks", return_value=set()), \
+             patch.object(frontend.pages, "twin_primes_demo", return_value=False), \
+             patch.object(frontend.pages, "problem_question", return_value="Question"):
+            cards = frontend.problems(app, "zh")["items"]
+        self.assertEqual([card["slug"] for card in cards if card.get("project")], ["liuxiv"])
 
     def test_full_cycle(self):
         self.publish()
@@ -322,12 +361,16 @@ class ProjectTest(unittest.TestCase):
         self.assertIn(self.spec["acceptance"], announcement["body"])
         p.merged(5, "a"*40, 7)
         t = p.claim(2, "T000001")
-        pr = dict(proposal, number=9, head=dict(sha="b"*40), user=dict(id=2), body="Closes #7")
+        pr = dict(proposal, number=9, head=dict(sha="b"*40), user=dict(id=2), body="Closes #7"+REPORT)
         src = dict(file, filename=t["directory"]+"Basic.lean")
         spec = dict(kind="implementation", id=t["id"], revision=t["revision"])
         with self.assertRaises(StoreError):
             register_pull(p, dict(pr, body="Closes #8"), [src], spec)
+        for body in ("Closes #7", p.work(2)["required_pr_body"], "Closes #7"+REPORT+"\nFixes #8"):
+            with self.subTest(body=body), self.assertRaises(StoreError):
+                register_pull(p, dict(pr, body=body), [src], spec)
         register_pull(p, pr, [src], spec)
+        self.assertEqual(p.work(3)["pr"]["spec"]["report"], REPORT.strip())
         approval = dict(review, id=43, commit_id="b"*40)
         record_review(p, 9, approval)
         record_review(p, 9, dict(approval, state="DISMISSED"))

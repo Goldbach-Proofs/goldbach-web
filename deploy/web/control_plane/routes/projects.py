@@ -1,4 +1,5 @@
 """Only opted-in desks expose project endpoints. Participants cannot send CI or review events."""
+import json
 import time
 
 from ...projects import PROJECTS, project_prompt
@@ -18,11 +19,19 @@ def progress(store, slug, now):
     with store._read_core() as db:
         tasks = {t["id"]: t for t in entries(db, slug, "task")}
         pulls = {p["task"]: p for p in entries(db, slug, "pr") if p["state"] not in ("closed", "merged")}
+        runs = {(json.loads(r["review"])["pr"], r["head"]): r["run"]
+                for r in entries(db, slug, "dispatch") if r.get("run")}
     result = []
     for key in sorted(set(tasks) | set(pulls)):
         task, pr = tasks.get(key), pulls.get(key)
         spec = task or pr["spec"]
         row = {k: spec[k] for k in ("id", "goal", "module", "location", "source", "dependencies", "acceptance")}
+        if spec.get("plan"):
+            row["plan"] = spec["plan"]
+        if task and task.get("report"):
+            row["report"] = task["report"]
+        if pr and pr["kind"] == "implementation" and pr["spec"].get("report"):
+            row["report"] = pr["spec"]["report"]
         row["waiting"] = [d for d in row["dependencies"] if tasks[d]["state"] != "done"]
         if task:
             row.update(issue=task["issue"], state=task["state"])
@@ -32,6 +41,8 @@ def progress(store, slug, now):
                 row["state"] = "blocked" if row["waiting"] else "ready"
         if pr:
             row.update(pr=pr["number"], kind=pr["kind"], state=pr["state"])
+            if pr["kind"] == "implementation" and pr["state"] in ("ci", "verified", "failed"):
+                row["ci_run"] = runs.get((pr["number"], pr["sha"]))
         result.append(row)
     return result
 
