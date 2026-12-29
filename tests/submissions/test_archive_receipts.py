@@ -52,11 +52,13 @@ class ArchiveReceiptTests(fixture.BridgeFixture):
 
     def test_noncanonical_receipts_do_not_publish(self):
         self.open_store()
-        for status in ("alternative", "duplicate"):
+        epoch = self.store._write_epoch
+        for status in ("alternative", "duplicate", "conflict"):
             event = dict(self.event, event_id=status, archive_status=status)
             result = self.store.apply_ci_v4_archived(event)
             self.assertEqual(result["entries"], [])
             self.assertEqual(result["archive_status"], status)
+            self.assertEqual(self.store._write_epoch, epoch)
             self.assertTrue(self.store.apply_ci_v4_archived(event)["duplicate"])
         self.assertFalse(self.db.execute("SELECT 1 FROM verified_proofs WHERE archived_at IS NOT NULL").fetchone())
 
