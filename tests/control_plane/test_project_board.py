@@ -20,6 +20,20 @@ class BoardPageTests(unittest.TestCase):
             self.assertEqual(first[1]["id"], "T000001")
         self.assertEqual(page(self.rows, "list", query="v1")["board"]["total"], 41)
 
+    def test_reward_pagination_and_top_pick(self):
+        for i, row in enumerate(self.rows):
+            row.update(blocking=42-i, created=i, reward=dict(points=i+1, seconds=i*180,
+                       step=180, pool="development"))
+        top = page(self.rows, "board", order="points")
+        self.assertEqual(top["board"]["maxima"]["development"]["points"], 42)
+        self.assertEqual(top["progress"][0]["id"], "T000042")
+        self.assertEqual(page(self.rows, "list", order="blocking")["progress"][0]["id"], "T000001")
+        for order in ("newest", "waiting", "points"):
+            second = page(self.rows, "lane", stage="ready", order=order, number=2)
+            self.assertEqual(second["progress"][0]["id"], self.rows[-1-PER_COLUMN]["id"])
+        with self.assertRaises(StoreError):
+            page(self.rows, "board", order="invalid")
+
     def test_projection_and_detail(self):
         first = page(self.rows, "board")
         self.assertEqual(first["board"]["total"], 42)

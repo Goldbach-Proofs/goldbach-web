@@ -240,6 +240,55 @@ class ProjectTest(unittest.TestCase):
         with self.assertRaises(StoreError):
             p.renew(2)
 
+    def test_ready_clock_resumes_and_review_stops_at_submission(self):
+        from deploy.web.control_plane.project_bridge import record_review
+        self.publish()
+        p = self.p
+        p.now += 179
+        self.assertEqual(p.work(2)["ready"][0]["reward"]["points"], 1)
+        p.now += 1
+        t = p.claim(2, "T000001")
+        self.assertEqual(t["locked"], 2)
+        p.now = t["until"] + 180
+        for i in (1, 2, 3):
+            p.join(i, f"Person-{i}")
+        self.assertEqual(p.work(2)["ready"][0]["reward"]["points"], 3)
+        t = p.claim(2, t["id"])
+        spec = dict(kind="implementation", id=t["id"], revision=t["revision"])
+        p.register(8, "b"*40, 2, [t["single_file"]], spec)
+        start = p.now
+        p.now += 950
+        self.assertEqual(p.work(3)["review_queue"][0]["reward"]["points"], 2)
+        record_review(p, 8, dict(id=9, user=dict(id=1), commit_id="b"*40, submitted=start+901,
+                      state="CHANGES_REQUESTED", body="Finding: T000001 declaration misses the field hypothesis\n"
+                      "Fix: restore the exact field constraint"))
+        p.register(8, "c"*40, 2, [t["single_file"]], spec)
+        p.now += 1801
+        record_review(p, 8, dict(id=10, user=dict(id=3), commit_id="c"*40, submitted=start+950+899,
+                                 state="APPROVED", body="verified correction"))
+        p.verify(8, "c"*40, True)
+        for _ in range(2):
+            p.merged(8, "c"*40, 7)
+        self.assertEqual({c["role"]: c["points"] for c in p.rows("credit") if c["pr"] == 8},
+                         {"implementation": 3, "changes": 2, "review": 1})
+
+    def test_split_guards_and_conservation(self):
+        from deploy.web.project_rewards import allocate
+        self.publish()
+        p = self.p
+        p.claim(2, "T000001")
+        work = p.work(2)
+        s = work["split_template"]
+        s.update(module="PrimeField", location="p1", goal="foo", acceptance="bar", plan=PLAN)
+        split = dict(s["split"], reason="CI time")
+        for bad in [dict(split, weights=[0,1]), dict(split, parent="T000100"), dict(split, revision="0"*40)]:
+            with self.assertRaises(StoreError):
+                p.register(6, "b"*40, 2, [work["path"]], dict(s, split=bad))
+        with self.assertRaisesRegex(StoreError, "split dependency"):
+            p.register(6, "b"*40, 2, [work["path"]], dict(s, split=split, dependencies=["T000001"]))
+        for total in (1, 2, 11, 137):
+            self.assertEqual(sum(allocate(total, [1,3,7])), total)
+
     def test_legacy_lease_can_propose_claim_and_review_simultaneously(self):
         self.publish()
         p = self.p

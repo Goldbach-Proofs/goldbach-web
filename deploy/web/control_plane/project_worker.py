@@ -11,6 +11,7 @@ from ..projects import PROJECTS
 from .errors import StoreError
 from .project import Project, require
 from . import project_ci
+from .. import project_rewards
 from .ci_v4 import CiV4Client
 from .project_bridge import register_pull, record_review, next_command, validate_body
 from .project_github import GitHub, check_available, compatible_base, main_revision, snapshot
@@ -56,7 +57,7 @@ class Worker:
             db = self.store._conn
             require(db.execute("SELECT 1 FROM main.desks WHERE slug=? AND visibility='public'",
                                (self.slug,)).fetchone(), "unpublished_desk")
-            Project(db, self.slug, self.cfg, int(time.time()))
+            project_rewards.initialize(Project(db, self.slug, self.cfg, int(time.time())))
         if not self.stop.is_set():
             self.cfg["phase"] = "active"
 
@@ -130,11 +131,17 @@ class Worker:
             if p["sha"] != head or pr["draft"] or (pr["state"] == "closed" and not pr["merged"]):
                 p["state"] = "closed" if pr["state"] == "closed" else "outdated"
                 project.save("pr", n, p)
+                if p["state"] == "closed" and p["spec"].get("split"):
+                    t = project.get("task", p["spec"]["split"]["parent"])
+                    if t.get("split_pr") == n:
+                        t.pop("split_pr")
+                        t["ready_since"] = project.now
+                        project.save("task", t["id"], t)
                 if p["state"] == "closed" and p["kind"] == "implementation":
                     t = project.get("task", p["task"])
                     if t.get("delivery") == n:
                         t.pop("delivery")
-                        t.update(state="published", owner=None)
+                        t.update(state="published", owner=None, ready_since=project.now)
                         project.save("task", p["task"], t)
                 return
             if p["state"] == "failed" and (project.get("dispatch", n) or {}).get("run"):
@@ -210,8 +217,12 @@ class Worker:
                 and compatible_base(api, receipt["base"], base, self.cfg["root"], module))
             if eligible:
                 check_available(api, base, self.cfg["root"], module)
+                for part in project_rewards.parts(p["spec"])[1:]:
+                    check_available(api, base, self.cfg["root"], part["module"])
             with self.transaction() as project:
                 require(project.get("pr", n) == p, "stale_revision")
+                if p["spec"].get("split"):
+                    project.validate_split(p["spec"], n, p["author"])
                 if not eligible:
                     project.save("dispatch", n, {})
                     p["state"] = "ci"

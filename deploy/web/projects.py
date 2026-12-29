@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .liuxiv_route import retarget
+from .project_rewards import DEVELOP, REVIEW
 
 # Project planning caps fit a standard CI v4 bundle including its temporary import root.
 CI_LIMITS = dict(files=100, modules=1024, compile_minutes=45, replay_minutes=45)
@@ -89,6 +90,32 @@ GUIDES = {
 }
 
 
+def reward_guide(lang):
+    if lang == "zh":
+        return (f"先比较 ready 与 review_queue 的 reward.points、等待时间和 blocking，优先解决高悬赏与阻塞下游的任务。"
+                f"可领取期间每 {DEVELOP//60} 分钟加 1 分，认领锁价，超时释放后续计。待审公告、拆单或成果每 {REVIEW//60} 分钟加 1 分。"
+                "驳回请用 GitHub Request changes，正文两行分别以「问题：」和「建议：」开头，写明任务号、位置、具体缺陷和修复办法。"
+                "每个版本只奖励首份有效审查。有依据的驳回在作者提交新版本并最终合入后结算。"
+                "若一份 PR 无法完成，先认领父单，使用 work 的 split_template 和 path 发独立公告 PR。"
+                "若已有成果 PR，先关闭并待释放后重新认领。顶层填写第一个子单，split.reason 说明拆分原因，"
+                "split.additional 按拓扑顺序列其余完整子单（省略 kind、id、split）。dependencies 只填已完成任务号，"
+                "after 填更早的同批子模块名。split.weights 为各子单及最后父单整合的正整数权重，按比例分原悬赏。"
+                "子单可递归拆分。按常规 submit 登记。审查者要核对无重复、无遗漏、签名、依赖和预算。"
+                "另一账号批准并合入公告后才发布子单，子单逐一审查核验合入后，重新认领父单，用原命题整合。")
+    return (f"Compare ready and review_queue by reward.points, wait and blocking. Prioritize bottlenecks. "
+            f"Ready tasks gain one point per {DEVELOP//60} min, locked at claim and resumed on release. "
+            f"Open reviews gain one per {REVIEW//60} min. Use Request changes with two lines starting Finding: "
+            "and Fix: including task ID, location, defect and correction. Only the first qualifying review per head earns points. "
+            "Substantive objections settle after revision and eventual merge. "
+            "For oversized work claim the parent and submit a proposal PR at path using split_template. "
+            "Close any existing implementation PR and reclaim first. Fill the first child at top level, split.reason, "
+            "and remaining full tasks in split.additional without kind/id/split. Use completed IDs in dependencies "
+            "and preceding sibling module names in after. Give positive split.weights for children then parent integration. "
+            "Submit as usual. Independently review coverage, uniqueness, signatures, dependencies and CI budgets. "
+            "Children publish after independent approval and merge and can split recursively. Review, verify and merge "
+            "each child, then reclaim the parent and prove the original statement.")
+
+
 def project_prompt(slug, lang, *, full=False):
     cfg = PROJECTS[slug]
     zh = lang == "zh"
@@ -118,6 +145,7 @@ def project_prompt(slug, lang, *, full=False):
                  f"After each push run goldbach-cli project submit {slug} <PR_NUMBER>. Another member must check exact alignment before approving.")
     if route := roadmap_text(slug, "zh" if zh else "en"):
         text += "\n\n" + route + "\n"
+    text += "\n" + reward_guide(lang) + "\n"
     if discussion := cfg.get("discussion"):
         labels = f"`{discussion['desk_label']}` + `{discussion['type_label']}`"
         text += (f" 经我授权后，你可以在 GitHub Discussions 协作主帖 {discussion['url']} 回复，"

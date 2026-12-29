@@ -4,6 +4,7 @@ import time
 from ...projects import PROJECTS, ROADMAPS, project_prompt, task_view
 from ..errors import StoreError
 from ..project_board import page
+from ...project_rewards import enrich, DEVELOP, REVIEW
 from ..project import Project, entries, imports
 from .request import Request
 
@@ -39,7 +40,7 @@ def progress(store, slug, now):
                        revision=task["revision"])
             if task["state"] == "done":
                 row.update(files=task["files"], imports=imports(task), pr=task["delivery"])
-            elif task["state"] == "published" or (task["until"] <= now and not task.get("delivery")):
+            elif task["state"] == "published" or (task["until"] <= now and not task.get("delivery") and not task.get("split_pr")):
                 row["state"] = "blocked" if row["waiting"] else "ready"
         if pr:
             row.update(pr=pr["number"], kind=pr["kind"], state=pr["state"])
@@ -60,7 +61,7 @@ def progress(store, slug, now):
             if receipt and current["state"] in ("ci", "verified", "merged", "failed"):
                 row.update(ci_job=receipt["job_id"], ci_phase=receipt.get("phase"))
         result.append(task_view(slug, PROJECTS[slug], row) if slug in PROJECTS else row)
-    return result
+    return enrich(result, tasks, pulls, now)
 
 
 def overview(req: Request, slug: str):
@@ -69,9 +70,10 @@ def overview(req: Request, slug: str):
     board = progress(req.store, slug, int(time.time())) if cfg["phase"] == "active" else []
     view = req.param("view")
     payload = page(board, view, query=req.param("q"), stage=req.param("lane"),
-                   number=req.int_param("page", 1), task=req.param("id")) if view else {"progress": board}
+                   number=req.int_param("page", 1), task=req.param("id"), order=req.param("sort") or "default") if view else {"progress": board}
     if view and view != "board":
         return req.send_json(200, payload)
+    payload["intervals"] = dict(development=DEVELOP, review=REVIEW)
     if route := ROADMAPS.get(slug, {}).get(lang):
         payload["roadmap"] = route
     req.send_json(200, dict(project=slug, **cfg, **payload, prompt=project_prompt(slug, lang),
