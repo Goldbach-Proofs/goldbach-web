@@ -2726,7 +2726,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         job_id = str(payload.get("job_id") or "").strip()
         module = str(payload.get("module") or "").strip()
         archive_status = str(payload.get("archive_status") or "").strip().lower()
-        if not event_id or not job_id or not module or archive_status not in ("archived", "conflict"):
+        if not event_id or not job_id or not module or archive_status not in ("archived", "conflict", "alternative", "duplicate"):
             raise StoreError("invalid_webhook", "missing or invalid archive webhook fields")
 
         now = int(time.time())
@@ -2740,6 +2740,11 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 (event_id, job_id, f"archive:{archive_status}", now),
             )
             recorded = True
+
+            if archive_status in ("alternative", "duplicate"):
+                # Completion handles verification. Never publish another submission's commit.
+                self._audit_locked(f"proof.archive_{archive_status}", "ci-v4", module, {"job_id": job_id})
+                return {"ok": True, "archive_status": archive_status, "module": module, "entries": []}
 
             if self.three_db_lifecycle is not None:
                 if archive_status == "conflict":

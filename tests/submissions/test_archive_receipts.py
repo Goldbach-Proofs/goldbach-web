@@ -50,6 +50,16 @@ class ArchiveReceiptTests(fixture.BridgeFixture):
         self.addCleanup(self.store.close)
         self.db = self.store._conn
 
+    def test_noncanonical_receipts_do_not_publish(self):
+        self.open_store()
+        for status in ("alternative", "duplicate"):
+            event = dict(self.event, event_id=status, archive_status=status)
+            result = self.store.apply_ci_v4_archived(event)
+            self.assertEqual(result["entries"], [])
+            self.assertEqual(result["archive_status"], status)
+            self.assertTrue(self.store.apply_ci_v4_archived(event)["duplicate"])
+        self.assertFalse(self.db.execute("SELECT 1 FROM verified_proofs WHERE archived_at IS NOT NULL").fetchone())
+
     def check_archive(self):
         last = self.modules[-1]
         with self.store._tx():
