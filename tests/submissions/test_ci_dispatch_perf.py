@@ -8,6 +8,8 @@ import io
 import json
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -438,3 +440,101 @@ class DispatcherTests(unittest.TestCase):
             for member in tf:
                 self.assertEqual((member.mtime, member.mode), (0, 0o644))
                 self.assertEqual(tf.extractfile(member).read(), inputs[member.name])
+
+
+class ReconcileThreadTests(unittest.TestCase):
+    def dispatcher(self):
+        store = Mock()
+        store.list_pending_ci_v4_jobs.return_value = []
+        return ci.CiV4Dispatcher(
+            store, client=Mock(token="test"), poll_interval_s=0.01,
+            reconcile_interval_s=60.0, submission_gc_interval_s=0.0,
+        )
+
+    def test_async_reconcile_does_not_block_or_reenter(self):
+        entered = threading.Event()
+        release = threading.Event()
+        threads: list[str] = []
+        disp = self.dispatcher()
+
+        def fake_reconcile():
+            threads.append(threading.current_thread().name)
+            entered.set()
+            release.wait(timeout=5.0)
+            return {"checked": 0}
+
+        disp.reconcile_stale_once = fake_reconcile
+        t0 = time.monotonic()
+        disp._start_reconcile_async()
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertTrue(entered.wait(timeout=2.0))
+        self.assertEqual(threads, ["ci-v4-reconciler"])
+        # A scheduled pass that overlaps an active reconciler must not spawn a second one.
+        disp._start_reconcile_async()
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and disp._reconcile_running:
+            time.sleep(0.01)
+        self.assertFalse(disp._reconcile_running)
+        self.assertIsNone(disp._reconcile_thread)
+        self.assertEqual(len(threads), 1)
+
+    def test_stop_joins_inflight_reconcile(self):
+        entered = threading.Event()
+        release = threading.Event()
+        disp = self.dispatcher()
+
+        def fake_reconcile():
+            entered.set()
+            release.wait(timeout=5.0)
+            return {"checked": 0}
+
+        disp.reconcile_stale_once = fake_reconcile
+        disp._start_reconcile_async()
+        self.assertTrue(entered.wait(timeout=2.0))
+        stop_done = threading.Event()
+
+        def run_stop():
+            disp.stop(timeout=2.0)
+            stop_done.set()
+
+        stopper = threading.Thread(target=run_stop, daemon=True)
+        stopper.start()
+        time.sleep(0.05)
+        self.assertFalse(stop_done.is_set())
+        release.set()
+        self.assertTrue(stop_done.wait(timeout=2.0))
+        stopper.join(timeout=2.0)
+        self.assertFalse(disp._reconcile_running)
+        self.assertIsNone(disp._reconcile_thread)
+        # The stopped dispatcher must not schedule new reconciliation work.
+        disp._start_reconcile_async()
+        self.assertFalse(disp._reconcile_running)
+
+    def test_reconcile_thread_start_failure_restores_state(self):
+        disp = self.dispatcher()
+        before_next = disp._next_reconcile_at
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("thread limit")):
+            with self.assertRaises(RuntimeError):
+                disp._start_reconcile_async()
+        self.assertFalse(disp._reconcile_running)
+        self.assertIsNone(disp._reconcile_thread)
+        self.assertEqual(disp._next_reconcile_at, before_next)
+
+    def test_dispatch_loop_schedules_reconciliation_off_the_loop(self):
+        disp = self.dispatcher()
+        started: list[bool] = []
+        waits: list[float] = []
+        disp._next_reconcile_at = 0
+        disp.reconcile_stale_once = Mock(side_effect=AssertionError("inline reconcile"))
+        disp._start_reconcile_async = lambda: started.append(True)
+
+        def wait(timeout):
+            waits.append(timeout)
+            disp.stop()
+
+        disp._wake.wait = wait
+        disp._run_loop()
+        self.assertEqual(started, [True])
+        self.assertEqual(waits, [0.01])
+        disp.store.list_pending_ci_v4_jobs.assert_called()
