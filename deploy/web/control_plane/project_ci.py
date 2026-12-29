@@ -68,8 +68,9 @@ def inspect(ci, receipt):
     result = dict(receipt, phase=job.get("phase") or job["status"])
     if (job.get("status") == job.get("verdict") == "rejected"
             and job.get("error_code") == "precompiled_policy_violation"
-            and (job.get("diagnostic") or "").endswith(
-                ": unsupported environment extension Lean.Compiler.LCNF.specExtension")
+            and (job.get("diagnostic") or "").endswith((
+                ": unsupported environment extension Lean.Compiler.LCNF.specExtension",
+                ": unsupported environment extension Lean.Meta.congrKindsExt"))
             and not receipt.get("compiler_retry")):
         # Only retry the pinned compiler metadata false positive, once. A
         # corrected worker must still verify the entire bundle from scratch.

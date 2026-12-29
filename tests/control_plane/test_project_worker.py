@@ -240,6 +240,18 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(len(api.jobs), 2)
         self.assertFalse(api.pr["merged"])
 
+    def test_only_recognized_metadata_can_retry(self):
+        from deploy.web.control_plane.project_ci import inspect
+        self.reviewed_implementation()
+        with self.worker.transaction() as p:
+            receipt = p.get("dispatch", 11)
+        for extension, allowed in (("Lean.Meta.congrKindsExt", True), ("custom.extension", False)):
+            result = dict(self.api.jobs[-1], status="rejected", verdict="rejected", phase="completed",
+                          error_code="precompiled_policy_violation",
+                          diagnostic="M: unsupported environment extension " + extension)
+            with patch.object(self.api, "get_job", return_value=(200, result)):
+                self.assertEqual(bool(inspect(self.api, receipt).get("retry")), allowed)
+
     def test_native_status_and_phase_recover_without_duplicate_build(self):
         self.reviewed_implementation()
         w, api = self.worker, self.api
