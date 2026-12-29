@@ -6,7 +6,7 @@ commands for the installation worker, never for the participant-facing API.
 import json
 import re
 
-from .project import first_approval, require, require_approval
+from .project import REPORT_FIELDS, first_approval, require, require_approval
 
 
 def register_pull(project, pr, files, spec):
@@ -18,14 +18,29 @@ def register_pull(project, pr, files, spec):
     ), "not_append_only")
     paths = [item["filename"] for item in files]
     require(len({f.casefold() for f in paths}) == len(paths), "ambiguous_path")
-    validate_body(project, pr, spec)
+    report = validate_body(project, pr, spec)
+    if report:
+        spec = dict(spec, report=report)
     return project.register(pr["number"], pr["head"]["sha"], pr["user"]["id"], paths, spec)
 
 
 def validate_body(project, pr, spec):
     if spec.get("kind") == "implementation":
         t = project.get("task", spec.get("id"))
-        require(t and (pr.get("body") or "").strip() == f"Closes #{t['issue']}", "wrong_issue")
+        lines = (pr.get("body") or "").strip().splitlines()
+        require(t and lines and lines[0] == f"Closes #{t['issue']}", "wrong_issue")
+        if not t.get("plan"):
+            require(len(lines) == 1, "wrong_issue")
+            return None
+        report = "\n".join(lines[1:]).strip()
+        require(not re.search(r"(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s+(?:\S*/)?#\d+", report),
+                "unexpected_issue_link")
+        parts = re.split(r"(?m)^## (Declarations|Alignment|Checks)[ \t]*$", report)
+        require(not parts[0] and tuple(parts[1::2]) == REPORT_FIELDS
+                and all(part.strip() not in ("", "...", "…") for part in parts[2::2]), "completion_report_required")
+        if "report" in spec:
+            require(spec["report"] == report, "report_requires_new_commit")
+        return report
     else:
         require(not re.search(r"(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s+",
                               pr.get("body") or ""), "unexpected_issue_link")
@@ -76,6 +91,13 @@ def task_issue(project, number, merged):
                          "## Dependencies", deps or "None", "## Acceptance", spec["acceptance"],
                          f"Approved in #{number} @ `{p['sha']}`",
                          f"Claim after all dependencies merge with `goldbach-cli project claim {project.slug} {p['task']}`."])
+    if plan := spec.get("plan"):
+        body += (f"\n\n## Paper analysis and estimate\n{plan['paper_analysis']}\n\n{plan['paper_estimate']}"
+                 f"\n\n## Lean target\n```lean\n{plan['statement']}\n```"
+                 f"\n\n## PR estimate\n{plan['lean_lines']} Lean lines · {plan['files']} files · {plan['modules']} modules · "
+                 f"{plan['compile_minutes']} min compile · {plan['replay_minutes']} min replay"
+                 "\n\nFill in Declarations, Alignment and Checks from `required_pr_body`. "
+                 "A separate reviewer must check the approved statement against the code before CI.")
     return dict(title=f"[{project.slug}] {p['task']} {spec['module']} " + " ".join(spec["goal"].split())[:140],
                 body=body)
 

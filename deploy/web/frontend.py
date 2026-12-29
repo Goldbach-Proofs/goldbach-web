@@ -86,6 +86,9 @@ def problems(app, lang):
     if pages.twin_primes_demo(app) and pages.TWIN_PRIMES_SLUG not in hidden:
         preview = _twin_preview(lang)
         items.append({key: preview[key] for key in ("slug", "title", "formula", "question", "preview")})
+    for item in items:
+        if item["slug"] in PROJECTS:
+            item["project"] = True
     return {"items": items}
 
 
