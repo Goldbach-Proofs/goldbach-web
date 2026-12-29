@@ -5,7 +5,7 @@
 ## 1. 先上线预览
 
 1. 通过现有管理流程登记研究台，检查其在业务库 `desks` 中为公开状态。保留历史任务、已有文件和积分。PostgreSQL 使用现有核心库的 `control_plane_settings` 和积分流水，应用账号无需建表。
-2. 在 [项目注册表](../../deploy/web/projects.py) 中添加同名条目。填写中英文标题、论文版本与原文地址、仓库全名、独立 Lean 根路径和三种角色的正权重。初始阶段设为 `preview`。只有注册表中的项目才会使用工程台入口和专用加入提示词。
+2. 在 [项目注册表](../../deploy/web/projects.py) 中添加同名条目。填写中英文标题、论文版本与原文地址、仓库全名、独立 Lean 根路径和三种可兼任的角色。如已建立讨论主帖，在 `discussion` 配置主帖 `url`、研究台标签 `desk_label` 和类型标签 `type_label`。普通讨论不触发审批或积分。初始阶段设为 `preview`。只有注册表中的项目才会使用工程台入口和专用加入提示词。
 3. 在证明仓库确认主分支为 `main`，包含核验工作流 `.github/workflows/project-desk.yml`、`tools/project_desk` 和支持工程模块的 Lean 核验器。路径采用 `lean/Conjectures/<Name>`，名称以英文字母开头，后接英文字母、数字或下划线。不同工程台使用不同根目录。
 4. 通过功能 PR 合入 `dev`，核对 `web/checks`、`staging/health` 和预发 `/health` 的 `site_revision`。检查 `/api/v1/projects/liuxiv?lang=zh` 与英文版中的论文、提示词和路径。用浏览器或支持 gzip 的客户端。预览允许加入和阅读分工，关闭认领、提交。未接入的普通研究台在工程接口返回 404。
 
@@ -34,10 +34,10 @@
 
 ## 4. 用首个真实任务验收
 
-1. 参与者使用同一加入提示词，运行 `goldbach-cli project join liuxiv` 与 `goldbach-cli project work liuxiv` 核对角色。续期使用 `goldbach-cli project heartbeat liuxiv`。
+1. 参与者使用同一加入提示词，运行 `goldbach-cli project join liuxiv` 与 `goldbach-cli project work liuxiv` 查看可选工作。每个账号可兼任三种角色，`actions` 为可选操作，`action` 仅作建议，`review_queue` 排除本人的 PR。续期使用 `goldbach-cli project heartbeat liuxiv`。
 2. 架构者使用服务器分配的编号和文件名，只新增一个任务 JSON。填写唯一的数学模块名 `module`（例如 `GlobalFunctionField`）。服务检查格式、在审公告和主分支重名，审查者核对数学含义并拒绝人名或编号。写明论文地址、页码、数学目标、已发布的前置任务编号和验收条件。每次推送后都执行 `goldbach-cli project submit liuxiv <PR号>`。等待审查者核对最新提交并在 GitHub 提交带证据的审查。合入后核对 Issue 原文链接和项目进度。
 3. 开发者领取前置已完成的任务，使用 `goldbach-cli project claim liuxiv <任务编号>`。在研究台根目录直接新增 `task.single_file` 或在 `task.directory` 下新增 Lean 文件，二者互斥。账号只用于归属和审计。通过 `work` 的 `module_index` 和 `dependency_imports` 查找已合入文件的完整导入语句，如 `import Conjectures.Liuxiv.GlobalFunctionField`。PR 正文按服务返回内容填写，推送后登记 PR。
-4. 审查者在有效分工期间对照已批准的任务版本逐条检查。仅使用独立账号在登记后对最新提交作出的 GitHub 审查。普通评论无效。换提交后重新登记和审查。成果在独立批准后才触发 `Project desk verification`，核验通过再合入。
+4. 任一已加入的其他账号在有效会话内对照已批准的任务版本逐条检查。仅使用独立账号在登记后对最新提交作出的 GitHub 审查。公告上架与成果进入 CI 均须至少一个其他账号给出附依据的批准。普通评论和自审无效。换提交后重新登记和审查。成果在独立批准后才触发 `Project desk verification`，核验通过再合入。
 5. 对照 Issue 关闭状态、项目文件和后续任务解锁状态。每个合入 PR 的作者和首位有效批准者各计 1 分。轮询重试不得重复计分。核对未接入的普通研究台仍使用原流程。
 
 主分支频繁更新时，只有可验证的其他研究台新增 Lean 模块能沿用核验结果。涉及原有文件、当前研究台、工具链、工作流或比较不完整时均需重新核验。排障时核对 PR、提交、审查、工作流运行和最新主分支。避免手工合并任务或伪造审查回执。

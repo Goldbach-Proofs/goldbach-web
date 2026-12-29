@@ -32,8 +32,7 @@ class Worker:
     def submit(self, uid, number):
         require(type(number) is int and 0 < number < 10**10, "invalid_pr")
         with self.transaction() as project:
-            member = project.member(uid)
-            require(member["role"] in ("architect", "developer"), "wrong_role")
+            project.member(uid)
         pr = self.api(f"pulls/{number}")
         require(pr["number"] == number)
         files, spec = snapshot(self.api, self.slug, self.cfg["root"], pr, uid)
@@ -198,7 +197,7 @@ class Worker:
                 if uid == p["author"] or r["commit_id"] != head:
                     continue
                 m = project.get("member", uid)
-                if r["state"] == "DISMISSED" or (m and m["role"] == "reviewer" and
+                if r["state"] == "DISMISSED" or (m and
                         max(p["registered"], m["joined"]) <= r["submitted"] < m["expires"] and
                         m["expires"] > project.now and (r.get("body") or "").strip()):
                     record_review(project, n, r)
