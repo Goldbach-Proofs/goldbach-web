@@ -251,6 +251,7 @@ def pending_jobs(db, *, now: int, limit: int):
         )
         SELECT j.id, j.kind, j.desk, j.target_id, j.capability, j.created_at, j.ci_v4_attempts, j.payload_json,
                s.handle AS sub_handle, s.model AS sub_model, s.harness AS sub_harness,
+               s.files_json AS sub_files_json,
                s.harness_version AS sub_harness_version, d.handle AS draft_handle, d.tasks_json AS draft_tasks_json
         FROM pending p JOIN jobs j ON j.id=p.id
         LEFT JOIN submissions s ON j.kind='verify' AND s.id=j.target_id
@@ -268,6 +269,10 @@ def dispatch_item(row) -> dict[str, Any]:
                     draft_modules[str(task["id"])] = str(task["module"])
         except ValueError:
             pass
+    try:
+        files_json = row["sub_files_json"]
+    except (KeyError, IndexError):
+        files_json = None
     return {
         "id": row["id"],
         "kind": row["kind"],
@@ -277,6 +282,10 @@ def dispatch_item(row) -> dict[str, Any]:
         "created_at": int(row["created_at"]),
         "ci_v4_attempts": int(row["ci_v4_attempts"] or 0),
         "payload": json.loads(row["payload_json"] or "{}"),
+        # The pending query already joined the submission row. Carry its file
+        # manifest with the payload so dispatch does not retake the store's
+        # writer lock for every job.
+        "files_json": files_json,
         "submitter": row["sub_handle"] or row["draft_handle"] or "contributor",
         "model": row["sub_model"] or "",
         "harness": row["sub_harness"] or "",
