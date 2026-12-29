@@ -128,8 +128,10 @@ class ProofPublicationTests(unittest.TestCase):
         started = dict(job_id=job_id, attempt=2, schema_version=1, kind="started", event_id=f"{key}:started", call=call)
         finished = dict(started, kind="finished", event_id=f"{key}:finished", call=dict(
             call, finished_at_utc="2026-01-01T00:00:01+00:00", exit_code=1, termination="exit", report_status="missing"))
+        epoch = self.store._write_epoch
         for event in (finished, started, finished):
             self.assertEqual(self.store.record_leck_observation(event), {"ok": True})
+        self.assertEqual(self.store._write_epoch, epoch)
         records = self.db.execute("SELECT revision_id, attempt, event_kind FROM leck_observation_events ORDER BY event_kind").fetchall()
         self.assertEqual([tuple(row) for row in records], [(self.sub_id, 2, "finished"), (self.sub_id, 2, "started")])
         self.assertEqual(self.db.execute("SELECT stage FROM jobs WHERE id=?", (job_id,)).fetchone()[0], "rejected")
