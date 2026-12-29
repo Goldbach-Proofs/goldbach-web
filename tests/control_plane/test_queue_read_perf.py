@@ -176,6 +176,42 @@ class QueueReadTests(unittest.TestCase):
         self.assertEqual(sum(queue.values()), overview["jobs"]["queued"] + overview["jobs"]["running"])
         self.assertEqual(overview["ci_v4_inflight"] + overview["ci_v3_inflight"], sum(queue.values()))
 
+    def test_pending_job_carries_file_manifest_without_reacquiring_writer_lock(self):
+        manifest = '[{"path":"Proof.lean"}]'
+        with self.store._tx():
+            self.db.execute("UPDATE submissions SET files_json=? WHERE id='s3'", (manifest,))
+        item = next(j for j in self.store.list_pending_ci_v4_jobs(limit=64) if j["id"] == "j3")
+        self.assertEqual(item["files_json"], manifest)
+
+        class UnexpectedLock:
+            def __enter__(self):
+                raise AssertionError("dispatch read unexpectedly took the writer lock")
+
+            def __exit__(self, *exc):
+                return False
+
+        with patch.object(self.store, "_lock", UnexpectedLock()):
+            files = self.store.read_submission_files(
+                item["target_id"], as_paths=True, files_json=item["files_json"],
+            )
+        self.assertEqual(files, {"Proof.lean": self.store.submissions_dir / "s3" / "Proof.lean"})
+
+    def test_batch_mark_updates_dispatched_jobs_in_one_transaction(self):
+        with self.store._tx():
+            self.db.execute("UPDATE jobs SET state='cancelled' WHERE id='j3'")
+        with trace(self.db) as statements:
+            states = self.store.mark_ci_v4_dispatched_many(["j3", "j4", "j4"])
+        self.assertEqual(states, {"j3": "cancelled", "j4": "queued"})
+        self.assertEqual(sum(q.strip() == "BEGIN IMMEDIATE" for q in statements), 1)
+        rows = {row["id"]: row for row in self.db.execute(
+            "SELECT id, state, stage, ci_v4_attempts, ci_v4_dispatched_at FROM jobs WHERE id IN ('j3','j4')"
+        )}
+        self.assertEqual(rows["j3"]["state"], "cancelled")
+        self.assertEqual(rows["j3"]["ci_v4_attempts"], 1)
+        self.assertIsNotNone(rows["j3"]["ci_v4_dispatched_at"])
+        self.assertEqual(rows["j4"]["state"], "queued")
+        self.assertEqual(rows["j4"]["stage"], "submitted_v4")
+
     def test_json_decoding_does_not_hold_writer_lock(self):
         def probe():
             if not self.store._lock.acquire(blocking=False):
