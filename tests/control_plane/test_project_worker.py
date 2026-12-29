@@ -1,3 +1,4 @@
+import hashlib
 import base64
 from datetime import datetime, timezone
 import json
@@ -16,12 +17,9 @@ from tests.control_plane.project_fixtures import PLAN, REPORT
 class API:
     app_id = 27
 
-    def issue_bot_id(self):
-        return 501
-
     def __init__(self):
         self.actions = []
-        self.issues = []
+        self.jobs = []
         self.base = "c"*40
         self.run_status = "completed"
         self.upstream = dict(status="added", filename="lean/Conjectures/Other/Result.lean")
@@ -39,6 +37,9 @@ class API:
         for i, part in enumerate(path.split("/")):
             mode = "100644" if part.endswith((".lean", ".json")) else "040000"
             entry = dict(path=part, sha=str(i+1)*40, mode=mode, size=100)
+            if mode == "100644":
+                raw = base64.b64decode(self.content)
+                entry["sha"] = hashlib.sha1(b"blob %d\0" % len(raw)+raw).hexdigest()
             self.tree[tree] = dict(tree=[entry], truncated=False)
             tree = entry["sha"]
         self.file = dict(status="added", filename=path, sha=tree)
@@ -58,6 +59,8 @@ class API:
         if path == f"pulls/{n}/files?per_page=100":
             return [self.file.copy()]
         if path.startswith("git/trees/"):
+            if path == "git/trees/" + self.base and self.base not in self.tree:
+                return dict(tree=[], truncated=False)
             return self.tree[path.split("/")[-1]]
         if path == "git/blobs/"+self.file["sha"]:
             return dict(encoding="base64", sha=self.file["sha"], content=self.content)
@@ -67,39 +70,26 @@ class API:
             assert data["sha"] == self.head and method == "PUT"
             self.pr.update(state="closed", merged=True)
             return self.pr
-        if path.startswith("issues?"):
-            return self.issues
-        if path == "issues" and method == "POST":
-            issue = dict(data, number=20, performed_via_github_app=None,
-                         user=dict(id=501, type="Bot"), state="open")
-            self.issues.append(issue)
-            return issue
-        if path == "issues/20":
-            if data:
-                self.issues[0].update(data)
-            return self.issues[0]
-        if path == "check-runs":
-            assert data["head_sha"] == self.head
-            return dict(app=dict(id=self.app_id))
-        if path == "actions/workflows/project-desk.yml/dispatches":
-            assert data["ref"] == "main" and data["inputs"]["head"] == self.head
-            self.assert_target = data["inputs"]["directory"]
-            assert self.path == self.assert_target or (self.assert_target.endswith("/") and self.path.startswith(self.assert_target))
-            if getattr(self, "disabled", False):
-                raise RuntimeError("Actions disabled")
-            self.dispatched = self.base
-            return dict(workflow_run_id=55)
         if path.startswith("compare/"):
             after = self.base
             assert path == f"compare/{self.dispatched}...{after}"
             return dict(status="ahead", total_commits=1, commits=[dict(sha=after)],
                         base_commit=dict(sha=self.dispatched), merge_base_commit=dict(sha=self.dispatched),
                         files=[self.upstream])
-        if path == "actions/runs/55":
-            return dict(id=55, event="workflow_dispatch", repository=self.repo, head_branch="main",
-                        head_sha=self.dispatched, path=".github/workflows/project-desk.yml",
-                        display_title=f"Project PR {n} at {self.head}", status=self.run_status, conclusion="success")
         raise AssertionError(path)
+
+    def submit_job(self, meta, bundle):
+        assert hashlib.sha256(bundle).hexdigest() == meta["bundle_sha256"]
+        assert meta["kind"] == "verify_project"
+        self.jobs.append(meta)
+        self.dispatched = self.base
+        return 202, dict(job_id=meta["job_id"])
+
+    def get_job(self, job_id):
+        assert job_id == self.jobs[-1]["job_id"]
+        return 200, dict(self.jobs[-1], status=self.run_status, target_main_sha=self.dispatched,
+                         worker_id="std", verdict="accepted" if self.run_status == "completed" else None)
+
 
 
 class WorkerTest(unittest.TestCase):
@@ -116,7 +106,7 @@ class WorkerTest(unittest.TestCase):
                 db.execute("BEGIN IMMEDIATE")
                 return db
         self.api = API()
-        self.worker = Worker(Store(), "liuxiv", cfg, self.api)
+        self.worker = Worker(Store(), "liuxiv", cfg, self.api, self.api)
         with self.worker.transaction() as p:
             for i in (1,2,3):
                 p.join(i, f"Member-{i}")
@@ -154,20 +144,20 @@ class WorkerTest(unittest.TestCase):
         review["state"] = "APPROVED"
         w.sync(10)
         w.sync(10)
-        self.assertEqual(len(api.issues), 1)
+        self.assertEqual(api.actions, ["pulls/10/merge"])
         with w.transaction() as p:
             task = p.claim(2, "T000001")
-        api.prepare(11, 2, task["single_file"], {}, "Closes #20"+REPORT)
+        api.prepare(11, 2, task["single_file"], {}, "Task: liuxiv/T000001"+REPORT)
         w.submit(2, 11)
         api.approve()
         review = api.reviews[0]
         review["user"]["id"] = 2
         w.sync(11)
-        self.assertNotIn("check-runs", api.actions)
+        self.assertFalse(api.jobs)
         self.assertFalse(api.pr["merged"])
         review["user"]["id"] = 1
         w.sync(11)
-        self.assertIn("check-runs", api.actions)
+        self.assertTrue(api.jobs)
         self.assertFalse(api.pr["merged"])
         w.sync(11)
         w.sync(11)
@@ -188,45 +178,19 @@ class WorkerTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 w.sync(10)
         w.sync(10)
-        self.assertEqual(len(api.issues), 1)
-        self.assertIn(self.source, api.issues[0]["body"])
-        self.assertIn(PLAN["statement"], api.issues[0]["body"])
-        self.assertIn("GlobalFunctionField", api.issues[0]["title"])
-        w.sync_issues()
-        self.assertIn("Ready to claim", api.issues[0]["body"])
-        api.issues[0]["body"] += "\nHuman notes"
+        self.assertEqual(api.actions, ["pulls/10/merge"])
         with w.transaction() as p:
             task = p.claim(2, "T000001")
-        w.sync_issues()
-        self.assertIn("Claimed by `Member-2`", api.issues[0]["body"])
-        self.assertNotIn("Ready to claim", api.issues[0]["body"])
-        writes = len(api.actions)
-        w.sync_issues()
-        self.assertEqual(writes, len(api.actions))
-        api.prepare(11, 2, task["single_file"], {}, "Closes #20"+REPORT)
+            self.assertIsNone(task["issue"])
+        api.prepare(11, 2, task["single_file"], {}, "Task: liuxiv/T000001"+REPORT)
         w.submit(2, 11)
-        w.sync_issues()
-        self.assertIn("Implementation in #11", api.issues[0]["body"])
-        with w.transaction() as p:
-            self.assertEqual(p.work(3)["approved_task"]["revision"], task["revision"])
-        w.sync(11)
-        self.assertNotIn("check-runs", api.actions)
         api.approve()
-        w.sync(11)
-        self.assertEqual(api.actions[-2:], ["check-runs", "actions/workflows/project-desk.yml/dispatches"])
-        w.sync(11)
-        w.sync(11)
-        w.sync(11)
-        self.assertEqual(api.issues[0]["state"], "closed")
-        w.sync_issues()
-        self.assertIn("Merged in #11", api.issues[0]["body"])
-        self.assertTrue(api.issues[0]["body"].endswith("\nHuman notes"))
-        self.assertEqual(api.issues[0]["body"].count("<!-- project-status -->"), 1)
+        for _ in range(4):
+            w.sync(11)
+        self.assertEqual(api.actions, ["pulls/10/merge", "pulls/11/merge"])
         with w.transaction() as p:
             self.assertEqual(p.get("task", "T000001")["state"], "done")
-            self.assertEqual(p.get("task", "T000001")["report"], REPORT.strip())
             self.assertEqual(len(p.rows("credit")), 4)
-            self.assertEqual(p.db.execute("SELECT SUM(points) FROM point_adjustments").fetchone()[0], 4)
 
     def reviewed_implementation(self):
         w, api = self.worker, self.api
@@ -236,25 +200,24 @@ class WorkerTest(unittest.TestCase):
         w.sync(10)
         with w.transaction() as p:
             task = p.claim(2, "T000001")
-        api.prepare(11, 2, task["directory"]+"Basic.lean", {}, "Closes #20"+REPORT)
+        api.prepare(11, 2, task["directory"]+"Basic.lean", {}, "Task: liuxiv/T000001"+REPORT)
         w.submit(2, 11)
         api.approve()
         w.sync(11)
 
-    def test_dispatch_retry_reuses_review_check_and_never_merges_without_run(self):
+    def test_reject_foreign_receipt_and_retry_legacy(self):
+        self.reviewed_implementation()
         w, api = self.worker, self.api
-        api.disabled = True
-        with self.assertRaisesRegex(RuntimeError, "Actions disabled"):
-            self.reviewed_implementation()
+        api.jobs[-1]["bundle_sha256"] = "0"*64
+        with self.assertRaises(StoreError):
+            w.sync(11)
         with w.transaction() as p:
-            self.assertIsNone(p.get("dispatch", 11)["run"])
-            self.assertEqual(p.get("pr", 11)["state"], "ci")
-        api.disabled = False
+            p.save("dispatch", 11, dict(run=55, head=api.head, review="legacy"))
+            p.verify(11, api.head, True)
+        w.sync(11)
         w.sync(11)
         self.assertFalse(api.pr["merged"])
-        self.assertEqual(api.actions.count("check-runs"), 1)
-        with w.transaction() as p:
-            self.assertEqual(p.get("dispatch", 11)["run"], 55)
+        self.assertEqual(len(api.jobs), 2)
 
     def test_other_desks_do_not_starve_running_verification(self):
         self.reviewed_implementation()
@@ -266,7 +229,7 @@ class WorkerTest(unittest.TestCase):
         w.sync(11)
         api.base = "e"*40
         w.sync(11)
-        self.assertEqual(api.actions.count("check-runs"), 1)
+        self.assertEqual(len(api.jobs), 1)
         self.assertTrue(api.pr["merged"])
 
     def test_stale_pr_base_does_not_override_live_main(self):
@@ -276,22 +239,22 @@ class WorkerTest(unittest.TestCase):
         api.upstream["filename"] = "research/projects/liuxiv/tasks/T000012.json"
         w.sync(11)
         w.sync(11)
-        self.assertEqual(api.actions.count("check-runs"), 1)
+        self.assertEqual(len(api.jobs), 1)
         self.assertTrue(api.pr["merged"])
 
-    def test_unrelated_edits_and_project_changes_require_a_new_run(self):
+    def test_parallel_sibling_is_safe_but_edits_are_not(self):
         self.reviewed_implementation()
         w, api = self.worker, self.api
         api.base = "d"*40
+        api.upstream["filename"] = "lean/Conjectures/Liuxiv/Other.lean"
+        w.sync(11)
+        with w.transaction() as p:
+            self.assertEqual(p.get("pr", 11)["state"], "verified")
+        api.base = "e"*40
         api.upstream["status"] = "modified"
         w.sync(11)
-        self.assertEqual(api.actions.count("check-runs"), 2)
         w.sync(11)
-        api.base = "e"*40
-        api.upstream.update(status="added", filename="lean/Conjectures/Liuxiv/Other.lean")
-        w.sync(11)
-        w.sync(11)
-        self.assertEqual(api.actions.count("check-runs"), 3)
+        self.assertEqual(len(api.jobs), 2)
         self.assertFalse(api.pr["merged"])
 
     def test_report_edit_invalidates_the_approved_head(self):
@@ -336,51 +299,12 @@ class WorkerTest(unittest.TestCase):
             w.sync(10)
         self.assertFalse(api.actions)
 
-    def test_only_the_authenticated_app_or_its_bot_can_own_an_issue(self):
-        w = self.worker
-        self.assertTrue(w.owns_issue(dict(performed_via_github_app=dict(id=self.api.app_id))))
-        self.assertTrue(w.owns_issue(dict(user=dict(type="Bot", id=501))))
-        for user in (None, dict(type="User", id=501), dict(type="Bot", id=502)):
-            self.assertFalse(w.owns_issue(dict(user=user)))
-        self.assertFalse(w.owns_issue(dict(user=dict(type="Bot", id=501), pull_request={})))
-
-    def test_signed_app_bot_lookup(self):
-        with patch.dict("os.environ", GOLDBACH_PROJECT_APP_ID="27", GOLDBACH_PROJECT_INSTALLATION_ID="31",
-                        GOLDBACH_PROJECT_KEY_B64="fixture"), patch("deploy.web.control_plane.project_github.jwt",
-                        return_value="signed"), patch("deploy.web.control_plane.project_github.request") as request:
-            api = GitHub("org/repo")
-            api.token = "installation"
-            request.side_effect = [dict(id=27, slug="desk"), dict(type="Bot", id=501, login="desk[bot]")]
-            self.assertEqual(api.issue_bot_id(), 501)
-            self.assertEqual(api.issue_bot_id(), 501)
-            self.assertEqual(request.call_count, 2)
-            request.assert_called_with("users/desk%5Bbot%5D", "installation")
-
-    def test_expired_claim_and_foreign_issue(self):
-        w, api = self.worker, self.api
-        w.submit(1, 10)
-        api.approve()
-        w.sync(10)
-        w.sync(10)
-        with w.transaction() as p:
-            task = p.claim(2, "T000001")
-        w.sync_issues()
-        self.assertIn("Claimed by", api.issues[0]["body"])
-        with patch("deploy.web.control_plane.project_worker.time.time", return_value=task["until"]+1):
-            w.sync_issues()
-            self.assertIn("Ready to claim", api.issues[0]["body"])
-        api.issues[0]["performed_via_github_app"] = dict(id=9000)
-        writes = len(api.actions)
-        with self.assertRaises(StoreError):
-            w.update_issue(task, "Claimed by someone else")
-        self.assertEqual(len(api.actions), writes)
-
     def test_preview_off(self):
         with patch.dict("os.environ", GOLDBACH_PROJECT_WORKER_ORIGIN="https://staging.goldbach.tech"):
             self.assertEqual(start_workers(None, "https://staging.goldbach.tech"), {})
             self.assertEqual(start_workers(None, "https://www.goldbach.tech"), {})
 
-    def test_explicit_activation_requires_origin_project_and_healthy_workflow(self):
+    def test_explicit_activation_requires_origin_project_and_accessible_main(self):
         origin = "https://www.goldbach.tech"
         selected = dict(PROJECTS["liuxiv"], phase="preview")
         other = dict(selected)
@@ -394,13 +318,11 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(list(workers), ["liuxiv"])
             worker = workers["liuxiv"]
             self.assertEqual(selected["phase"], "preview")
-            with patch.object(GitHub, "__call__", return_value={"state": "disabled_manually",
-                                                               "path": ".github/workflows/project-desk.yml"}):
+            with patch.object(GitHub, "__call__", return_value={}):
                 with self.assertRaises(StoreError):
                     worker.activate()
             self.assertEqual(selected["phase"], "preview")
             with patch.object(GitHub, "__call__", side_effect=[
-                {"state": "active", "path": ".github/workflows/project-desk.yml"},
                 {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "c"*40}},
             ]):
                 worker.activate()
