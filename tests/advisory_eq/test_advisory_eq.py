@@ -5,7 +5,7 @@ CI (workflow advisory-eq.yml); these tests cover everything that must hold
 without running Lean: normalizer stability, manifest validation, probe-file
 generation, classification mapping, report semantics, and cache invalidation.
 
-Run from the repository root: python -m unittest deploy.advisory_eq.test_advisory_eq
+Run from the repository root: python -m unittest tests.advisory_eq.test_advisory_eq
 """
 
 import json

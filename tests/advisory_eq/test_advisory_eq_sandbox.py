@@ -7,7 +7,7 @@ bounded?). They require Linux + bubblewrap; anywhere else they skip with a
 reason instead of reporting false passes.
 
 Run from the repository root:
-    python3 -m unittest deploy.advisory_eq.test_advisory_eq_sandbox -v
+    python3 -m unittest tests.advisory_eq.test_advisory_eq_sandbox -v
 
 CI (advisory-eq.yml) installs bubblewrap and runs this module on the Linux
 runner; the unit-test module (test_advisory_eq.py) runs everywhere.
