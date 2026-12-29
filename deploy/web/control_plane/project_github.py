@@ -54,8 +54,7 @@ class GitHub:
         workflow = self("actions/workflows/project-desk.yml")
         require(workflow["path"] == ".github/workflows/project-desk.yml"
                 and workflow["state"] == "active", "inactive_verifier")
-        main = self("git/ref/heads/main")
-        require(main.get("ref") == "refs/heads/main" and main["object"]["type"] == "commit", "missing_main")
+        main_revision(self)
 
     def __call__(self, path, method="GET", data=None):
         with self.lock:
@@ -71,8 +70,14 @@ class GitHub:
         return request(f"repos/{self.repo}/{path}", self.token, method, data)
 
 
+def main_revision(read):
+    main = read("git/ref/heads/main")
+    require(main.get("ref") == "refs/heads/main" and main["object"]["type"] == "commit", "missing_main")
+    return main["object"]["sha"]
+
+
 def compatible_base(read, original, current, root):
-    """Match the project gate and reconciler. Only tolerate other desks' new Lean modules."""
+    """Match the project gate and reconciler. Allow unrelated Lean additions and new task notices."""
     if original == current:
         return True
     if not all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (original, current)):
@@ -87,8 +92,11 @@ def compatible_base(read, original, current, root):
         return False
     for change in files:
         path = change.get("filename", "")
-        if (change.get("status") != "added" or change.get("previous_filename") or
-                not re.fullmatch(r"lean/Conjectures/[A-Za-z][A-Za-z0-9_]*/(?:[A-Za-z][A-Za-z0-9_]*/)*[A-Za-z][A-Za-z0-9_]*\.lean", path)
+        if change.get("status") != "added" or change.get("previous_filename"):
+            return False
+        if re.fullmatch(r"research/projects/[a-z0-9-]+/tasks/T[0-9]{6}\.json", path):
+            continue
+        if (not re.fullmatch(r"lean/Conjectures/[A-Za-z][A-Za-z0-9_]*/(?:[A-Za-z][A-Za-z0-9_]*/)*[A-Za-z][A-Za-z0-9_]*\.lean", path)
                 or path.casefold().startswith(root.casefold() + "/")):
             return False
     return True
@@ -146,6 +154,6 @@ def snapshot(api, slug, root, pr, uid):
         spec = json.loads(base64.b64decode(blob["content"]))
         require(isinstance(spec, dict) and spec.get("kind") == "proposal", "invalid_spec")
     module = spec.get("module") if proposal else files[0]["filename"][len(root)+1:].split("/")[0].removesuffix(".lean")
-    check_available(api, pr["base"]["sha"], root, module)
+    check_available(api, main_revision(api), root, module)
     require(api(f"pulls/{n}")["head"]["sha"] == head, "stale_revision")
     return files, spec

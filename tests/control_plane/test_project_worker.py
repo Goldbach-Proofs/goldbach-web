@@ -10,9 +10,7 @@ from deploy.web.control_plane.errors import StoreError
 from deploy.web.control_plane.project_github import GitHub, PERMISSIONS
 from deploy.web.control_plane.project_worker import Worker, start_workers
 from deploy.web.projects import PROJECTS
-
-
-from tests.control_plane.test_project import PLAN, REPORT
+from tests.control_plane.project_fixtures import PLAN, REPORT
 
 
 class API:
@@ -50,6 +48,8 @@ class API:
         n = self.pr["number"]
         if method != "GET":
             self.actions.append(path)
+        if path == "git/ref/heads/main":
+            return dict(ref="refs/heads/main", object=dict(type="commit", sha=self.base))
         if path == f"pulls/{n}":
             return self.pr
         if path == f"pulls/{n}/files?per_page=100":
@@ -81,10 +81,12 @@ class API:
             assert data["ref"] == "main" and data["inputs"]["head"] == self.head
             self.assert_target = data["inputs"]["directory"]
             assert self.path == self.assert_target or (self.assert_target.endswith("/") and self.path.startswith(self.assert_target))
-            self.dispatched = self.pr["base"]["sha"]
+            if getattr(self, "disabled", False):
+                raise RuntimeError("Actions disabled")
+            self.dispatched = self.base
             return dict(workflow_run_id=55)
         if path.startswith("compare/"):
-            after = self.pr["base"]["sha"]
+            after = self.base
             assert path == f"compare/{self.dispatched}...{after}"
             return dict(status="ahead", total_commits=1, commits=[dict(sha=after)],
                         base_commit=dict(sha=self.dispatched), merge_base_commit=dict(sha=self.dispatched),
@@ -235,15 +237,40 @@ class WorkerTest(unittest.TestCase):
         api.approve()
         w.sync(11)
 
+    def test_dispatch_retry_reuses_review_check_and_never_merges_without_run(self):
+        w, api = self.worker, self.api
+        api.disabled = True
+        with self.assertRaisesRegex(RuntimeError, "Actions disabled"):
+            self.reviewed_implementation()
+        with w.transaction() as p:
+            self.assertIsNone(p.get("dispatch", 11)["run"])
+            self.assertEqual(p.get("pr", 11)["state"], "ci")
+        api.disabled = False
+        w.sync(11)
+        self.assertFalse(api.pr["merged"])
+        self.assertEqual(api.actions.count("check-runs"), 1)
+        with w.transaction() as p:
+            self.assertEqual(p.get("dispatch", 11)["run"], 55)
+
     def test_other_desks_do_not_starve_running_verification(self):
         self.reviewed_implementation()
         w, api = self.worker, self.api
-        api.pr["base"]["sha"] = "d"*40
+        api.base = "d"*40
         api.run_status = "in_progress"
         w.sync(11)
         api.run_status = "completed"
         w.sync(11)
-        api.pr["base"]["sha"] = "e"*40
+        api.base = "e"*40
+        w.sync(11)
+        self.assertEqual(api.actions.count("check-runs"), 1)
+        self.assertTrue(api.pr["merged"])
+
+    def test_stale_pr_base_does_not_override_live_main(self):
+        self.reviewed_implementation()
+        w, api = self.worker, self.api
+        api.base = "e"*40
+        api.upstream["filename"] = "research/projects/liuxiv/tasks/T000012.json"
+        w.sync(11)
         w.sync(11)
         self.assertEqual(api.actions.count("check-runs"), 1)
         self.assertTrue(api.pr["merged"])
@@ -251,12 +278,12 @@ class WorkerTest(unittest.TestCase):
     def test_unrelated_edits_and_project_changes_require_a_new_run(self):
         self.reviewed_implementation()
         w, api = self.worker, self.api
-        api.pr["base"]["sha"] = "d"*40
+        api.base = "d"*40
         api.upstream["status"] = "modified"
         w.sync(11)
         self.assertEqual(api.actions.count("check-runs"), 2)
         w.sync(11)
-        api.pr["base"]["sha"] = "e"*40
+        api.base = "e"*40
         api.upstream.update(status="added", filename="lean/Conjectures/Liuxiv/Other.lean")
         w.sync(11)
         w.sync(11)
@@ -350,7 +377,7 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(selected["phase"], "preview")
             with patch.object(GitHub, "__call__", side_effect=[
                 {"state": "active", "path": ".github/workflows/project-desk.yml"},
-                {"ref": "refs/heads/main", "object": {"type": "commit"}},
+                {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "c"*40}},
             ]):
                 worker.activate()
             self.assertEqual(selected["phase"], "active")

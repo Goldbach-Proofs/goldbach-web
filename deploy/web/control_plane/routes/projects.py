@@ -1,4 +1,5 @@
 """Only opted-in desks expose project endpoints. Participants cannot send CI or review events."""
+import json
 import time
 
 from ...projects import PROJECTS, project_prompt
@@ -18,6 +19,8 @@ def progress(store, slug, now):
     with store._read_core() as db:
         tasks = {t["id"]: t for t in entries(db, slug, "task")}
         pulls = {p["task"]: p for p in entries(db, slug, "pr") if p["state"] not in ("closed", "merged")}
+        runs = {(json.loads(r["review"])["pr"], r["head"]): r["run"]
+                for r in entries(db, slug, "dispatch") if r.get("run")}
     result = []
     for key in sorted(set(tasks) | set(pulls)):
         task, pr = tasks.get(key), pulls.get(key)
@@ -38,6 +41,8 @@ def progress(store, slug, now):
                 row["state"] = "blocked" if row["waiting"] else "ready"
         if pr:
             row.update(pr=pr["number"], kind=pr["kind"], state=pr["state"])
+            if pr["kind"] == "implementation" and pr["state"] in ("ci", "verified", "failed"):
+                row["ci_run"] = runs.get((pr["number"], pr["sha"]))
         result.append(row)
     return result
 

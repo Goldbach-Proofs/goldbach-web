@@ -12,7 +12,7 @@ from .errors import StoreError
 from .project import Project, require
 from .project_bridge import (register_pull, record_review, next_command, mark_verified, task_issue,
                              issue_status, validate_body)
-from .project_github import GitHub, check_available, compatible_base, snapshot
+from .project_github import GitHub, check_available, compatible_base, main_revision, snapshot
 
 LOG = logging.getLogger(__name__)
 
@@ -159,7 +159,7 @@ class Worker:
     def _sync(self, n):
         api = self.api
         pr = api(f"pulls/{n}")
-        head, base = pr["head"]["sha"], pr["base"]["sha"]
+        head = pr["head"]["sha"]
         require(pr["number"] == n and pr["base"]["ref"] == "main"
                 and pr["base"]["repo"]["full_name"] == self.cfg["repository"], "wrong_repository")
         with self.transaction() as project:
@@ -220,10 +220,12 @@ class Worker:
             if cmd["action"] == "validate_specification":
                 project.verify(n, head, True)
                 return
+        # GitHub keeps the PR's original base snapshot even after main advances.
+        base = main_revision(api)
         if cmd["action"] == "merge":
             if p["kind"] == "proposal":
                 check_available(api, base, self.cfg["root"], p["spec"]["module"])
-            eligible = p["kind"] == "proposal" or (receipt and receipt["head"] == head
+            eligible = p["kind"] == "proposal" or (receipt and receipt.get("run") and receipt["head"] == head
                        and compatible_base(api, receipt["base"], base, self.cfg["root"]))
             with self.transaction() as project:
                 require(project.get("pr", n) == p, "stale_revision")
@@ -236,18 +238,23 @@ class Worker:
             require(reply["merged"], "merge_failed")
             return self.finish(api(f"pulls/{n}"))
         check = cmd["check"]
-        if receipt and (receipt["head"], receipt["review"]) == (head, check["external_id"]):
+        same_review = receipt and (receipt["head"], receipt["review"]) == (head, check["external_id"])
+        if same_review and receipt.get("run"):
             run = api("actions/runs/" + str(receipt["run"]))
             if run["status"] != "completed":
                 return
             original = receipt["base"]
-            if original == base or (run["head_sha"] == original and
-                                    compatible_base(api, original, base, self.cfg["root"])):
+            if run["head_sha"] == original and compatible_base(api, original, base, self.cfg["root"]):
                 with self.transaction() as project:
                     mark_verified(project, n, head, run, receipt["run"], original)
                 return
-        created = api("check-runs", "POST", check)
-        require(created["app"]["id"] == api.app_id, "wrong_app")
+        # A disabled workflow can reject dispatch after accepting the review check.
+        # Persist the check so retries do not flood the PR. A check alone never verifies a proof.
+        if not same_review or receipt.get("run"):
+            created = api("check-runs", "POST", check)
+            require(created["app"]["id"] == api.app_id, "wrong_app")
+            with self.transaction() as project:
+                project.save("dispatch", n, dict(head=head, base=base, review=check["external_id"], run=None))
         result = api("actions/workflows/project-desk.yml/dispatches", "POST",
                      dict(ref="main", inputs=cmd["inputs"]))
         with self.transaction() as project:
