@@ -79,16 +79,16 @@ class VaultMixin:
             return set()
         # Bind one collection per bundle, including very large bundles. Both
         # branches can use the primary-key index and only return matching names.
-        if hasattr(self._conn, "pg"):
-            predicate = "module = ANY(?::text[])"
-            values = [name for name in names if "\0" not in name]
-        else:
-            predicate = "module IN (SELECT value FROM json_each(?))"
-            values = json.dumps(list(names))
-        if archived_only:
-            predicate += " AND COALESCE(archived_commit_sha, '') != ''"
-        with self._lock:
-            rows = self._conn.execute(f"SELECT module FROM verified_proofs WHERE {predicate}", (values,))
+        with self._read_core(short=True) as db:
+            if hasattr(db, "pg"):
+                predicate = "module = ANY(?::text[])"
+                values: Any = [name for name in names if "\0" not in name]
+            else:
+                predicate = "module IN (SELECT value FROM json_each(?))"
+                values = json.dumps(list(names))
+            if archived_only:
+                predicate += " AND COALESCE(archived_commit_sha, '') != ''"
+            rows = db.execute(f"SELECT module FROM verified_proofs WHERE {predicate}", (values,))
             return {row[0] for row in rows}
 
     def _verification_baseline_modules(self, baseline_id: str) -> frozenset[str]:
@@ -203,8 +203,8 @@ class VaultMixin:
         return self._verified_index_bytes_and_sha()[1]
 
     def read_verified_proof_file(self, module: str) -> tuple[str, bytes]:
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_core(short=True) as db:
+            row = db.execute(
                 "SELECT entry_file, entry_sha256 FROM verified_proofs WHERE module = ?", (module,)
             ).fetchone()
         if not row:

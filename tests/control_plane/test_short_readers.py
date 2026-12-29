@@ -348,3 +348,122 @@ class ShortReaderTests(unittest.TestCase):
             finally:
                 resume.set()
             self.assertEqual([r["id"] for r in pending.result(timeout=5)["reductions"]], ["public"])
+
+    @requires_pg
+    def test_control_plane_point_reads_bypass_writer_lock(self):
+        store = self.start(postgres=True)
+        actor = store.ensure_actor("reader-alpha", "Reader Alpha")
+        token = store.issue_token("reader-alpha", ["submit"])
+        with store._tx():
+            store._conn.execute(
+                """
+                INSERT INTO submissions(
+                    id, desk, task_id, kind, module, entry_file, actor_id, handle,
+                    bundle_sha256, file_count, total_bytes, files_json, state, created_at
+                ) VALUES('sub_read_1', 'goldbach', 'g', 'prove', 'M.Read1', 'M/Read1.lean', ?, 'reader-alpha',
+                         'sha', 1, 10, '[]', 'queued', 100)
+                """,
+                (actor["id"],),
+            )
+            store._conn.execute(
+                """
+                INSERT INTO jobs(
+                    id, kind, desk, target_id, owner_actor_id, ci_backend, payload_json, state, stage, created_at
+                ) VALUES('job_read_1', 'verify', 'goldbach', 'sub_read_1', ?, 'v4',
+                         '{"desk_submission_id":"desk-receipt-1"}', 'queued', 'queued', 100)
+                """,
+                (actor["id"],),
+            )
+
+        def run_reads():
+            self.assertTrue(store.task_exists("g"))
+            self.assertTrue(store.has_desk_submission("desk-receipt-1"))
+            self.assertEqual(store.get_ci_v4_job_for_desk_submission("desk-receipt-1")["id"], "job_read_1")
+            self.assertEqual(store.get_ci_v4_job_for_submission("sub_read_1")["id"], "job_read_1")
+            self.assertEqual(store.get_submission("sub_read_1")["id"], "sub_read_1")
+            self.assertEqual(store.get_job("job_read_1")["id"], "job_read_1")
+            self.assertEqual(store.ensure_actor("reader-alpha")["id"], actor["id"])
+            self.assertEqual(store.get_desk("goldbach")["slug"], "goldbach")
+            self.assertEqual(store.list_dynamic_desk_profiles(), [])
+            self.assertEqual(store.get_task_desk("g"), "goldbach")
+            self.assertEqual(store.active_assembly_job_ids("goldbach"), ())
+            self.assertEqual(store.active_assembly_jobs("goldbach"), [])
+            self.assertEqual(store.archived_proof_desks(["M.Read1"]), set())
+            self.assertFalse(store.has_active_super_admin())
+            self.assertTrue(any(t["id"] == token["token_id"] for t in store.list_tokens()))
+            self.assertEqual(store.list_workers(), [])
+            self.assertEqual(store.rankings(limit=10), [])
+            return "ok"
+
+        with store._lock:
+            self.assertEqual(self.worker.submit(run_reads).result(timeout=5), "ok")
+
+    def test_read_methods_delegate_to_read_core_and_request_memoizes_optional_auth(self):
+        store = self.start()
+        actor = store.ensure_actor("cached-user", "Cached User")
+        token = store.issue_token("cached-user", ["publish"])
+        with store._tx():
+            store._conn.execute(
+                """
+                INSERT INTO submissions(
+                    id, desk, task_id, kind, module, entry_file, actor_id, handle,
+                    bundle_sha256, file_count, total_bytes, files_json, state, created_at
+                ) VALUES('sub_local_1', 'goldbach', 'g', 'prove', 'M.Local1', 'M/Local1.lean', ?, 'cached-user',
+                         'sha', 1, 10, '[]', 'queued', 100)
+                """,
+                (actor["id"],),
+            )
+            store._conn.execute(
+                """
+                INSERT INTO jobs(
+                    id, kind, desk, target_id, owner_actor_id, ci_backend, payload_json, state, stage, created_at
+                ) VALUES('job_local_1', 'verify', 'goldbach', 'sub_local_1', ?, 'v4',
+                         '{"desk_submission_id":"desk-local-1"}', 'queued', 'queued', 100)
+                """,
+                (actor["id"],),
+            )
+
+        calls = []
+        orig_read_core = PlatformStore._read_core
+
+        def spy_read_core(self_store, *, short=False):
+            calls.append(short)
+            return orig_read_core(self_store, short=short)
+
+        with patch.object(PlatformStore, "_read_core", spy_read_core):
+            self.assertTrue(store.task_exists("g"))
+            self.assertTrue(store.has_desk_submission("desk-local-1"))
+            self.assertEqual(store.get_ci_v4_job_for_desk_submission("desk-local-1")["id"], "job_local_1")
+            self.assertEqual(store.get_ci_v4_job_for_submission("sub_local_1")["id"], "job_local_1")
+            self.assertEqual(store.get_submission("sub_local_1")["id"], "sub_local_1")
+            self.assertEqual(store.get_job("job_local_1")["id"], "job_local_1")
+            self.assertEqual(store.ensure_actor("cached-user")["id"], actor["id"])
+            self.assertEqual(store.get_desk("goldbach")["slug"], "goldbach")
+            self.assertEqual(store.active_assembly_job_ids("goldbach"), ())
+            self.assertEqual(store.list_tokens()[0]["id"], token["token_id"])
+            self.assertFalse(store.has_active_super_admin())
+            self.assertEqual(store.archived_proof_desks(["M.Local1"]), set())
+            self.assertEqual(store.list_workers(), [])
+            self.assertEqual(store.rankings(limit=10), [])
+        self.assertGreaterEqual(len(calls), 14)
+
+        # New actor creation still inserts via _tx()
+        created = store.ensure_actor("brand-new-actor", "Brand New")
+        self.assertEqual(created["handle"], "brand-new-actor")
+
+        # GET /api/v1/tasks/g should call try_authenticate_token only once per HTTP request
+        cp = ControlPlane(store, public_origin="", ci_v4_client=SimpleNamespace(token=""),
+                          start_ci_v4_dispatcher=False)
+        self.addCleanup(cp.close)
+        replies = []
+        with patch.object(store, "try_authenticate_token", wraps=store.try_authenticate_token) as spy_auth:
+            cp.handle_request(
+                SimpleNamespace(
+                    path="/api/v1/tasks/g",
+                    headers={"Authorization": "Bearer " + token["token"]},
+                    reply=lambda code, body, *_args, **_kw: replies.append((code, body)),
+                ),
+                "GET",
+            )
+        self.assertEqual(replies[0][0], 200)
+        self.assertEqual(spy_auth.call_count, 1)

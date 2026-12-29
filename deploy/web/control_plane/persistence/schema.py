@@ -149,6 +149,9 @@ CREATE TABLE IF NOT EXISTS submissions (
 
 CREATE INDEX IF NOT EXISTS idx_submissions_task ON submissions(task_id, state);
 CREATE INDEX IF NOT EXISTS idx_submissions_actor ON submissions(actor_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_submissions_active_state
+    ON submissions(state, desk, task_id)
+    WHERE state IN ('queued', 'running');
 
 CREATE TABLE IF NOT EXISTS jobs (
     id                    TEXT PRIMARY KEY,
@@ -520,6 +523,10 @@ class SchemaMixin:
             (
                 "idx_jobs_desk_sub",
                 "CREATE INDEX IF NOT EXISTS idx_jobs_desk_sub ON jobs(json_extract(payload_json, '$.desk_submission_id'))",
+            ),
+            (
+                "idx_submissions_active_state",
+                "CREATE INDEX IF NOT EXISTS idx_submissions_active_state ON submissions(state, desk, task_id) WHERE state IN ('queued', 'running')",
             ),
         ):
             if idx_name in existing_idxs:

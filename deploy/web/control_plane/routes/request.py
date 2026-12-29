@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .. import bridge
@@ -20,6 +20,8 @@ class Request:
     method: str
     path: str
     query: dict[str, list[str]]
+    _optional_auth_loaded: bool = field(default=False, init=False, repr=False)
+    _optional_auth_value: dict[str, Any] | None = field(default=None, init=False, repr=False)
 
     @property
     def store(self) -> PlatformStore:
@@ -72,7 +74,10 @@ class Request:
         return self.require_auth(scope)
 
     def optional_auth(self) -> dict[str, Any] | None:
-        return self.store.try_authenticate_token(self.plane._bearer_token(self.handler))
+        if not self._optional_auth_loaded:
+            self._optional_auth_value = self.store.try_authenticate_token(self.plane._bearer_token(self.handler))
+            self._optional_auth_loaded = True
+        return self._optional_auth_value
 
     def optional_contributor_identity(self) -> tuple[str, int | None]:
         viewer = self.optional_auth()

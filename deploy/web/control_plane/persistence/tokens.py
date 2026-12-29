@@ -103,6 +103,10 @@ class TokenMixin:
         clean = handle.strip()
         if not clean or len(clean) > 64:
             raise StoreError("invalid_handle", "handle must be 1..64 characters")
+        with self._read_core(short=True) as db:
+            row = db.execute("SELECT * FROM actors WHERE lower(handle) = lower(?)", (clean,)).fetchone()
+            if row:
+                return dict(row)
         with self._tx():
             row = self._conn.execute("SELECT * FROM actors WHERE lower(handle) = lower(?)", (clean,)).fetchone()
             if row:
@@ -211,8 +215,8 @@ class TokenMixin:
 
     def has_active_super_admin(self) -> bool:
         now = int(time.time())
-        with self._lock:
-            return has_active_super_admin_token(self._conn, now)
+        with self._read_core(short=True) as db:
+            return has_active_super_admin_token(db, now)
 
     def revoke_token(self, token_id: str, *, revoked_by: str = "admin") -> bool:
         now = int(time.time())
@@ -244,20 +248,20 @@ class TokenMixin:
             return cur.rowcount > 0
 
     def list_tokens(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_core(short=True) as db:
+            rows = db.execute(
                 """
                 SELECT t.id, a.handle, t.scopes, t.label, t.created_at, t.expires_at, t.revoked_at, t.last_used_at
                 FROM api_tokens t JOIN actors a ON a.id = t.actor_id
                 ORDER BY t.created_at DESC
                 """
             ).fetchall()
-            out = []
-            for r in rows:
-                d = dict(r)
-                d["scopes"] = [s for s in d["scopes"].split(",") if s]
-                out.append(d)
-            return out
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["scopes"] = [s for s in d["scopes"].split(",") if s]
+            out.append(d)
+        return out
 
     def authenticate_token(self, raw_token: str, required_scope: str | None = None) -> dict[str, Any]:
         if not raw_token:

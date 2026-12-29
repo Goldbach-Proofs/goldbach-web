@@ -27,12 +27,12 @@ from .share import RANKINGS_PAGE_SIZE, _store_rankings_snapshot, attach_zhihu_pr
 
 ENDPOINT = "L-goldbach-binary-pointwise-positivity"
 
-SNAPSHOT_TTL = 25
+SNAPSHOT_TTL = 60
 SNAPSHOT_STALE_MAX = 600
 FOREGROUND_SLOT_WAIT_S = 2.0
-SNAPSHOT_REFRESH_COALESCE_S = 1.0
-SNAPSHOT_REFRESH_COALESCE_MAX_S = 12.0
-SNAPSHOT_REFRESH_BUILD_MULT = 3.0
+SNAPSHOT_REFRESH_COALESCE_S = 3.0
+SNAPSHOT_REFRESH_COALESCE_MAX_S = 25.0
+SNAPSHOT_REFRESH_BUILD_MULT = 6.0
 CLAIM_COUNTS_TTL = 5
 RESOLVED_CACHE_TTL = 60.0
 GLOBAL_GRAPH_TTL = 60.0
@@ -1409,7 +1409,7 @@ def trigger_background_refresh(app, desk):
 
     def refresh():
         try:
-            for _ in range(3):
+            for _ in range(2):
                 if getattr(app, "BOARD_CACHE", cache) is not cache:
                     break
                 with cache.refresh_lock:
@@ -1424,12 +1424,21 @@ def trigger_background_refresh(app, desk):
                     time.sleep(delay)
                     if getattr(app, "BOARD_CACHE", cache) is not cache:
                         break
+                    with cache.refresh_lock:
+                        entry = cache.snapshots.get(desk)
+                        if entry and entry[0] > time.monotonic():
+                            cache.snapshot_refresh_skips += 1
+                            break
                 queued = time.monotonic()
                 with cache.background_build:
                     if getattr(app, "BOARD_CACHE", cache) is not cache:
                         break
                     with cache.refresh_lock:
                         cache.snapshot_background_wait_ms += round((time.monotonic() - queued) * 1000)
+                        entry = cache.snapshots.get(desk)
+                        if entry and entry[0] > time.monotonic():
+                            cache.snapshot_refresh_skips += 1
+                            break
                         start_gen = cache.gen.get(desk, 0)
                     rebuild_snapshot(app, desk, if_stale=True, background=True, cache=cache)
                 with cache.refresh_lock:

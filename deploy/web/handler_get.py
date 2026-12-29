@@ -2,6 +2,7 @@
 
 import gzip
 import hashlib
+import ipaddress
 import json
 import re
 import sqlite3
@@ -69,6 +70,24 @@ LEGACY_API_TASKS_RETIRED_BODY = json.dumps(
     separators=(",", ":"),
 ).encode("utf-8")
 _FAVICON_CACHE: dict[tuple[str, int], bytes] = {}
+_HTML_TEMPLATE_CACHE: dict[tuple[str, int, int], str] = {}
+_HTML_TEMPLATE_LOCK = Lock()
+_HTML_TEMPLATE_MAX = 16
+
+
+def _read_html_template(path):
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    with _HTML_TEMPLATE_LOCK:
+        cached = _HTML_TEMPLATE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    text = path.read_text(encoding="utf-8")
+    with _HTML_TEMPLATE_LOCK:
+        if len(_HTML_TEMPLATE_CACHE) >= _HTML_TEMPLATE_MAX:
+            _HTML_TEMPLATE_CACHE.clear()
+        _HTML_TEMPLATE_CACHE[key] = text
+    return text
 
 
 def _build_png_ico(png_bytes: bytes) -> bytes:
@@ -120,7 +139,7 @@ def disclosure(app, lang, prefix=""):
 
 
 def render_homepage(app, slug, lang, headers):
-    page = (app.ROOT / f"{lang}.html").read_text(encoding="utf-8")
+    page = _read_html_template(app.ROOT / f"{lang}.html")
     if slug != "goldbach":
         page = app.problem_page(page, slug, lang)
     else:
@@ -131,17 +150,16 @@ def render_homepage(app, slug, lang, headers):
     page = page.replace("<!-- account -->", app.ZHIHU.account_link(headers, lang), 1)
     page = page.replace("<!-- presence strip -->", app.presence_widget(lang, prefix, variant="inline"), 1)
     page = page.replace("<!-- hero community -->", app.hero_community_card(lang, prefix), 1)
-    page = page.replace(
-        "<!-- hero colophon -->",
-        sponsors.author_colophon(app.ZHIHU.db, lang, prefix, goldbach=(slug == "goldbach")),
-        1,
+    colophon, footer, supporting = sponsors.public_page_sections(
+        app.ZHIHU.db, lang, prefix, goldbach=(slug == "goldbach"),
     )
+    page = page.replace("<!-- hero colophon -->", colophon, 1)
     page = page.replace(
         "<!-- hero origin -->",
         sponsors.hero_origin_note(lang, goldbach=(slug == "goldbach")),
         1,
     )
-    page = page.replace("<!-- footer credit -->", sponsors.footer_credit(app.ZHIHU.db, lang, prefix), 1)
+    page = page.replace("<!-- footer credit -->", footer, 1)
     host = headers.get("Host", "").partition(":")[0].lower().rstrip(".")
     icp_filing = (
         '<div class="footer-filing"><a href="https://beian.miit.gov.cn/">'
@@ -154,10 +172,6 @@ def render_homepage(app, slug, lang, headers):
         page = page.replace("<!-- site dock -->", app.site_dock(lang, prefix, inline=True), 1)
     else:
         page = page.replace("</main>", "</main>" + app.site_dock(lang, prefix), 1)
-    try:
-        supporting = sponsors.wall(app.ZHIHU.db, lang, prefix)
-    except sqlite3.Error:
-        supporting = ""
     if "<!-- sponsor wall -->" in page:
         page = page.replace("<!-- sponsor wall -->", supporting, 1)
     else:
@@ -175,6 +189,20 @@ def render_homepage(app, slug, lang, headers):
 
 class GetRoutesMixin:
     APP = None
+
+    def _is_frontend_gate_request(self):
+        """Return True for trusted loopback Nginx auth_request checks that discard the HTML body."""
+        if (self.headers.get("X-Goldbach-Frontend-Gate") or "").strip() != "1":
+            return False
+        client = getattr(self, "client_address", None)
+        if not client:
+            return False
+        try:
+            peer = ipaddress.ip_address(client[0])
+        except (TypeError, ValueError):
+            return False
+        peer = getattr(peer, "ipv4_mapped", None) or peer
+        return peer.is_loopback
 
     def _send_reply_status(self, status, reason_phrase=None):
         if reason_phrase is None:
@@ -235,6 +263,8 @@ class GetRoutesMixin:
     def _get_problems_directory(self, url):
         app = self.APP
         lang = self.language(url)
+        if self._is_frontend_gate_request():
+            return self.reply(200, b"", "text/html", lang)
         try:
             wall_html = sponsors.wall(app.ZHIHU.db, lang, "../")
         except sqlite3.Error:
@@ -262,6 +292,11 @@ class GetRoutesMixin:
     def _get_research_changes(self, url):
         app = self.APP
         lang = "zh" if self.language(url) == "zh" else "en"
+        if self._is_frontend_gate_request():
+            raw_end = parse_qs(url.query).get("end", [None])[0]
+            if raw_end is not None and not re.fullmatch(r"[0-9]{1,10}", raw_end):
+                return self.reply(400, b'{"error":"invalid page"}')
+            return self.reply(200, b"", "text/html")
         page = research_changes_page(app, url.query, lang)
         if page is None:
             return self.reply(400, b'{"error":"invalid page"}')
@@ -679,6 +714,8 @@ class GetRoutesMixin:
 
     def _get_home_or_problem_page(self, slug, url):
         lang = self.language(url)
+        if self._is_frontend_gate_request():
+            return self.reply(200, b"", "text/html", lang)
         page = render_homepage(self.APP, slug, lang, self.headers)
         self.reply(200, page.encode(), "text/html", lang)
 
@@ -822,10 +859,14 @@ class GetRoutesMixin:
             return
         if url.path == "/community/":
             lang = self.language(url)
+            if self._is_frontend_gate_request():
+                return self.reply(200, b"", "text/html", lang)
             page = community_showcase.render(app, lang, self.headers.get("Host", ""))
             return self.reply(200, page.encode(), "text/html", lang)
         if url.path == "/ratings/":
             lang = self.language(url)
+            if self._is_frontend_gate_request():
+                return self.reply(200, b"", "text/html", lang)
             title = "题目评价看板 · 哥德巴赫研究台" if lang == "zh" else "Task Ratings Board · Goldbach"
             hint = (
                 "点击下方链接打开独立前端题目评价看板，或直接调用 /api/v1/task-ratings/board。"
@@ -846,6 +887,8 @@ class GetRoutesMixin:
             return self._get_problems_directory(url)
         if demo and url.path == twin_primes_path + "/":
             lang = self.language(url)
+            if self._is_frontend_gate_request():
+                return self.reply(200, b"", "text/html", lang)
             return self.reply(200, app.version_assets(app.twin_primes_page(lang), "../../").encode(), "text/html", lang)
         desk, path, slug = self.scope(url.path)
         if desk is None:
