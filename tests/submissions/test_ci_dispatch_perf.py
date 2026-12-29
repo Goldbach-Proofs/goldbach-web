@@ -298,6 +298,7 @@ class DispatcherTests(unittest.TestCase):
     def setUp(self):
         self.client = Mock(token="test")
         self.store = Mock()
+        self.store.mark_ci_v4_dispatched_many.return_value = {}
         self.dispatch = ci.CiV4Dispatcher(self.store, client=self.client, poll_interval_s=5.0)
         callback = patch.object(ci, "get_ci_v4_callback_base", return_value="https://example.org/ci")
         callback.start()
@@ -325,8 +326,11 @@ class DispatcherTests(unittest.TestCase):
             waits = self.run_until_idle([items[:16], items[16:32], items[32:]])
         self.assertEqual(waits, [True, True, False])
         self.store.record_ci_v4_dispatch_error.assert_called_once()
-        self.assertEqual([call.args[0] for call in self.store.mark_ci_v4_dispatched.call_args_list],
+        batches = [call.args[0] for call in self.store.mark_ci_v4_dispatched_many.call_args_list]
+        self.assertEqual([job_id for batch in batches for job_id in batch],
                          [f"job{i}" for i in range(1, 34)])
+        self.assertEqual([len(batch) for batch in batches], [15, 16, 2])
+        self.store.mark_ci_v4_dispatched.assert_not_called()
 
     def test_failed_batch_keeps_poll_delay_and_retry_accounting(self):
         self.client.submit_job.side_effect = ci.CiV4HttpError(503, "busy")
@@ -335,6 +339,14 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(waits, [False])
         self.assertEqual(self.store.record_ci_v4_dispatch_error.call_count, 16)
         self.store.mark_ci_v4_dispatched.assert_not_called()
+        self.store.mark_ci_v4_dispatched_many.assert_not_called()
+
+    def test_batch_mark_still_cancels_jobs_cancelled_while_submitting(self):
+        self.store.list_pending_ci_v4_jobs.return_value = [check_job(7)]
+        self.store.mark_ci_v4_dispatched_many.return_value = {"job7": "cancelled"}
+        with patch.object(self.dispatch, "cancel_remote_async") as cancel:
+            self.assertEqual(self.dispatch.dispatch_pending_once(), 1)
+        cancel.assert_called_once_with("job7", reason="cancelled_by_user")
 
     def test_wake_during_scan_is_not_lost(self):
         self.client.submit_job.side_effect = lambda *_: self.dispatch.wake()
@@ -354,11 +366,13 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(self.dispatch.dispatch_pending_once(), 0)
         self.assertEqual(self.client.submit_job.call_count, 1)
         self.store.mark_ci_v4_dispatched.assert_not_called()
+        self.store.mark_ci_v4_dispatched_many.assert_not_called()
         self.store.record_ci_v4_dispatch_error.assert_not_called()
         self.client.submit_job.side_effect = None
         restarted = ci.CiV4Dispatcher(self.store, client=self.client)
         self.assertEqual(restarted.dispatch_pending_once(), 1)
-        self.store.mark_ci_v4_dispatched.assert_called_once_with("job42")
+        self.store.mark_ci_v4_dispatched_many.assert_called_once_with(["job42"])
+        self.store.mark_ci_v4_dispatched.assert_not_called()
         metas = [call.args[0] for call in self.client.submit_job.call_args_list]
         self.assertEqual([m["job_id"] for m in metas], ["job42__s0", "job42__s0", "job42__s1", "job42__s2"])
         self.assertEqual(metas[0], metas[1])
@@ -398,6 +412,20 @@ class DispatcherTests(unittest.TestCase):
         for meta in [proof, assembly]:
             self.assertEqual(meta["tier"], "grh")
             self.assertEqual(meta["callback_url"], "https://example.org/ci")
+
+    def test_proof_submission_forwards_the_preloaded_file_manifest(self):
+        manifest = '[{"path": "M.lean"}]'
+        job = {
+            "id": "j", "target_id": "s", "created_at": 1, "kind": "verify",
+            "files_json": manifest,
+            "payload": {"module": "M", "entry_file": "M.lean", "statement": "True",
+                        "statement_sha256": "abc", "kind": "prove"},
+        }
+        self.store.read_submission_files.return_value = {"M.lean": b"example : True := trivial\n"}
+        self.assertTrue(self.dispatch._dispatch_one(job))
+        self.store.read_submission_files.assert_called_once_with(
+            "s", as_paths=True, files_json=manifest,
+        )
 
     def test_archive_content_size_and_hash_are_reproducible(self):
         inputs = {"Z.lean": b"z", "Example/证明.lean": b"b" * 65537, "A.lean": b""}

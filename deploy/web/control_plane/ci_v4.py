@@ -1083,11 +1083,19 @@ class CiV4Dispatcher:
             return 0
         pending = self.store.list_pending_ci_v4_jobs(limit=limit)
         dispatched = 0
+        sent_ids: list[str] = []
         for item in pending:
             if self._stop.is_set():
                 break
-            if self._dispatch_one(item):
+            if self._dispatch_one(item, mark=False):
                 dispatched += 1
+                sent_ids.append(item["id"])
+        if sent_ids:
+            states = self.store.mark_ci_v4_dispatched_many(sent_ids)
+            for job_id in sent_ids:
+                if states.get(job_id) == "cancelled":
+                    # Job was cancelled locally while submit_job() was in flight; cancel remotely immediately.
+                    self.cancel_remote_async(job_id, reason="cancelled_by_user")
         # Drain backlogs without a poll interval between successful batches.
         # Keep the ordinary idle delay if the whole batch failed.
         if dispatched and len(pending) == limit:
@@ -1112,7 +1120,9 @@ class CiV4Dispatcher:
             sub_kind = str(payload.get("kind") or "prove")
             if sub_kind not in ("prove", "refute"):
                 return self._reject(item["id"], f"unsupported submission kind {sub_kind!r} on CI v4")
-            files = self.store.read_submission_files(item["target_id"], as_paths=True)
+            files = self.store.read_submission_files(
+                item["target_id"], as_paths=True, files_json=item.get("files_json"),
+            )
             imports = payload.get("imports")
             priority = max(0, min(10, int(payload.get("priority") or 0)))
             if priority:
@@ -1192,7 +1202,7 @@ class CiV4Dispatcher:
             }, None)
         return True
 
-    def _dispatch_one(self, item: dict[str, Any]) -> bool:
+    def _dispatch_one(self, item: dict[str, Any], *, mark: bool = True) -> bool:
         job_id = item["id"]
         kind = item["kind"]
         payload = item.get("payload") or {}
@@ -1212,7 +1222,7 @@ class CiV4Dispatcher:
             else:
                 LOG.warning("Unknown job kind %r for CI v4 dispatch (%s)", kind, job_id)
                 return False
-            if sent:
+            if sent and mark:
                 cur_state = self.store.mark_ci_v4_dispatched(job_id)
                 if cur_state == "cancelled":
                     # Job was cancelled locally while submit_job() was in flight; cancel remotely immediately.
