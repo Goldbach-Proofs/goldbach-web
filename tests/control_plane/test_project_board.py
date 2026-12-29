@@ -1,0 +1,43 @@
+import unittest
+
+from deploy.web.control_plane.errors import StoreError
+from deploy.web.control_plane.project_board import LANES, PER_COLUMN, PER_LIST, page
+
+
+class BoardPageTests(unittest.TestCase):
+    def setUp(self):
+        self.rows = [dict(id=f"T{i:06d}", module=f"Tower{i}", state="ready", waiting=[],
+                          goal="x"*10000, report="y"*10000, plan={"statement": f"theorem target{i}"})
+                     for i in range(1, 43)]
+
+    def test_projection_and_detail(self):
+        first = page(self.rows, "board")
+        self.assertEqual(first["board"]["total"], 42)
+        self.assertEqual(first["board"]["published"], 42)
+        self.assertEqual(len(first["progress"]), PER_COLUMN)
+        card = first["progress"][0]
+        self.assertLessEqual(len(card["goal"]), 140)
+        self.assertFalse({"report", "plan", "imports"} & set(card))
+        self.assertEqual(page(self.rows, "task", task=card["id"])["task"], self.rows[0])
+        with self.assertRaises(StoreError):
+            page(self.rows, "task", task="T000999")
+
+    def test_global_search_and_boundaries(self):
+        self.assertEqual(page(self.rows, "lane", stage="ready", number=2)["progress"][0]["id"],
+                         self.rows[PER_COLUMN]["id"])
+        self.assertEqual(len(page(self.rows, "list")["progress"]), PER_LIST)
+        self.assertEqual(page(self.rows, "columns", query="TARGET42")["progress"][0]["id"], "T000042")
+        self.assertEqual(page(self.rows, "list", number=999)["board"]["page"], 5)
+        for args in [dict(stage="other"), dict(query="x"*161), dict(number=-1)]:
+            with self.assertRaises(StoreError):
+                page(self.rows, "list", **args)
+
+    def test_each_stage_is_independently_bounded(self):
+        rows = []
+        for state in ("proposal", "blocked", "ready", "failed", "review", "verified", "done"):
+            for row in self.rows:
+                rows.append(dict(row, kind=state, state="review" if state == "proposal" else state))
+        initial = page(rows, "board")
+        self.assertEqual(initial["board"]["counts"], dict.fromkeys(LANES, 42))
+        self.assertEqual(len(initial["progress"]), PER_COLUMN * len(LANES))
+        self.assertEqual(initial["board"]["published"], 252)

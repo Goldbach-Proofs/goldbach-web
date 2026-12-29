@@ -21,7 +21,7 @@ class API:
         self.actions = []
         self.jobs = []
         self.base = "c"*40
-        self.run_status = "completed"
+        self.run_status = "accepted"
         self.upstream = dict(status="added", filename="lean/Conjectures/Other/Result.lean")
         self.repo = dict(full_name=PROJECTS["liuxiv"]["repository"])
 
@@ -88,7 +88,8 @@ class API:
     def get_job(self, job_id):
         assert job_id == self.jobs[-1]["job_id"]
         return 200, dict(self.jobs[-1], status=self.run_status, target_main_sha=self.dispatched,
-                         worker_id="std", verdict="accepted" if self.run_status == "completed" else None)
+                         worker_id="std", phase="completed" if self.run_status == "accepted" else "compiling",
+                         verdict="accepted" if self.run_status == "accepted" else None)
 
 
 
@@ -219,13 +220,55 @@ class WorkerTest(unittest.TestCase):
         self.assertFalse(api.pr["merged"])
         self.assertEqual(len(api.jobs), 2)
 
+    def test_retry_exact_compiler_metadata_rejection_once(self):
+        self.reviewed_implementation()
+        w, api = self.worker, self.api
+        with w.transaction() as p:
+            p.verify(11, api.head, False)
+            p.save("dispatch", 11, dict(p.get("dispatch", 11), error="precompiled_policy_violation"))
+        def rejected(_job_id):
+            return 200, dict(api.jobs[-1], status="rejected", verdict="rejected", phase="completed",
+                             error_code="precompiled_policy_violation",
+                             diagnostic="M: unsupported environment extension Lean.Compiler.LCNF.specExtension")
+        with patch.object(api, "get_job", side_effect=rejected):
+            w.sync(11)
+            self.assertEqual(len(api.jobs), 2)
+            w.sync(11)
+            w.sync(11)
+        with w.transaction() as p:
+            self.assertEqual(p.get("pr", 11)["state"], "failed")
+        self.assertEqual(len(api.jobs), 2)
+        self.assertFalse(api.pr["merged"])
+
+    def test_only_recognized_metadata_can_retry(self):
+        from deploy.web.control_plane.project_ci import inspect
+        self.reviewed_implementation()
+        with self.worker.transaction() as p:
+            receipt = p.get("dispatch", 11)
+        for extension, allowed in (("Lean.Meta.congrKindsExt", True), ("custom.extension", False)):
+            result = dict(self.api.jobs[-1], status="rejected", verdict="rejected", phase="completed",
+                          error_code="precompiled_policy_violation",
+                          diagnostic="M: unsupported environment extension " + extension)
+            with patch.object(self.api, "get_job", return_value=(200, result)):
+                self.assertEqual(bool(inspect(self.api, receipt).get("retry")), allowed)
+
+    def test_native_status_and_phase_recover_without_duplicate_build(self):
+        self.reviewed_implementation()
+        w, api = self.worker, self.api
+        with w.transaction() as p:
+            p.save("dispatch", 11, dict(p.get("dispatch", 11), phase="retry", retry=True))
+        w.sync(11)
+        w.sync(11)
+        self.assertTrue(api.pr["merged"])
+        self.assertEqual(len(api.jobs), 1)
+
     def test_other_desks_do_not_starve_running_verification(self):
         self.reviewed_implementation()
         w, api = self.worker, self.api
         api.base = "d"*40
-        api.run_status = "in_progress"
+        api.run_status = "running"
         w.sync(11)
-        api.run_status = "completed"
+        api.run_status = "accepted"
         w.sync(11)
         api.base = "e"*40
         w.sync(11)

@@ -3,6 +3,7 @@ import time
 
 from ...projects import PROJECTS, project_prompt
 from ..errors import StoreError
+from ..project_board import page
 from ..project import Project, entries, imports
 from .request import Request
 
@@ -44,6 +45,8 @@ def progress(store, slug, now):
             row.update(pr=pr["number"], kind=pr["kind"], state=pr["state"])
             if pr.get("reason"):
                 row["reason"] = pr["reason"]
+                if pr.get("source_line"):
+                    row["source_line"] = pr["source_line"]
         proposal = all_prs.get(row.get("proposal")) or (pr if not task else None)
         if proposal:
             row["architect"] = handles.get(proposal["author"])
@@ -64,7 +67,12 @@ def overview(req: Request, slug: str):
     cfg = config(req, slug)
     lang = "zh" if req.param("lang") == "zh" else "en"
     board = progress(req.store, slug, int(time.time())) if cfg["phase"] == "active" else []
-    req.send_json(200, dict(project=slug, **cfg, progress=board, prompt=project_prompt(slug, lang),
+    view = req.param("view")
+    payload = page(board, view, query=req.param("q"), stage=req.param("lane"),
+                   number=req.int_param("page", 1), task=req.param("id")) if view else {"progress": board}
+    if view and view != "board":
+        return req.send_json(200, payload)
+    req.send_json(200, dict(project=slug, **cfg, **payload, prompt=project_prompt(slug, lang),
                             guide=project_prompt(slug, lang, full=True)))
 
 
