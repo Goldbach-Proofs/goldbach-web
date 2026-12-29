@@ -225,6 +225,52 @@ class ConfidentialDeskAndModerationTests(unittest.TestCase):
         cli.write_bundle_gzip(bundle, b"lean")
         self.assertEqual(gzip.decompress(bundle.read_bytes()), b"GBDL\x01\x04\0\0\0lean\0\0\0\0")
 
+    def _register_direct(self, now, uid=101, ip="192.0.2.20", token=None):
+        gap = SAMPLE_GAPS[0]
+        body = {"gap": gap["id"], "module": gap["module"],
+                "statement_sha256": hashlib.sha256(gap["statement"].encode()).hexdigest(),
+                "files": FOLDER_FILES, "source_sha256": FOLDER_DIGEST, "kproof_sha256": None,
+                "agent": {"model": "unknown", "harness": "codex"}}
+        auth = desk_mod.contributor_pass(SECRET, uid, "alice" if uid == 101 else "bob", now+600)
+        return self.desk.submit_direct(body, token or "Bearer "+secrets.token_urlsafe(32), auth, ip, now)
+
+    def _prior_submissions(self, count, uid=101, direct=1, start=2000):
+        key = self.desk.network_key("192.0.2.20")
+        with self.desk.transaction(write=True) as conn:
+            for i in range(count):
+                conn.execute("""
+                    INSERT INTO goldbach_leases(token_hash, gap, statement_sha256, handle, github_uid, ip_key,
+                        claimed_at, expires_at, absolute_expires_at, direct_submission, finished_at)
+                    VALUES (?, ?, 'hash', 'actor', ?, ?, ?, 0, 0, ?, ?)
+                """, (f"prior-{uid}-{direct}-{i}", SAMPLE_GAPS[1]["id"], uid, key, start+i, direct, start+i))
+
+    def test_thirteenth_direct_submission_ignores_claims_and_other_accounts(self):
+        self._prior_submissions(12)
+        self._prior_submissions(12, direct=0)
+        self._prior_submissions(119, uid=102)
+        status, result = self._register_direct(2200)
+        self.assertEqual(status, 200, result)
+
+    def test_direct_limit_by_uid_and_retry_key_across_networks(self):
+        self._prior_submissions(119)
+        token = "Bearer " + secrets.token_urlsafe(32)
+        status, result = self._register_direct(2200, token=token)
+        self.assertEqual(status, 200, result)
+        status, retry = self._register_direct(2201, token=token)
+        self.assertEqual((status, retry["submission_id"]), (200, result["submission_id"]))
+        status, blocked = self._register_direct(2201, ip="198.51.100.10")
+        self.assertEqual((status, blocked["error"]), (429, "account_submission_limit"))
+        self.assertEqual((blocked["limit"], blocked["retry_at"], blocked["retry_after_seconds"]), (120, 5600, 3399))
+        self.assertEqual(self._register_direct(2202, uid=102)[0], 200)
+        self.assertEqual(self._register_direct(5600)[0], 200)
+
+    def test_shared_network_backstop_uses_last_expiring_limit(self):
+        self._prior_submissions(120, start=1900)
+        self._prior_submissions(600, uid=102)
+        status, blocked = self._register_direct(2700)
+        self.assertEqual((status, blocked["error"]), (429, "network_submission_limit"))
+        self.assertEqual((blocked["limit"], blocked["retry_at"], blocked["retry_after_seconds"]), (600, 5610, 2910))
+
     def test_folder_registration_reuses_the_submission_id(self):
         gap = SAMPLE_GAPS[0]
         body = {"gap": gap["id"], "module": gap["module"], "statement_sha256": hashlib.sha256(gap["statement"].encode()).hexdigest(),

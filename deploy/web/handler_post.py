@@ -359,6 +359,8 @@ class PostRoutesMixin:
             emit_event("sqlite_error", level="ERROR", desk=slug, detail=f"desk_post: {error}")
             self.log_error("Desk unavailable: %s", error)
             return self.reply(503, b'{"error":"task desk temporarily unavailable"}')
+        if status == 429 and path == "/api/desk/submit-direct" and result.get("retry_after_seconds"):
+            return self.reply(status, json.dumps(result).encode(), retry_after=result["retry_after_seconds"])
         return self.reply(status, json.dumps(result, ensure_ascii=False).encode())
 
     def _post_verdict(self, desk):
