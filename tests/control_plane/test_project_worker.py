@@ -16,6 +16,9 @@ from tests.control_plane.project_fixtures import PLAN, REPORT
 class API:
     app_id = 27
 
+    def issue_bot_id(self):
+        return 501
+
     def __init__(self):
         self.actions = []
         self.issues = []
@@ -67,7 +70,8 @@ class API:
         if path.startswith("issues?"):
             return self.issues
         if path == "issues" and method == "POST":
-            issue = dict(data, number=20, performed_via_github_app=dict(id=self.app_id), state="open")
+            issue = dict(data, number=20, performed_via_github_app=None,
+                         user=dict(id=501, type="Bot"), state="open")
             self.issues.append(issue)
             return issue
         if path == "issues/20":
@@ -331,6 +335,26 @@ class WorkerTest(unittest.TestCase):
         with self.assertRaises(StoreError):
             w.sync(10)
         self.assertFalse(api.actions)
+
+    def test_only_the_authenticated_app_or_its_bot_can_own_an_issue(self):
+        w = self.worker
+        self.assertTrue(w.owns_issue(dict(performed_via_github_app=dict(id=self.api.app_id))))
+        self.assertTrue(w.owns_issue(dict(user=dict(type="Bot", id=501))))
+        for user in (None, dict(type="User", id=501), dict(type="Bot", id=502)):
+            self.assertFalse(w.owns_issue(dict(user=user)))
+        self.assertFalse(w.owns_issue(dict(user=dict(type="Bot", id=501), pull_request={})))
+
+    def test_signed_app_bot_lookup(self):
+        with patch.dict("os.environ", GOLDBACH_PROJECT_APP_ID="27", GOLDBACH_PROJECT_INSTALLATION_ID="31",
+                        GOLDBACH_PROJECT_KEY_B64="fixture"), patch("deploy.web.control_plane.project_github.jwt",
+                        return_value="signed"), patch("deploy.web.control_plane.project_github.request") as request:
+            api = GitHub("org/repo")
+            api.token = "installation"
+            request.side_effect = [dict(id=27, slug="desk"), dict(type="Bot", id=501, login="desk[bot]")]
+            self.assertEqual(api.issue_bot_id(), 501)
+            self.assertEqual(api.issue_bot_id(), 501)
+            self.assertEqual(request.call_count, 2)
+            request.assert_called_with("users/desk%5Bbot%5D", "installation")
 
     def test_expired_claim_and_foreign_issue(self):
         w, api = self.worker, self.api

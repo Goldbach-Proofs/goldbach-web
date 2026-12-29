@@ -49,6 +49,21 @@ class GitHub:
         self.installation = int(os.environ["GOLDBACH_PROJECT_INSTALLATION_ID"])
         self.lock = threading.Lock()
         self.refresh = 0
+        self.bot_id = None
+
+    def issue_bot_id(self):
+        # Issues can omit performed_via_github_app. Resolve the bot once via
+        # the signed app identity, never from a contributor-supplied login.
+        with self.lock:
+            if self.bot_id is None:
+                auth = jwt(self.app_id, os.environ["GOLDBACH_PROJECT_KEY_B64"], int(time.time()))
+                app = request("app", auth)
+                require(app["id"] == self.app_id and re.fullmatch(r"[a-zA-Z0-9-]+", app["slug"]), "wrong_app")
+                bot = request("users/" + app["slug"] + "%5Bbot%5D", self.token)
+                require(bot["type"] == "Bot" and bot["login"] == app["slug"] + "[bot]"
+                        and type(bot["id"]) is int and bot["id"] > 0, "wrong_bot")
+                self.bot_id = bot["id"]
+            return self.bot_id
 
     def check_installation(self):
         workflow = self("actions/workflows/project-desk.yml")
