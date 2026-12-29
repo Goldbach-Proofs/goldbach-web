@@ -65,12 +65,13 @@ def inspect(ci, receipt):
         job.get(key) == receipt[key] for key in ("job_id", "task_id", "bundle_sha256", "statement_sha256", "module")
     ), "wrong_ci_job")
     result = dict(receipt, phase=job.get("phase") or job["status"])
-    if job["status"] == "completed" and job.get("verdict") == "accepted":
+    if job["status"] == "accepted" and job.get("verdict") == "accepted" and job.get("phase") == "completed":
         base = job.get("target_main_sha") or ""
         require(job.get("worker_id") and re.fullmatch("[a-f0-9]{40}", base), "invalid_ci_result")
+        result.pop("retry", None)
         result.update(base=base, phase="accepted")
     elif job.get("verdict") == "rejected":
         result.update(error=job.get("error_code") or "rejected", phase="rejected")
-    elif job.get("verdict") or job["status"] in ("cancelled", "completed", "failed"):
-        result.update(retry=True, phase="retry")
+    elif job.get("verdict") or job["status"] in ("cancelled", "error", "rejected", "accepted"):
+        result.update(retry=True, phase="retry", terminal_status=job["status"])
     return result
