@@ -56,9 +56,9 @@ class DeskMixin:
             raise StoreError("invalid_desk", f"{field} contains forbidden control or invisible characters")
         return text
 
-    def _select_desk_with_profile_locked(self, slug: str) -> dict[str, Any] | None:
-        if self._has_desk_profiles_locked():
-            row = self._conn.execute(
+    def _select_desk_with_profile_on(self, db: Any, slug: str) -> dict[str, Any] | None:
+        if _conn_has_desk_profiles(db):
+            row = db.execute(
                 """
                 SELECT d.*,
                        p.question_zh, p.question_en, p.formula,
@@ -71,20 +71,23 @@ class DeskMixin:
                 (slug,),
             ).fetchone()
         else:
-            row = self._conn.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone()
+            row = db.execute("SELECT * FROM desks WHERE slug = ?", (slug,)).fetchone()
         return self._hydrate_desk_row(row) if row is not None else None
 
+    def _select_desk_with_profile_locked(self, slug: str) -> dict[str, Any] | None:
+        return self._select_desk_with_profile_on(self._conn, slug)
+
     def list_dynamic_desk_profiles(self, *, visibility: str | None = "public") -> list[dict[str, Any]]:
-        with self._lock:
-            if not self._has_desk_profiles_locked():
+        clauses = ["p.origin = 'dynamic'"]
+        params: list[Any] = []
+        if visibility and visibility != "all":
+            clauses.append("d.visibility = ?")
+            params.append(visibility)
+        where = "WHERE " + " AND ".join(clauses)
+        with self._read_core(short=True) as db:
+            if not _conn_has_desk_profiles(db):
                 return []
-            clauses = ["p.origin = 'dynamic'"]
-            params: list[Any] = []
-            if visibility and visibility != "all":
-                clauses.append("d.visibility = ?")
-                params.append(visibility)
-            where = "WHERE " + " AND ".join(clauses)
-            rows = self._conn.execute(
+            rows = db.execute(
                 f"""
                 SELECT d.*,
                        p.question_zh, p.question_en, p.formula,
@@ -97,7 +100,7 @@ class DeskMixin:
                 """,
                 params,
             ).fetchall()
-            return [self._hydrate_desk_row(r) for r in rows]
+        return [self._hydrate_desk_row(r) for r in rows]
 
     def list_desks(self, *, include_hidden: bool = False, visibility: str | None = None) -> list[dict[str, Any]]:
         where, params = "", ()
@@ -144,14 +147,14 @@ class DeskMixin:
         can_view_reserve: bool = False,
         can_view_deleted: bool = False,
     ) -> dict[str, Any]:
-        with self._lock:
-            desk = self._select_desk_with_profile_locked(slug)
+        with self._read_core(short=True) as db:
+            desk = self._select_desk_with_profile_on(db, slug)
             if not desk:
                 raise StoreError("unknown_desk", f"unknown desk: {slug!r}", status=404)
             vis = str(desk.get("visibility") or "public")
             if (vis == "reserve" and not can_view_reserve) or (vis == "deleted" and not can_view_deleted):
                 raise StoreError("unknown_desk", f"unknown desk: {slug!r}", status=404)
-            counts = self._conn.execute(
+            counts = db.execute(
                 """
                 SELECT SUM(CASE WHEN status = 'open' AND visibility = 'public' THEN 1 ELSE 0 END) AS open_tasks,
                        SUM(CASE WHEN status = 'proved' AND visibility = 'public' THEN 1 ELSE 0 END) AS proved_tasks,
@@ -162,28 +165,28 @@ class DeskMixin:
                 """,
                 (slug,),
             ).fetchone()
-            desk["open_tasks"] = int(counts["open_tasks"] or 0)
-            desk["proved_tasks"] = int(counts["proved_tasks"] or 0)
-            desk["total_tasks"] = int(counts["total_tasks"] or 0) if can_view_reserve else int(counts["public_tasks"] or 0)
-            if can_view_reserve:
-                desk["reserve_tasks"] = int(counts["reserve_tasks"] or 0)
-            route_rows = self._conn.execute(
+            route_rows = db.execute(
                 "SELECT * FROM routes WHERE desk = ? ORDER BY created_at ASC, id ASC",
                 (slug,),
             ).fetchall()
-            routes = []
-            for r in route_rows:
-                rd = dict(r)
-                if not can_view_reserve and rd.get("status", "approved") != "approved":
-                    continue
-                rd["feeds"] = json.loads(rd.pop("feeds_json", "[]") or "[]")
-                routes.append(rd)
-            desk["routes"] = routes
-            verification_settings = verification.desk_settings(self.state_dir, slug)
-            if verification_settings:
-                desk["verification"] = verification_settings
-            desk["public_url"] = f"/problems/{slug}/" if slug != "goldbach" else "/"
-            return desk
+        desk["open_tasks"] = int(counts["open_tasks"] or 0)
+        desk["proved_tasks"] = int(counts["proved_tasks"] or 0)
+        desk["total_tasks"] = int(counts["total_tasks"] or 0) if can_view_reserve else int(counts["public_tasks"] or 0)
+        if can_view_reserve:
+            desk["reserve_tasks"] = int(counts["reserve_tasks"] or 0)
+        routes = []
+        for r in route_rows:
+            rd = dict(r)
+            if not can_view_reserve and rd.get("status", "approved") != "approved":
+                continue
+            rd["feeds"] = json.loads(rd.pop("feeds_json", "[]") or "[]")
+            routes.append(rd)
+        desk["routes"] = routes
+        verification_settings = verification.desk_settings(self.state_dir, slug)
+        if verification_settings:
+            desk["verification"] = verification_settings
+        desk["public_url"] = f"/problems/{slug}/" if slug != "goldbach" else "/"
+        return desk
 
     def create_desk(
         self,

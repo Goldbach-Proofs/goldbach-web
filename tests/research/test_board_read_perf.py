@@ -881,3 +881,38 @@ class BoardCacheAuditRegressionTests(unittest.TestCase):
         self.assertEqual(len(rankings_calls), 1)
         self.assertIs(rankings_calls[0][1], old_cache)
         self.assertIs(rankings_calls[0][0], old_cache.site_rankings)
+
+    def test_background_refresh_tuning_and_skips_when_fresh_after_coalesce_sleep(self):
+        self.assertGreaterEqual(board.SNAPSHOT_TTL, 60)
+        self.assertGreaterEqual(board.SNAPSHOT_REFRESH_COALESCE_S, 3.0)
+        self.assertGreaterEqual(board.SNAPSHOT_REFRESH_COALESCE_MAX_S, 25.0)
+        self.assertGreaterEqual(board.SNAPSHOT_REFRESH_BUILD_MULT, 6.0)
+
+        cache = board.BoardCache()
+        desk = ReadDesk()
+        desk.slug = "goldbach"
+        old = snapshot([gap("a")])
+        fresh = snapshot([gap("b")])
+        cache.snapshots[desk] = (time.monotonic() - 1, old, board.snapshot_meta(old))
+        cache.last_refresh_finished[desk] = time.monotonic()
+        cache.last_build_duration_s[desk] = 2.0
+        app = SimpleNamespace(BOARD_CACHE=cache, research_status=Mock(return_value=fresh))
+
+        def sleep_and_install_fresh(_delay):
+            cache.snapshots[desk] = (time.monotonic() + board.SNAPSHOT_TTL, fresh, board.snapshot_meta(fresh))
+
+        with (
+            patch.object(board, "Thread") as thread,
+            patch.object(board.time, "sleep", side_effect=sleep_and_install_fresh) as sleep_mock,
+            patch.object(cache, "desk_lock", side_effect=AssertionError("should not acquire desk_lock")),
+        ):
+            board.trigger_background_refresh(app, desk)
+            thread.call_args.kwargs["target"]()
+
+        sleep_mock.assert_called_once()
+        app.research_status.assert_not_called()
+        stats = cache.cache_stats()
+        self.assertEqual(stats["snapshot_refresh_coalesced"], 1)
+        self.assertEqual(stats["snapshot_refresh_skips"], 1)
+        self.assertEqual(stats["snapshot_builds"], 0)
+        self.assertNotIn(desk, cache.refreshing)

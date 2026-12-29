@@ -133,3 +133,38 @@ class SourceSchemaTests(unittest.TestCase):
                     db.execute(sql)
                 with self.assertRaisesRegex(ValueError, table):
                     schema.validate(db, name)
+
+    def test_submissions_active_state_optional_index(self):
+        from pathlib import Path
+        import tempfile
+        from deploy.web.control_plane.store import PlatformStore
+
+        # Source schema validator accepts baseline platform without index and upgraded platform with index
+        db = self.connect()
+        schema.create_empty(db, "platform", include_submissions_active_index=True)
+        schema.validate(db, "platform")
+        self.assertTrue(schema.validate_submissions_active_index(db))
+
+        # Drifted partial index definition is rejected
+        db.executescript(
+            "DROP INDEX idx_submissions_active_state;"
+            "CREATE INDEX idx_submissions_active_state ON submissions(state) WHERE state = 'queued';"
+        )
+        with self.assertRaisesRegex(ValueError, "idx_submissions_active_state"):
+            schema.validate(db, "platform")
+        with self.assertRaisesRegex(ValueError, "active-state index"):
+            schema.validate_submissions_active_index(db)
+
+        # Fresh PlatformStore installs the index and SQLite uses it for active submission counts
+        with tempfile.TemporaryDirectory() as td:
+            store = PlatformStore(Path(td) / "vault")
+            self.addCleanup(store.close)
+            plan = " ".join(
+                str(r["detail"])
+                for r in store._conn.execute(
+                    "EXPLAIN QUERY PLAN "
+                    "SELECT desk, task_id, COUNT(*) FROM submissions "
+                    "WHERE state IN ('queued', 'running') GROUP BY desk, task_id"
+                ).fetchall()
+            )
+            self.assertIn("idx_submissions_active_state", plan)

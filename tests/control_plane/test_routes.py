@@ -95,3 +95,9 @@ class RouteTests(unittest.TestCase):
             self.request("OPTIONS", "/api/v1/tasks", status=405).json()["error"], "method_not_allowed"
         )
         self.store.authenticate_token.assert_not_called()
+
+    def test_optional_auth_is_memoized_per_request(self):
+        self.store.try_authenticate_token.return_value = {"handle": "alice", "scopes": ["publish"]}
+        self.store.get_task.return_value = {"id": "L-1"}
+        self.request("GET", "/api/v1/tasks/L-1")
+        self.store.try_authenticate_token.assert_called_once_with("example")

@@ -140,15 +140,16 @@ class HardFlagMixin:
         with self._tx():
             return self._supersede_pending_hard_flags_locked(task_id, now)
 
-    def _find_revoked_permission_locked(
+    def _find_revoked_permission_on(
         self,
+        db: Any,
         *,
         identity_key: str,
         handle: str,
         actor_id: int | None = None,
         github_uid: int | None = None,
     ) -> sqlite3.Row | None:
-        if not self._has_hard_flag_tables_locked():
+        if not _conn_has_hard_flag_tables(db):
             return None
         clauses = ["identity_key = ?"]
         params: list[Any] = [identity_key]
@@ -161,7 +162,7 @@ class HardFlagMixin:
         if handle:
             clauses.append("LOWER(handle) = LOWER(?)")
             params.append(handle)
-        return self._conn.execute(
+        return db.execute(
             f"""
             SELECT * FROM actor_hard_flag_permissions
             WHERE can_flag = 0 AND ({' OR '.join(clauses)})
@@ -171,14 +172,31 @@ class HardFlagMixin:
             params,
         ).fetchone()
 
-    def _count_pending_flags_locked(
+    def _find_revoked_permission_locked(
         self,
+        *,
+        identity_key: str,
+        handle: str,
+        actor_id: int | None = None,
+        github_uid: int | None = None,
+    ) -> sqlite3.Row | None:
+        return self._find_revoked_permission_on(
+            self._conn,
+            identity_key=identity_key,
+            handle=handle,
+            actor_id=actor_id,
+            github_uid=github_uid,
+        )
+
+    def _count_pending_flags_on(
+        self,
+        db: Any,
         *,
         identity_key: str,
         handle: str,
         github_uid: int | None = None,
     ) -> int:
-        if not self._has_hard_flag_tables_locked():
+        if not _conn_has_hard_flag_tables(db):
             return 0
         clauses = ["flagger_identity = ?"]
         params: list[Any] = [identity_key]
@@ -188,7 +206,7 @@ class HardFlagMixin:
         if handle:
             clauses.append("LOWER(flagger_handle) = LOWER(?)")
             params.append(handle)
-        row = self._conn.execute(
+        row = db.execute(
             f"""
             SELECT COUNT(*) FROM task_hard_flags
             WHERE status = 'pending_review' AND ({' OR '.join(clauses)})
@@ -196,6 +214,20 @@ class HardFlagMixin:
             params,
         ).fetchone()
         return int(row[0] if row else 0)
+
+    def _count_pending_flags_locked(
+        self,
+        *,
+        identity_key: str,
+        handle: str,
+        github_uid: int | None = None,
+    ) -> int:
+        return self._count_pending_flags_on(
+            self._conn,
+            identity_key=identity_key,
+            handle=handle,
+            github_uid=github_uid,
+        )
 
     def get_hard_flag_permission(self, identity: dict[str, Any]) -> dict[str, Any]:
         handle = str(identity.get("handle") or "").strip()
@@ -206,36 +238,36 @@ class HardFlagMixin:
             actor_id=actor_id,
             handle=handle,
         )
-        with self._lock:
-            pending_count = self._count_pending_flags_locked(
-                identity_key=identity_key, handle=handle, github_uid=github_uid
+        with self._read_core(short=True) as db:
+            pending_count = self._count_pending_flags_on(
+                db, identity_key=identity_key, handle=handle, github_uid=github_uid
             )
-            revoked = self._find_revoked_permission_locked(
-                identity_key=identity_key, handle=handle, actor_id=actor_id, github_uid=github_uid
+            revoked = self._find_revoked_permission_on(
+                db, identity_key=identity_key, handle=handle, actor_id=actor_id, github_uid=github_uid
             )
             perm_row = revoked
-            if perm_row is None and self._has_hard_flag_tables_locked():
-                perm_row = self._conn.execute(
+            if perm_row is None and _conn_has_hard_flag_tables(db):
+                perm_row = db.execute(
                     "SELECT * FROM actor_hard_flag_permissions WHERE identity_key = ? OR LOWER(handle) = LOWER(?) ORDER BY updated_at DESC LIMIT 1",
                     (identity_key, handle),
                 ).fetchone()
-            can_flag = revoked is None
-            return {
-                "authenticated": True,
-                "identity_key": identity_key,
-                "handle": handle,
-                "can_flag": can_flag,
-                "pending_count": pending_count,
-                "max_pending": policy.HARD_FLAG_MAX_PENDING_PER_USER,
-                "revoke_count": int(perm_row["revoke_count"]) if perm_row else 0,
-                "revoked_flag_id": perm_row["revoked_flag_id"] if revoked else None,
-                "revoked_by_handle": str(perm_row["revoked_by_handle"] or "") if revoked else "",
-                "revoked_reason": str(perm_row["revoked_reason"] or "") if revoked else "",
-                "revoked_at": perm_row["revoked_at"] if revoked else None,
-                "restored_by_handle": str(perm_row["restored_by_handle"] or "") if perm_row else "",
-                "restored_note": str(perm_row["restored_note"] or "") if perm_row else "",
-                "restored_at": perm_row["restored_at"] if perm_row else None,
-            }
+        can_flag = revoked is None
+        return {
+            "authenticated": True,
+            "identity_key": identity_key,
+            "handle": handle,
+            "can_flag": can_flag,
+            "pending_count": pending_count,
+            "max_pending": policy.HARD_FLAG_MAX_PENDING_PER_USER,
+            "revoke_count": int(perm_row["revoke_count"]) if perm_row else 0,
+            "revoked_flag_id": perm_row["revoked_flag_id"] if revoked else None,
+            "revoked_by_handle": str(perm_row["revoked_by_handle"] or "") if revoked else "",
+            "revoked_reason": str(perm_row["revoked_reason"] or "") if revoked else "",
+            "revoked_at": perm_row["revoked_at"] if revoked else None,
+            "restored_by_handle": str(perm_row["restored_by_handle"] or "") if perm_row else "",
+            "restored_note": str(perm_row["restored_note"] or "") if perm_row else "",
+            "restored_at": perm_row["restored_at"] if perm_row else None,
+        }
 
     def create_hard_flag(
         self,
@@ -437,8 +469,8 @@ class HardFlagMixin:
             raise StoreError("forbidden", "viewing non-active hard flags requires publish or admin scope", status=403)
         lim = max(1, min(200, int(limit)))
         off = max(0, int(offset))
-        with self._lock:
-            if not self._has_hard_flag_tables_locked():
+        with self._read_core(short=False) as db:
+            if not _conn_has_hard_flag_tables(db):
                 return {"total": 0, "limit": lim, "offset": off, "flags": []}
             clauses: list[str] = []
             params: list[Any] = []
@@ -466,13 +498,13 @@ class HardFlagMixin:
                 clauses.append("d.visibility = 'public'")
             where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
             total = int(
-                self._conn.execute(
+                db.execute(
                     f"SELECT COUNT(*) FROM task_hard_flags f {count_join} {where}",
                     params,
                 ).fetchone()[0]
             )
             order = "f.created_at ASC, f.id ASC" if req_status == "pending_review" else "f.created_at DESC, f.id DESC"
-            rows = self._conn.execute(
+            rows = db.execute(
                 f"""
                 SELECT f.*, t.status AS task_status, t.metadata_json AS task_meta_json,
                        t.statement AS task_statement, t.points_base AS task_points_base
@@ -492,7 +524,7 @@ class HardFlagMixin:
                     item = self.format_hard_flag_review(row, resolved=resolved)
                     meta = json.loads(row["task_meta_json"] or "{}") if row["task_meta_json"] else {}
                     stmt = str(row["task_statement"] or "")
-                    sub_counts = self._conn.execute(
+                    sub_counts = db.execute(
                         """
                         SELECT COUNT(*) AS total,
                                SUM(CASE WHEN state = 'rejected' THEN 1 ELSE 0 END) AS rejected
@@ -500,7 +532,7 @@ class HardFlagMixin:
                         """,
                         (row["task_id"],),
                     ).fetchone()
-                    fstats = self._conn.execute(
+                    fstats = db.execute(
                         """
                         SELECT COUNT(*) AS total,
                                SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved,
@@ -533,13 +565,13 @@ class HardFlagMixin:
 
     def get_hard_flag(self, flag_id: int) -> dict[str, Any]:
         fid = int(flag_id)
-        with self._lock:
-            if not self._has_hard_flag_tables_locked():
+        with self._read_core(short=True) as db:
+            if not _conn_has_hard_flag_tables(db):
                 raise StoreError("hard_flag_not_found", f"hard flag {fid} not found", status=404)
-            row = self._conn.execute("SELECT * FROM task_hard_flags WHERE id = ?", (fid,)).fetchone()
+            row = db.execute("SELECT * FROM task_hard_flags WHERE id = ?", (fid,)).fetchone()
             if not row:
                 raise StoreError("hard_flag_not_found", f"hard flag {fid} not found", status=404)
-            task_row = self._conn.execute(
+            task_row = db.execute(
                 """
                 SELECT t.*,
                        (SELECT NULLIF(v.verified_at, 0) FROM verified_proofs v
@@ -548,49 +580,17 @@ class HardFlagMixin:
                 """,
                 (row["task_id"],),
             ).fetchone()
-            resolved = bool(task_row and task_row["status"] in ("proved", "refuted"))
-            item = self.format_hard_flag_review(row, resolved=resolved)
-            if task_row is not None:
-                meta = json.loads(task_row["metadata_json"] or "{}")
-                item["task"] = {
-                    "id": task_row["id"],
-                    "desk": task_row["desk"],
-                    "route_id": task_row["route_id"],
-                    "status": task_row["status"],
-                    "visibility": task_row["visibility"] if "visibility" in task_row.keys() else "public",
-                    "statement": task_row["statement"],
-                    "plain_statement": meta.get("plain_statement", {}),
-                    "brief": meta.get("brief", {}),
-                    "depends_on": json.loads(task_row["depends_on_json"] or "[]"),
-                    "imports": json.loads(task_row["imports_json"] or "[]"),
-                    "points": self._task_points(task_row),
-                    "role": meta.get("role", "lemma"),
-                }
-            else:
-                item["task"] = None
-            recent_subs = [
-                {
-                    "id": s["id"],
-                    "handle": s["handle"],
-                    "kind": s["kind"],
-                    "state": s["state"],
-                    "model": s["model"],
-                    "diagnostic": str(s["diagnostic"] or "")[:400],
-                    "created_at": s["created_at"],
-                }
-                for s in self._conn.execute(
-                    """
-                    SELECT id, handle, kind, state, model, diagnostic, created_at
-                    FROM submissions
-                    WHERE task_id = ?
-                    ORDER BY created_at DESC
-                    LIMIT 10
-                    """,
-                    (row["task_id"],),
-                ).fetchall()
-            ]
-            item["recent_submissions"] = recent_subs
-            fstats = self._conn.execute(
+            recent_subs_rows = db.execute(
+                """
+                SELECT id, handle, kind, state, model, diagnostic, created_at
+                FROM submissions
+                WHERE task_id = ?
+                ORDER BY created_at DESC
+                LIMIT 10
+                """,
+                (row["task_id"],),
+            ).fetchall()
+            fstats = db.execute(
                 """
                 SELECT COUNT(*) AS total,
                        SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved,
@@ -601,20 +601,53 @@ class HardFlagMixin:
                 """,
                 (row["flagger_identity"], row["flagger_handle"]),
             ).fetchone()
-            revoked = self._find_revoked_permission_locked(
+            revoked = self._find_revoked_permission_on(
+                db,
                 identity_key=row["flagger_identity"],
                 handle=row["flagger_handle"],
                 actor_id=row["flagger_actor_id"],
                 github_uid=row["flagger_github_uid"],
             )
-            item["flagger_stats"] = {
-                "total": int(fstats["total"] or 0),
-                "approved": int(fstats["approved"] or 0),
-                "rejected": int(fstats["rejected"] or 0),
-                "pending": int(fstats["pending"] or 0),
-                "can_flag": revoked is None,
+        resolved = bool(task_row and task_row["status"] in ("proved", "refuted"))
+        item = self.format_hard_flag_review(row, resolved=resolved)
+        if task_row is not None:
+            meta = json.loads(task_row["metadata_json"] or "{}")
+            item["task"] = {
+                "id": task_row["id"],
+                "desk": task_row["desk"],
+                "route_id": task_row["route_id"],
+                "status": task_row["status"],
+                "visibility": task_row["visibility"] if "visibility" in task_row.keys() else "public",
+                "statement": task_row["statement"],
+                "plain_statement": meta.get("plain_statement", {}),
+                "brief": meta.get("brief", {}),
+                "depends_on": json.loads(task_row["depends_on_json"] or "[]"),
+                "imports": json.loads(task_row["imports_json"] or "[]"),
+                "points": self._task_points(task_row),
+                "role": meta.get("role", "lemma"),
             }
-            return item
+        else:
+            item["task"] = None
+        item["recent_submissions"] = [
+            {
+                "id": s["id"],
+                "handle": s["handle"],
+                "kind": s["kind"],
+                "state": s["state"],
+                "model": s["model"],
+                "diagnostic": str(s["diagnostic"] or "")[:400],
+                "created_at": s["created_at"],
+            }
+            for s in recent_subs_rows
+        ]
+        item["flagger_stats"] = {
+            "total": int(fstats["total"] or 0),
+            "approved": int(fstats["approved"] or 0),
+            "rejected": int(fstats["rejected"] or 0),
+            "pending": int(fstats["pending"] or 0),
+            "can_flag": revoked is None,
+        }
+        return item
 
     def review_hard_flag(
         self,
@@ -897,21 +930,21 @@ class HardFlagMixin:
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         lim = max(1, min(500, int(limit)))
-        with self._lock:
-            if not self._has_hard_flag_tables_locked():
+        with self._read_core(short=True) as db:
+            if not _conn_has_hard_flag_tables(db):
                 return []
             where = "" if include_restored else "WHERE can_flag = 0"
-            rows = self._conn.execute(
+            rows = db.execute(
                 f"SELECT * FROM actor_hard_flag_permissions {where} ORDER BY updated_at DESC LIMIT ?",
                 (lim,),
             ).fetchall()
-            return [
-                {
-                    **dict(r),
-                    "can_flag": bool(r["can_flag"]),
-                }
-                for r in rows
-            ]
+        return [
+            {
+                **dict(r),
+                "can_flag": bool(r["can_flag"]),
+            }
+            for r in rows
+        ]
 
     def restore_hard_flag_permission(
         self,

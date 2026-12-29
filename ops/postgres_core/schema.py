@@ -131,6 +131,10 @@ def leck_observation_layout():
     return _extension_layout(sqlite_schema.create_leck_observation)
 
 
+def submissions_active_index_ddl():
+    return sqlite_schema._sections()["submissions-active-state"].strip().rstrip(";")
+
+
 def proofmesh_layout():
     with closing(sqlite3.connect(':memory:')) as db:
         sqlite_schema.create_proofmesh(db)
@@ -157,6 +161,7 @@ def read_schema(db):
         | sqlite_schema.PARTICIPANT_OBJECTS
         | sqlite_schema.PROOFMESH_OBJECTS
         | sqlite_schema.LECK_OBSERVATION_OBJECTS
+        | sqlite_schema.SUBMISSIONS_ACTIVE_INDEX_OBJECTS
     )
     historical = {kind: {name: ddl for name, ddl in objects.items()
                          if (kind, name) not in optional_objects}
@@ -169,6 +174,7 @@ def read_schema(db):
         sqlite_schema.validate_participants(db)
         sqlite_schema.validate_proofmesh(db)
         sqlite_schema.validate_leck_observation(db)
+        sqlite_schema.validate_submissions_active_index(db)
     except ValueError as exc:
         raise ValueError(f"Unsupported Goldbach schema {signature}") from exc
     if (schema_signature(historical) not in SCHEMA_SIGNATURES
