@@ -1511,7 +1511,10 @@ def _apply_bound_job(app, store, job_id, outcome, result=None):
     lease_only = outcome in ("cancelled", "error")
     # Bound rejections only finish an undecided lease. They do not settle a
     # task, revoke a prior acceptance, or alter any cross-desk prerequisites.
-    _invalidate_desk_cache(app, desk, verdicts=not lease_only, soft=True, trigger_refresh=True,
+    # Only eagerly prewarm the desk snapshot on accepted proofs; rejections,
+    # cancellations, and errors soft-expire lazily for the next board reader.
+    _invalidate_desk_cache(app, desk, verdicts=not lease_only, soft=True,
+                           trigger_refresh=outcome == "accepted",
                            rejection=outcome == "rejected")
     return True
 
@@ -1822,7 +1825,7 @@ def sync_verified_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
             for other_slug in extra_touched:
                 other_desk = desks.get(other_slug)
                 if other_desk is not None and other_desk is not desk_obj:
-                    _invalidate_desk_cache(app, other_desk, verdicts=False, soft=True, trigger_refresh=True)
+                    _invalidate_desk_cache(app, other_desk, verdicts=False, soft=True, trigger_refresh=False)
         if service is not None:
             _ack_job(store, job_id, "accepted")
         return inserted.rowcount == 1
@@ -1920,7 +1923,7 @@ def sync_rejected_to_desk(app: Any, store: PlatformStore, job_id: str, job_resul
         if inserted_verdict or updated_lease:
             # Native three-database jobs have no Desk lease above. Leave legacy
             # callbacks on the broad path because they can overwrite a verdict.
-            _invalidate_desk_cache(app, desk_obj, verdicts=True, soft=True, trigger_refresh=True,
+            _invalidate_desk_cache(app, desk_obj, verdicts=True, soft=True, trigger_refresh=False,
                                    rejection=service is not None and inserted_verdict)
         if service is not None and verdict:
             _ack_job(store, job_id, "rejected")
@@ -1984,7 +1987,7 @@ def sync_cancelled_to_desk(
             board_cache = getattr(app, "BOARD_CACHE", None)
             if board_cache is not None and hasattr(board_cache, "invalidate_claim_counts"):
                 board_cache.invalidate_claim_counts(desk_obj)
-            _invalidate_desk_cache(app, desk_obj, verdicts=False, soft=True, trigger_refresh=True)
+            _invalidate_desk_cache(app, desk_obj, verdicts=False, soft=True, trigger_refresh=False)
         return updated
     except (sqlite3.Error, ValueError):
         return False
@@ -2012,8 +2015,8 @@ def enqueue_ready_legacy_assemblies(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reductions'"
                 ).fetchone():
                     continue
-                cat = _reductions.catalogue(conn, desk_obj.gaps)
                 plans = list(_reductions.assembly_plans(conn, desk_obj.gaps))
+                cat = _reductions.catalogue(conn, desk_obj.gaps) if plans else {}
         except (sqlite3.Error, ValueError, AttributeError):
             continue
 

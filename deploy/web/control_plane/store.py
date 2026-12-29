@@ -7,7 +7,9 @@ only occur after the database transaction commits.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
+import hashlib
 import json
 import logging
 import os
@@ -65,6 +67,11 @@ LECK_RETENTION_SECONDS = 30 * 86400
 LECK_MAX_EVENT_BYTES = 512 * 1024 * 1024
 LECK_BUDGET_CACHE_TTL_S = 60.0
 BATTLE_TOPOLOGY_PG_TTL_S = 10.0
+TASK_LIST_CACHE_TTL_S = 5.0
+TASK_LIST_CACHE_MAX = 512
+TASK_DETAIL_CACHE_TTL_S = 5.0
+TASK_MISSING_CACHE_TTL_S = 10.0
+TASK_DETAIL_CACHE_MAX = 2048
 TERMINAL_FAILED_SUBMISSION_STATES = frozenset({"rejected", "superseded", "cancelled", "error"})
 
 DEFAULT_DESKS = (
@@ -135,6 +142,13 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._battle_topology_lock = threading.Lock()
         self._battle_topology_cache: dict[str, tuple] = {}
         self._battle_topology_pg_ttl_s: float = BATTLE_TOPOLOGY_PG_TTL_S
+        self._task_read_cache_lock = threading.Lock()
+        self._task_list_cache: OrderedDict[tuple[Any, ...], tuple[int, float, bytes, str]] = OrderedDict()
+        self._task_list_inflight: dict[tuple[Any, ...], tuple[threading.Lock, int]] = {}
+        self._task_detail_cache: OrderedDict[tuple[Any, ...], tuple[int, float, dict[str, Any] | None, bytes | None]] = OrderedDict()
+        self._task_list_cache_ttl_s: float = TASK_LIST_CACHE_TTL_S
+        self._task_detail_cache_ttl_s: float = TASK_DETAIL_CACHE_TTL_S
+        self._task_missing_cache_ttl_s: float = TASK_MISSING_CACHE_TTL_S
         self._leck_bytes_lock = threading.Lock()
         self._leck_bytes_cache: tuple[float, tuple[int, int] | None, int] | None = None
         self._leck_table_ready: bool = False
@@ -220,10 +234,117 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._overview_cache = {}
         with self._battle_topology_lock:
             self._battle_topology_cache.clear()
+        with self._task_read_cache_lock:
+            self._task_list_cache.clear()
+            self._task_detail_cache.clear()
         with self._scoring_cache_lock:
             self._scoring_tiers_cache = None
             self._cp_points_cache.clear()
             self._cp_impact_totals_cache = None
+
+    def _pg_task_read_cache_enabled(self) -> bool:
+        return (
+            hasattr(getattr(self, "_conn", None), "pg")
+            and getattr(self, "_tx_thread", None) != threading.get_ident()
+        )
+
+    def get_cached_public_task_list_json(
+        self,
+        key: tuple[Any, ...],
+        builder: Callable[[], dict[str, Any]],
+    ) -> tuple[bytes, str]:
+        ttl = float(getattr(self, "_task_list_cache_ttl_s", 0.0) or 0.0)
+        if ttl <= 0.0 or not self._pg_task_read_cache_enabled():
+            raw = json.dumps(builder(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return raw, '"' + hashlib.sha256(raw).hexdigest() + '"'
+
+        now = time.monotonic()
+        with self._task_read_cache_lock:
+            epoch = self._write_epoch
+            entry = self._task_list_cache.get(key)
+            if entry is not None and entry[0] == epoch and now < entry[1]:
+                self._task_list_cache.move_to_end(key)
+                return entry[2], entry[3]
+            flight = self._task_list_inflight.get(key)
+            if flight is None:
+                key_lock = threading.Lock()
+                self._task_list_inflight[key] = (key_lock, 1)
+            else:
+                key_lock = flight[0]
+                self._task_list_inflight[key] = (key_lock, flight[1] + 1)
+
+        try:
+            with key_lock:
+                now = time.monotonic()
+                with self._task_read_cache_lock:
+                    epoch = self._write_epoch
+                    entry = self._task_list_cache.get(key)
+                    if entry is not None and entry[0] == epoch and now < entry[1]:
+                        self._task_list_cache.move_to_end(key)
+                        return entry[2], entry[3]
+                    start_epoch = epoch
+                raw = json.dumps(builder(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+                done = time.monotonic()
+                with self._task_read_cache_lock:
+                    if self._write_epoch == start_epoch:
+                        self._task_list_cache[key] = (start_epoch, done + ttl, raw, etag)
+                        self._task_list_cache.move_to_end(key)
+                        while len(self._task_list_cache) > TASK_LIST_CACHE_MAX:
+                            self._task_list_cache.popitem(last=False)
+                return raw, etag
+        finally:
+            with self._task_read_cache_lock:
+                flight = self._task_list_inflight.get(key)
+                if flight is not None:
+                    if flight[1] <= 1:
+                        self._task_list_inflight.pop(key, None)
+                    else:
+                        self._task_list_inflight[key] = (flight[0], flight[1] - 1)
+
+    def get_cached_public_task_detail(
+        self,
+        task_id: str,
+        point_bucket: int,
+        loader: Callable[[], dict[str, Any] | None],
+    ) -> tuple[dict[str, Any] | None, bytes | None]:
+        detail_ttl = float(getattr(self, "_task_detail_cache_ttl_s", 0.0) or 0.0)
+        missing_ttl = float(getattr(self, "_task_missing_cache_ttl_s", 0.0) or 0.0)
+        if (detail_ttl <= 0.0 and missing_ttl <= 0.0) or not self._pg_task_read_cache_enabled():
+            return loader(), None
+
+        key = (task_id, point_bucket)
+        now = time.monotonic()
+        with self._task_read_cache_lock:
+            epoch = self._write_epoch
+            entry = self._task_detail_cache.get(key)
+            if entry is not None and entry[0] == epoch and now < entry[1]:
+                self._task_detail_cache.move_to_end(key)
+                cached_task, cached_raw = entry[2], entry[3]
+                return (None if cached_task is None else dict(cached_task)), cached_raw
+            start_epoch = epoch
+
+        task = loader()
+        raw = (
+            json.dumps(task, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if task is not None
+            else None
+        )
+        ttl = missing_ttl if task is None else detail_ttl
+        if ttl > 0.0:
+            done = time.monotonic()
+            with self._task_read_cache_lock:
+                if self._write_epoch == start_epoch:
+                    self._task_detail_cache[key] = (
+                        start_epoch,
+                        done + ttl,
+                        None if task is None else dict(task),
+                        raw,
+                    )
+                    self._task_detail_cache.move_to_end(key)
+                    while len(self._task_detail_cache) > TASK_DETAIL_CACHE_MAX:
+                        self._task_detail_cache.popitem(last=False)
+        return task, raw
 
     @contextmanager
     def _read_core(self, *, short: bool = False):
@@ -2269,6 +2390,20 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
 
     def nudge_waiting_ci_v4_assemblies(self) -> int:
         """Reset retry backoff on queued CI v4 assembly jobs waiting for premise merges."""
+        with PlatformStore._read_core(self, short=True) as db:
+            has_waiting = db.execute(
+                """
+                SELECT 1 FROM jobs
+                WHERE ci_backend = 'v4'
+                  AND kind = 'assembly'
+                  AND state = 'queued'
+                  AND ci_v4_dispatched_at IS NULL
+                  AND ci_v4_next_retry_at > 0
+                LIMIT 1
+                """
+            ).fetchone()
+        if has_waiting is None:
+            return 0
         with self._tx():
             cur = self._conn.execute(
                 """
