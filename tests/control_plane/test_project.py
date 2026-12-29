@@ -109,6 +109,34 @@ class ProjectTest(unittest.TestCase):
         p.claim(2, "T000001")
         self.assertIn("## Alignment", p.work(2)["required_pr_body"])
 
+    def test_versioned_route_and_registered_v1_revision(self):
+        self.roles()
+        p = self.p
+        work = p.work(1)
+        url = "https://jihaoliu.org/abs/2612.0205v2/"
+        self.assertEqual(work["template"]["source"], url)
+        for lang in ("en", "zh"):
+            for text in (work["instructions"][lang], render_home_prompt(None, "liuxiv", lang)):
+                for marker in ("1.2", "2.4(1)", "2.5", "1.3", "25.6", "3.8", "25.11"):
+                    self.assertIn(marker, text)
+        v1 = dict(self.spec, source="https://jihaoliu.org/abs/2612.0205/", location="2612.0205v1 §1")
+        with self.assertRaisesRegex(StoreError, "current paper url"):
+            p.register(5, "a"*40, 1, self.path, v1)
+        with self.assertRaisesRegex(StoreError, "current paper in location"):
+            p.register(5, "a"*40, 1, self.path, dict(v1, source=url))
+        legacy = Project(p.db, p.slug, dict(self.cfg, papers=[dict(url=v1["source"])], archive=[]), 99)
+        legacy.register(5, "a"*40, 1, self.path, v1)
+        p.register(5, "b"*40, 1, self.path, v1)
+        p.review(5, "b"*40, 3, "approve", "checked original")
+        p.verify(5, "b"*40, True)
+        p.merged(5, "b"*40, 7)
+        task = p.work(2)["ready"][0]
+        self.assertTrue(task["archived"])
+        self.assertEqual(task["reference_url"], "https://jihaoliu.org/abs/2612.0205v1/")
+        p.claim(2, "T000001")
+        self.assertEqual(p.work(2)["task"]["source"], v1["source"])
+        self.assertNotIn("archived", p.get("task", "T000001"))
+
     def test_legacy_proposal_and_implementation_still_work(self):
         self.roles()
         p = self.p
