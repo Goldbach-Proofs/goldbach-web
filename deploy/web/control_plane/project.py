@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 
-from ..projects import GUIDES
+from ..projects import CI_LIMITS, GUIDES
 from .errors import StoreError
 
 DDL = """CREATE TABLE IF NOT EXISTS project_entries (
@@ -29,6 +29,32 @@ def valid_module(name):
     return bool(re.search(r"[a-z].*[a-z]", name)) and not re.fullmatch(
         r"(?i)(?:test|temp|tmp|demo|example|foo|bar|baz|newfolder|folder|file|module|proof|"
         r"task|solution|submission|contributor[s]?|main|basic|untitled|placeholder|todo|aux|con|nul|prn)[0-9]*", name)
+
+
+def plan_template():
+    return dict(paper_analysis="", paper_estimate="", statement="", lean_lines=0, files=0, modules=0,
+                compile_minutes=0, replay_minutes=0)
+
+
+def validate_plan(plan):
+    require(isinstance(plan, dict) and all(isinstance(plan.get(key), str) and plan[key].strip()
+            for key in ("paper_analysis", "paper_estimate", "statement")), "missing_project_plan")
+    for key in ("lean_lines", "files", "modules", "compile_minutes", "replay_minutes"):
+        value = plan.get(key)
+        require(type(value) is int and value > 0, "invalid_estimate")
+        if key in CI_LIMITS:
+            require(value <= CI_LIMITS[key], "split_task_for_ci")
+    require(plan["modules"] >= plan["files"], "invalid_estimate")
+
+
+REPORT_FIELDS = ("Declarations", "Alignment", "Checks")
+
+
+def pr_body(task):
+    body = f"Closes #{task['issue']}"
+    if task.get("plan"):
+        body += "".join(f"\n\n## {field}\n..." for field in REPORT_FIELDS)
+    return body
 
 
 def imports(task):
@@ -159,14 +185,14 @@ class Project:
                                     for t in tasks if t["state"] == "done"],
                       instructions={lang: "\n".join(role+" · "+pair[i] for role, pair in GUIDES.items())
                                     for i, lang in enumerate(("zh", "en"))},
-                      actions=actions, action=actions[0], papers=self.config["papers"],
+                      actions=actions, action=actions[0], papers=self.config["papers"], ci_limits=CI_LIMITS,
                       submit_after_each_push=f"goldbach-cli project submit {self.slug} <PR_NUMBER>",
-                      pulls=[dict(pr=p["number"], state=p["state"], head=p["sha"])
+                      pulls=[dict(pr=p["number"], state=p["state"], head=p["sha"], reason=p.get("reason"))
                              for p in pulls if p["author"] == uid and p["state"] != "merged"],
                       path=f"research/projects/{self.slug}/tasks/{draft}.json",
                       template=revision["spec"] if revision else dict(kind="proposal", id=draft,
                                     source=self.config["papers"][0]["url"], location="",
-                                    module="", goal="", dependencies=[], acceptance=""),
+                                    module="", goal="", dependencies=[], acceptance="", plan=plan_template()),
                       pending=[dict(id=p["task"], module=p["spec"]["module"], goal=p["spec"]["goal"],
                                     pr=p["number"], state=p["state"]) for p in proposals],
                       existing=[dict(id=t["id"], module=t["module"], goal=t["goal"], state=t["state"],
@@ -179,7 +205,7 @@ class Project:
             result["revise_pr"] = revision["number"]
         if mine:
             result["dependency_imports"] = [line for d in mine["dependencies"] for line in imports(self.get("task", d))]
-            result["required_pr_body"] = f"Closes #{mine['issue']}"
+            result["required_pr_body"] = pr_body(mine)
         if reviews and reviews[0]["kind"] == "implementation":
             result["approved_task"] = self.get("task", reviews[0]["task"])
         return result
@@ -219,6 +245,8 @@ class Project:
         require(kind in ("proposal", "implementation"))
         if old:
             require((old["author"], old["kind"], old["task"]) == (uid, kind, task))
+            if old["sha"] == sha and kind == "implementation":
+                require(old["spec"].get("report") == spec.get("report"), "report_requires_new_commit")
             if old["sha"] == sha and old["state"] != "outdated":
                 return old
             require(old["state"] not in ("closed", "merged") and sha not in old["history"], "stale_revision")
@@ -229,6 +257,9 @@ class Project:
             require(not t and files == [f"research/projects/{self.slug}/tasks/{task}.json"])
             require(spec.get("source") in [p["url"] for p in self.config["papers"]])
             require(all(isinstance(spec.get(k), str) and spec[k].strip() for k in ("goal", "location", "acceptance")))
+            # Keep already-registered legacy announcements revisable during rollout.
+            if not old or "plan" in old["spec"] or "plan" in spec:
+                validate_plan(spec.get("plan"))
             module = spec.get("module")
             require(valid_module(module), "invalid_module")
             require(not any(p["kind"] == "proposal" and p["state"] != "closed" and p["number"] != number
@@ -282,11 +313,15 @@ class Project:
         if p["kind"] == "proposal":
             require(type(issue) is int and issue > 0)
             t = {k: p["spec"][k] for k in ("id", "source", "location", "module", "goal", "dependencies", "acceptance")}
+            if "plan" in p["spec"]:
+                t["plan"] = p["spec"]["plan"]
             t.update(state="published", revision=sha, issue=issue, proposal=number)
         else:
             t = self.get("task", p["task"])
             require(t["delivery"] == number and t["issue"] == issue)
             t.update(state="done", files=p["files"])
+            if "report" in p["spec"]:
+                t["report"] = p["spec"]["report"]
         self.save("task", p["task"], t)
         for uid in (p["author"], int(first_approval(p))):
             role = "review" if uid != p["author"] else p["kind"]

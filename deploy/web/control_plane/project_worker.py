@@ -192,6 +192,12 @@ class Worker:
         with self.transaction() as project:
             p = project.get("pr", n)
             require(p["sha"] == head, "stale_revision")
+            if "report" in p["spec"]:
+                lines = (pr.get("body") or "").strip().splitlines()
+                if "\n".join(lines[1:]).strip() != p["spec"]["report"]:
+                    p.update(state="outdated", reason="report_requires_new_commit")
+                    project.save("pr", n, p)
+                    return
             validate_body(project, pr, p["spec"])
             for uid, r in latest.items():
                 if uid == p["author"] or r["commit_id"] != head:

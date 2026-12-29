@@ -7,6 +7,7 @@ import threading
 import time
 import urllib.request
 
+from ..projects import CI_LIMITS
 from .project import require, valid_module
 
 
@@ -116,7 +117,7 @@ def snapshot(api, slug, root, pr, uid):
     n, head = pr["number"], pr["head"]["sha"]
     require(pr["user"]["id"] == uid and pr["base"]["ref"] == "main" and
             pr["state"] == "open" and not pr["draft"], "wrong_author_or_base")
-    require(0 < pr["changed_files"] <= 100 and re.fullmatch("[0-9a-f]{40}", head), "invalid_size_or_head")
+    require(0 < pr["changed_files"] <= CI_LIMITS["files"] and re.fullmatch("[0-9a-f]{40}", head), "invalid_size_or_head")
     files = api(f"pulls/{n}/files?per_page=100")
     require(len(files) == pr["changed_files"] and all(i["status"] == "added" for i in files), "not_append_only")
     proposal = len(files) == 1 and re.fullmatch(

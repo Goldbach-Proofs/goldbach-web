@@ -23,6 +23,12 @@ def progress(store, slug, now):
         task, pr = tasks.get(key), pulls.get(key)
         spec = task or pr["spec"]
         row = {k: spec[k] for k in ("id", "goal", "module", "location", "source", "dependencies", "acceptance")}
+        if spec.get("plan"):
+            row["plan"] = spec["plan"]
+        if task and task.get("report"):
+            row["report"] = task["report"]
+        if pr and pr["kind"] == "implementation" and pr["spec"].get("report"):
+            row["report"] = pr["spec"]["report"]
         row["waiting"] = [d for d in row["dependencies"] if tasks[d]["state"] != "done"]
         if task:
             row.update(issue=task["issue"], state=task["state"])

@@ -12,6 +12,9 @@ from deploy.web.control_plane.project_worker import Worker, start_workers
 from deploy.web.projects import PROJECTS
 
 
+from tests.control_plane.test_project import PLAN, REPORT
+
+
 class API:
     app_id = 27
 
@@ -112,7 +115,7 @@ class WorkerTest(unittest.TestCase):
             for i in (1,2,3):
                 p.join(i, f"Member-{i}")
             spec = p.work(1)["template"]
-            spec.update(module="GlobalFunctionField", location="Section 2", goal="definition", acceptance="exact signature")
+            spec.update(plan=PLAN, module="GlobalFunctionField", location="Section 2", goal="definition", acceptance="exact signature")
             self.source = spec["source"]
             self.api.prepare(10, 1, "research/projects/liuxiv/tasks/T000001.json", spec)
 
@@ -148,7 +151,7 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(len(api.issues), 1)
         with w.transaction() as p:
             task = p.claim(2, "T000001")
-        api.prepare(11, 2, task["single_file"], {}, "Closes #20")
+        api.prepare(11, 2, task["single_file"], {}, "Closes #20"+REPORT)
         w.submit(2, 11)
         api.approve()
         review = api.reviews[0]
@@ -181,6 +184,7 @@ class WorkerTest(unittest.TestCase):
         w.sync(10)
         self.assertEqual(len(api.issues), 1)
         self.assertIn(self.source, api.issues[0]["body"])
+        self.assertIn(PLAN["statement"], api.issues[0]["body"])
         self.assertIn("GlobalFunctionField", api.issues[0]["title"])
         w.sync_issues()
         self.assertIn("Ready to claim", api.issues[0]["body"])
@@ -193,7 +197,7 @@ class WorkerTest(unittest.TestCase):
         writes = len(api.actions)
         w.sync_issues()
         self.assertEqual(writes, len(api.actions))
-        api.prepare(11, 2, task["single_file"], {}, "Closes #20")
+        api.prepare(11, 2, task["single_file"], {}, "Closes #20"+REPORT)
         w.submit(2, 11)
         w.sync_issues()
         self.assertIn("Implementation in #11", api.issues[0]["body"])
@@ -214,6 +218,7 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(api.issues[0]["body"].count("<!-- project-status -->"), 1)
         with w.transaction() as p:
             self.assertEqual(p.get("task", "T000001")["state"], "done")
+            self.assertEqual(p.get("task", "T000001")["report"], REPORT.strip())
             self.assertEqual(len(p.rows("credit")), 4)
             self.assertEqual(p.db.execute("SELECT SUM(points) FROM point_adjustments").fetchone()[0], 4)
 
@@ -225,7 +230,7 @@ class WorkerTest(unittest.TestCase):
         w.sync(10)
         with w.transaction() as p:
             task = p.claim(2, "T000001")
-        api.prepare(11, 2, task["directory"]+"Basic.lean", {}, "Closes #20")
+        api.prepare(11, 2, task["directory"]+"Basic.lean", {}, "Closes #20"+REPORT)
         w.submit(2, 11)
         api.approve()
         w.sync(11)
@@ -257,6 +262,17 @@ class WorkerTest(unittest.TestCase):
         w.sync(11)
         self.assertEqual(api.actions.count("check-runs"), 3)
         self.assertFalse(api.pr["merged"])
+
+    def test_report_edit_invalidates_the_approved_head(self):
+        self.reviewed_implementation()
+        w, api = self.worker, self.api
+        api.pr["body"] += " altered"
+        w.sync(11)
+        with w.transaction() as p:
+            self.assertEqual(p.get("pr", 11)["state"], "outdated")
+        self.assertFalse(api.pr["merged"])
+        with self.assertRaisesRegex(StoreError, "report requires new commit"):
+            w.submit(2, 11)
 
     def test_revoke_before_merge_and_revise(self):
         w, api = self.worker, self.api
