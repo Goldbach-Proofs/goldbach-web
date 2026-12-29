@@ -2140,12 +2140,17 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
     # CI v4 Push Dispatch & Webhook State Machine
     # ------------------------------------------------------------------
 
-    def read_submission_files(self, submission_id: str, *, as_paths: bool = False) -> dict[str, bytes | Path]:
-        with self._lock:
-            row = self._conn.execute("SELECT files_json FROM submissions WHERE id = ?", (submission_id,)).fetchone()
-            if not row:
-                raise StoreError("submission_not_found", f"submission {submission_id!r} not found", status=404)
-            file_records = json.loads(row["files_json"] or "[]")
+    def read_submission_files(self, submission_id: str, *, as_paths: bool = False,
+                              files_json: str | None = None) -> dict[str, bytes | Path]:
+        if files_json is None:
+            with self._lock:
+                row = self._conn.execute("SELECT files_json FROM submissions WHERE id = ?", (submission_id,)).fetchone()
+                if not row:
+                    raise StoreError("submission_not_found", f"submission {submission_id!r} not found", status=404)
+                files_json = row["files_json"]
+        # The CI dispatcher receives the manifest with its pending-job read so
+        # it can prepare a bundle without taking the shared writer lock again.
+        file_records = json.loads(files_json or "[]")
         sub_dir = self.submissions_dir / submission_id
         out: dict[str, bytes | Path] = {}
         for rec in file_records:
@@ -2157,35 +2162,53 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         return out
 
     def list_pending_ci_v4_jobs(self, *, limit: int = 16) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = _queue_reads.pending_jobs(self._conn, now=int(time.time()), limit=max(1, min(64, int(limit))))
+        with self._read_core(short=True) as db:
+            rows = _queue_reads.pending_jobs(db, now=int(time.time()), limit=max(1, min(64, int(limit))))
         return [_queue_reads.dispatch_item(row) for row in rows]
 
     def list_stale_ci_v4_jobs(self, *, stale_before: int, limit: int = 64) -> list[dict[str, Any]]:
-        with self._lock:
+        with self._read_core(short=True) as db:
             rows = _queue_reads.stale_dispatched_v4_jobs(
-                self._conn,
+                db,
                 stale_before=int(stale_before),
                 limit=max(1, min(256, int(limit))),
             )
         return [_queue_reads.stale_job_item(row) for row in rows]
 
     def mark_ci_v4_dispatched(self, job_id: str) -> str:
+        return self.mark_ci_v4_dispatched_many([job_id]).get(job_id, "")
+
+    def mark_ci_v4_dispatched_many(self, job_ids: list[str]) -> dict[str, str]:
+        """Record successful submissions for one dispatch batch in one transaction.
+
+        ``dispatch_pending_once`` submits up to 16 jobs per pass. Updating each
+        job with its own ``_tx`` made the background dispatcher queue behind
+        the same process-wide writer lock as every HTTP request once per job,
+        which starved it under load. The batch keeps the same atomic state
+        transition while taking that lock once per batch.
+        """
+        ids = list(dict.fromkeys(str(job_id) for job_id in job_ids))
+        if not ids:
+            return {}
         now = int(time.time())
         with self._tx():
-            self._conn.execute(
-                """
-                UPDATE jobs
-                SET ci_v4_dispatched_at = ?,
-                    ci_v4_attempts = ci_v4_attempts + 1,
-                    ci_v4_last_error = '',
-                    stage = CASE WHEN state = 'queued' THEN 'submitted_v4' ELSE stage END
-                WHERE id = ? AND ci_backend = 'v4'
-                """,
-                (now, job_id),
-            )
-            row = self._conn.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            return str(row["state"]) if row else ""
+            for job_id in ids:
+                self._conn.execute(
+                    """
+                    UPDATE jobs
+                    SET ci_v4_dispatched_at = ?,
+                        ci_v4_attempts = ci_v4_attempts + 1,
+                        ci_v4_last_error = '',
+                        stage = CASE WHEN state = 'queued' THEN 'submitted_v4' ELSE stage END
+                    WHERE id = ? AND ci_backend = 'v4'
+                    """,
+                    (now, job_id),
+                )
+            placeholders = ",".join("?" for _ in ids)
+            rows = self._conn.execute(
+                f"SELECT id, state FROM jobs WHERE id IN ({placeholders})", tuple(ids)
+            ).fetchall()
+        return {str(row["id"]): str(row["state"]) for row in rows}
 
     def record_ci_v4_dispatch_error(self, job_id: str, error: str) -> None:
         now = int(time.time())
