@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .liuxiv_route import retarget
+from .project_rewards import DEVELOP, REVIEW
 
 # Project planning caps fit a standard CI v4 bundle including its temporary import root.
 CI_LIMITS = dict(files=100, modules=1024, compile_minutes=45, replay_minutes=45)
@@ -89,6 +90,22 @@ GUIDES = {
 }
 
 
+def reward_guide(lang):
+    if lang == "zh":
+        return (f"先比较 ready 与 review_queue 的 reward.points、等待时间和 blocking，优先解决高悬赏与阻塞下游的任务。"
+                f"可领取期间每 {DEVELOP//60} 分钟加 1 分，认领锁价，超时释放后续计。待审公告或成果每 {REVIEW//60} 分钟加 1 分。"
+                "驳回请用 GitHub Request changes，正文两行分别以「问题：」和「建议：」开头，写明任务号、位置、具体缺陷和修复办法。"
+                "每个版本只奖励首份有效审查。有依据的驳回在作者提交新版本并最终合入后结算。"
+                "每项已发布任务由一份成果 PR 完整交付。立项前检查规模和已有成果，合并缺乏独立数学意义的零碎步骤，拒绝为积分重复立项。")
+    return (f"Compare ready and review_queue by reward.points, wait and blocking. Prioritize bottlenecks. "
+            f"Ready tasks gain one point per {DEVELOP//60} min, locked at claim and resumed on release. "
+            f"Open reviews gain one per {REVIEW//60} min. Use Request changes with two lines starting Finding: "
+            "and Fix: including task ID, location, defect and correction. Only the first qualifying review per head earns points. "
+            "Substantive objections settle after revision and eventual merge. "
+            "Deliver each published task in one PR. Scope proposals before publication. Combine trivial steps "
+            "and reject duplicate proposals or fragmentation for points.")
+
+
 def project_prompt(slug, lang, *, full=False):
     cfg = PROJECTS[slug]
     zh = lang == "zh"
@@ -118,6 +135,7 @@ def project_prompt(slug, lang, *, full=False):
                  f"After each push run goldbach-cli project submit {slug} <PR_NUMBER>. Another member must check exact alignment before approving.")
     if route := roadmap_text(slug, "zh" if zh else "en"):
         text += "\n\n" + route + "\n"
+    text += "\n" + reward_guide(lang) + "\n"
     if discussion := cfg.get("discussion"):
         labels = f"`{discussion['desk_label']}` + `{discussion['type_label']}`"
         text += (f" 经我授权后，你可以在 GitHub Discussions 协作主帖 {discussion['url']} 回复，"

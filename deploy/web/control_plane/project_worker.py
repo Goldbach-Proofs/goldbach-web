@@ -11,6 +11,7 @@ from ..projects import PROJECTS
 from .errors import StoreError
 from .project import Project, require
 from . import project_ci
+from .. import project_rewards
 from .ci_v4 import CiV4Client
 from .project_bridge import register_pull, record_review, next_command, validate_body
 from .project_github import GitHub, check_available, compatible_base, main_revision, snapshot
@@ -56,7 +57,7 @@ class Worker:
             db = self.store._conn
             require(db.execute("SELECT 1 FROM main.desks WHERE slug=? AND visibility='public'",
                                (self.slug,)).fetchone(), "unpublished_desk")
-            Project(db, self.slug, self.cfg, int(time.time()))
+            project_rewards.initialize(Project(db, self.slug, self.cfg, int(time.time())))
         if not self.stop.is_set():
             self.cfg["phase"] = "active"
 
@@ -134,7 +135,7 @@ class Worker:
                     t = project.get("task", p["task"])
                     if t.get("delivery") == n:
                         t.pop("delivery")
-                        t.update(state="published", owner=None)
+                        t.update(state="published", owner=None, ready_since=project.now)
                         project.save("task", p["task"], t)
                 return
             if p["state"] == "failed" and (project.get("dispatch", n) or {}).get("run"):

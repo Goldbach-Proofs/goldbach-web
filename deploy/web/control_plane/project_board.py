@@ -17,7 +17,8 @@ def lane(row):
 
 
 def card(row):
-    keys = ("id", "module", "state", "kind", "claimant", "architect", "pr", "ci_phase", "paper_id", "archived")
+    keys = ("id", "module", "state", "kind", "claimant", "architect", "pr", "ci_phase", "paper_id", "archived",
+            "reward", "earned", "blocking")
     return dict({k: row[k] for k in keys if k in row},
                 goal=row["goal"][:140], waiting_count=len(row["waiting"]),
                 has_job=bool(row.get("ci_job")))
@@ -32,7 +33,7 @@ def matches(row, needle):
     ))
 
 
-def page(rows, view, *, query="", stage="", number=1, task=""):
+def page(rows, view, *, query="", stage="", number=1, task="", order="default"):
     if view == "task":
         selected = next((row for row in rows if row["id"] == task), None)
         if not selected:
@@ -44,8 +45,16 @@ def page(rows, view, *, query="", stage="", number=1, task=""):
     needle = query.strip().casefold()
     groups = {key: [] for key in LANES}
     selected = []
-    # Stable order within each edition. Leave the review queue in its original order.
-    for row in sorted(rows, key=lambda r: bool(r.get("archived") and lane(r) == "ready")):
+    keys = {
+        "default": lambda r: bool(r.get("archived") and lane(r) == "ready"),
+        "points": lambda r: -r.get("reward", {}).get("points", 0),
+        "waiting": lambda r: -r.get("reward", {}).get("seconds", 0),
+        "blocking": lambda r: -r.get("blocking", 0),
+        "newest": lambda r: -r.get("created", 0),
+    }
+    if order not in keys:
+        raise StoreError("invalid_query", "Invalid sort", status=400)
+    for row in sorted(rows, key=keys[order]):
         if matches(row, needle):
             key = lane(row)
             groups[key].append(row)
@@ -55,7 +64,14 @@ def page(rows, view, *, query="", stage="", number=1, task=""):
     info = dict(counts=counts, total=sum(counts.values()), column_size=PER_COLUMN, list_size=PER_LIST)
     if view == "board":
         review = next((card(t) for t in rows if t["state"] == "review"), None)
-        info.update(states=dict(Counter(row["state"] for row in rows)), review=review,
+        maxima = {}
+        for r in rows:
+            clock = r.get("reward")
+            if clock and clock["step"]:
+                pool = clock["pool"]
+                if pool not in maxima or clock["points"] > maxima[pool]["points"]:
+                    maxima[pool] = dict(clock, id=r["id"])
+        info.update(maxima=maxima, states=dict(Counter(row["state"] for row in rows)), review=review,
                     published=sum(row.get("kind") != "proposal" for row in rows))
     if view in ("board", "columns"):
         cards = [card(row) for group in groups.values() for row in group[:PER_COLUMN]]

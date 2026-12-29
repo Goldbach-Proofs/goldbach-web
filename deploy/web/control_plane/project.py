@@ -4,8 +4,9 @@ from __future__ import annotations
 import json
 import re
 
-from ..projects import CI_LIMITS, GUIDES, roadmap_text, task_view
+from ..projects import CI_LIMITS, GUIDES, roadmap_text, task_view, reward_guide
 from .errors import StoreError
+from .. import project_rewards as rewards
 
 DDL = """CREATE TABLE IF NOT EXISTS project_entries (
     project TEXT NOT NULL,
@@ -166,10 +167,12 @@ class Project:
                      and t["until"] > self.now), None)
         # Only project into a working view after computing ownership and eligibility.
         display = {t["id"]: task_view(self.slug, self.config, t) for t in tasks}
+        active = {p["task"]: p for p in pulls if p["state"] not in ("merged", "closed")}
+        rewards.enrich(display.values(), {t["id"]: t for t in tasks}, active, self.now)
         ready = [display[t["id"]] for t in tasks if self.ready(t)]
-        ready.sort(key=lambda t: t.get("archived", False))
+        ready.sort(key=lambda t: (-t["reward"]["points"], -t["blocking"], t["id"]))
         reviews = sorted((p for p in pulls if p["state"] == "review" and p["author"] != uid
-                          and str(uid) not in p["reviews"]), key=lambda p: (p["registered"], p["number"]))
+                          and str(uid) not in p["reviews"]), key=lambda p: (-rewards.review(p, self.now)["points"], p["registered"], p["number"]))
         # action is a suggestion for clients that expect a single next step, never a permission.
         actions = []
         if revision:
@@ -186,7 +189,7 @@ class Project:
                       repository=self.config["repository"], root=self.config["root"],
                       module_index=[dict(id=t["id"], module=t["module"], goal=t["goal"], imports=imports(t))
                                     for t in tasks if t["state"] == "done"],
-                      instructions={lang: "\n".join(filter(None, [roadmap_text(self.slug, lang),
+                      instructions={lang: "\n".join(filter(None, [roadmap_text(self.slug, lang), reward_guide(lang),
                                               *(role+" · "+pair[i] for role, pair in GUIDES.items())]))
                                     for i, lang in enumerate(("zh", "en"))},
                       actions=actions, action=actions[0], papers=self.config["papers"], ci_limits=CI_LIMITS,
@@ -204,7 +207,8 @@ class Project:
                                      dependencies=t["dependencies"], issue=t["issue"]) for t in display.values()],
                       task=mine, ready=ready,
                       board=f"https://www.goldbach.tech/problems/?project={self.slug}#project-progress",
-                      review_queue=[dict(pr=p["number"], kind=p["kind"], task=p["task"], head=p["sha"])
+                      review_queue=[dict(pr=p["number"], kind=p["kind"], task=p["task"], head=p["sha"],
+                                         reward=rewards.review(p, self.now))
                                     for p in reviews],
                       pr=reviews[0] if reviews else None)
         if revision:
@@ -230,6 +234,8 @@ class Project:
         require(not any(x.get("owner") == uid and x["state"] == "claimed" and
                         (x["until"] > self.now or x.get("delivery")) for x in self.rows("task")), "already_busy")
         stem = f"{self.config['root']}/{t['module']}"
+        clock = rewards.development(t, {d: self.get("task", d) for d in t["dependencies"]}, self.now)
+        t.update(locked=clock["points"], wait_seconds=clock["seconds"])
         t.update(state="claimed", owner=uid, directory=stem+"/", single_file=stem+".lean", until=m["expires"])
         return self.save("task", task, t)
 
@@ -250,6 +256,7 @@ class Project:
         old = self.get("pr", number)
         kind = spec.get("kind")
         require(kind in ("proposal", "implementation"))
+        require("split" not in spec, "unsupported_proposal_field")
         if old:
             require((old["author"], old["kind"], old["task"]) == (uid, kind, task))
             if old["sha"] == sha and kind == "implementation":
@@ -296,15 +303,20 @@ class Project:
             t["delivery"] = number
             self.save("task", task, t)
         history = old["history"] + ([old["sha"]] if old["sha"] != sha else []) if old else []
-        return self.save("pr", number, dict(number=number, task=task, sha=sha, author=uid, kind=kind,
+        previous = list(old.get("rejections", [])) if old else []
+        if old and old["sha"] != sha and (entry := rewards.rejection(old)):
+            if not any(r["sha"] == entry["sha"] or r["evidence"] == entry["evidence"] for r in previous):
+                previous.append(entry)
+        return self.save("pr", number, dict(rejections=previous, review_start=self.now, number=number, task=task, sha=sha, author=uid, kind=kind,
                          state="review", registered=self.now, spec=spec, reviews={}, history=history, files=files))
 
-    def review(self, number, sha, uid, decision, evidence):
+    def review(self, number, sha, uid, decision, evidence, submitted=None):
         p = self.get("pr", number)
         require(p and p["sha"] == sha and p["state"] in ("review", "changes", "ci", "verified"), "stale_revision")
         require(uid != p["author"], "self_review")
         self.member(uid)
         require(decision in ("approve", "changes") and isinstance(evidence, str) and evidence.strip())
+        p.setdefault("review_stop", min(self.now, submitted) if submitted else self.now)
         p["reviews"][str(uid)] = dict(decision=decision, evidence=evidence)
         blocked = any(r["decision"] == "changes" for r in p["reviews"].values())
         p["state"] = "changes" if blocked else "ci"
@@ -330,24 +342,37 @@ class Project:
             t = {k: p["spec"][k] for k in ("id", "source", "location", "module", "goal", "dependencies", "acceptance")}
             if "plan" in p["spec"]:
                 t["plan"] = p["spec"]["plan"]
-            t.update(state="published", revision=sha, issue=issue, proposal=number)
+            t.update(state="published", published_at=self.now, revision=sha, issue=issue, proposal=number)
         else:
             t = self.get("task", p["task"])
             require(t["delivery"] == number and (issue is None or t["issue"] == issue))
-            t.update(state="done", files=p["files"])
+            t.update(state="done", completed_at=self.now, files=p["files"])
             if "report" in p["spec"]:
                 t["report"] = p["spec"]["report"]
         self.save("task", p["task"], t)
-        for uid in (p["author"], int(first_approval(p))):
-            role = "review" if uid != p["author"] else p["kind"]
-            if live:
-                self._award(p, uid, role)
-            self.save("credit", f"{number}/{uid}", dict(uid=uid, pr=number, points=1,
-                      role=role, settled=live, at=self.now))
+        author_points = t.get("locked", 1) if p["kind"] == "implementation" else 1
+        self.credit(p, p["author"], p["kind"], author_points, live)
+        reviewer = first_approval(p)
+        approved = p["reviews"][reviewer]
+        points = rewards.review(p, approved.get("submitted") or self.now)["points"] if "review_start" in p else 1
+        self.credit(p, int(reviewer), "review", points, live)
+        for r in p.get("rejections", []):
+            self.credit(dict(p, sha=r["sha"]), r["uid"], "changes", r["points"], live)
         p["state"] = "merged"
         return self.save("pr", number, p)
 
-    def _award(self, pr, uid, role):
+    def credit(self, p, uid, role, points, live):
+        key = f"{p['number']}/{uid}"
+        if role == "changes":
+            key += "/" + p["sha"]
+        if self.get("credit", key):
+            return
+        if live and points:
+            self._award(p, uid, role, points)
+        self.save("credit", key, dict(uid=uid, pr=p["number"], points=points, head=p["sha"],
+                                     role=role, settled=live, at=self.now))
+
+    def _award(self, pr, uid, role, points):
         # Share the same core transaction and per-desk ID allocator as other awards.
         # GitHub PR numbers are unrelated to the existing Lean run_id namespace.
         try:
@@ -358,7 +383,7 @@ class Project:
         require(member and member.get("handle"), "github_required")
         reason = f"project:{self.slug}:{role}:{self.config['repository']}#{pr['number']}@{pr['sha']}"
         insert_point_adjustment(self.db, dict(desk=self.slug, gap=pr["task"]),
-                                member["handle"], uid, 1, reason, None, self.now)
+                                member["handle"], uid, points, reason, None, self.now)
 
 
 def require_approval(pr):
