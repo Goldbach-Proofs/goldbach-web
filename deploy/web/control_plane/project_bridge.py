@@ -5,6 +5,7 @@ commands for the installation worker, never for the participant-facing API.
 """
 import re
 
+from .. import project_claims as claims
 from .project import REPORT_FIELDS, first_approval, require, require_approval
 
 
@@ -88,6 +89,7 @@ def next_command(project, number):
         return dict(data, action="merge" if p["state"] == "verified" else "validate_specification", spec=p["spec"])
     uid = first_approval(p)
     task = project.get("task", p["task"])
-    require(task["revision"] == p["spec"]["revision"] and task["delivery"] == number)
+    slot = claims.find(task, p["author"], project.now)
+    require(task["revision"] == p["spec"]["revision"] and slot and slot.get("delivery") == number)
     return dict(data, action="merge" if p["state"] == "verified" else "verify",
                 reviewer=int(uid), review=p["reviews"][uid]["id"], module=task["module"])

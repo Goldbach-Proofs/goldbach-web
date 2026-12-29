@@ -193,6 +193,77 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(p.db.execute("SELECT sum(points) FROM point_adjustments").fetchone()[0], 14)
         self.assertEqual(len(api.jobs), 1)
 
+    def competing_deliveries(self):
+        w = self.worker
+        w.submit(1, 10)
+        self.api.approve()
+        w.sync(10)
+        w.sync(10)
+        apis = []
+        for uid, n in ((2, 11), (1, 12)):
+            with w.transaction() as p:
+                t = p.claim(uid, "T000001")
+            api = API()
+            path = t["single_file"] if n == 11 else t["directory"] + "Tower.lean"
+            api.prepare(n, uid, path, {}, "Task: liuxiv/T000001"+REPORT)
+            w.api = w.ci = api
+            w.submit(uid, n)
+            apis.append(api)
+        return apis
+
+    def test_two_verified_results_one_merge_even_after_lost_reply(self):
+        w = self.worker
+        first, second = self.competing_deliveries()
+        with w.transaction() as p:
+            self.assertEqual(p.work(2)["task"]["delivery"], 11)
+            self.assertEqual(p.work(1)["task"]["delivery"], 12)
+            self.assertEqual(p.work(3)["ready"][0]["reward"]["pool"], "development")
+            self.assertEqual(len(p.work(3)["review_queue"]), 2)
+        for n, api in ((11, first), (12, second)):
+            w.api = w.ci = api
+            api.approve()
+            w.sync(n)
+            w.sync(n)
+            with w.transaction() as p:
+                self.assertEqual(p.get("pr", n)["state"], "verified")
+        with w.lease(11):
+            w.sync(12)
+            self.assertFalse(second.actions)
+        with patch.object(w, "finish", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            w.sync(12)
+        self.assertTrue(second.pr["merged"])
+        w.api = lambda path, *args: (second if path.startswith("pulls/12") else first)(path, *args)
+        w.sync(11)
+        w.sync(11)
+        w.sync(12)
+        self.assertEqual(second.actions, ["pulls/12/merge"])
+        self.assertFalse(first.actions)
+        with w.transaction() as p:
+            task = p.get("task", "T000001")
+            self.assertEqual((task["state"], task["owner"], task["delivery"]), ("done", 1, 12))
+            self.assertEqual(task["files"], [second.path])
+            self.assertFalse(p.work(2)["task"])
+            self.assertEqual(p.work(2)["pulls"][0]["winner_pr"], 12)
+            with self.assertRaises(StoreError):
+                p.merged(11, first.head)
+            self.assertEqual([c["uid"] for c in p.rows("credit") if c["role"] == "implementation"], [1])
+            self.assertEqual(p.db.execute("SELECT sum(points) FROM point_adjustments").fetchone()[0], 4)
+
+    def test_close_releases_only_one_candidate(self):
+        w = self.worker
+        first, second = self.competing_deliveries()
+        second.pr["state"] = "closed"
+        w.sync(12)
+        with w.transaction() as p:
+            self.assertFalse(p.work(1)["task"])
+            self.assertEqual(p.work(2)["task"]["delivery"], 11)
+            self.assertEqual(p.work(1)["ready"][0]["claim_count"], 1)
+        w.api = w.ci = first
+        first.approve()
+        for _ in range(3):
+            w.sync(11)
+        self.assertTrue(first.pr["merged"])
+
     def test_complete_cycle(self):
         w, api = self.worker, self.api
         with self.assertRaises(StoreError):

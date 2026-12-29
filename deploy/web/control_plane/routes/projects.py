@@ -4,7 +4,8 @@ import time
 from ...projects import PROJECTS, ROADMAPS, project_prompt, task_view
 from ..errors import StoreError
 from ..project_board import page
-from ...project_rewards import enrich, DEVELOP, REVIEW
+from ... import project_claims as claims
+from ...project_rewards import enrich, review, DEVELOP, REVIEW
 from ..project import Project, entries, imports
 from .request import Request
 
@@ -20,7 +21,7 @@ def progress(store, slug, now):
     with store._read_core() as db:
         tasks = {t["id"]: t for t in entries(db, slug, "task")}
         all_prs = {p["number"]: p for p in entries(db, slug, "pr")}
-        pulls = {p["task"]: p for p in all_prs.values() if p["state"] not in ("closed", "merged")}
+        pulls = claims.featured(all_prs.values())
         handles = {m["uid"]: m["handle"] for m in entries(db, slug, "member")}
         jobs = {(r["pr"], r["head"]): r for r in entries(db, slug, "dispatch") if r.get("job_id")}
     result = []
@@ -40,8 +41,20 @@ def progress(store, slug, now):
                        revision=task["revision"])
             if task["state"] == "done":
                 row.update(files=task["files"], imports=imports(task), pr=task["delivery"])
-            elif task["state"] == "published" or (task["until"] <= now and not task.get("delivery")):
-                row["state"] = "blocked" if row["waiting"] else "ready"
+            else:
+                row.update(claims.summary(task, now))
+                row["claimable"] = not row["waiting"] and row["claim_count"] < claims.LIMIT
+                row["developers"] = []
+                for slot in claims.active(task, now):
+                    delivery = all_prs.get(slot.get("delivery"))
+                    candidate = dict(handle=handles.get(slot["owner"]), state="claimed")
+                    if delivery:
+                        candidate.update(pr=delivery["number"], state=delivery["state"])
+                        if delivery["state"] == "review":
+                            candidate["reward"] = review(delivery, now)
+                    row["developers"].append(candidate)
+                if not row["developers"]:
+                    row["state"] = "blocked" if row["waiting"] else "ready"
         if pr:
             row.update(pr=pr["number"], kind=pr["kind"], state=pr["state"])
             if pr.get("reason"):
@@ -52,7 +65,12 @@ def progress(store, slug, now):
         if proposal:
             row["architect"] = handles.get(proposal["author"])
         if task and row["state"] not in ("ready", "blocked"):
-            row["claimant"] = handles.get(task.get("owner"))
+            if pr:
+                row["claimant"] = handles.get(pr["author"])
+            elif row.get("developers"):
+                row["claimant"] = row["developers"][0]["handle"]
+            else:
+                row["claimant"] = handles.get(task.get("owner"))
         current = pr or all_prs.get(row.get("pr"))
         if current:
             row["reviewers"] = [handles[int(uid)] for uid, review in current["reviews"].items()

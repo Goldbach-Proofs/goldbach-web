@@ -11,7 +11,7 @@ from ..projects import PROJECTS
 from .errors import StoreError
 from .project import Project, require
 from . import project_ci
-from .. import project_rewards
+from .. import project_rewards, project_claims as claims
 from .ci_v4 import CiV4Client
 from .project_bridge import register_pull, record_review, next_command, validate_body
 from .project_github import GitHub, check_available, compatible_base, main_revision, snapshot
@@ -41,7 +41,7 @@ class Worker:
         files, spec = snapshot(self.api, self.slug, self.cfg["root"], pr, uid)
         with self.transaction() as project:
             if spec is None:
-                task = next((t for t in project.rows("task") if t.get("owner") == uid
+                task = next((t for t in project.rows("task") if claims.find(t, uid, project.now)
                              and t["state"] == "claimed" and (files[0]["filename"] == t["single_file"]
                              or files[0]["filename"].startswith(t["directory"]))), None)
                 require(task, "claim_required")
@@ -94,18 +94,22 @@ class Worker:
 
     @contextmanager
     def lease(self, n):
-        # Only one server replica may execute external writes for this PR.
+        # Serialize competing deliveries across replicas, including single-file vs directory PRs.
         owner = uuid.uuid4().hex
         with self.transaction() as project:
+            p = project.get("pr", n)
+            if p and p["kind"] == "implementation":
+                n = "task/" + p["task"]
+            pending = project.get("merging", p["task"]) if p and p["kind"] == "implementation" else None
             lease = project.get("worker", n)
-            acquired = not lease or lease["until"] <= project.now
+            acquired = p and p["state"] not in ("merged", "closed") and (not lease or lease["until"] <= project.now)
             if acquired:
                 project.save("worker", n, dict(owner=owner, until=project.now+300))
         if not acquired:
             yield False
             return
         try:
-            yield True
+            yield (n, owner, p["task"], pending)
         finally:
             with self.transaction() as project:
                 if project.get("worker", n)["owner"] == owner:
@@ -114,9 +118,22 @@ class Worker:
     def sync(self, n):
         with self.lease(n) as acquired:
             if acquired:
-                self._sync(n)
+                self._sync(n, acquired)
 
-    def _sync(self, n):
+    def _sync(self, n, lease):
+        key, owner, task_id, pending = lease
+        # A lost response can mean GitHub merged before the ledger committed.
+        # Resolve that delivery before letting a sibling issue another PUT.
+        if pending and pending["number"] != n:
+            previous = self.api(f"pulls/{pending['number']}")
+            require(previous["number"] == pending["number"], "wrong_pr")
+            if previous["merged"]:
+                return self.finish(previous)
+            if pending["until"] > time.time():
+                return
+            with self.transaction() as project:
+                require(project.get("merging", task_id) == pending, "stale_revision")
+                project.save("merging", task_id, None)
         api = self.api
         pr = api(f"pulls/{n}")
         head = pr["head"]["sha"]
@@ -133,9 +150,9 @@ class Worker:
                 project.save("pr", n, p)
                 if p["state"] == "closed" and p["kind"] == "implementation":
                     t = project.get("task", p["task"])
-                    if t.get("delivery") == n:
-                        t.pop("delivery")
-                        t.update(state="published", owner=None, ready_since=project.now)
+                    items = claims.active(t, project.now)
+                    if any(s.get("delivery") == n for s in items):
+                        claims.update(t, [s for s in items if s.get("delivery") != n], project.now)
                         project.save("task", p["task"], t)
                 return
             if p["state"] == "failed" and (project.get("dispatch", n) or {}).get("run"):
@@ -172,7 +189,7 @@ class Worker:
                 latest[review["user"]["id"]] = dict(review, submitted=submitted)
         with self.transaction() as project:
             p = project.get("pr", n)
-            require(p["sha"] == head, "stale_revision")
+            require(p["sha"] == head and p["state"] not in ("closed", "merged"), "stale_revision")
             if "report" in p["spec"]:
                 lines = (pr.get("body") or "").strip().splitlines()
                 if "\n".join(lines[1:]).strip() != p["spec"]["report"]:
@@ -218,8 +235,18 @@ class Worker:
                     p["state"] = "ci"
                     project.save("pr", n, p)
                     return
+                lock = project.get("worker", key)
+                require(lock["owner"] == owner and lock["until"] > project.now, "lease_expired")
+                if p["kind"] == "implementation":
+                    pending = project.get("merging", p["task"])
+                    require(not pending or pending["number"] == n, "merge_pending")
+                    project.save("merging", p["task"], dict(number=n, until=project.now+300))
                 project.save("intent", n, dict(head=head, base=base))
             reply = api(f"pulls/{n}/merge", "PUT", dict(sha=head, merge_method="squash"))
+            if not reply["merged"] and p["kind"] == "implementation":
+                with self.transaction() as project:
+                    if project.get("worker", key)["owner"] == owner:
+                        project.save("merging", p["task"], None)
             require(reply["merged"], "merge_failed")
             return self.finish(api(f"pulls/{n}"))
         same = receipt and receipt.get("head") == head and receipt.get("review") == cmd["review"]
@@ -263,6 +290,8 @@ class Worker:
             require(p["state"] == "verified" and p["sha"] == head and
                     (project.get("intent", n) or {}).get("head") == head, "unverified_merge")
             project.merged(n, head)
+            if p["kind"] == "implementation":
+                project.save("merging", p["task"], None)
 
 
 def start_workers(store, origin):

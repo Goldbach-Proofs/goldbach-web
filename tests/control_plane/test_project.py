@@ -62,6 +62,65 @@ class ProjectTest(unittest.TestCase):
         other.join(1, "Author")
         other.register(7, "c"*40, 1, [self.path[0].replace("liuxiv", "other")], self.spec)
 
+    def test_three_slots_independent_renewal_and_legacy_claim(self):
+        self.publish()
+        p = self.p
+        p.join(4, "Fourth")
+        p.now += 360
+        t = p.claim(1, "T000001")
+        t.pop("claims")
+        p.save("task", t["id"], t)  # previously stored singleton
+        p.now += 180
+        self.assertEqual(p.work(2)["ready"][0]["claim_count"], 1)
+        self.assertEqual(p.claim(2, t["id"])["locked"], 3)
+        with self.assertRaisesRegex(StoreError, "already busy"):
+            p.claim(2, t["id"])
+        p.claim(3, t["id"])
+        with self.assertRaisesRegex(StoreError, "not ready"):
+            p.claim(4, t["id"])
+        self.assertFalse(p.work(4)["ready"])
+        p.renew(2)
+        p.now = t["until"]
+        p.join(4, "Fourth")
+        row, = projects.progress(self.store, p.slug, p.now)
+        self.assertTrue(row["claimable"])
+        self.assertEqual(row["developers"], [dict(handle="Person-2", state="claimed")])
+        self.assertEqual(p.claim(4, t["id"])["locked"], 3)
+        self.assertEqual(p.work(2)["task"]["owner"], 2)
+
+    def test_board_searches_both_pr_numbers_without_duplicating_cards(self):
+        from deploy.web.control_plane.project_board import page
+        self.publish()
+        p = self.p
+        for uid in (1, 2):
+            t = p.claim(uid, "T000001")
+            p.register(9760 + uid, str(uid)*40, uid, [t["single_file"]],
+                       dict(kind="implementation", id=t["id"], revision=t["revision"]))
+        rows = projects.progress(self.store, p.slug, p.now)
+        row, = rows
+        self.assertEqual([c["pr"] for c in row["developers"]], [9761, 9762])
+        self.assertTrue(row["claimable"])
+        self.assertEqual(row["claimant"], "Person-1")
+        for query in ("Person-2", "9762"):
+            card, = page(rows, "list", query=query)["progress"]
+            self.assertEqual(card["claim_count"], 2)
+            self.assertNotIn("developers", card)
+
+    def test_concurrent_claims_respect_limit(self):
+        self.publish()
+        def claim(uid):
+            with self.store._tx():
+                p = Project(self.store._conn, "liuxiv", self.cfg, 101)
+                p.join(uid, f"Claimant-{uid}")
+                try:
+                    return p.claim(uid, "T000001")["owner"]
+                except StoreError as exc:
+                    self.assertEqual(exc.code, "not_ready")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            accepted = set(pool.map(claim, range(10, 18))) - {None}
+        self.assertEqual(len(accepted), 3)
+        self.assertEqual(accepted, {c["owner"] for c in self.p.get("task", "T000001")["claims"]})
+
     def test_flat_module_and_imports(self):
         self.publish()
         p = self.p
