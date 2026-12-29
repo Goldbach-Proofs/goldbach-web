@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 
-from ..projects import CI_LIMITS, GUIDES, paper_reference, roadmap_text
+from ..projects import CI_LIMITS, GUIDES, roadmap_text, task_view
 from .errors import StoreError
 
 DDL = """CREATE TABLE IF NOT EXISTS project_entries (
@@ -164,7 +164,9 @@ class Project:
         draft = revision["task"] if revision else self.proposal_id(uid)
         mine = next((t for t in tasks if t.get("owner") == uid and t["state"] == "claimed"
                      and t["until"] > self.now), None)
-        ready = [dict(t, **paper_reference(self.config, t)) for t in tasks if self.ready(t)]
+        # Only project into a working view after computing ownership and eligibility.
+        display = {t["id"]: task_view(self.slug, self.config, t) for t in tasks}
+        ready = [display[t["id"]] for t in tasks if self.ready(t)]
         ready.sort(key=lambda t: t.get("archived", False))
         reviews = sorted((p for p in pulls if p["state"] == "review" and p["author"] != uid
                           and str(uid) not in p["reviews"]), key=lambda p: (p["registered"], p["number"]))
@@ -195,10 +197,11 @@ class Project:
                       template=revision["spec"] if revision else dict(kind="proposal", id=draft,
                                     source=self.config["papers"][0]["url"], location="",
                                     module="", goal="", dependencies=[], acceptance="", plan=plan_template()),
-                      pending=[dict(id=p["task"], module=p["spec"]["module"], goal=p["spec"]["goal"],
+                      pending=[dict(id=p["task"], module=p["spec"]["module"],
+                                    goal=task_view(self.slug, self.config, p["spec"])["goal"],
                                     pr=p["number"], state=p["state"]) for p in proposals],
                       existing=[dict(id=t["id"], module=t["module"], goal=t["goal"], state=t["state"],
-                                     dependencies=t["dependencies"], issue=t["issue"]) for t in tasks],
+                                     dependencies=t["dependencies"], issue=t["issue"]) for t in display.values()],
                       task=mine, ready=ready,
                       board=f"https://www.goldbach.tech/problems/?project={self.slug}#project-progress",
                       review_queue=[dict(pr=p["number"], kind=p["kind"], task=p["task"], head=p["sha"])
@@ -207,12 +210,11 @@ class Project:
         if revision:
             result["revise_pr"] = revision["number"]
         if mine:
-            result["task"] = dict(mine, **paper_reference(self.config, mine))
+            result["task"] = display[mine["id"]]
             result["dependency_imports"] = [line for d in mine["dependencies"] for line in imports(self.get("task", d))]
             result["required_pr_body"] = pr_body(self.slug, mine)
         if reviews and reviews[0]["kind"] == "implementation":
-            approved = self.get("task", reviews[0]["task"])
-            result["approved_task"] = dict(approved, **paper_reference(self.config, approved))
+            result["approved_task"] = display[reviews[0]["task"]]
         return result
 
     def ready(self, t):

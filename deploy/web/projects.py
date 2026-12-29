@@ -1,6 +1,8 @@
 """Opt-in project desks. No implicit conversion of existing task desks."""
 from __future__ import annotations
 
+from .liuxiv_route import retarget
+
 # Project planning caps fit a standard CI v4 bundle including its temporary import root.
 CI_LIMITS = dict(files=100, modules=1024, compile_minutes=45, replay_minutes=45)
 
@@ -31,7 +33,7 @@ ROADMAPS = {
                 "先做归约。由命题 2.4(1) 取得 π 的参数，经命题 2.5 和式 (25.11) 转移，核对分裂群作用的商映射及 U 的包含关系，再用定理 1.3 推出 1.2。显式列出尚未证明的前提。",
                 "补全互反性。按群型拆分定理 25.6，结合命题 3.8 证明拟分裂群的定理 1.3，保留中心化子条件下的尖点结论。消去归约的全部前提后再验收主定理。",
             ],
-            transition="新公告引用 v2 页码和命题，优先复用已合入接口。领取 v1 任务前先说明它支持的 v2 步骤。旧任务按原公告验收，若命题变化，另提公告并独立审查。"),
+            transition="新公告引用 v2 页码和命题，优先复用已合入接口。未完成的旧任务已按 v2 标出对照目标，原题见 original_spec 和公告 PR。核对新版实际用途，按原签名及验收条件交付。改变命题须另提公告并独立审查。"),
         "en": dict(
             title="v2 · Theorem 1.2 · Global functoriality",
             goal="For connected reductive G and quasi-split connected reductive H over a function field, given admissible r and irreducible automorphic π of G, find one irreducible automorphic Π of H with nonzero hyperspecial fixed vectors and sᵥ(Πᵥ) = rᵥ(sᵥ(πᵥ)) at every good input place v.",
@@ -40,7 +42,7 @@ ROADMAPS = {
                 "First prove the reduction. Obtain the parameter of π by Proposition 2.4(1), transfer by Proposition 2.5 and (25.11), check the quotient of the splitting action and inclusion of U, then apply Theorem 1.3 to prove 1.2. Keep outstanding hypotheses explicit.",
                 "Prove reciprocity. Split Theorem 25.6 by group type and apply Proposition 3.8 for quasi-split reciprocity (1.3), retaining cuspidality under the centralizer condition. Discharge all intermediate assumptions before final acceptance.",
             ],
-            transition="Cite v2 pages and statements in new proposals. Reuse merged interfaces and identify the v2 step before claiming v1 work. Review existing tasks against their approved text. Changed statements require a new independently reviewed proposal."),
+            transition="Cite v2 pages and statements in new proposals. Reuse merged interfaces. For retargeted open work, check the v2 use against original_spec and the proposal PR. Keep the approved signature and acceptance criteria. Changed statements require a new independently reviewed proposal."),
     },
 }
 
@@ -52,6 +54,12 @@ def roadmap_text(slug, lang):
     archives = PROJECTS[slug].get("archive", ())
     return "\n".join([route["title"], route["goal"], *route["steps"], route["transition"],
                       *(f"{p['id']} · {p['url']}" for p in archives)])
+
+
+def task_view(slug, cfg, spec):
+    """Keep revision, acceptance, signature, dependencies and review state authoritative."""
+    view = dict(spec, **paper_reference(cfg, spec))
+    return retarget(view) if slug == "liuxiv" else view
 
 
 def paper_reference(cfg, spec):

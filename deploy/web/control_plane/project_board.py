@@ -26,6 +26,7 @@ def card(row):
 def matches(row, needle):
     return not needle or any(needle in str(value).casefold() for value in (
         row["id"], row["module"], row["goal"], row.get("paper_id", ""), row.get("location", ""), row.get("pr", ""),
+        row.get("original_spec", {}).get("goal", ""),
         row.get("claimant") or "", row.get("architect") or "", *row.get("reviewers", []),
         row.get("plan", {}).get("statement", ""), *row.get("imports", []),
     ))
