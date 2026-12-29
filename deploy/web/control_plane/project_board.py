@@ -36,10 +36,21 @@ def matches(row, needle):
 
 
 def page(rows, view, *, query="", stage="", number=1, task="", order="default"):
-    if view == "task":
+    if view in ("task", "developers"):
+        if number < 1:
+            raise StoreError("invalid_query", "Invalid board query", status=400)
         selected = next((row for row in rows if row["id"] == task), None)
         if not selected:
             raise StoreError("unknown_task", "Unknown project task", status=404)
+        # Include the first page with the task. Further pages omit the full proof report.
+        developers = selected.get("developers", [])
+        pages = max(1, (len(developers) + PER_LIST - 1) // PER_LIST)
+        current = min(number, pages)
+        items = developers[(current-1)*PER_LIST:current*PER_LIST]
+        if view == "developers":
+            return dict(developers=items, page=current, pages=pages, total=len(developers))
+        if pages > 1:
+            selected = dict(selected, developers=items, developer_pages=pages)
         return {"task": selected}
     if (view not in ("board", "columns", "list", "lane") or len(query) > 160 or number < 1
             or (stage and stage not in LANES) or (view == "lane" and not stage)):
