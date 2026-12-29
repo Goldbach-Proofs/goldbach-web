@@ -35,8 +35,8 @@
 ## 4. 用首个真实任务验收
 
 1. 参与者使用同一加入提示词，运行 `goldbach-cli project join liuxiv` 与 `goldbach-cli project work liuxiv` 核对角色。续期使用 `goldbach-cli project heartbeat liuxiv`。
-2. 架构者使用服务器分配的编号和文件名，只新增一个任务 JSON。写明论文地址、页码、数学目标、已发布的前置任务编号和验收条件。每次推送后都执行 `goldbach-cli project submit liuxiv <PR号>`。等待审查者核对最新提交并在 GitHub 提交带证据的审查。合入后核对 Issue 原文链接和项目进度。
-3. 开发者领取前置已完成的任务，使用 `goldbach-cli project claim liuxiv <任务编号>`。核对 `task.directory` 和 `required_pr_body`。只向新目录添加 Lean 文件，按模块名导入已有成果。PR 正文按服务返回内容填写，推送后登记 PR。
+2. 架构者使用服务器分配的编号和文件名，只新增一个任务 JSON。填写唯一的数学模块名 `module`（例如 `GlobalFunctionField`）。服务检查格式、在审公告和主分支重名，审查者核对数学含义并拒绝人名或编号。写明论文地址、页码、数学目标、已发布的前置任务编号和验收条件。每次推送后都执行 `goldbach-cli project submit liuxiv <PR号>`。等待审查者核对最新提交并在 GitHub 提交带证据的审查。合入后核对 Issue 原文链接和项目进度。
+3. 开发者领取前置已完成的任务，使用 `goldbach-cli project claim liuxiv <任务编号>`。在研究台根目录直接新增 `task.single_file` 或在 `task.directory` 下新增 Lean 文件，二者互斥。账号只用于归属和审计。通过 `work` 的 `module_index` 和 `dependency_imports` 查找已合入文件的完整导入语句，如 `import Conjectures.Liuxiv.GlobalFunctionField`。PR 正文按服务返回内容填写，推送后登记 PR。
 4. 审查者在有效分工期间对照已批准的任务版本逐条检查。仅使用独立账号在登记后对最新提交作出的 GitHub 审查。普通评论无效。换提交后重新登记和审查。成果在独立批准后才触发 `Project desk verification`，核验通过再合入。
 5. 对照 Issue 关闭状态、项目文件和后续任务解锁状态。每个合入 PR 的作者和首位有效批准者各计 1 分。轮询重试不得重复计分。核对未接入的普通研究台仍使用原流程。
 

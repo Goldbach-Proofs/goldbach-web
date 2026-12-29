@@ -3,7 +3,7 @@ import time
 
 from ...projects import PROJECTS, project_prompt
 from ..errors import StoreError
-from ..project import Project, entries
+from ..project import Project, entries, imports
 from .request import Request
 
 
@@ -22,12 +22,12 @@ def progress(store, slug, now):
     for key in sorted(set(tasks) | set(pulls)):
         task, pr = tasks.get(key), pulls.get(key)
         spec = task or pr["spec"]
-        row = {k: spec[k] for k in ("id", "goal", "location", "source", "dependencies", "acceptance")}
+        row = {k: spec[k] for k in ("id", "goal", "module", "location", "source", "dependencies", "acceptance")}
         row["waiting"] = [d for d in row["dependencies"] if tasks[d]["state"] != "done"]
         if task:
             row.update(issue=task["issue"], state=task["state"])
             if task["state"] == "done":
-                row.update(files=task["files"], pr=task["delivery"])
+                row.update(files=task["files"], imports=imports(task), pr=task["delivery"])
             elif task["state"] == "published" or (task["until"] <= now and not task.get("delivery")):
                 row["state"] = "blocked" if row["waiting"] else "ready"
         if pr:
