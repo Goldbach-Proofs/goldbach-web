@@ -2264,7 +2264,9 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         if not isinstance(job_id, str) or not 0 < len(job_id) <= 128:
             raise StoreError("invalid_webhook", "invalid Leck observation job")
         now = int(time.time())
-        with self._tx():
+        # Only the audit stream changes. Rebuilding scoring, task and queue
+        # caches for every Leck call makes unrelated readers compete with CI.
+        with self._tx(changed=lambda: False):
             job = self._conn.execute("SELECT kind, target_id FROM jobs WHERE id=?", (job_id,)).fetchone()
             if not job or job["kind"] != "verify" or not job["target_id"]:
                 raise StoreError("unknown_job", "unknown Leck observation job", status=404)
@@ -2277,7 +2279,12 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 if (existing["job_id"], existing["attempt"], existing["call_json"]) != (job_id, payload["attempt"], encoded):
                     raise StoreError("observation_conflict", "Leck event key reused", status=409)
                 return {"ok": True}
-            used = self._conn.execute("SELECT COALESCE(SUM(length(call_json)), 0) FROM leck_observation_events").fetchone()[0]
+            # validate_event serializes ASCII JSON. PostgreSQL can read byte
+            # lengths from TOAST metadata without decompressing every report.
+            size = "octet_length" if getattr(self._conn, "pg", None) is not None else "length"
+            used = self._conn.execute(
+                f"SELECT COALESCE(SUM({size}(call_json)), 0) FROM leck_observation_events"
+            ).fetchone()[0]
             if used + len(encoded) > LECK_MAX_EVENT_BYTES:
                 LOG.warning("Leck observation storage budget exhausted")
                 raise StoreError("observation_budget", "Leck observation storage budget exhausted", status=503)
@@ -2739,7 +2746,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 "INSERT INTO ci_v4_events(event_id, job_id, event_type, received_at) VALUES(?,?,?,?)",
                 (event_id, job_id, f"archive:{archive_status}", now),
             )
-            recorded = True
+            # Audit-only receipts leave the published catalogue and scores unchanged.
+            recorded = archive_status == "archived"
 
             if archive_status in ("alternative", "duplicate"):
                 # Completion handles verification. Never publish another submission's commit.
