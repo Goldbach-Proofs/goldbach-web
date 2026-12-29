@@ -1,5 +1,4 @@
 """Concurrent development slots on an engineering task. Read old singleton leases in place."""
-LIMIT = 3
 
 
 def slots(task):
@@ -29,7 +28,7 @@ def update(task, items, now):
 
 def summary(task, now):
     count = len(active(task, now))
-    return dict(claim_count=count, claim_limit=LIMIT)
+    return dict(claim_count=count, claim_limit=None)
 
 
 def featured(pulls):

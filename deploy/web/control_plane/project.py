@@ -231,7 +231,6 @@ class Project:
 
     def ready(self, t):
         return (t["state"] in ("published", "claimed")
-                and len(claims.active(t, self.now)) < claims.LIMIT
                 and all(self.get("task", dep)["state"] == "done" for dep in t["dependencies"]))
 
     def claim(self, uid, task):

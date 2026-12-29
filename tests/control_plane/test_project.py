@@ -62,7 +62,7 @@ class ProjectTest(unittest.TestCase):
         other.join(1, "Author")
         other.register(7, "c"*40, 1, [self.path[0].replace("liuxiv", "other")], self.spec)
 
-    def test_three_slots_independent_renewal_and_legacy_claim(self):
+    def test_unlimited_independent_renewal_and_legacy_claim(self):
         self.publish()
         p = self.p
         p.join(4, "Fourth")
@@ -76,8 +76,10 @@ class ProjectTest(unittest.TestCase):
         with self.assertRaisesRegex(StoreError, "already busy"):
             p.claim(2, t["id"])
         p.claim(3, t["id"])
-        with self.assertRaisesRegex(StoreError, "not ready"):
-            p.claim(4, t["id"])
+        ready, = p.work(4)["ready"]
+        self.assertEqual(ready["claim_count"], 3)
+        self.assertIsNone(ready["claim_limit"])
+        self.assertEqual(p.claim(4, t["id"])["locked"], 3)
         self.assertFalse(p.work(4)["ready"])
         p.renew(2)
         p.now = t["until"]
@@ -106,19 +108,20 @@ class ProjectTest(unittest.TestCase):
             self.assertEqual(card["claim_count"], 2)
             self.assertNotIn("developers", card)
 
-    def test_concurrent_claims_respect_limit(self):
+    def test_concurrent_claims_have_no_task_cap(self):
         self.publish()
         def claim(uid):
             with self.store._tx():
                 p = Project(self.store._conn, "liuxiv", self.cfg, 101)
                 p.join(uid, f"Claimant-{uid}")
-                try:
-                    return p.claim(uid, "T000001")["owner"]
-                except StoreError as exc:
-                    self.assertEqual(exc.code, "not_ready")
+                return p.claim(uid, "T000001")["owner"]
+        accounts = range(10, 42)
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            accepted = set(pool.map(claim, range(10, 18))) - {None}
-        self.assertEqual(len(accepted), 3)
+            accepted = set(pool.map(claim, accounts))
+        self.assertEqual(accepted, set(accounts))
+        row, = projects.progress(self.store, self.p.slug, 102)
+        self.assertTrue(row["claimable"])
+        self.assertEqual(row["claim_count"], len(accounts))
         self.assertEqual(accepted, {c["owner"] for c in self.p.get("task", "T000001")["claims"]})
 
     def test_flat_module_and_imports(self):
