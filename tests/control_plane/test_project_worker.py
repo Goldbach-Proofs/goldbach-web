@@ -249,6 +249,27 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual([c["uid"] for c in p.rows("credit") if c["role"] == "implementation"], [1])
             self.assertEqual(p.db.execute("SELECT sum(points) FROM point_adjustments").fetchone()[0], 4)
 
+    def test_github_refusal_does_not_block_alternate_delivery(self):
+        from urllib.error import HTTPError
+        w = self.worker
+        first, second = self.competing_deliveries()
+        def conflict(path, method="GET", data=None):
+            if method == "PUT":
+                raise HTTPError(path, 405, "not mergeable", {}, None)
+            return first(path, method, data)
+        w.api, w.ci = conflict, first
+        first.approve()
+        w.sync(11)
+        w.sync(11)
+        with self.assertRaisesRegex(StoreError, "merge failed"):
+            w.sync(11)
+        w.api = w.ci = second
+        second.approve()
+        for _ in range(3):
+            w.sync(12)
+        self.assertTrue(second.pr["merged"])
+        self.assertFalse(first.pr["merged"])
+
     def test_close_releases_only_one_candidate(self):
         w = self.worker
         first, second = self.competing_deliveries()

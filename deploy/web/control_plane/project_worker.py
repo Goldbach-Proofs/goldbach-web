@@ -6,6 +6,7 @@ import os
 import threading
 import time
 import uuid
+from urllib.error import HTTPError
 
 from ..projects import PROJECTS
 from .errors import StoreError
@@ -240,9 +241,20 @@ class Worker:
                 if p["kind"] == "implementation":
                     pending = project.get("merging", p["task"])
                     require(not pending or pending["number"] == n, "merge_pending")
+                    if pending:
+                        # Do not keep extending the deadline ahead of the other candidates.
+                        if pending["until"] <= project.now:
+                            project.save("merging", p["task"], None)
+                        return
                     project.save("merging", p["task"], dict(number=n, until=project.now+300))
                 project.save("intent", n, dict(head=head, base=base))
-            reply = api(f"pulls/{n}/merge", "PUT", dict(sha=head, merge_method="squash"))
+            try:
+                reply = api(f"pulls/{n}/merge", "PUT", dict(sha=head, merge_method="squash"))
+            except HTTPError as exc:
+                # An explicit refusal is definitive. A timeout or server error is ambiguous.
+                if exc.code not in (403, 404, 405, 409, 422):
+                    raise
+                reply = {"merged": False}
             if not reply["merged"] and p["kind"] == "implementation":
                 with self.transaction() as project:
                     if project.get("worker", key)["owner"] == owner:
