@@ -34,6 +34,20 @@ class BoardPageTests(unittest.TestCase):
         with self.assertRaises(StoreError):
             page(self.rows, "board", order="invalid")
 
+    def test_developer_list_is_paged_without_reloading_reports(self):
+        row = self.rows[0]
+        people = [dict(handle=f"dev-{i}") for i in range(PER_LIST*2+1)]
+        row.update(developers=people, claim_count=len(people))
+        detail = page(self.rows, "task", task=row["id"])["task"]
+        self.assertEqual(detail["developers"], people[:PER_LIST])
+        self.assertEqual(detail["developer_pages"], 3)
+        self.assertEqual(detail["claim_count"], len(people))
+        last = page(self.rows, "developers", task=row["id"], number=3)
+        self.assertEqual(last, dict(page=3, pages=3, total=len(people), developers=people[-1:]))
+        self.assertEqual(page(self.rows, "list", query="dev-20")["board"]["total"], 1)
+        with self.assertRaises(StoreError):
+            page(self.rows, "developers", task=row["id"], number=0)
+
     def test_projection_and_detail(self):
         first = page(self.rows, "board")
         self.assertEqual(first["board"]["total"], 42)

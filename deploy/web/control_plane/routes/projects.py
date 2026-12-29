@@ -43,7 +43,7 @@ def progress(store, slug, now):
                 row.update(files=task["files"], imports=imports(task), pr=task["delivery"])
             else:
                 row.update(claims.summary(task, now))
-                row["claimable"] = not row["waiting"] and row["claim_count"] < claims.LIMIT
+                row["claimable"] = not row["waiting"]
                 row["developers"] = []
                 for slot in claims.active(task, now):
                     delivery = all_prs.get(slot.get("delivery"))
