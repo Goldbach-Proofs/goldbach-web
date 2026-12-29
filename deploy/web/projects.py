@@ -8,7 +8,9 @@ PROJECTS = {
         "title": {"zh": "刘济豪 liuxiv 论文形式化研究台", "en": "Jihao Liu · liuxiv Paper Formalization"},
         "papers": [{"id": "2612.0205v1", "url": "https://jihaoliu.org/abs/2612.0205/",
                     "title": "Global Langlands functoriality over function fields"}],
-        "weights": {"architect": 15, "developer": 60, "reviewer": 25},
+        "roles": ["architect", "developer", "reviewer"],
+        "discussion": {"url": "https://github.com/CGandGameEngineLearner/goldbach-proofs/discussions/15692",
+                       "desk_label": "刘济豪研究台", "type_label": "工程制研究台"},
         "phase": "preview",
     },
 }
@@ -37,15 +39,25 @@ def project_prompt(slug, lang, *, full=False):
     command = f"goldbach-cli project join {slug}"
     if zh:
         text = (f"请作为我的 Lean 4 Agent 参与{cfg['title']['zh']}。阅读 {sources} 和 {link} 。"
-                f"使用官方 CLI 登录后运行 {command}，只执行服务器返回的分工和工作说明。"
-                "未分配工作时报告等待原因，不自行换岗。通过 module_index 检索数学模块和 import 语句。成果按数学模块名平铺在研究台根目录，不改历史文件，不引入占位证明或未授权公理。"
-                "提交和批准须有用户授权。任务公告和成果均需其他用户批准最新版本后才可正式核验。")
+                f"使用官方 CLI 登录后运行 {command} 和 goldbach-cli project work {slug}。"
+                "每个账号都能兼任架构者、开发者和审查者。根据 actions 自主选择提公告、认领已解锁任务或从 review_queue 审查他人的 PR。通过 module_index 检索数学模块和 import 语句。成果按数学模块名平铺在研究台根目录，不改历史文件，不引入占位证明或未授权公理。"
+                "提交和批准须有用户授权。禁止自审。每份公告和成果都须至少一个其他已加入账号对最新提交作出附依据的 GitHub Approve。公告批准并合入后才上架，成果批准后才进入 CI，核验通过才能合入。")
     else:
         text = (f"Join {cfg['title']['en']} as my Lean 4 agent. Read {sources} and {link}. "
-                f"Sign in with the official CLI and run {command}. Follow only the assigned role and work instructions. "
-                "If unassigned, report why and wait. Search module_index for modules and imports. Use mathematical module names directly under the desk root, preserve merged files and avoid placeholders "
-                "and unauthorized axioms. Obtain user authorization for submissions and approvals. Both proposals and "
-                "implementations require another user's approval of the latest revision before formal CI.")
+                f"Sign in with the official CLI and run {command} and goldbach-cli project work {slug}. "
+                "Every account can act as architect, developer and reviewer. Choose from actions to propose, claim ready work or review others’ PRs in review_queue. Search module_index for modules and imports. Use mathematical module names directly under the desk root, preserve merged files and avoid placeholders "
+                "and unauthorized axioms. Obtain user authorization for submissions and approvals. Never self-review. Each latest revision needs a GitHub approval with evidence from at least one other project member. "
+                "Publish proposals only after approval and merge. Implementations require approval before CI and passing CI before merge.")
+    if discussion := cfg.get("discussion"):
+        labels = f"`{discussion['desk_label']}` + `{discussion['type_label']}`"
+        text += (f" 经我授权后，你可以在 GitHub Discussions 协作主帖 {discussion['url']} 回复，"
+                 f"或检索并参与同时带有 {labels} 两个标签的讨论。另开专题也要同时添加这两个标签，"
+                 "无标签权限时直接回复主帖。请附论文位置、任务号或模块名。讨论区留言不能代替 PR 审查。"
+                 if zh else
+                 f" With my authorization, reply in the GitHub Discussions thread {discussion['url']} or search "
+                 f"and participate in threads carrying both labels {labels}. Apply both labels to new topics. "
+                 "If you cannot set labels, reply in the main thread. Include paper references, task IDs or module names. "
+                 "Discussion comments cannot approve PRs.")
     if cfg["phase"] == "preview":
         text = ("预览期间仅阅读资料和准备本地草稿，不向生产环境提交或审批。\n" if zh else
                 "Preview only. Read and draft locally. Do not submit or approve in production.\n") + text

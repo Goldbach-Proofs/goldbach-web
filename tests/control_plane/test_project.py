@@ -26,8 +26,8 @@ class ProjectTest(unittest.TestCase):
         self.path = ["research/projects/liuxiv/tasks/T000001.json"]
 
     def roles(self):
-        for i, role in enumerate(("architect", "developer", "reviewer"), 1):
-            self.assertEqual(self.p.join(i, f"Person-{i}")["role"], role)
+        for i in range(1, 4):
+            self.assertEqual(self.p.join(i, f"Person-{i}")["roles"], ["architect", "developer", "reviewer"])
 
     def publish(self):
         self.roles()
@@ -83,12 +83,13 @@ class ProjectTest(unittest.TestCase):
         for uid in (1, 2, 3):
             self.assertEqual(p.work(uid)["module_index"][0]["imports"], expected)
         self.assertEqual(projects.progress(self.store, p.slug, 100)[0]["imports"], expected)
-        p.register(9, "c"*40, 1, [self.path[0].replace("T000001", "T000002")],
-                   dict(self.spec, id="T000002", module="Adeles", dependencies=["T000001"]))
+        draft = p.work(1)
+        p.register(9, "c"*40, 1, [draft["path"]],
+                   dict(self.spec, id=draft["template"]["id"], module="Adeles", dependencies=["T000001"]))
         p.review(9, "c"*40, 3, "approve", "checked")
         p.verify(9, "c"*40, True)
         p.merged(9, "c"*40, 10)
-        p.claim(2, "T000002")
+        p.claim(2, draft["template"]["id"])
         self.assertEqual(p.work(2)["dependency_imports"], expected)
 
     def test_full_cycle(self):
@@ -134,12 +135,34 @@ class ProjectTest(unittest.TestCase):
         with self.assertRaises(StoreError):
             p.renew(2)
 
+    def test_legacy_lease_can_propose_claim_and_review_simultaneously(self):
+        self.publish()
+        p = self.p
+        p.save("member", 1, dict(uid=1, handle="Person-1", role="architect", joined=99,
+                                 expires=1000, directory="Person_1"))
+        self.assertNotIn("role", p.join(1, "Person-1"))
+        task = p.claim(1, "T000001")
+        other = p.work(2)
+        p.register(12, "b"*40, 2, [other["path"]], dict(self.spec, id=other["template"]["id"], module="Adeles"))
+        work = p.work(1)
+        self.assertEqual(set(work["actions"]), {"implement", "review", "propose"})
+        self.assertNotIn("directory", work)
+        self.assertEqual(work["task"]["id"], task["id"])
+        self.assertEqual(work["review_queue"][0]["pr"], 12)
+        self.assertEqual(p.work(2)["review_queue"], [])
+        p.review(12, "b"*40, 1, "approve", "checked the paper")
+        p.register(13, "c"*40, 1, [task["single_file"]],
+                   dict(kind="implementation", id=task["id"], revision=task["revision"]))
+        self.assertIsNone(p.work(1)["pr"])
+        with self.assertRaisesRegex(StoreError, "self review"):
+            p.review(13, "c"*40, 1, "approve", "own code")
+        self.assertEqual(p.work(2)["approved_task"]["id"], task["id"])
+
     def test_architect_numbering_is_stable_and_separates_pending_work(self):
         self.roles()
         p = self.p
-        for uid in range(4, 24):
-            if p.join(uid, f"User-{uid}")["role"] == "architect":
-                break
+        uid = 4
+        p.join(uid, "User-4")
         first = p.work(1)
         other = p.work(uid)
         self.assertEqual(first["path"], self.path[0])
@@ -159,8 +182,9 @@ class ProjectTest(unittest.TestCase):
     def test_public_progress(self):
         self.publish()
         p = self.p
-        p.register(9, "b"*40, 1, [self.path[0].replace("T000001", "T000002")],
-                   dict(self.spec, id="T000002", module="Adeles", dependencies=["T000001"]))
+        draft = p.work(1)
+        p.register(9, "b"*40, 1, [draft["path"]],
+                   dict(self.spec, id=draft["template"]["id"], module="Adeles", dependencies=["T000001"]))
         self.assertEqual(projects.progress(self.store, p.slug, 100)[1]["state"], "review")
         p.review(9, "b"*40, 3, "approve", "private evidence")
         p.verify(9, "b"*40, True)
@@ -219,7 +243,11 @@ class ProjectTest(unittest.TestCase):
         self.assertEqual(other.rows("member"), [])
         for lang in ("en", "zh"):
             self.assertIn("project join liuxiv", render_home_prompt(None, "liuxiv", lang))
-            for role in self.cfg["weights"]:
+            prompt = render_home_prompt(None, "liuxiv", lang)
+            for value in self.cfg["discussion"].values():
+                self.assertIn(value, prompt)
+            self.assertIn("review_queue", prompt)
+            for role in self.cfg["roles"]:
                 self.assertIn(role, render_join_guide(None, "liuxiv", lang))
             self.assertNotIn("project join", render_home_prompt(None, "langlands", lang))
 
@@ -229,16 +257,11 @@ class ProjectTest(unittest.TestCase):
         p = self.p
         p.register(5, "a"*40, 1, self.path, self.spec)
         p.now += LEASE + 1
-        self.assertEqual(p.join(4, "Other")["role"], "architect")
-        self.assertEqual(p.join(1, "Person-1")["role"], "architect")
+        self.assertEqual(p.join(4, "Other")["roles"], self.cfg["roles"])
+        self.assertEqual(p.join(1, "Person-1")["roles"], self.cfg["roles"])
         p.join(2, "Person-2")
         p.join(3, "Person-3")
-        reviewers = [3]
-        for uid in range(5, 15):
-            if p.join(uid, f"Person-{uid}")["role"] == "reviewer":
-                reviewers.append(uid)
-                break
-        self.assertEqual(len(reviewers), 2)
+        reviewers = [3, 4]
         approval = dict(id=17, user=dict(id=3), commit_id="a"*40, body="checked", submitted=100, state="APPROVED")
         record_review(p, 5, approval)
         record_review(p, 5, dict(approval, user=dict(id=reviewers[1]), submitted=105, id=12))
@@ -264,7 +287,7 @@ class ProjectTest(unittest.TestCase):
             projects.participant(req, "liuxiv", "join")
         req.read_json.return_value = {}
         projects.participant(req, "liuxiv", "join")
-        self.assertEqual(req.send_json.call_args.args[1]["role"], "architect")
+        self.assertEqual(req.send_json.call_args.args[1]["roles"], self.cfg["roles"])
         with self.assertRaises(StoreError):
             projects.participant(req, "goldbach", "join")
 

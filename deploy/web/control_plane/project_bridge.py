@@ -6,7 +6,7 @@ commands for the installation worker, never for the participant-facing API.
 import json
 import re
 
-from .project import first_approval, require
+from .project import first_approval, require, require_approval
 
 
 def register_pull(project, pr, files, spec):
@@ -97,7 +97,7 @@ def issue_status(project, task):
 def next_command(project, number):
     p = project.get("pr", number)
     require(p and p["state"] in ("ci", "verified"), "review_required")
-    require(p["reviews"] and all(r["decision"] == "approve" for r in p["reviews"].values()))
+    require_approval(p)
     data = dict(pr=number, head=p["sha"], project=project.slug, repo=project.config["repository"])
     if p["state"] == "verified":
         return dict(data, action="merge", sha=p["sha"])

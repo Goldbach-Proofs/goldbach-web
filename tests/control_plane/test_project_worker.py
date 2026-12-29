@@ -126,6 +126,46 @@ class WorkerTest(unittest.TestCase):
             with self.assertRaisesRegex(StoreError, "module taken"):
                 self.worker.submit(1, 10)
 
+    def test_two_members_swap_roles_and_cannot_approve_their_own_pr(self):
+        w, api = self.worker, self.api
+        # Both leases predate the end of exclusive roles.
+        with w.transaction() as p:
+            for uid, role in ((1, "architect"), (2, "developer")):
+                p.save("member", uid, dict(p.member(uid), role=role))
+        w.submit(1, 10)
+        api.approve()
+        review = api.reviews[0]
+        review["user"]["id"] = 1
+        w.sync(10)
+        self.assertFalse(api.actions)
+        review["user"]["id"] = 2
+        review["state"] = "COMMENTED"
+        w.sync(10)
+        self.assertFalse(api.actions)
+        review["state"] = "APPROVED"
+        w.sync(10)
+        w.sync(10)
+        self.assertEqual(len(api.issues), 1)
+        with w.transaction() as p:
+            task = p.claim(2, "T000001")
+        api.prepare(11, 2, task["single_file"], {}, "Closes #20")
+        w.submit(2, 11)
+        api.approve()
+        review = api.reviews[0]
+        review["user"]["id"] = 2
+        w.sync(11)
+        self.assertNotIn("check-runs", api.actions)
+        self.assertFalse(api.pr["merged"])
+        review["user"]["id"] = 1
+        w.sync(11)
+        self.assertIn("check-runs", api.actions)
+        self.assertFalse(api.pr["merged"])
+        w.sync(11)
+        w.sync(11)
+        self.assertTrue(api.pr["merged"])
+        with w.transaction() as p:
+            self.assertEqual(sorted(c["uid"] for c in p.rows("credit")), [1, 1, 2, 2])
+
     def test_complete_cycle(self):
         w, api = self.worker, self.api
         with self.assertRaises(StoreError):

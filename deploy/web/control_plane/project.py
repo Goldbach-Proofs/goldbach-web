@@ -95,32 +95,23 @@ class Project:
             (self.slug, kind, str(key), json.dumps(value, ensure_ascii=False)))
         return value
 
-    def member(self, uid, role=None):
+    def member(self, uid):
         m = self.get("member", uid)
         require(m and m["expires"] > self.now, "join_required")
-        require(not role or role == m["role"], "wrong_role")
-        return m
+        # Old leases may still contain a fixed role and contributor directory.
+        return dict(uid=uid, handle=m["handle"], joined=m["joined"], expires=m["expires"], roles=list(GUIDES))
 
     def join(self, uid, handle):
         old = self.get("member", uid)
         if old and old["expires"] > self.now:
-            return old
+            return self.member(uid)
         require(type(uid) is int and uid > 0 and re.fullmatch(r"[A-Za-z0-9-]{1,39}", handle), "github_required")
-        members = self.rows("member")
-        active = [m["role"] for m in members if m["expires"] > self.now]
-        weights = self.config["weights"]
-        role = min(weights, key=lambda r: active.count(r) / weights[r])
-        # An architect with a pending revision must be able to resubmit after expiry.
-        if any(p["author"] == uid and p["kind"] == "proposal" and p["state"] not in ("merged", "closed")
-               for p in self.rows("pr")):
-            role = "architect"
-        # Keep the original developer available for fixes while a PR is outstanding.
         for task in self.rows("task"):
             if task.get("owner") == uid and task["state"] == "claimed" and task.get("delivery"):
-                role = "developer"
                 task["until"] = self.now + LEASE
                 self.save("task", task["id"], task)
-        return self.save("member", uid, dict(uid=uid, handle=handle, role=role, joined=self.now, expires=self.now + LEASE))
+        return self.save("member", uid, dict(uid=uid, handle=handle, roles=list(GUIDES),
+                                             joined=self.now, expires=self.now + LEASE))
 
     def proposal_id(self, uid):
         """Reserve a stable draft number inside the same transaction as work()."""
@@ -140,50 +131,57 @@ class Project:
 
     def work(self, uid):
         m = self.member(uid)
-        role = m["role"]
-        tasks = self.rows("task")
+        tasks, pulls = self.rows("task"), self.rows("pr")
+        proposals = [p for p in pulls if p["kind"] == "proposal" and p["state"] not in ("merged", "closed")]
+        revision = next((p for p in proposals if p["author"] == uid
+                         and p["state"] in ("changes", "outdated", "failed")), None)
+        draft = revision["task"] if revision else self.proposal_id(uid)
+        mine = next((t for t in tasks if t.get("owner") == uid and t["state"] == "claimed"
+                     and t["until"] > self.now), None)
+        ready = [t for t in tasks if self.ready(t)]
+        reviews = sorted((p for p in pulls if p["state"] == "review" and p["author"] != uid
+                          and str(uid) not in p["reviews"]), key=lambda p: (p["registered"], p["number"]))
+        # action is a suggestion for clients that expect a single next step, never a permission.
+        actions = []
+        if revision:
+            actions.append("revise")
+        if mine:
+            actions.append("implement")
+        if reviews:
+            actions.append("review")
+        if ready and not mine:
+            actions.append("claim")
+        if not revision:
+            actions.append("propose")
         result = dict(m, project=self.slug, phase=self.config["phase"],
                       repository=self.config["repository"], root=self.config["root"],
                       module_index=[dict(id=t["id"], module=t["module"], goal=t["goal"], imports=imports(t))
                                     for t in tasks if t["state"] == "done"],
-                      instructions=dict(zip(("zh", "en"), GUIDES[role])))
-        if role != "reviewer":
-            result["submit_after_each_push"] = f"goldbach-cli project submit {self.slug} <PR_NUMBER>"
-            result["pulls"] = [dict(pr=p["number"], state=p["state"], head=p["sha"])
-                               for p in self.rows("pr") if p["author"] == uid and p["state"] != "merged"]
-        if role == "architect":
-            proposals = [r for r in self.rows("pr") if r["kind"] == "proposal"
-                         and r["state"] not in ("merged", "closed")]
-            mine = next((r for r in proposals if r["author"] == uid
-                         and r["state"] in ("changes", "outdated", "failed")), None)
-            task = mine["task"] if mine else self.proposal_id(uid)
-            result.update(action="revise" if mine else "propose", papers=self.config["papers"],
-                          path=f"research/projects/{self.slug}/tasks/{task}.json",
-                          template=mine["spec"] if mine else dict(kind="proposal", id=task,
-                                        source=self.config["papers"][0]["url"], location="",
-                                        module="", goal="", dependencies=[], acceptance=""),
-                          pending=[dict(id=r["task"], module=r["spec"]["module"], goal=r["spec"]["goal"], pr=r["number"],
-                                        state=r["state"]) for r in proposals],
-                          existing=[dict(id=t["id"], module=t["module"], goal=t["goal"], state=t["state"],
-                                         dependencies=t["dependencies"], issue=t["issue"]) for t in tasks])
-            if mine:
-                result["revise_pr"] = mine["number"]
-        elif role == "developer":
-            mine = next((t for t in tasks if t.get("owner") == uid and t["state"] == "claimed"
-                         and t["until"] > self.now), None)
-            available = [t for t in tasks if self.ready(t)]
-            result.update(action="implement" if mine else ("claim" if available else "wait"),
-                          task=mine, ready=available[:20])
-            if mine:
-                result["dependency_imports"] = [line for d in mine["dependencies"]
-                                                for line in imports(self.get("task", d))]
-                result["required_pr_body"] = f"Closes #{mine['issue']}"
-        else:
-            pending = [p for p in self.rows("pr") if p["state"] == "review" and p["author"] != uid
-                       and str(uid) not in p["reviews"]]
-            result.update(action="review" if pending else "wait", pr=pending[0] if pending else None)
-            if pending and pending[0]["kind"] == "implementation":
-                result["approved_task"] = self.get("task", pending[0]["task"])
+                      instructions={lang: "\n".join(role+" · "+pair[i] for role, pair in GUIDES.items())
+                                    for i, lang in enumerate(("zh", "en"))},
+                      actions=actions, action=actions[0], papers=self.config["papers"],
+                      submit_after_each_push=f"goldbach-cli project submit {self.slug} <PR_NUMBER>",
+                      pulls=[dict(pr=p["number"], state=p["state"], head=p["sha"])
+                             for p in pulls if p["author"] == uid and p["state"] != "merged"],
+                      path=f"research/projects/{self.slug}/tasks/{draft}.json",
+                      template=revision["spec"] if revision else dict(kind="proposal", id=draft,
+                                    source=self.config["papers"][0]["url"], location="",
+                                    module="", goal="", dependencies=[], acceptance=""),
+                      pending=[dict(id=p["task"], module=p["spec"]["module"], goal=p["spec"]["goal"],
+                                    pr=p["number"], state=p["state"]) for p in proposals],
+                      existing=[dict(id=t["id"], module=t["module"], goal=t["goal"], state=t["state"],
+                                     dependencies=t["dependencies"], issue=t["issue"]) for t in tasks],
+                      task=mine, ready=ready[:20],
+                      review_queue=[dict(pr=p["number"], kind=p["kind"], task=p["task"], head=p["sha"])
+                                    for p in reviews],
+                      pr=reviews[0] if reviews else None)
+        if revision:
+            result["revise_pr"] = revision["number"]
+        if mine:
+            result["dependency_imports"] = [line for d in mine["dependencies"] for line in imports(self.get("task", d))]
+            result["required_pr_body"] = f"Closes #{mine['issue']}"
+        if reviews and reviews[0]["kind"] == "implementation":
+            result["approved_task"] = self.get("task", reviews[0]["task"])
         return result
 
     def ready(self, t):
@@ -193,7 +191,7 @@ class Project:
             self.get("task", dep)["state"] == "done" for dep in t["dependencies"])
 
     def claim(self, uid, task):
-        m = self.member(uid, "developer")
+        m = self.member(uid)
         t = self.get("task", task)
         require(t and self.ready(t), "not_ready")
         require(not any(x.get("owner") == uid and x["state"] == "claimed" and
@@ -226,7 +224,7 @@ class Project:
             require(old["state"] not in ("closed", "merged") and sha not in old["history"], "stale_revision")
         t = self.get("task", task)
         if kind == "proposal":
-            self.member(uid, "architect")
+            self.member(uid)
             require(self.get("reserved", task) in (None, uid), "reserved_proposal")
             require(not t and files == [f"research/projects/{self.slug}/tasks/{task}.json"])
             require(spec.get("source") in [p["url"] for p in self.config["papers"]])
@@ -244,7 +242,7 @@ class Project:
             if self.get("draft", uid) == task:
                 self.save("draft", uid, None)
         else:
-            self.member(uid, "developer")
+            self.member(uid)
             require(t and t["state"] == "claimed" and t["owner"] == uid and t["until"] > self.now)
             require(t.get("delivery", number) == number and spec.get("revision") == t["revision"])
             require(files == [t["single_file"]] or files and all(re.fullmatch(re.escape(t["directory"]) + r"(?:[A-Za-z][A-Za-z0-9_]*/)*"
@@ -259,7 +257,7 @@ class Project:
         p = self.get("pr", number)
         require(p and p["sha"] == sha and p["state"] in ("review", "changes", "ci", "verified"), "stale_revision")
         require(uid != p["author"], "self_review")
-        self.member(uid, "reviewer")
+        self.member(uid)
         require(decision in ("approve", "changes") and isinstance(evidence, str) and evidence.strip())
         p["reviews"][str(uid)] = dict(decision=decision, evidence=evidence)
         blocked = any(r["decision"] == "changes" for r in p["reviews"].values())
@@ -269,6 +267,7 @@ class Project:
     def verify(self, number, sha, success):
         p = self.get("pr", number)
         require(p and p["sha"] == sha and p["state"] == "ci" and type(success) is bool)
+        require_approval(p)
         p["state"] = "verified" if success else "failed"
         return self.save("pr", number, p)
 
@@ -279,6 +278,7 @@ class Project:
         require(p and p["sha"] == sha and p["state"] in ("verified", "merged"))
         if p["state"] == "merged":
             return p
+        require_approval(p)
         if p["kind"] == "proposal":
             require(type(issue) is int and issue > 0)
             t = {k: p["spec"][k] for k in ("id", "source", "location", "module", "goal", "dependencies", "acceptance")}
@@ -309,6 +309,12 @@ class Project:
         reason = f"project:{self.slug}:{role}:{self.config['repository']}#{pr['number']}@{pr['sha']}"
         insert_point_adjustment(self.db, dict(desk=self.slug, gap=pr["task"]),
                                 member["handle"], uid, 1, reason, None, self.now)
+
+
+def require_approval(pr):
+    # The review set is cleared on every new PR head.
+    require(pr["reviews"] and str(pr["author"]) not in pr["reviews"]
+            and all(r["decision"] == "approve" for r in pr["reviews"].values()), "review_required")
 
 
 def first_approval(pr):
