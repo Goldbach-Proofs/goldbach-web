@@ -669,6 +669,9 @@ class CiV4Dispatcher:
         self._gc_lock = threading.Lock()
         self._gc_running = False
         self._gc_thread: threading.Thread | None = None
+        self._reconcile_lock = threading.Lock()
+        self._reconcile_running = False
+        self._reconcile_thread: threading.Thread | None = None
         self._reconcile_cooldown: dict[str, float] = {}
         self._next_reconcile_at = (
             time.monotonic() + min(15.0, self.reconcile_interval_s)
@@ -697,6 +700,11 @@ class CiV4Dispatcher:
             gc_thread = self._gc_thread
         if gc_thread is not None and gc_thread.is_alive() and gc_thread is not threading.current_thread():
             gc_thread.join(timeout=timeout)
+        with self._reconcile_lock:
+            reconcile_thread = self._reconcile_thread
+        if (reconcile_thread is not None and reconcile_thread.is_alive()
+                and reconcile_thread is not threading.current_thread()):
+            reconcile_thread.join(timeout=timeout)
 
     def wake(self) -> None:
         self._wake.set()
@@ -769,15 +777,7 @@ class CiV4Dispatcher:
                 and self.reconcile_interval_s > 0
                 and time.monotonic() >= self._next_reconcile_at
             ):
-                try:
-                    stats = self.reconcile_stale_once()
-                    if stats.get("reconciled", 0) > 0 or stats.get("checked", 0) >= DEFAULT_RECONCILE_BATCH_LIMIT:
-                        self._next_reconcile_at = time.monotonic() + min(5.0, self.reconcile_interval_s)
-                    else:
-                        self._next_reconcile_at = time.monotonic() + self.reconcile_interval_s
-                except Exception:
-                    LOG.exception("CI v4 stale-job reconciler error")
-                    self._next_reconcile_at = time.monotonic() + self.reconcile_interval_s
+                self._start_reconcile_async()
             if (
                 not self._stop.is_set()
                 and self.submission_gc_interval_s > 0
@@ -786,6 +786,42 @@ class CiV4Dispatcher:
                 self._start_submission_gc_async()
             if not self._stop.is_set():
                 self._wake.wait(timeout=self.poll_interval_s)
+
+    def _start_reconcile_async(self) -> None:
+        """Poll stale CI jobs on their own thread so reconciliation cannot stall dispatch."""
+        def _do_reconcile() -> None:
+            next_delay = self.reconcile_interval_s
+            try:
+                stats = self.reconcile_stale_once()
+                if stats.get("reconciled", 0) > 0 or stats.get("checked", 0) >= DEFAULT_RECONCILE_BATCH_LIMIT:
+                    next_delay = min(5.0, self.reconcile_interval_s)
+            except Exception:
+                LOG.exception("CI v4 stale-job reconciler error")
+            finally:
+                with self._reconcile_lock:
+                    self._reconcile_running = False
+                    if self._reconcile_thread is threading.current_thread():
+                        self._reconcile_thread = None
+                    if self.reconcile_interval_s > 0 and not self._stop.is_set():
+                        self._next_reconcile_at = time.monotonic() + next_delay
+
+        with self._reconcile_lock:
+            if self._stop.is_set() or self._reconcile_running:
+                return
+            prev_next = self._next_reconcile_at
+            self._reconcile_running = True
+            self._next_reconcile_at = float("inf")
+            reconcile_thread = threading.Thread(target=_do_reconcile, name="ci-v4-reconciler", daemon=True)
+            self._reconcile_thread = reconcile_thread
+        try:
+            reconcile_thread.start()
+        except BaseException:
+            with self._reconcile_lock:
+                self._reconcile_running = False
+                if self._reconcile_thread is reconcile_thread:
+                    self._reconcile_thread = None
+                self._next_reconcile_at = prev_next
+            raise
 
     def _start_submission_gc_async(self) -> None:
         """Run filesystem submission GC in a separate daemon thread so it never stalls CI dispatch."""
