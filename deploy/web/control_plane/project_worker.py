@@ -141,8 +141,25 @@ class Worker:
                 # Recheck failed legacy runs once on the native verifier.
                 p["state"] = "ci"
                 project.save("pr", n, p)
-            if p["state"] in ("failed", "outdated"):
+            rejected = project.get("dispatch", n) if p["state"] == "failed" else None
+            if p["state"] == "outdated":
                 return
+        if p["state"] == "failed":
+            if not (rejected and rejected.get("error") == "precompiled_policy_violation"
+                    and rejected.get("head") == head and not rejected.get("compiler_retry")
+                    and not rejected.get("checked_rejection")):
+                return
+            checked = project_ci.inspect(self.ci, rejected)
+            with self.transaction() as project:
+                require(project.get("pr", n) == p and project.get("dispatch", n) == rejected, "stale_revision")
+                if not checked.get("compiler_retry"):
+                    project.save("dispatch", n, dict(rejected, checked_rejection=True))
+                    return
+                p.pop("reason", None)
+                p["state"] = "ci"
+                project.save("pr", n, p)
+                project.save("dispatch", n, checked)
+            # Continue through the ordinary current-head and review checks.
         if pr["merged"]:
             return self.finish(pr)
         reviews = api(f"pulls/{n}/reviews?per_page=100")
@@ -218,6 +235,8 @@ class Worker:
                 return
             attempt = receipt.get("attempt", 0) + 1 if same else 1
             result = project_ci.submit(self.ci, api, self.cfg, self.slug, pr, p, cmd, base, attempt)
+            if same and receipt.get("compiler_retry"):
+                result["compiler_retry"] = True
         with self.transaction() as project:
             require(project.get("pr", n) == p and project.get("dispatch", n) == receipt, "stale_revision")
             if result.get("retry"):
@@ -225,6 +244,8 @@ class Worker:
                               retry_after=project.now + min(1800, 60 * 2**min(5, result["attempt"] - 1)))
             elif result.get("error"):
                 p["reason"] = result["error"]
+                if type(result.get("line")) is int:
+                    p["source_line"] = result["line"]
                 project.save("pr", n, p)
                 project.verify(n, head, False)
             elif result.get("phase") == "accepted" and result.get("base"):

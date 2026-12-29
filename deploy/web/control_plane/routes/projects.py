@@ -45,6 +45,8 @@ def progress(store, slug, now):
             row.update(pr=pr["number"], kind=pr["kind"], state=pr["state"])
             if pr.get("reason"):
                 row["reason"] = pr["reason"]
+                if pr.get("source_line"):
+                    row["source_line"] = pr["source_line"]
         proposal = all_prs.get(row.get("proposal")) or (pr if not task else None)
         if proposal:
             row["architect"] = handles.get(proposal["author"])
