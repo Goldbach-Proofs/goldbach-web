@@ -161,6 +161,7 @@ class ControlPlane:
         return list(res.get("cancelled_job_ids") or ())
 
     _CI_LOG_SUCCESS_CACHE_S = 3.0
+    _CI_LOG_TERMINAL_SUCCESS_CACHE_S = 300.0
     _CI_LOG_EMPTY_CACHE_S = 2.0
     _CI_LOG_FAILURE_CACHE_S = 12.0
     _CI_LOG_CACHE_MAX_ENTRIES = 512
@@ -178,9 +179,9 @@ class ControlPlane:
             for k in stale_keys:
                 cache.pop(k, None)
 
-    def _fetch_log_tail_cached(self, job_id: str, max_bytes: int) -> dict[str, Any] | None:
+    def _fetch_log_tail_cached(self, job_id: str, max_bytes: int, *, terminal: bool = False) -> dict[str, Any] | None:
         client = self.ci_v4_dispatcher.client
-        key = (job_id, int(max_bytes))
+        key = (job_id, int(max_bytes), "terminal" if terminal else "active")
         started_at = time.monotonic()
         with self._ci_log_cache_lock:
             entry = self._ci_log_cache.get(key)
@@ -192,7 +193,7 @@ class ControlPlane:
             log_data = client.fetch_job_log_tail(job_id, max_bytes=max_bytes)
             outcome = "ok" if log_data else ("error" if client.token else "unconfigured")
         if outcome == "ok" and log_data:
-            ttl = self._CI_LOG_SUCCESS_CACHE_S
+            ttl = self._CI_LOG_TERMINAL_SUCCESS_CACHE_S if terminal else self._CI_LOG_SUCCESS_CACHE_S
         elif outcome == "empty":
             ttl = self._CI_LOG_EMPTY_CACHE_S
         elif outcome == "error" and client.token:
@@ -250,8 +251,8 @@ class ControlPlane:
             return out
         job_state = job_info.get("state")
         is_terminal_job = bool(job_state) and str(job_state) not in self._CI_LOG_ACTIVE_JOB_STATES
-        if use_cache and not is_terminal_job:
-            log_data = self._fetch_log_tail_cached(str(job_info["id"]), max_bytes)
+        if use_cache:
+            log_data = self._fetch_log_tail_cached(str(job_info["id"]), max_bytes, terminal=is_terminal_job)
         else:
             log_data = self.ci_v4_dispatcher.client.fetch_job_log_tail(str(job_info["id"]), max_bytes=max_bytes)
         if log_data:
@@ -418,7 +419,8 @@ class ControlPlane:
         """Authenticate GET/HEAD /api/v1/tasks via Bearer/X-Goldbach-Token or X-Goldbach-Auth contributor pass."""
         bearer = self._bearer_token(handler)
         if bearer:
-            return self.store.authenticate_token(bearer)
+            auth_fn = getattr(self.store, "authenticate_token_read_only", self.store.authenticate_token)
+            return auth_fn(bearer)
 
         contrib_header = (handler.headers.get("X-Goldbach-Auth") or "").strip()
         if contrib_header:

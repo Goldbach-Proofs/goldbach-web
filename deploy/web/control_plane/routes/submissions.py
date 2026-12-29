@@ -27,7 +27,14 @@ def list_submissions(req: Request) -> None:
 def get_submission(req: Request, submission_id: str) -> None:
     sub = req.store.get_submission(submission_id, viewer=req.optional_auth())
     if "files" in sub:
-        sub.update(req.plane.fetch_ci_v4_log_fields(submission_id=submission_id, include_stage=False))
+        is_terminal = str(sub.get("state") or "") not in ("queued", "running")
+        sub.update(
+            req.plane.fetch_ci_v4_log_fields(
+                submission_id=submission_id,
+                include_stage=False,
+                use_cache=is_terminal,
+            )
+        )
     req.send_json(200, sub)
 
 

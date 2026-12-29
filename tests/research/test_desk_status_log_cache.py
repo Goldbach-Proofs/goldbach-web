@@ -135,6 +135,32 @@ class DeskStatusLogCacheTests(unittest.TestCase):
         self.assertEqual(final.get("ci_log"), "lean error: unknown identifier")
         self.assertEqual(self.fetch.call_count, 2)
 
+        # Subsequent terminal polls reuse the immutable final log for 300s without hitting CI again.
+        self.now[0] += 120.0
+        cached_final = self.call()
+        self.assertEqual(cached_final.get("ci_log"), "lean error: unknown identifier")
+        self.assertEqual(self.fetch.call_count, 2)
+
+        # After 300s TTL expires (or webhook invalidation), terminal log refreshes cleanly.
+        self.now[0] += 181.0
+        self.call()
+        self.assertEqual(self.fetch.call_count, 3)
+
+    def test_terminal_empty_log_uses_short_ttl_not_terminal_300s_ttl(self):
+        client = ci_v4.CiV4Client(base_url="https://ci.invalid", token="ci-token")
+        self.cp.ci_v4_dispatcher = SimpleNamespace(client=client)
+        self.enterContext(patch.object(ci_v4, "time", SimpleNamespace(monotonic=lambda: self.now[0])))
+        self.store.get_ci_v4_job_for_desk_submission.return_value = {
+            "id": "job-1", "state": "completed", "stage": "rejected", "ci_v4_dispatched_at": 1,
+        }
+        with patch.object(client, "get_job_log", return_value=(200, {"job_id": "job-1", "total_bytes": 0, "content": ""})) as fetch:
+            self.assertNotIn("ci_log", self.call())
+            self.assertNotIn("ci_log", self.call())
+            self.assertEqual(fetch.call_count, 1)
+            self.now[0] += 2.1
+            self.call()
+            self.assertEqual(fetch.call_count, 2)
+
     def test_webhook_event_invalidates_ci_log_cache(self):
         self.fetch.return_value = None
         self.call()
@@ -198,11 +224,11 @@ class DeskStatusLogCacheTests(unittest.TestCase):
                 "id": "job-fresh", "state": "running", "stage": "compiling", "ci_v4_dispatched_at": 1,
             }
             self.call()
-            self.assertEqual(list(self.cp._ci_log_cache.keys()), [("job-fresh", ci_v4.DEFAULT_LOG_TAIL_BYTES)])
+            self.assertEqual(list(self.cp._ci_log_cache.keys()), [("job-fresh", ci_v4.DEFAULT_LOG_TAIL_BYTES, "active")])
         finally:
             self.assertEqual(orig_max, 512)
 
-    def test_desk_status_handler_bypasses_cache_for_terminal_state(self):
+    def test_desk_status_handler_uses_cache_for_active_and_terminal_states(self):
         seen_use_cache = []
 
         class FakeHandler(handler_post.PostRoutesMixin):
@@ -224,11 +250,11 @@ class DeskStatusLogCacheTests(unittest.TestCase):
             def reply(self, status, body, *args, **kwargs):
                 self.replies.append((status, body))
 
-        for state, expected_use_cache in (("checking", True), ("rejected", False), ("accepted", False)):
+        for state in ("checking", "rejected", "accepted"):
             h = FakeHandler(state)
             desk = SimpleNamespace(dispatch=lambda *a, **kw: (200, {"state": state, "submission_id": "sub-1"}))
             h.desk_post(desk, "/api/desk/status", "goldbach")
-            self.assertEqual(seen_use_cache[-1], expected_use_cache)
+            self.assertTrue(seen_use_cache[-1])
 
 
 if __name__ == "__main__":

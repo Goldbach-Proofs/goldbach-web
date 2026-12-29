@@ -63,6 +63,8 @@ PRECOMPILED_ARTIFACT_SUFFIXES: tuple[str, ...] = (".olean.server", ".olean.priva
 DEFAULT_FAILED_SUBMISSION_GC_RETENTION_SECONDS = 86400
 LECK_RETENTION_SECONDS = 30 * 86400
 LECK_MAX_EVENT_BYTES = 512 * 1024 * 1024
+LECK_BUDGET_CACHE_TTL_S = 60.0
+BATTLE_TOPOLOGY_PG_TTL_S = 10.0
 TERMINAL_FAILED_SUBMISSION_STATES = frozenset({"rejected", "superseded", "cancelled", "error"})
 
 DEFAULT_DESKS = (
@@ -131,7 +133,11 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._pending_counts_cache: tuple[float, int, dict[str, dict[str, int]]] | None = None
         self._overview_cache: dict[str, tuple[float, tuple, dict[str, Any]]] = {}
         self._battle_topology_lock = threading.Lock()
-        self._battle_topology_cache: dict[str, tuple[tuple, tuple]] = {}
+        self._battle_topology_cache: dict[str, tuple] = {}
+        self._battle_topology_pg_ttl_s: float = BATTLE_TOPOLOGY_PG_TTL_S
+        self._leck_bytes_lock = threading.Lock()
+        self._leck_bytes_cache: tuple[float, tuple[int, int] | None, int] | None = None
+        self._leck_table_ready: bool = False
         self._scoring_cache_lock = threading.Lock()
         self._scoring_tiers_cache: tuple[float, dict[str, Any], dict[str, Any]] | None = None
         self._cp_points_cache: dict[str, tuple[float, int]] = {}
@@ -250,6 +256,29 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     stack.enter_context(self._lock)
                     db = self._conn
                 yield db
+
+    @contextmanager
+    def _pg_pooled_write_conn(self):
+        """Open a pooled autocommit PostgreSQL connection for independent single-table writes.
+
+        Never acquires PlatformStore._lock or the schema-wide pg_advisory_xact_lock,
+        while still validating core_authority and workspace identity and firing
+        PostgreSQL core_writer_guard triggers on write statements.
+        """
+        core = getattr(self, "three_db_lifecycle", None)
+        if core is None or getattr(self._conn, "pg", None) is None:
+            raise RuntimeError("Pooled PostgreSQL write connection unavailable")
+        from ..core_postgres import connect as pg_connect
+
+        db = pg_connect(core.core_path, read_only=False, pooled=True)
+        if db is None:
+            raise RuntimeError("PostgreSQL workspace binding disappeared")
+        try:
+            if (db.schema, db.workspace) != (self._conn.schema, self._conn.workspace):
+                raise ValueError("PostgreSQL writer and platform workspace disagree")
+            yield db
+        finally:
+            db.close()
 
     @contextmanager
     def _tx(self, *, after_commit=None, changed: Callable[[], bool] | None = None) -> Iterator[None]:
@@ -2289,6 +2318,56 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             self.prune_submission_precompiled(str(job["target_id"]))
         return outcome
 
+    def _leck_sqlite_version_token(self, db: Any) -> tuple[int, int] | None:
+        if getattr(db, "pg", None) is not None:
+            return None
+        try:
+            ver = int(db.execute("PRAGMA data_version").fetchone()[0])
+            changes = int(getattr(db, "total_changes", 0) or 0)
+            return (ver, changes)
+        except (IndexError, TypeError, ValueError, sqlite3.Error):
+            return None
+
+    def _leck_used_bytes(self, db: Any, *, force_refresh: bool = False) -> int:
+        is_pg = getattr(db, "pg", None) is not None
+        now_mono = time.monotonic()
+        sqlite_tok = None if is_pg else self._leck_sqlite_version_token(db)
+        if not force_refresh:
+            with self._leck_bytes_lock:
+                entry = self._leck_bytes_cache
+                if entry is not None:
+                    cached_at, cached_tok, cached_bytes = entry
+                    if is_pg:
+                        if now_mono - cached_at < LECK_BUDGET_CACHE_TTL_S:
+                            return cached_bytes
+                    elif sqlite_tok is not None and cached_tok == sqlite_tok:
+                        return cached_bytes
+        size = "octet_length" if is_pg else "length"
+        used = int(
+            db.execute(f"SELECT COALESCE(SUM({size}(call_json)), 0) FROM leck_observation_events").fetchone()[0] or 0
+        )
+        with self._leck_bytes_lock:
+            self._leck_bytes_cache = (time.monotonic(), sqlite_tok, used)
+        return used
+
+    def _leck_record_inserted_bytes(self, db: Any, delta: int) -> None:
+        is_pg = getattr(db, "pg", None) is not None
+        sqlite_tok = None if is_pg else self._leck_sqlite_version_token(db)
+        with self._leck_bytes_lock:
+            entry = self._leck_bytes_cache
+            if entry is not None:
+                cached_at, _cached_tok, cached_bytes = entry
+                self._leck_bytes_cache = (cached_at, sqlite_tok, cached_bytes + delta)
+
+    def _leck_ensure_table_ready(self, db: Any) -> None:
+        if self._leck_table_ready:
+            return
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='leck_observation_events'"
+        ).fetchone():
+            raise StoreError("observation_unavailable", "Leck observation core migration required", status=503)
+        self._leck_table_ready = True
+
     def record_leck_observation(self, payload: dict[str, Any]) -> dict[str, Any]:
         encoded = validate_event(payload)
         if encoded is None:
@@ -2297,14 +2376,63 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         if not isinstance(job_id, str) or not 0 < len(job_id) <= 128:
             raise StoreError("invalid_webhook", "invalid Leck observation job")
         now = int(time.time())
+        encoded_len = len(encoded)
+        # On PostgreSQL, leck_observation_events is an independent append-only audit
+        # stream guarded by PRIMARY KEY (event_id) + core_writer_guard trigger. Run
+        # it on a pooled autocommit connection so shadow observation traffic never
+        # contends on PlatformStore._lock or the schema-wide advisory write lock.
+        can_pg_unlocked = (
+            getattr(self._conn, "pg", None) is not None
+            and getattr(self, "three_db_lifecycle", None) is not None
+            and getattr(self, "_tx_thread", None) != threading.get_ident()
+        )
+        if can_pg_unlocked:
+            with self._pg_pooled_write_conn() as db:
+                job = db.execute("SELECT kind, target_id FROM jobs WHERE id=?", (job_id,)).fetchone()
+                if not job or job["kind"] != "verify" or not job["target_id"]:
+                    raise StoreError("unknown_job", "unknown Leck observation job", status=404)
+                self._leck_ensure_table_ready(db)
+                existing = db.execute(
+                    "SELECT job_id, attempt, call_json FROM leck_observation_events WHERE event_id=?",
+                    (payload["event_id"],),
+                ).fetchone()
+                if existing:
+                    if (existing["job_id"], existing["attempt"], existing["call_json"]) != (
+                        job_id, payload["attempt"], encoded
+                    ):
+                        raise StoreError("observation_conflict", "Leck event key reused", status=409)
+                    return {"ok": True}
+                used = self._leck_used_bytes(db)
+                if used + encoded_len > LECK_MAX_EVENT_BYTES:
+                    used = self._leck_used_bytes(db, force_refresh=True)
+                    if used + encoded_len > LECK_MAX_EVENT_BYTES:
+                        LOG.warning("Leck observation storage budget exhausted")
+                        raise StoreError("observation_budget", "Leck observation storage budget exhausted", status=503)
+                cur = db.execute(
+                    "INSERT INTO leck_observation_events(event_id, job_id, revision_id, attempt, event_kind, received_at, call_json) "
+                    "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING",
+                    (payload["event_id"], job_id, job["target_id"], payload["attempt"], payload["kind"], now, encoded),
+                )
+                if cur.rowcount == 0:
+                    existing = db.execute(
+                        "SELECT job_id, attempt, call_json FROM leck_observation_events WHERE event_id=?",
+                        (payload["event_id"],),
+                    ).fetchone()
+                    if existing and (existing["job_id"], existing["attempt"], existing["call_json"]) != (
+                        job_id, payload["attempt"], encoded
+                    ):
+                        raise StoreError("observation_conflict", "Leck event key reused", status=409)
+                    return {"ok": True}
+                self._leck_record_inserted_bytes(db, encoded_len)
+            return {"ok": True}
+
         # Only the audit stream changes. Rebuilding scoring, task and queue
         # caches for every Leck call makes unrelated readers compete with CI.
         with self._tx(changed=lambda: False):
             job = self._conn.execute("SELECT kind, target_id FROM jobs WHERE id=?", (job_id,)).fetchone()
             if not job or job["kind"] != "verify" or not job["target_id"]:
                 raise StoreError("unknown_job", "unknown Leck observation job", status=404)
-            if not self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leck_observation_events'").fetchone():
-                raise StoreError("observation_unavailable", "Leck observation core migration required", status=503)
+            self._leck_ensure_table_ready(self._conn)
             existing = self._conn.execute(
                 "SELECT job_id, attempt, call_json FROM leck_observation_events WHERE event_id=?", (payload["event_id"],),
             ).fetchone()
@@ -2312,20 +2440,19 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 if (existing["job_id"], existing["attempt"], existing["call_json"]) != (job_id, payload["attempt"], encoded):
                     raise StoreError("observation_conflict", "Leck event key reused", status=409)
                 return {"ok": True}
-            # validate_event serializes ASCII JSON. PostgreSQL can read byte
-            # lengths from TOAST metadata without decompressing every report.
-            size = "octet_length" if getattr(self._conn, "pg", None) is not None else "length"
-            used = self._conn.execute(
-                f"SELECT COALESCE(SUM({size}(call_json)), 0) FROM leck_observation_events"
-            ).fetchone()[0]
-            if used + len(encoded) > LECK_MAX_EVENT_BYTES:
-                LOG.warning("Leck observation storage budget exhausted")
-                raise StoreError("observation_budget", "Leck observation storage budget exhausted", status=503)
-            self._conn.execute(
+            used = self._leck_used_bytes(self._conn)
+            if used + encoded_len > LECK_MAX_EVENT_BYTES:
+                used = self._leck_used_bytes(self._conn, force_refresh=True)
+                if used + encoded_len > LECK_MAX_EVENT_BYTES:
+                    LOG.warning("Leck observation storage budget exhausted")
+                    raise StoreError("observation_budget", "Leck observation storage budget exhausted", status=503)
+            cur = self._conn.execute(
                 "INSERT INTO leck_observation_events(event_id, job_id, revision_id, attempt, event_kind, received_at, call_json) "
                 "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING",
                 (payload["event_id"], job_id, job["target_id"], payload["attempt"], payload["kind"], now, encoded),
             )
+            if cur.rowcount:
+                self._leck_record_inserted_bytes(self._conn, encoded_len)
         return {"ok": True}
 
     def prune_leck_observations(self) -> None:
@@ -2333,6 +2460,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         with self._tx():
             if self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leck_observation_events'").fetchone():
                 self._conn.execute("DELETE FROM leck_observation_events WHERE received_at < ?", (cutoff,))
+                with self._leck_bytes_lock:
+                    self._leck_bytes_cache = None
             if isinstance(self._conn, sqlite3.Connection):
                 remove = "json_remove(result_json, '$._leck_audit.checker')"
                 exists = "json_type(result_json, '$._leck_audit.checker') IS NOT NULL"
