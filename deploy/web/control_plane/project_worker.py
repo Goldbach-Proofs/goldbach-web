@@ -12,7 +12,7 @@ from .errors import StoreError
 from .project import Project, require
 from .project_bridge import (register_pull, record_review, next_command, mark_verified, task_issue,
                              issue_status, validate_body)
-from .project_github import GitHub, compatible_base, snapshot
+from .project_github import GitHub, check_available, compatible_base, snapshot
 
 LOG = logging.getLogger(__name__)
 
@@ -40,7 +40,8 @@ class Worker:
         with self.transaction() as project:
             if spec is None:
                 task = next((t for t in project.rows("task") if t.get("owner") == uid
-                             and t["state"] == "claimed" and files[0]["filename"].startswith(t["directory"])), None)
+                             and t["state"] == "claimed" and (files[0]["filename"] == t["single_file"]
+                             or files[0]["filename"].startswith(t["directory"]))), None)
                 require(task, "claim_required")
                 spec = dict(kind="implementation", id=task["id"], revision=task["revision"])
             p = register_pull(project, pr, files, spec)
@@ -215,6 +216,8 @@ class Worker:
                 project.verify(n, head, True)
                 return
         if cmd["action"] == "merge":
+            if p["kind"] == "proposal":
+                check_available(api, base, self.cfg["root"], p["spec"]["module"])
             eligible = p["kind"] == "proposal" or (receipt and receipt["head"] == head
                        and compatible_base(api, receipt["base"], base, self.cfg["root"]))
             with self.transaction() as project:

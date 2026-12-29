@@ -21,7 +21,7 @@ class ProjectTest(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.cfg = PROJECTS["liuxiv"]
         self.p = Project(self.store._conn, "liuxiv", self.cfg, 100)
-        self.spec = dict(kind="proposal", id="T000001", dependencies=[], goal="prove", location="25.1",
+        self.spec = dict(kind="proposal", id="T000001", module="GlobalFunctionField", dependencies=[], goal="prove", location="25.1",
                          source=self.cfg["papers"][0]["url"], acceptance="all cases")
         self.path = ["research/projects/liuxiv/tasks/T000001.json"]
 
@@ -42,6 +42,55 @@ class ProjectTest(unittest.TestCase):
         p.merged(5, "a"*40, 7)
         self.assertEqual(p.work(2)["action"], "claim")
 
+    def test_names_are_scoped_and_reserved_across_reviews(self):
+        self.roles()
+        p = self.p
+        for name in (None, 1, "", "main", "Module1", "S000001", "Test", "X/Y", "X.lean", "../Field", "Contributors"):
+            with self.subTest(name=name), self.assertRaisesRegex(StoreError, "invalid module"):
+                p.register(5, "a"*40, 1, self.path, dict(self.spec, module=name))
+        p.register(5, "a"*40, 1, self.path, self.spec)
+        for merged in (False, True):
+            if merged:
+                p.review(5, "a"*40, 3, "approve", "source")
+                p.verify(5, "a"*40, True)
+                p.merged(5, "a"*40, 7)
+            with self.assertRaisesRegex(StoreError, "module taken"):
+                p.register(6, "b"*40, 1, [self.path[0].replace("T000001", "T000002")],
+                           dict(self.spec, id="T000002", module="GlobalFunctionfield"))
+        other = Project(self.store._conn, "other", dict(self.cfg, root="lean/Conjectures/Other"), 100)
+        other.join(1, "Author")
+        other.register(7, "c"*40, 1, [self.path[0].replace("liuxiv", "other")], self.spec)
+
+    def test_flat_module_and_imports(self):
+        self.publish()
+        p = self.p
+        t = p.claim(2, "T000001")
+        stem = "lean/Conjectures/Liuxiv/GlobalFunctionField"
+        self.assertEqual(t["single_file"], stem+".lean")
+        self.assertEqual(t["directory"], stem+"/")
+        spec = dict(kind="implementation", id=t["id"], revision=t["revision"])
+        for files in ([stem+".lean", stem+"/Extra.lean"], [stem+"Extra.lean"],
+                      [stem+"/../Old.lean"], [stem.replace("Global", "User/Global")+".lean"]):
+            with self.assertRaisesRegex(StoreError, "invalid path"):
+                p.register(8, "b"*40, 2, files, spec)
+        p.register(8, "b"*40, 2, [stem+".lean"], spec)
+        self.assertEqual(p.work(1)["module_index"], [])
+        self.assertNotIn("imports", projects.progress(self.store, p.slug, 100)[0])
+        p.review(8, "b"*40, 3, "approve", "verified")
+        p.verify(8, "b"*40, True)
+        p.merged(8, "b"*40, 7)
+        expected = ["import Conjectures.Liuxiv.GlobalFunctionField"]
+        for uid in (1, 2, 3):
+            self.assertEqual(p.work(uid)["module_index"][0]["imports"], expected)
+        self.assertEqual(projects.progress(self.store, p.slug, 100)[0]["imports"], expected)
+        p.register(9, "c"*40, 1, [self.path[0].replace("T000001", "T000002")],
+                   dict(self.spec, id="T000002", module="Adeles", dependencies=["T000001"]))
+        p.review(9, "c"*40, 3, "approve", "checked")
+        p.verify(9, "c"*40, True)
+        p.merged(9, "c"*40, 10)
+        p.claim(2, "T000002")
+        self.assertEqual(p.work(2)["dependency_imports"], expected)
+
     def test_full_cycle(self):
         self.publish()
         p = self.p
@@ -52,7 +101,7 @@ class ProjectTest(unittest.TestCase):
         for bad in ("../Test.lean", "A.txt", "File.lean/B.lean", "A.lean/../B.lean"):
             with self.assertRaises(StoreError):
                 p.register(8, "b"*40, 2, [t["directory"]+bad], spec)
-        files = [t["directory"] + "Test.lean"]
+        files = [t["directory"] + "Places/Finite.lean", t["directory"] + "Constants.lean"]
         with self.assertRaises(StoreError):
             p.register(8, "b"*40, 2, files, dict(spec, revision="0"*40))
         p.register(8, "b"*40, 2, files, spec)
@@ -70,6 +119,9 @@ class ProjectTest(unittest.TestCase):
         for _ in range(2):
             p.merged(8, "d"*40, 7)
         self.assertEqual(p.get("task", t["id"])["state"], "done")
+        self.assertEqual(p.work(2)["module_index"][0]["imports"], [
+            "import Conjectures.Liuxiv.GlobalFunctionField.Constants",
+            "import Conjectures.Liuxiv.GlobalFunctionField.Places.Finite"])
         self.assertEqual(sum(c["points"] for c in p.rows("credit")), 4)
 
     def test_dependencies_and_expiry(self):
@@ -108,7 +160,7 @@ class ProjectTest(unittest.TestCase):
         self.publish()
         p = self.p
         p.register(9, "b"*40, 1, [self.path[0].replace("T000001", "T000002")],
-                   dict(self.spec, id="T000002", dependencies=["T000001"]))
+                   dict(self.spec, id="T000002", module="Adeles", dependencies=["T000001"]))
         self.assertEqual(projects.progress(self.store, p.slug, 100)[1]["state"], "review")
         p.review(9, "b"*40, 3, "approve", "private evidence")
         p.verify(9, "b"*40, True)
