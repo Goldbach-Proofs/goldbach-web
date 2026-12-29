@@ -136,13 +136,21 @@ class Worker:
                 LOG.warning("Project %s issue %s deferred (%s)", self.slug, t["issue"],
                             exc.code if isinstance(exc, StoreError) else type(exc).__name__)
 
+    def owns_issue(self, issue):
+        if "pull_request" in issue:
+            return False
+        app = issue.get("performed_via_github_app")
+        if app is not None:
+            return app.get("id") == self.api.app_id
+        user = issue.get("user") or {}
+        return user.get("type") == "Bot" and user.get("id") == self.api.issue_bot_id()
+
     def update_issue(self, task, status):
         path = f"issues/{task['issue']}"
         issue = self.api(path)
         marker = f"<!-- project:{self.slug}/{task['id']}@{task['revision']} -->"
         text = issue.get("body") or ""
-        require("pull_request" not in issue and issue["number"] == task["issue"]
-                and (issue.get("performed_via_github_app") or {}).get("id") == self.api.app_id
+        require(issue["number"] == task["issue"] and self.owns_issue(issue)
                 and text.startswith(marker + "\n"), "wrong_issue")
         start, end = "\n\n<!-- project-status -->\n", "\n<!-- /project-status -->"
         require(text.count(start) == text.count(end) <= 1, "invalid_status_markers")
@@ -278,7 +286,7 @@ class Worker:
             marker = body["body"].splitlines()[0]
             recent = api("issues?state=all&per_page=100&sort=updated&direction=desc")
             found = next((i for i in recent if (i.get("body") or "").startswith(marker)
-                          and (i.get("performed_via_github_app") or {}).get("id") == api.app_id), None)
+                          and self.owns_issue(i)), None)
             if not found:
                 found = api("issues", "POST", body)
             issue = found["number"]
