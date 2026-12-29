@@ -18,7 +18,7 @@ def lane(row):
 
 def card(row):
     keys = ("id", "module", "state", "kind", "claimant", "architect", "pr", "ci_phase", "paper_id", "archived",
-            "reward", "earned", "blocking")
+            "reward", "earned", "blocking", "claim_count", "claim_limit", "claimable")
     return dict({k: row[k] for k in keys if k in row},
                 goal=row["goal"][:140], waiting_count=len(row["waiting"]),
                 has_job=bool(row.get("ci_job")))
@@ -28,6 +28,8 @@ def matches(row, needle):
     return not needle or any(needle in str(value).casefold() for value in (
         row["id"], row["module"], row["goal"], row.get("paper_id", ""), row.get("location", ""), row.get("pr", ""),
         row.get("original_spec", {}).get("goal", ""),
+        *(d.get("handle") or "" for d in row.get("developers", [])),
+        *(d.get("pr", "") for d in row.get("developers", [])),
         row.get("claimant") or "", row.get("architect") or "", *row.get("reviewers", []),
         row.get("plan", {}).get("statement", ""), *row.get("imports", []),
     ))
@@ -71,7 +73,7 @@ def page(rows, view, *, query="", stage="", number=1, task="", order="default"):
                 pool = clock["pool"]
                 if pool not in maxima or clock["points"] > maxima[pool]["points"]:
                     maxima[pool] = dict(clock, id=r["id"])
-        info.update(maxima=maxima, states=dict(Counter(row["state"] for row in rows)), review=review,
+        info.update(claimable=sum(bool(t.get("claimable")) for t in rows), maxima=maxima, states=dict(Counter(row["state"] for row in rows)), review=review,
                     published=sum(row.get("kind") != "proposal" for row in rows))
     if view in ("board", "columns"):
         cards = [card(row) for group in groups.values() for row in group[:PER_COLUMN]]

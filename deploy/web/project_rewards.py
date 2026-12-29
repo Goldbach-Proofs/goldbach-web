@@ -3,6 +3,8 @@ import os
 import re
 from collections import defaultdict
 
+from . import project_claims as claims
+
 
 def interval(name, default):
     value = os.getenv("GOLDBACH_PROJECT_" + name + "_MINUTES", "")
@@ -32,9 +34,9 @@ def development(t, tasks, now):
     elapsed = t.get("wait_seconds", 0)
     start = t.get("ready_since", t.get("published_at", now))
     running = t["state"] == "published"
-    if t["state"] == "claimed" and not t.get("delivery"):
-        running = t["until"] <= now
-        start = max(start, t["until"])
+    if t["state"] == "claimed":
+        running = not claims.active(t, now)
+        start = max(start, *(s["until"] for s in claims.slots(t)))
     for dep in t["dependencies"]:
         if tasks[dep]["state"] != "done":
             running = False
