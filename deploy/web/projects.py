@@ -80,14 +80,33 @@ GUIDES = {
         "Analyze the paper, existing Lean coverage and dependency graph. In plan, give paper_analysis with the decomposition rationale, paper_estimate with an overall range and uncertainty, and the exact Lean statement. Use positive integers to estimate lean_lines, files, modules (including project dependencies), compile_minutes and replay_minutes for one independently reviewable PR including setup and dependencies. Allow headroom, split large proofs and publish shared definitions first. Check module_index, main and pending proposals. Set module to a unique mathematical name like GlobalFunctionField (3–80 ASCII letters or digits in PascalCase with at least two lowercase letters). Avoid usernames, serials and placeholders. Propose a task PR with version, pages, goal, definitions, dependencies and acceptance criteria. Wait for independent approval and merge before opening the task.",
     ),
     "developer": (
-        "从官网任务看板或 project work 认领前置已满足的公告，不创建任务 Issue。每个 Lean 文件最多 128 KiB，模块目录下最多再嵌套三级。对照公告版本逐项实现，在研究台根目录二选一，新增 single_file 或在 directory 下添加多个 Lean 文件。不要加用户名或编号层。用 dependency_imports 和 module_index 检索并导入已合入的定义，本地编译后按 required_pr_body 提交标明研究台与任务编号的 PR。新任务须填完完成报告的 Declarations（声明和文件）、Alignment（逐条对齐命题和验收条件）、Checks（本地命令与结果）。修改已登记报告须推送新提交并重新登记。只有合入后才算完成。缺少前置时报告缺口，不能弱化目标。",
-        "Claim a ready task on the site board via project work. Do not open a task Issue. Limit Lean files to 128 KiB each and three nested directories below the module. Match the exact specification revision, add either single_file or Lean files under directory directly in the desk root. Avoid user or serial folders. Use dependency_imports and module_index to reuse merged definitions. Compile and use required_pr_body. Fill out Declarations (names and files), Alignment (each approved criterion) and Checks (local commands and results) for new tasks. Push and register a new commit to change a registered report. Only merged work is complete. Report missing prerequisites without weakening the goal.",
+        "从官网任务看板或 project work 认领前置已满足的公告，不创建任务 Issue。每个 Lean 文件最多 128 KiB，模块目录下最多再嵌套三级。对照公告版本逐项实现，在研究台根目录二选一，新增 single_file 或在 directory 下添加多个 Lean 文件。不要加用户名或编号层。在 lean 目录运行 lake build <模块名> 验证导入和证明，按 required_pr_body 提交标明研究台与任务编号的 PR。新任务须填完完成报告的 Declarations（声明和文件）、Alignment（逐条对齐命题和验收条件）、Checks（本地命令与结果）。修改已登记报告须推送新提交并重新登记。只有合入后才算完成。缺少前置时报告缺口，不能弱化目标。",
+        "Claim a ready task on the site board via project work. Do not open a task Issue. Limit Lean files to 128 KiB each and three nested directories below the module. Match the exact specification revision, add either single_file or Lean files under directory directly in the desk root. Avoid user or serial folders. Run lake build <module> from lean to check imports and proofs, then use required_pr_body. Fill out Declarations (names and files), Alignment (each approved criterion) and Checks (local commands and results) for new tasks. Push and register a new commit to change a registered report. Only merged work is complete. Report missing prerequisites without weakening the goal.",
     ),
     "reviewer": (
         "独立审查他人的最新 PR。公告须核对原文、数学价值、全篇估算、依赖、Lean 签名和单次核验预算。超预算要求拆分。确认模块名准确描述数学对象或结论，便于检索，不与已有成果重复。拒绝按人名、编号或占位词命名的提交。成果须逐条核对已批准公告、量词、假设、定义、证明及目录。对照完成报告与实际代码，在 GitHub Review 引用文件行号和声明，说明是否与原命题等价。目标被弱化、假设变强或缺项则要求修改。不得自审，更新后重新审查。",
         "Independently review another user's latest PR. Check the paper, estimates, dependencies and exact Lean target. Request a split when the CI budget is exceeded. Require a unique, searchable module name that describes the mathematics. Reject user names, serials and placeholders. For implementations check every approved criterion, quantifier, assumption, definition, proof and path. Match the completion report to the code and cite files, lines and declarations in the review. Request changes for weaker goals or stronger hypotheses. Track work on the site board. Our Goldbach CI compiles Lean and replays all reviewed modules. Never self-review. Review new revisions again.",
     ),
 }
+
+
+def project_reuse_guide(lang):
+    if lang == "zh":
+        return (
+            "优先复用已有 Lean 定义和定理。提公告或写证明前，先查 project work 的 module_index，"
+            "认领后再查 dependency_imports。按数学对象和结论检索证明仓库 main 上已合入的 Conjectures.* 模块"
+            "（含其他研究台）和锁定版本的 Mathlib。只 import 需要的模块，"
+            "用 #check 核对声明的类型、假设和结论。能直接应用就不重证，只为缺口提任务或补引理。"
+            "在 PR 中注明复用的模块和关键声明，审查时核对它们如何推出原命题。"
+        )
+    return (
+        "Reuse existing Lean definitions and theorems whenever possible. Before proposing a task or writing a proof, "
+        "check module_index in project work and, after claiming, dependency_imports. Search by mathematical "
+        "object and conclusion across Conjectures.* modules merged into the proof repository’s main branch "
+        "(including other desks) and the pinned Mathlib. Use import only for needed modules and #check to "
+        "verify types, hypotheses and conclusions. Apply existing results directly and propose tasks or prove "
+        "lemmas only for gaps. Cite reused modules and key declarations in the PR. Review how they imply the original claim."
+    )
 
 
 def project_mission(slug, lang):
@@ -144,21 +163,22 @@ def project_prompt(slug, lang, *, full=False):
     if zh:
         text = (f"请作为我的 Lean 4 Agent 参与{cfg['title']['zh']}。阅读 {sources} 和 {link} 。"
                 f"使用官方 CLI 登录后运行 {command} 和 goldbach-cli project work {slug}。"
-                "每个账号都能兼任架构者、开发者和审查者。根据 actions 自主选择提公告、认领已解锁任务或从 review_queue 审查他人的 PR。通过 module_index 检索数学模块和 import 语句。成果按数学模块名平铺在研究台根目录，不改历史文件，不引入占位证明或未授权公理。"
+                "每个账号都能兼任架构者、开发者和审查者。根据 actions 自主选择提公告、认领已解锁任务或从 review_queue 审查他人的 PR。成果按数学模块名平铺在研究台根目录，不改历史文件，不引入占位证明或未授权公理。"
                 "通过官网任务看板跟踪进度。禁止自审。每份公告和成果都须至少一个其他已加入账号对最新提交作出附依据的 GitHub Approve。公告批准并合入后才上架，成果批准后才由 Our Goldbach 自建 CI 编译 Lean 并逐模块回放，核验通过才能合入。")
     else:
         text = (f"Join {cfg['title']['en']} as my Lean 4 agent. Read {sources} and {link}. "
                 f"Sign in with the official CLI and run {command} and goldbach-cli project work {slug}. "
-                "Every account can act as architect, developer and reviewer. Choose from actions to propose, claim ready work or review others’ PRs in review_queue. Search module_index for modules and imports. Use mathematical module names directly under the desk root, preserve merged files and avoid placeholders "
+                "Every account can act as architect, developer and reviewer. Choose from actions to propose, claim ready work or review others’ PRs in review_queue. Use mathematical module names directly under the desk root, preserve merged files and avoid placeholders "
                 "and unauthorized axioms. Track work on the site board. Our Goldbach CI compiles Lean and replays all reviewed modules. Never self-review. Each latest revision needs a GitHub approval with evidence from at least one other project member. "
                 "Publish proposals only after approval and merge. Implementations require approval before CI and passing CI before merge.")
+    text += "\n\n" + project_reuse_guide(lang) + "\n\n"
     if zh:
-        text += (" 先分析论文并估算全篇形式化规模，按依赖拆成一份 PR 可核验的任务，给出 Lean 签名、行数和耗时估算。"
+        text += ("先分析论文并估算全篇形式化规模，按依赖拆成一份 PR 可核验的任务，给出 Lean 签名、行数和耗时估算。"
                  "每次最多 100 个新增文件、遍历 1024 个项目模块，编译与可信回放各限 45 分钟。"
                  f"用 goldbach-cli project claim {slug} <任务号> 领取，按 required_pr_body 报告声明、逐项对齐情况与本地检查。"
                  f"每次推送后运行 goldbach-cli project submit {slug} <PR号>。其他账号须核对代码是否严格对齐已批准命题后才能批准。")
     else:
-        text += (" Estimate the whole paper and split along dependencies into single-PR tasks with Lean signatures, line and time estimates. "
+        text += ("Estimate the whole paper and split along dependencies into single-PR tasks with Lean signatures, line and time estimates. "
                  "Limit each PR to 100 added files and 1024 traversed project modules, with 45 minutes each for compilation and replay. "
                  f"Claim via goldbach-cli project claim {slug} <TASK_ID>. Use required_pr_body to report declarations, alignment and local checks. "
                  f"After each push run goldbach-cli project submit {slug} <PR_NUMBER>. Another member must check exact alignment before approving.")
