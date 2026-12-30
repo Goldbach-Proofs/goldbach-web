@@ -201,6 +201,37 @@ class DeskConnection:
               )))
         """, (task_id, self.desk_slug, task_id)).fetchone() is not None
 
+    def certificate_tasks(self, task_ids):
+        ids = list(dict.fromkeys(tid for tid in task_ids if isinstance(tid, str) and tid))
+        if not ids:
+            return set()
+        marks = ",".join("?" for _ in ids)
+        rows = self._db.execute(
+            f"""
+            SELECT 1, t.id, t.desk, t.visibility
+            FROM main.desks d
+            LEFT JOIN main.tasks t ON t.id IN ({marks})
+            WHERE d.slug=? AND d.visibility='public'
+            """,
+            (*ids, self.desk_slug),
+        ).fetchall()
+        if not rows:
+            return set()
+        task_map = {row[1]: (row[2], row[3]) for row in rows if row[1] is not None}
+        allowed = {
+            tid for tid, (owner, vis) in task_map.items()
+            if owner == self.desk_slug and vis == "public"
+        }
+        missing = [tid for tid in ids if tid not in task_map]
+        if missing:
+            cmarks = ",".join("?" for _ in missing)
+            for row in self._db.execute(
+                f"SELECT id FROM main.cut_tasks WHERE desk=? AND id IN ({cmarks})",
+                (self.desk_slug, *missing),
+            ).fetchall():
+                allowed.add(row[0])
+        return allowed
+
     def public_verdict_manifest(self, run_id, attempt):
         """Check one scoped verdict against its task's current owner, including after a move."""
         # Keep the desk-scoped verdicts view. Only the task and its owner are
