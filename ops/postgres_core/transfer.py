@@ -20,6 +20,7 @@ from .schema import (
     proofmesh_layout,
     read_schema,
     sqlite_schema,
+    batch4_perf_index_ddls,
     submissions_active_index_ddl,
     table_ddl,
     task_ratings_layout,
@@ -237,6 +238,52 @@ def add_submissions_active_index(pg, schema):
         pg.execute(index_ddl(submissions_active_index_ddl()))
 
 
+def pg_present_batch4_perf_indexes(pg, schema):
+    names = sorted(batch4_perf_index_ddls().keys())
+    rows = pg.execute(
+        "SELECT relname FROM pg_class JOIN pg_namespace n ON relnamespace=n.oid "
+        "WHERE n.nspname=%s AND relname = ANY(%s) AND relkind='i'",
+        (schema, names),
+    ).fetchall()
+    return {row[0] for row in rows}
+
+
+def _pg_has_table(pg, schema, table_name):
+    return pg.execute(
+        "SELECT 1 FROM pg_class JOIN pg_namespace n ON relnamespace=n.oid "
+        "WHERE n.nspname=%s AND relname=%s AND relkind='r'",
+        (schema, table_name),
+    ).fetchone() is not None
+
+
+def add_batch4_perf_indexes(pg, schema):
+    present = pg_present_batch4_perf_indexes(pg, schema)
+    for name, ddl in batch4_perf_index_ddls().items():
+        if name in present:
+            continue
+        if name == "idx_task_hard_flags_approved_lower_flagger" and not _pg_has_table(pg, schema, "task_hard_flags"):
+            continue
+        pg.execute(index_ddl(ddl))
+
+
+def migrate_batch4_perf_indexes(pg, schema, *, concurrently=True):
+    """Idempotently install Batch 4 hot-query indexes on an existing PostgreSQL core schema."""
+    select_schema(pg, schema)
+    present = pg_present_batch4_perf_indexes(pg, schema)
+    created = []
+    for name, ddl in batch4_perf_index_ddls().items():
+        if name in present:
+            continue
+        if name == "idx_task_hard_flags_approved_lower_flagger" and not _pg_has_table(pg, schema, "task_hard_flags"):
+            continue
+        stmt = index_ddl(ddl)
+        if concurrently:
+            stmt = stmt.replace("CREATE INDEX IF NOT EXISTS ", "CREATE INDEX CONCURRENTLY IF NOT EXISTS ", 1)
+        pg.execute(stmt)
+        created.append(name)
+    return created
+
+
 def migrate_leck_observation(pg, schema, web_role, *, generation):
     with pg.transaction():
         select_schema(pg, schema)
@@ -439,6 +486,7 @@ def import_sqlite(source, pg, schema, web_role):
         for ddl in objects["index"].values():
             pg.execute(index_ddl(ddl))
         add_submissions_active_index(pg, schema)
+        add_batch4_perf_indexes(pg, schema)
         for t, c in (("actors", "handle"), ("tasks", "module"), ("tasks", "file")):
             pg.execute(f'CREATE UNIQUE INDEX ON {ident(t)} (lower({ident(c)} COLLATE "C"))')
         for ddl in objects["view"].values():
@@ -584,6 +632,8 @@ def export_sqlite(template, output, pg, schema):
                         sl.execute("INSERT INTO sqlite_sequence(name,seq) VALUES (?,?)", (t.name,high))
             if pg_has_submissions_active_index(pg, schema):
                 objects["index"].setdefault("idx_submissions_active_state", submissions_active_index_ddl())
+            for name in sorted(pg_present_batch4_perf_indexes(pg, schema)):
+                objects["index"].setdefault(name, batch4_perf_index_ddls()[name])
             for kind in ("index","view","trigger"):
                 for ddl in objects[kind].values():
                     sl.execute(ddl)

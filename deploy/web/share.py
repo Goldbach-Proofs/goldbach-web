@@ -18,11 +18,11 @@ else:
     from web import battle_ratings
 
 RANKINGS_PAGE_SIZE = 12
-RANKINGS_TTL = 10
-RANKINGS_STALE_MAX = 60
-SHARE_SUMMARY_TTL = 15
-SHARE_SUMMARY_STALE_MAX = 60
-HANDLE_CARD_RATINGS_TTL = 30
+RANKINGS_TTL = 20
+RANKINGS_STALE_MAX = 120
+SHARE_SUMMARY_TTL = 45
+SHARE_SUMMARY_STALE_MAX = 180
+HANDLE_CARD_RATINGS_TTL = 60
 HANDLE_CARD_RATINGS_MAX = 256
 
 _SHARE_SUMMARY_INIT_LOCK = Lock()
@@ -388,6 +388,29 @@ def _lightweight_desk_topology(desk):
     return battle_ratings.desk_battle_topology(gap_route, dependencies)
 
 
+def _cached_lightweight_desk_topology(cache, desk):
+    desk_gaps = getattr(desk, "gaps", None)
+    if not isinstance(desk_gaps, dict) or not desk_gaps:
+        return None
+    if cache is None:
+        return _lightweight_desk_topology(desk)
+    topo_cache = getattr(cache, "_lightweight_topologies", None)
+    key = (desk, id(desk_gaps), len(desk_gaps))
+    if isinstance(topo_cache, dict) and key in topo_cache:
+        return topo_cache[key]
+    topology = _lightweight_desk_topology(desk)
+    refresh_lock = getattr(cache, "refresh_lock", None) or _SHARE_SUMMARY_INIT_LOCK
+    with refresh_lock:
+        topo_cache = getattr(cache, "_lightweight_topologies", None)
+        if not isinstance(topo_cache, dict):
+            topo_cache = {}
+            cache._lightweight_topologies = topo_cache
+        elif len(topo_cache) >= 256:
+            topo_cache.clear()
+        topo_cache[key] = topology
+    return topology
+
+
 def _desk_gap_map(cache, desk, snapshot, snap_cache):
     if desk in snap_cache:
         return _gap_map_from_snapshot(snap_cache[desk]), None
@@ -403,7 +426,7 @@ def _desk_gap_map(cache, desk, snapshot, snap_cache):
     # In three-DB mode, avoid triggering synchronous full board_snapshot builds across
     # dozens of cold desks inside /api/share-card; rate directly from in-memory desk.gaps.
     if getattr(desk, "three_db_lifecycle", None) is not None and isinstance(getattr(desk, "gaps", None), dict):
-        return desk.gaps, _lightweight_desk_topology(desk)
+        return desk.gaps, _cached_lightweight_desk_topology(cache, desk)
     snap = snapshot(desk)
     snap_cache[desk] = snap
     return _gap_map_from_snapshot(snap), None
@@ -654,6 +677,132 @@ def three_db_share_rankings(store, public):
     return totals, {key: tuple(desks) for key, desks in accepted_desks.items()}
 
 
+def three_db_share_credited_gaps(store, desks, handle):
+    """Batch credited gap IDs and cut descriptors across multiple desks in one core read."""
+    if __package__ and __package__.startswith("deploy."):
+        from .desk.scoring import ScoringMixin
+    else:
+        from web.desk.scoring import ScoringMixin
+
+    slugs = list(dict.fromkeys(getattr(d, "slug", "") for d in desks if getattr(d, "slug", "")))
+    result = {slug: ([], {}) for slug in slugs}
+    if not slugs or not handle:
+        return result
+    now = int(time.time())
+    with store._read_core(short=True) as db:
+        pg = hasattr(db, "pg")
+        if pg:
+            desk_clause = "c.desk = ANY(?::text[])"
+            desk_args = (slugs,)
+        else:
+            marks = ",".join("?" for _ in slugs)
+            desk_clause = f"c.desk IN ({marks})"
+            desk_args = tuple(slugs)
+        rows = db.execute(f"""
+            {ScoringMixin.qualified_acceptances_cte(sitewide=True)}
+            , combined AS (
+                SELECT desk, gap FROM qualified WHERE actor_pos = 1 AND lower(handle)=lower(?)
+                UNION
+                SELECT desk, gap FROM main.posted_reward_shares WHERE credited_at<=? AND lower(handle)=lower(?)
+                UNION
+                SELECT ap.desk, ap.gap
+                FROM main.additional_proofs AS ap
+                WHERE ap.counts_as_proof = 1 AND ap.reverified_at <= ? AND ap.original_submitted_at <= ?
+                  AND lower(ap.handle) = lower(?)
+            )
+            SELECT c.desk, c.gap, ct.descriptor
+            FROM combined c
+            LEFT JOIN main.cut_tasks ct ON ct.desk = c.desk AND ct.id = c.gap
+            WHERE {desk_clause}
+            ORDER BY c.desk ASC, c.gap ASC
+        """, (now, handle, now, handle, now, now, handle, *desk_args)).fetchall()
+    for row in rows:
+        if not row or not row[0] or not row[1]:
+            continue
+        slug, gid, raw_desc = row[0], row[1], row[2]
+        entry = result.get(slug)
+        if entry is None:
+            continue
+        gap_ids, cut_descriptors = entry
+        gap_ids.append(gid)
+        if raw_desc is not None:
+            cut_descriptors[gid] = reductions.cut_descriptor(raw_desc)
+    return result
+
+
+def three_db_share_top_lemmas(store, desks, handle, lang, limit=3):
+    """Batch top credited lemmas per desk across multiple desks in one core read."""
+    if __package__ and __package__.startswith("deploy."):
+        from .desk.scoring import ScoringMixin
+    else:
+        from web.desk.scoring import ScoringMixin
+
+    desk_by_slug = {}
+    for desk in desks:
+        slug = getattr(desk, "slug", "")
+        if slug and slug not in desk_by_slug:
+            desk_by_slug[slug] = desk
+    slugs = list(desk_by_slug.keys())
+    result = {slug: [] for slug in slugs}
+    if not slugs or not handle:
+        return result
+    now = int(time.time())
+    with store._read_core(short=True) as db:
+        pg = hasattr(db, "pg")
+        if pg:
+            desk_clause = "c.desk = ANY(?::text[])"
+            desk_args = (slugs,)
+        else:
+            marks = ",".join("?" for _ in slugs)
+            desk_clause = f"c.desk IN ({marks})"
+            desk_args = tuple(slugs)
+        rows = db.execute(f"""
+            {ScoringMixin.qualified_acceptances_cte(sitewide=True)}
+            , combined AS (
+                SELECT desk, gap, finished_at, points FROM qualified WHERE actor_pos = 1 AND lower(handle)=lower(?)
+                UNION ALL
+                SELECT desk, gap, credited_at, credit FROM main.posted_reward_shares WHERE credited_at<=? AND lower(handle)=lower(?)
+                UNION ALL
+                SELECT ap.desk, ap.gap,
+                       ap.original_submitted_at AS finished_at,
+                       COALESCE(pa.points, 0) AS points
+                FROM main.additional_proofs AS ap
+                LEFT JOIN main.point_adjustments AS pa ON pa.desk = ap.desk AND pa.run_id = ap.original_run_id
+                WHERE ap.counts_as_proof = 1 AND ap.reverified_at <= ? AND ap.original_submitted_at <= ?
+                  AND lower(ap.handle) = lower(?)
+            ),
+            ranked AS (
+                SELECT c.desk, c.gap, c.finished_at, c.points,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY c.desk
+                           ORDER BY c.points DESC, c.finished_at DESC, c.gap ASC
+                       ) AS rn
+                FROM combined c
+                WHERE {desk_clause}
+            )
+            SELECT r.desk, r.gap, r.finished_at, r.points, ct.descriptor
+            FROM ranked r
+            LEFT JOIN main.cut_tasks ct ON ct.desk = r.desk AND ct.id = r.gap
+            WHERE r.rn <= ?
+            ORDER BY r.desk ASC, r.rn ASC
+        """, (now, handle, now, handle, now, now, handle, *desk_args, limit)).fetchall()
+    for row in rows:
+        slug, gid, finished_at, points, raw_desc = row[0], row[1], row[2], row[3], row[4]
+        desk = desk_by_slug.get(slug)
+        if desk is None or not gid:
+            continue
+        descriptor = (getattr(desk, "gaps", None) or {}).get(gid)
+        if descriptor is None and raw_desc is not None:
+            descriptor = reductions.cut_descriptor(raw_desc)
+        result[slug].append({
+            "id": gid,
+            "brief": (descriptor or {}).get("brief", {}).get(lang, ""),
+            "points": points,
+            "finished_at": finished_at,
+        })
+    return result
+
+
 def _build_share_site_summary(cache, public, snapshot, overview_counts, snap_cache=None, site_rankings=None):
     if overview_counts is not None:
         counts = overview_counts(public)
@@ -835,7 +984,8 @@ def _share_site_summary(cache, public, snapshot, overview_counts, snap_cache, si
         return summary
 
 
-def _build_handle_card_ratings(cache, public, snapshot, handle, *, overview_counts=None, site_rankings=None):
+def _build_handle_card_ratings(cache, public, snapshot, handle, *, overview_counts=None, site_rankings=None,
+                               credited_gaps=None):
     key = handle.lower()
     snap_cache = {}
     summary = _share_site_summary(cache, public, snapshot, overview_counts, snap_cache, site_rankings)
@@ -844,13 +994,23 @@ def _build_handle_card_ratings(cache, public, snapshot, handle, *, overview_coun
     ratings = {}
     credited = {}
     desk_counts = {}
-    for desk in summary["accepted_desks"].get(key, ()):
+    accepted = summary["accepted_desks"].get(key, ())
+    real_desks = [d for d in accepted if callable(getattr(d, "transaction", None))]
+    batched_credited = (
+        credited_gaps(real_desks, handle)
+        if credited_gaps is not None and real_desks
+        else None
+    )
+    for desk in accepted:
         gap_map, topology = _desk_gap_map(cache, desk, snapshot, snap_cache)
         has_real_desk = callable(getattr(desk, "transaction", None))
-        credited_ids, cut_descriptors = (
-            share_credited_gaps(desk, handle) if has_real_desk else ([], {})
-        )
         slug = getattr(desk, "slug", "")
+        if batched_credited is not None and slug in batched_credited:
+            credited_ids, cut_descriptors = batched_credited[slug]
+        else:
+            credited_ids, cut_descriptors = (
+                share_credited_gaps(desk, handle) if has_real_desk else ([], {})
+            )
         credited[slug] = set(credited_ids)
         desk_counts[slug] = len(credited_ids)
         desk_ratings = ratings.setdefault(slug, {})
@@ -875,11 +1035,13 @@ def _build_handle_card_ratings(cache, public, snapshot, handle, *, overview_coun
     }
 
 
-def handle_card_ratings(cache, public, snapshot, handle, *, overview_counts=None, site_rankings=None):
+def handle_card_ratings(cache, public, snapshot, handle, *, overview_counts=None, site_rankings=None,
+                        credited_gaps=None):
     """Return share-card totals, card summary and per-gap ratings for one handle."""
     if cache is None or not isinstance(getattr(cache, "verdict_gen", None), dict):
         return _build_handle_card_ratings(
-            cache, public, snapshot, handle, overview_counts=overview_counts, site_rankings=site_rankings,
+            cache, public, snapshot, handle,
+            overview_counts=overview_counts, site_rankings=site_rankings, credited_gaps=credited_gaps,
         )
     refresh_lock = getattr(cache, "refresh_lock", None) or _SHARE_SUMMARY_INIT_LOCK
     key = handle.lower()
@@ -914,7 +1076,8 @@ def handle_card_ratings(cache, public, snapshot, handle, *, overview_counts=None
                     store_map.move_to_end(cache_key)
                     return entry[1]
         result = _build_handle_card_ratings(
-            cache, public, snapshot, handle, overview_counts=overview_counts, site_rankings=site_rankings,
+            cache, public, snapshot, handle,
+            overview_counts=overview_counts, site_rankings=site_rankings, credited_gaps=credited_gaps,
         )
         now_done = time.monotonic()
         with refresh_lock:
@@ -931,7 +1094,8 @@ def handle_card_ratings(cache, public, snapshot, handle, *, overview_counts=None
         return result
 
 
-def share_card_payload(cache, public, snapshot, identity, lang, *, overview_counts=None, site_rankings=None):
+def share_card_payload(cache, public, snapshot, identity, lang, *, overview_counts=None, site_rankings=None,
+                       credited_gaps=None, top_lemmas=None):
     """Aggregate complete public leaderboards, never the paginated preview rows."""
     handle = identity["handle"].lower()
     snap_cache = {}
@@ -943,14 +1107,33 @@ def share_card_payload(cache, public, snapshot, identity, lang, *, overview_coun
     top = []
     unlocked_cards = []
 
-    for desk in summary["accepted_desks"].get(handle, ()):
+    accepted = summary["accepted_desks"].get(handle, ())
+    real_desks = [d for d in accepted if callable(getattr(d, "transaction", None))]
+    batched_credited = (
+        credited_gaps(real_desks, handle)
+        if credited_gaps is not None and real_desks
+        else None
+    )
+    batched_top = (
+        top_lemmas(real_desks, handle, lang)
+        if top_lemmas is not None and real_desks
+        else None
+    )
+    for desk in accepted:
         title = title_by_desk.get(desk, "")
         gap_map, topology = _desk_gap_map(cache, desk, snapshot, snap_cache)
-        desk_top = share_top_lemmas(desk, handle, lang)
         has_real_desk = callable(getattr(desk, "transaction", None))
-        credited_ids, cut_descriptors = (
-            share_credited_gaps(desk, handle) if has_real_desk else ([], {})
-        )
+        slug = getattr(desk, "slug", "")
+        if batched_top is not None and slug in batched_top:
+            desk_top = batched_top[slug]
+        else:
+            desk_top = share_top_lemmas(desk, handle, lang)
+        if batched_credited is not None and slug in batched_credited:
+            credited_ids, cut_descriptors = batched_credited[slug]
+        else:
+            credited_ids, cut_descriptors = (
+                share_credited_gaps(desk, handle) if has_real_desk else ([], {})
+            )
         for item in desk_top:
             enriched = dict(item, desk=title)
             raw_br = item.get("battle_rating")

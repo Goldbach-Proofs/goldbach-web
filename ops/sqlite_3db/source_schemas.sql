@@ -960,6 +960,23 @@ CREATE INDEX IF NOT EXISTS idx_submissions_active_state
     ON submissions(state, desk, task_id)
     WHERE state IN ('queued', 'running');
 
+-- [submissions-perf-indexes]
+CREATE INDEX IF NOT EXISTS idx_submissions_accepted_lower_handle
+    ON submissions(lower(handle))
+    WHERE state = 'accepted';
+CREATE INDEX IF NOT EXISTS idx_submissions_created_id
+    ON submissions(created_at DESC, id DESC);
+
+-- [hard-flags-perf-indexes]
+CREATE INDEX IF NOT EXISTS idx_task_hard_flags_approved_lower_flagger
+    ON task_hard_flags(lower(flagger_handle))
+    WHERE status = 'approved' AND points_awarded > 0;
+
+-- [direct-uid-index]
+CREATE INDEX IF NOT EXISTS goldbach_leases_direct_uid_time
+    ON goldbach_leases(github_uid, claimed_at DESC)
+    WHERE direct_submission = 1;
+
 -- [lease-telemetry]
 ALTER TABLE goldbach_leases ADD COLUMN reasoning_effort TEXT;
 ALTER TABLE goldbach_leases ADD COLUMN token_usage BIGINT;

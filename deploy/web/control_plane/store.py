@@ -132,6 +132,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self.proofs_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.RLock()
+        self._fence_sync_lock = threading.Lock()
         self._tx_thread: int | None = None
         self._overview_locks = {scope: threading.Lock() for scope in ("public", "operator", "proofs")}
         self.stage_desk_visibility = None
@@ -145,6 +146,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._battle_topology_lock = threading.Lock()
         self._battle_topology_cache: dict[str, tuple] = {}
         self._battle_topology_pg_ttl_s: float = BATTLE_TOPOLOGY_PG_TTL_S
+        self._ci_closing = {}
         self._task_read_cache_lock = threading.Lock()
         self._task_list_cache: OrderedDict[tuple[Any, ...], tuple[int, float, bytes, str]] = OrderedDict()
         self._task_list_inflight: dict[tuple[Any, ...], tuple[threading.Lock, int]] = {}
@@ -170,6 +172,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._rating_board = RatingBoard()
         self._write_epoch: int = 0
         self._catalogue_epoch: int = 0
+        self._points_epoch: int = 0
         # isolation_level=None => autocommit mode so every transaction is explicitly BEGIN IMMEDIATE / COMMIT / ROLLBACK
         if self.three_db_lifecycle is not None:
             from .three_db import connect_store
@@ -246,11 +249,23 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             changes = -1
         return (self._catalogue_epoch, changes)
 
-    def _invalidate_read_caches(self, *, catalogue: bool = True) -> None:
+    def ci_closing(self, task_id, sha):
+        return self._ci_closing.get(task_id) == sha and bool(sha)
+
+    def set_ci_closing(self, tasks):
+        with self._task_read_cache_lock:
+            if self._ci_closing != tasks:
+                self._ci_closing = tasks
+                self._catalogue_epoch += 1
+                self._task_list_cache.clear()
+                self._task_detail_cache.clear()
+
+    def _invalidate_read_caches(self, *, catalogue: bool = True, points: bool = False) -> None:
         self._write_epoch += 1
         self._pending_counts_cache = None
         if catalogue:
             self._catalogue_epoch += 1
+            self._points_epoch += 1
             self._overview_cache = {}
             with self._battle_topology_lock:
                 self._battle_topology_cache.clear()
@@ -267,13 +282,16 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 self._cp_impact_totals_cache = None
         else:
             # Operational writes (submissions, jobs, CI progress/rejections, tokens, projects)
-            # do not modify desks, tasks, verified_proofs, hard flags, or battle topologies.
-            # Keep catalogue caches warm while refreshing live queue/overview/points caches.
+            # do not modify desks, tasks, verified_proofs, hard flags, battle topologies, or
+            # accepted contributor points. Keep catalogue and points caches warm unless a
+            # points-mutating write (e.g. post-commit impact settlement) explicitly sets points=True.
             proofs_entry = self._overview_cache.get("proofs")
             self._overview_cache = {"proofs": proofs_entry} if proofs_entry is not None else {}
-            with self._scoring_cache_lock:
-                self._cp_points_cache.clear()
-                self._cp_impact_totals_cache = None
+            if points:
+                self._points_epoch += 1
+                with self._scoring_cache_lock:
+                    self._cp_points_cache.clear()
+                    self._cp_impact_totals_cache = None
 
     def _pg_task_read_cache_enabled(self) -> bool:
         return (
@@ -466,6 +484,15 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         finally:
             db.close()
 
+    def _sync_task_fences_unlocked(self, entries) -> None:
+        lifecycle = self.three_db_lifecycle
+        if lifecycle is None:
+            return
+        from . import three_db
+
+        with self._fence_sync_lock:
+            three_db.sync_task_fences(None, lifecycle, entries=entries)
+
     @contextmanager
     def _tx(
         self,
@@ -473,8 +500,10 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         after_commit=None,
         changed: Callable[[], bool] | None = None,
         catalogue: bool | Callable[[], bool] = True,
+        points: bool | Callable[[], bool] = False,
     ) -> Iterator[None]:
         """Explicit BEGIN IMMEDIATE write transaction with guaranteed ROLLBACK on error."""
+        pending_fences = None
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             self._tx_thread = threading.get_ident()
@@ -488,18 +517,22 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 raise
             finally:
                 self._tx_thread = None
+            did_catalogue = catalogue() if callable(catalogue) else bool(catalogue)
             if changed is None or changed():
-                did_catalogue = catalogue() if callable(catalogue) else bool(catalogue)
-                self._invalidate_read_caches(catalogue=did_catalogue)
+                did_points = points() if callable(points) else bool(points)
+                self._invalidate_read_caches(catalogue=did_catalogue, points=did_points)
             if after_commit is not None:
                 after_commit()
             if self.three_db_lifecycle is not None:
-                from .three_db import sync_task_fences
-                sync_task_fences(self._conn, self.three_db_lifecycle)
+                from . import three_db
+                pending_fences = three_db.pending_task_fence_entries(self._conn)
+        if pending_fences is not None:
+            self._sync_task_fences_unlocked(pending_fences)
 
     def close(self) -> None:
-        with self._lock:
-            self._conn.close()
+        with self._fence_sync_lock:
+            with self._lock:
+                self._conn.close()
 
     def _audit_locked(self, action: str, actor_handle: str, target: str, detail: Any = None) -> None:
         self._conn.execute(
@@ -1006,6 +1039,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 row = db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
                 if not row:
                     raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
+                if self.ci_closing(task_id, row["statement_sha256"]):
+                    raise StoreError("task_not_open", "Proof merged, settlement in progress", status=409)
                 if row["status"] != "open":
                     raise StoreError("task_not_open", f"task {task_id!r} is already {row['status']}", status=409)
 
@@ -1147,22 +1182,27 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             )
             if not guard["ok"]:
                 raise StoreError("static_guard_failed", "; ".join(guard["errors"]), status=422, details=guard["errors"])
-            if ci_v4.submission_tar_size(norm_files) > limits.max_decompressed_bytes:
+            tar_bytes = ci_v4.submission_tar_size(norm_files)
+            if tar_bytes > limits.max_decompressed_bytes:
                 raise StoreError(
                     "decompressed_payload_too_large",
                     f"CI tar exceeds {limits.max_decompressed_bytes} bytes before compression",
                     status=413,
                 )
-            try:
-                ci_v4.submission_tar_gz_size(
-                    norm_files, max_bytes=limits.max_bundle_archive_bytes,
-                )
-            except ci_v4.SubmissionArchiveTooLarge as exc:
-                raise StoreError(
-                    "compressed_payload_too_large",
-                    f"compressed CI bundle exceeds {limits.max_bundle_archive_bytes} bytes",
-                    status=413,
-                ) from exc
+            # Worst-case RFC 1951/1952 gzip expansion is <0.1% + 23 bytes (5 bytes per
+            # 64 KiB stored block + 18-byte gzip header/trailer). Skip the compresslevel=9
+            # size pass when the uncompressed tar is already strictly below the archive cap.
+            if tar_bytes + (tar_bytes // 1000) + 1024 > limits.max_bundle_archive_bytes:
+                try:
+                    ci_v4.submission_tar_gz_size(
+                        norm_files, max_bytes=limits.max_bundle_archive_bytes,
+                    )
+                except ci_v4.SubmissionArchiveTooLarge as exc:
+                    raise StoreError(
+                        "compressed_payload_too_large",
+                        f"compressed CI bundle exceeds {limits.max_bundle_archive_bytes} bytes",
+                        status=413,
+                    ) from exc
 
             # Validate every destination path strictly under bundle_root before writing
             file_records: list[dict[str, Any]] = []
@@ -1202,6 +1242,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
                 if not row:
                     raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
+                if self.ci_closing(task_id, row["statement_sha256"]):
+                    raise StoreError("task_not_open", "Proof merged, settlement in progress", status=409)
                 if row["status"] != "open":
                     raise StoreError("task_not_open", f"task {task_id!r} is already {row['status']}", status=409)
                 if row["desk"] != desk or row["statement_sha256"] != task_statement_sha256:
@@ -2163,7 +2205,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             # in the same bundle are excluded as own_modules by direct_imports()).
             sub_dir = self.submissions_dir / submission_id
             sources = {rel: policy.safe_join(sub_dir, rel) for rel in files}
-            with self._tx(catalogue=False):
+            with self._tx(catalogue=False, points=True):
                 return impact_score.settle(
                     self._conn, desk=desk, task_id=task_id,
                     statement_sha256=statement_sha256, proof_submission_id=submission_id,
@@ -2651,7 +2693,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
 
         # Only the audit stream changes. Rebuilding scoring, task and queue
         # caches for every Leck call makes unrelated readers compete with CI.
-        with self._tx(changed=lambda: False):
+        with self._tx(changed=lambda: False, catalogue=False):
             job = self._conn.execute("SELECT kind, target_id FROM jobs WHERE id=?", (job_id,)).fetchone()
             if not job or job["kind"] != "verify" or not job["target_id"]:
                 raise StoreError("unknown_job", "unknown Leck observation job", status=404)
@@ -3367,18 +3409,18 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     imp_cached = self._cp_impact_totals_cache
                     if imp_cached is not None and now_mono < imp_cached[0]:
                         impact_totals = imp_cached[1]
-                start_epoch = self._write_epoch
+                start_points_epoch = self._points_epoch
                 with self._read_core(short=True) as db:
                     if impact_totals is None:
                         impact_totals = impact_score.handle_totals(db, int(time.time()))
                         done_mono = time.monotonic()
                         with self._scoring_cache_lock:
-                            if self._write_epoch == start_epoch:
+                            if self._points_epoch == start_points_epoch:
                                 self._cp_impact_totals_cache = (done_mono + ttl, impact_totals)
                     cp_pts = self._cp_contributor_points_on_conn(db, norm, impact_totals=impact_totals)
                 done_mono = time.monotonic()
                 with self._scoring_cache_lock:
-                    if self._write_epoch == start_epoch:
+                    if self._points_epoch == start_points_epoch:
                         if len(self._cp_points_cache) >= 4096:
                             self._cp_points_cache.clear()
                         self._cp_points_cache[norm] = (done_mono + ttl, cp_pts)

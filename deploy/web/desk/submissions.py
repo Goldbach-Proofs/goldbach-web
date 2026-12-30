@@ -53,6 +53,8 @@ class SubmissionsMixin:
         if token is None:
             return error(401, "invalid_lease")
         digest = self.token_hash(token[1])
+        pool_data = None
+        share_data = None
         with self.transaction() as conn:
             lease = conn.execute("SELECT * FROM goldbach_leases WHERE token_hash = ?", (digest,)).fetchone()
             if lease is None:
@@ -62,6 +64,18 @@ class SubmissionsMixin:
                 failed_check = conn.execute(
                     "SELECT 1 FROM goldbach_check_failures WHERE run_id = ?", (lease["run_id"],)
                 ).fetchone() is not None
+            _, ban = self._lease_moderation(conn, lease["github_uid"], lease["handle"], now)
+            if lease["reward_pool_id"]:
+                pool = conn.execute(
+                    "SELECT points,opened_at,closes_at,finalized_at FROM reward_pools WHERE id=?",
+                    (lease["reward_pool_id"],),
+                ).fetchone()
+                pool_data = dict(pool) if pool is not None else None
+                share = conn.execute(
+                    "SELECT numerator,denominator FROM reward_shares WHERE pool_id=? AND github_uid=?",
+                    (lease["reward_pool_id"], lease["github_uid"]),
+                ).fetchone()
+                share_data = dict(share) if share is not None else None
         if lease["verdict"] == "ACCEPTED":
             state = "accepted"
         elif lease["verdict"] == "REJECTED":
@@ -80,7 +94,6 @@ class SubmissionsMixin:
             state = "submitted"
         else:
             state = "working"
-        ban = self.ban_status(lease["github_uid"], lease["handle"], now)
         sinfo = self.strike_info(lease["github_uid"], lease["handle"], now)
         payload = {
             "gap": lease["gap"],
@@ -111,19 +124,10 @@ class SubmissionsMixin:
             },
         }
         if lease["reward_pool_id"]:
-            with self.transaction() as conn:
-                pool = conn.execute(
-                    "SELECT points,opened_at,closes_at,finalized_at FROM reward_pools WHERE id=?",
-                    (lease["reward_pool_id"],),
-                ).fetchone()
-                payload["reward_pool"] = dict(pool)
-                payload["received_at"] = lease["received_at"]
-                share = conn.execute(
-                    "SELECT numerator,denominator FROM reward_shares WHERE pool_id=? AND github_uid=?",
-                    (lease["reward_pool_id"], lease["github_uid"]),
-                ).fetchone()
-                if share:
-                    payload["account_share"] = dict(share)
+            payload["reward_pool"] = pool_data
+            payload["received_at"] = lease["received_at"]
+            if share_data:
+                payload["account_share"] = share_data
         return 200, {k: v for k, v in payload.items() if v is not None}
 
     def _submission_gap(self, conn, lease):

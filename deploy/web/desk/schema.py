@@ -351,6 +351,9 @@ def init_desk_db(desk, openings):
         conn.execute("""CREATE INDEX IF NOT EXISTS goldbach_leases_accepted
             ON goldbach_leases(verdict, kind, finished_at)
             WHERE verdict = 'ACCEPTED' AND run_id IS NOT NULL""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS goldbach_leases_direct_uid_time
+            ON goldbach_leases(github_uid, claimed_at DESC)
+            WHERE direct_submission = 1""")
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='verdicts'").fetchone():
             conn.execute("""CREATE INDEX IF NOT EXISTS accepted_proved_lemma ON verdicts
                 (json_extract(CAST(body AS TEXT), '$.lemma_id'))

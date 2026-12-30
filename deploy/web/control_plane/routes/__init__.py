@@ -59,6 +59,7 @@ _EXACT: dict[str, dict[str, Callable[[Request], None]]] = {
         "/api/v1/routes": desks.save_route,
         "/api/v1/desks": desks.create_desk,
         "/api/v1/submissions": submissions.submit,
+        "/api/v1/ci-v4/batch": submissions.ci_batch,
         "/api/v1/ci-v4/events": submissions.ci_event,
         "/api/v1/ci-v4/archived": submissions.ci_archived,
         "/api/v1/admin/tokens": tokens.issue_token,

@@ -261,6 +261,9 @@ def _share_card_stats(app: Any, store: Any, handle: str) -> dict[str, Any] | Non
         cache, public, snapshot, handle,
         overview_counts=lambda pubs: share.three_db_share_overview_counts(store, pubs),
         site_rankings=lambda pubs: share.three_db_share_rankings(store, pubs),
+        credited_gaps=lambda accepted_desks, target_handle: share.three_db_share_credited_gaps(
+            store, accepted_desks, target_handle
+        ),
     )
 
 
