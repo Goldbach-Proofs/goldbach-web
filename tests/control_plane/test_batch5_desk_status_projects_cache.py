@@ -190,13 +190,29 @@ class Batch5DeskStatusAndProjectsCacheTests(unittest.TestCase):
                     self.assertEqual(body_304, b"")
                     self.assertEqual(calls, 1)
 
-                    # Project write (_tx(catalogue=False)) bumps _write_epoch -> instant invalidation.
+                    # Unrelated operational write (_tx(catalogue=False)) must NOT churn project overview cache.
                     with store._tx(catalogue=False):
+                        pass
+                    status_still_304, body_still_304, _ = run_req(headers={"If-None-Match": etag})
+                    self.assertEqual(status_still_304, 304)
+                    self.assertEqual(body_still_304, b"")
+                    self.assertEqual(calls, 1)
+
+                    # Project write (_tx(catalogue=False, project=True)) bumps _project_epoch -> instant invalidation.
+                    with store._tx(catalogue=False, project=True):
                         pass
                     status_fresh, body_fresh, _ = run_req()
                     self.assertEqual(status_fresh, 200)
                     self.assertIn(b"T000002", body_fresh)
                     self.assertEqual(calls, 2)
+
+                    # Catalogue/visibility write (_tx(catalogue=True)) also invalidates project overview immediately.
+                    with store._tx(catalogue=True):
+                        pass
+                    status_cat, body_cat, _ = run_req()
+                    self.assertEqual(status_cat, 200)
+                    self.assertIn(b"T000003", body_cat)
+                    self.assertEqual(calls, 3)
             finally:
                 store.close()
 

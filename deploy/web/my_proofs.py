@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import re
-from threading import Lock
+from threading import Lock, Thread
 import time
 from typing import Any
 
@@ -24,6 +24,7 @@ MY_PROOFS_HISTORY_TTL = 60.0
 MY_PROOFS_HISTORY_MAX = 256
 MY_PROOFS_PAGE_TTL = 60.0
 MY_PROOFS_PAGE_MAX = 256
+MY_PROOFS_STALE_TTL = 180.0
 _MY_PROOFS_FALLBACK_LOCK = Lock()
 GRADE_KEYS = ("EX", "UR", "SSR", "SR", "R", "N", "C")
 GRADE_RANK = {key: index for index, key in enumerate(GRADE_KEYS)}
@@ -251,7 +252,7 @@ def _title_of(entry: dict[str, Any], lang: str) -> str:
     return plain["en"] or plain["zh"] or entry["task_id"]
 
 
-def _share_card_stats(app: Any, store: Any, handle: str) -> dict[str, Any] | None:
+def _share_card_stats(app: Any, store: Any, handle: str, *, allow_stale: bool = False) -> dict[str, Any] | None:
     """Return the contributor share-card totals and ratings when available."""
     desks = getattr(app, "DESKS", None)
     snapshot = getattr(app, "board_snapshot", None)
@@ -264,14 +265,16 @@ def _share_card_stats(app: Any, store: Any, handle: str) -> dict[str, Any] | Non
     if not public:
         return None
     cache = getattr(app, "BOARD_CACHE", None)
-    return share.handle_card_ratings(
-        cache, public, snapshot, handle,
-        overview_counts=lambda pubs: share.three_db_share_overview_counts(store, pubs),
-        site_rankings=lambda pubs: share.three_db_share_rankings(store, pubs),
-        credited_gaps=lambda accepted_desks, target_handle: share.three_db_share_credited_gaps(
+    kwargs: dict[str, Any] = {
+        "overview_counts": lambda pubs: share.three_db_share_overview_counts(store, pubs),
+        "site_rankings": lambda pubs: share.three_db_share_rankings(store, pubs),
+        "credited_gaps": lambda accepted_desks, target_handle: share.three_db_share_credited_gaps(
             store, accepted_desks, target_handle
         ),
-    )
+    }
+    if allow_stale:
+        kwargs["allow_stale"] = True
+    return share.handle_card_ratings(cache, public, snapshot, handle, **kwargs)
 
 
 def _stats(entries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -310,8 +313,12 @@ def empty_payload(state: str, *, page: int = 1, limit: int = DEFAULT_PAGE_SIZE) 
     }
 
 
-def _cache_sig(app: Any, store: Any) -> tuple[Any, ...] | None:
-    """Return a version signature that changes on accepted verdicts or catalogue updates."""
+def _cache_parts(app: Any, store: Any) -> tuple[tuple[Any, ...], tuple[Any, ...]] | None:
+    """Return (structural_sig, verdict_sig) for cache scoping and SWR checks.
+
+    structural_sig changes on desk visibility or catalogue updates (hard invalidation).
+    verdict_sig changes on accepted verdicts (soft SWR invalidation in three-DB mode).
+    """
     cache = getattr(app, "BOARD_CACHE", None)
     verdict_gen = getattr(cache, "verdict_gen", None)
     if cache is None or not isinstance(verdict_gen, dict):
@@ -331,62 +338,147 @@ def _cache_sig(app: Any, store: Any) -> tuple[Any, ...] | None:
         verdict_sig = tuple(verdict_gen.get(desk, 0) for desk in public)
     public_key = tuple(id(desk) for desk in public)
     cat_epoch = getattr(store, "_catalogue_epoch", getattr(store, "_write_epoch", 0))
-    return (public_key, verdict_sig, cat_epoch)
+    return (public_key, cat_epoch), verdict_sig
+
+
+def _store_cached_entry_locked(
+    cache: Any,
+    cache_attr: str,
+    key: tuple[Any, ...],
+    ttl: float,
+    stale_ttl: float,
+    maxsize: int,
+    start_parts: tuple[tuple[Any, ...], tuple[Any, ...]],
+    current_parts: tuple[tuple[Any, ...], tuple[Any, ...]] | None,
+    value: Any,
+    now_done: float,
+) -> None:
+    if current_parts is None or current_parts[0] != start_parts[0]:
+        return
+    if current_parts[1] == start_parts[1]:
+        fresh_until = now_done + ttl
+        stored_verdict_sig = start_parts[1]
+    else:
+        # An accepted verdict landed on some desk mid-build; retain as soft-stale
+        # under the latest verdict signature so SWR callers never discard DB work.
+        fresh_until = now_done - 0.001
+        stored_verdict_sig = current_parts[1]
+    store_map = getattr(cache, cache_attr, None)
+    if not isinstance(store_map, OrderedDict):
+        store_map = OrderedDict()
+        setattr(cache, cache_attr, store_map)
+    store_map[key] = (fresh_until, now_done + stale_ttl, stored_verdict_sig, value)
+    store_map.move_to_end(key)
+    while len(store_map) > maxsize:
+        store_map.popitem(last=False)
 
 
 def _cached_run(
     cache: Any,
     cache_attr: str,
     inflight_attr: str,
+    refreshing_attr: str,
     key: tuple[Any, ...],
     ttl: float,
+    stale_ttl: float,
     maxsize: int,
-    sig_fn: Any,
-    start_sig: tuple[Any, ...],
+    parts_fn: Any,
+    start_parts: tuple[tuple[Any, ...], tuple[Any, ...]],
     builder: Any,
+    *,
+    allow_stale: bool = False,
+    bg_builder: Any | None = None,
 ) -> Any:
     refresh_lock = getattr(cache, "refresh_lock", None) or _MY_PROOFS_FALLBACK_LOCK
     now = time.monotonic()
+    stale_value = None
+    spawn_bg = False
     with refresh_lock:
         store_map = getattr(cache, cache_attr, None)
         if isinstance(store_map, OrderedDict):
             entry = store_map.get(key)
-            if entry is not None and entry[0] > now:
-                store_map.move_to_end(key)
-                return entry[1]
-        inflight = getattr(cache, inflight_attr, None)
-        if not isinstance(inflight, dict):
-            inflight = {}
-            setattr(cache, inflight_attr, inflight)
-        flight = inflight.get(key)
-        if flight is None:
-            key_lock = Lock()
-            inflight[key] = (key_lock, 1)
-        else:
-            key_lock = flight[0]
-            inflight[key] = (key_lock, flight[1] + 1)
+            if entry is not None:
+                if entry[2] == start_parts[1] and entry[0] > now:
+                    store_map.move_to_end(key)
+                    return entry[3]
+                if allow_stale and entry[1] > now:
+                    store_map.move_to_end(key)
+                    stale_value = entry[3]
+                    refreshing = getattr(cache, refreshing_attr, None)
+                    if not isinstance(refreshing, set):
+                        refreshing = set()
+                        setattr(cache, refreshing_attr, refreshing)
+                    inflight = getattr(cache, inflight_attr, None)
+                    if key not in refreshing and (not isinstance(inflight, dict) or key not in inflight):
+                        refreshing.add(key)
+                        spawn_bg = True
+        if stale_value is None:
+            inflight = getattr(cache, inflight_attr, None)
+            if not isinstance(inflight, dict):
+                inflight = {}
+                setattr(cache, inflight_attr, inflight)
+            flight = inflight.get(key)
+            if flight is None:
+                key_lock = Lock()
+                inflight[key] = (key_lock, 1)
+            else:
+                key_lock = flight[0]
+                inflight[key] = (key_lock, flight[1] + 1)
+
+    if stale_value is not None:
+        if spawn_bg:
+            refresh_fn = bg_builder if bg_builder is not None else builder
+
+            def _bg_refresh() -> None:
+                try:
+                    fresh_parts = parts_fn()
+                    if fresh_parts is None or fresh_parts[0] != start_parts[0]:
+                        return
+                    value = refresh_fn()
+                    now_done = time.monotonic()
+                    cur_parts = parts_fn()
+                    with refresh_lock:
+                        _store_cached_entry_locked(
+                            cache, cache_attr, key, ttl, stale_ttl, maxsize,
+                            fresh_parts, cur_parts, value, now_done,
+                        )
+                except Exception:
+                    pass
+                finally:
+                    with refresh_lock:
+                        refreshing = getattr(cache, refreshing_attr, None)
+                        if isinstance(refreshing, set):
+                            refreshing.discard(key)
+
+            try:
+                Thread(target=_bg_refresh, name="my-proofs-swr", daemon=True).start()
+            except RuntimeError:
+                with refresh_lock:
+                    refreshing = getattr(cache, refreshing_attr, None)
+                    if isinstance(refreshing, set):
+                        refreshing.discard(key)
+        return stale_value
+
     try:
         with key_lock:
             now = time.monotonic()
+            cur_parts = parts_fn()
             with refresh_lock:
                 store_map = getattr(cache, cache_attr, None)
                 if isinstance(store_map, OrderedDict):
                     entry = store_map.get(key)
-                    if entry is not None and entry[0] > now:
+                    if entry is not None and cur_parts is not None and entry[2] == cur_parts[1] and entry[0] > now:
                         store_map.move_to_end(key)
-                        return entry[1]
+                        return entry[3]
+            active_parts = cur_parts if cur_parts is not None else start_parts
             value = builder()
             now_done = time.monotonic()
-            if sig_fn() == start_sig:
-                with refresh_lock:
-                    store_map = getattr(cache, cache_attr, None)
-                    if not isinstance(store_map, OrderedDict):
-                        store_map = OrderedDict()
-                        setattr(cache, cache_attr, store_map)
-                    store_map[key] = (now_done + ttl, value)
-                    store_map.move_to_end(key)
-                    while len(store_map) > maxsize:
-                        store_map.popitem(last=False)
+            end_parts = parts_fn()
+            with refresh_lock:
+                _store_cached_entry_locked(
+                    cache, cache_attr, key, ttl, stale_ttl, maxsize,
+                    active_parts, end_parts, value, now_done,
+                )
             return value
     finally:
         with refresh_lock:
@@ -400,20 +492,30 @@ def _cached_run(
                         inflight[key] = (flight[0], flight[1] - 1)
 
 
-def _accepted_submissions(app: Any, store: Any, handle: str, sig: tuple[Any, ...] | None) -> list[dict[str, Any]]:
-    if sig is None:
+def _accepted_submissions(
+    app: Any,
+    store: Any,
+    handle: str,
+    parts: tuple[tuple[Any, ...], tuple[Any, ...]] | None,
+    *,
+    allow_stale: bool = False,
+) -> list[dict[str, Any]]:
+    if parts is None:
         return store.list_accepted_submissions(handle=handle, public_only=True)
     cache = getattr(app, "BOARD_CACHE", None)
     cached = _cached_run(
         cache,
         "_my_proofs_history_cache",
         "_my_proofs_history_inflight",
-        (handle.lower(), sig),
+        "_my_proofs_history_refreshing",
+        (handle.lower(), parts[0]),
         MY_PROOFS_HISTORY_TTL,
+        MY_PROOFS_STALE_TTL,
         MY_PROOFS_HISTORY_MAX,
-        lambda: _cache_sig(app, store),
-        sig,
+        lambda: _cache_parts(app, store),
+        parts,
         lambda: tuple(store.list_accepted_submissions(handle=handle, public_only=True)),
+        allow_stale=allow_stale,
     )
     return list(cached)
 
@@ -431,10 +533,11 @@ def _build_uncached(
     sort_key: str,
     needle: str,
     lang: str,
-    sig: tuple[Any, ...] | None,
+    parts: tuple[tuple[Any, ...], tuple[Any, ...]] | None,
+    allow_stale: bool = False,
 ) -> dict[str, Any]:
-    submissions = _accepted_submissions(app, store, handle, sig)
-    share_stats = _share_card_stats(app, store, handle)
+    submissions = _accepted_submissions(app, store, handle, parts, allow_stale=allow_stale)
+    share_stats = _share_card_stats(app, store, handle, allow_stale=allow_stale)
     if share_stats is not None:
         credited = share_stats["credited"]
         desk_ratings = share_stats["ratings"]
@@ -527,28 +630,40 @@ def build(app: Any, *, handle: str, state: str, page: int = 1, limit: int = DEFA
     sort_key = str(sort or "recent").strip().lower()
     if sort_key not in VALID_SORTS:
         sort_key = "recent"
-    sig = _cache_sig(app, store)
-    if sig is None:
+    parts = _cache_parts(app, store)
+    if parts is None:
         return _build_uncached(
             app, store, handle=handle, state=state, page=page, limit=limit,
             grade_filter=grade_filter, desk_filter=desk_filter, sort_key=sort_key,
-            needle=needle, lang=lang, sig=None,
+            needle=needle, lang=lang, parts=None, allow_stale=False,
         )
+    allow_stale = bool(
+        getattr(store, "three_db_lifecycle", None) is not None
+        or getattr(store, "_my_proofs_swr_enabled", False)
+    )
     cache = getattr(app, "BOARD_CACHE", None)
-    page_key = (handle.lower(), state, page, limit, grade_filter, desk_filter, sort_key, needle, lang, sig)
+    page_key = (handle.lower(), state, page, limit, grade_filter, desk_filter, sort_key, needle, lang, parts[0])
     payload = _cached_run(
         cache,
         "_my_proofs_page_cache",
         "_my_proofs_page_inflight",
+        "_my_proofs_page_refreshing",
         page_key,
         MY_PROOFS_PAGE_TTL,
+        MY_PROOFS_STALE_TTL,
         MY_PROOFS_PAGE_MAX,
-        lambda: _cache_sig(app, store),
-        sig,
+        lambda: _cache_parts(app, store),
+        parts,
         lambda: _build_uncached(
             app, store, handle=handle, state=state, page=page, limit=limit,
             grade_filter=grade_filter, desk_filter=desk_filter, sort_key=sort_key,
-            needle=needle, lang=lang, sig=sig,
+            needle=needle, lang=lang, parts=_cache_parts(app, store), allow_stale=allow_stale,
+        ),
+        allow_stale=allow_stale,
+        bg_builder=lambda: _build_uncached(
+            app, store, handle=handle, state=state, page=page, limit=limit,
+            grade_filter=grade_filter, desk_filter=desk_filter, sort_key=sort_key,
+            needle=needle, lang=lang, parts=_cache_parts(app, store), allow_stale=False,
         ),
     )
     return {**payload, "fetched_at": int(time.time())}

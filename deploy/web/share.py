@@ -23,6 +23,7 @@ RANKINGS_STALE_MAX = 120
 SHARE_SUMMARY_TTL = 45
 SHARE_SUMMARY_STALE_MAX = 180
 HANDLE_CARD_RATINGS_TTL = 60
+HANDLE_CARD_RATINGS_STALE_MAX = 180
 HANDLE_CARD_RATINGS_MAX = 256
 
 _SHARE_SUMMARY_INIT_LOCK = Lock()
@@ -1035,8 +1036,86 @@ def _build_handle_card_ratings(cache, public, snapshot, handle, *, overview_coun
     }
 
 
+def _store_handle_card_ratings_locked(
+    cache, cache_key, start_summary_key, current_summary_key, result, now_done,
+):
+    if current_summary_key == start_summary_key:
+        fresh_until = now_done + HANDLE_CARD_RATINGS_TTL
+        stored_summary_key = start_summary_key
+    elif _share_structural_key(current_summary_key) == _share_structural_key(start_summary_key):
+        # Verdict moved mid-build on some desk: retain as soft-stale under the
+        # latest verdict signature so SWR callers reuse it instead of thrashing.
+        fresh_until = now_done - 0.001
+        stored_summary_key = current_summary_key
+    else:
+        return
+    store_map = getattr(cache, "_handle_card_ratings_cache", None)
+    if not isinstance(store_map, OrderedDict):
+        store_map = OrderedDict()
+        cache._handle_card_ratings_cache = store_map
+    store_map[cache_key] = (
+        fresh_until,
+        now_done + HANDLE_CARD_RATINGS_STALE_MAX,
+        stored_summary_key,
+        result,
+    )
+    store_map.move_to_end(cache_key)
+    while len(store_map) > HANDLE_CARD_RATINGS_MAX:
+        store_map.popitem(last=False)
+
+
+def _trigger_handle_card_ratings_refresh(
+    cache, refresh_lock, handle_lock, cache_key, public, snapshot, handle,
+    *, overview_counts=None, site_rankings=None, credited_gaps=None,
+):
+    with refresh_lock:
+        refreshing = getattr(cache, "_handle_card_ratings_refreshing", None)
+        if not isinstance(refreshing, set):
+            refreshing = set()
+            cache._handle_card_ratings_refreshing = refreshing
+        if cache_key in refreshing:
+            return
+        refreshing.add(cache_key)
+
+    def _refresh():
+        try:
+            with handle_lock:
+                now = time.monotonic()
+                with refresh_lock:
+                    summary_key = _share_summary_key(cache, public, overview_counts, site_rankings)
+                    store_map = getattr(cache, "_handle_card_ratings_cache", None)
+                    entry = store_map.get(cache_key) if isinstance(store_map, OrderedDict) else None
+                    if entry is not None and entry[2] == summary_key and entry[0] > now:
+                        return
+                result = _build_handle_card_ratings(
+                    cache, public, snapshot, handle,
+                    overview_counts=overview_counts, site_rankings=site_rankings, credited_gaps=credited_gaps,
+                )
+                now_done = time.monotonic()
+                with refresh_lock:
+                    current_key = _share_summary_key(cache, public, overview_counts, site_rankings)
+                    _store_handle_card_ratings_locked(
+                        cache, cache_key, summary_key, current_key, result, now_done,
+                    )
+        except Exception:
+            pass
+        finally:
+            with refresh_lock:
+                refreshing = getattr(cache, "_handle_card_ratings_refreshing", None)
+                if isinstance(refreshing, set):
+                    refreshing.discard(cache_key)
+
+    try:
+        Thread(target=_refresh, name=f"card-ratings-{handle[:16]}", daemon=True).start()
+    except RuntimeError:
+        with refresh_lock:
+            refreshing = getattr(cache, "_handle_card_ratings_refreshing", None)
+            if isinstance(refreshing, set):
+                refreshing.discard(cache_key)
+
+
 def handle_card_ratings(cache, public, snapshot, handle, *, overview_counts=None, site_rankings=None,
-                        credited_gaps=None):
+                        credited_gaps=None, allow_stale=False):
     """Return share-card totals, card summary and per-gap ratings for one handle."""
     if cache is None or not isinstance(getattr(cache, "verdict_gen", None), dict):
         return _build_handle_card_ratings(
@@ -1046,15 +1125,20 @@ def handle_card_ratings(cache, public, snapshot, handle, *, overview_counts=None
     refresh_lock = getattr(cache, "refresh_lock", None) or _SHARE_SUMMARY_INIT_LOCK
     key = handle.lower()
     now = time.monotonic()
+    stale_result = None
     with refresh_lock:
         summary_key = _share_summary_key(cache, public, overview_counts, site_rankings)
-        cache_key = (key, summary_key)
+        cache_key = (key, _share_structural_key(summary_key))
         store_map = getattr(cache, "_handle_card_ratings_cache", None)
         if isinstance(store_map, OrderedDict):
             entry = store_map.get(cache_key)
-            if entry is not None and entry[0] > now:
-                store_map.move_to_end(cache_key)
-                return entry[1]
+            if entry is not None:
+                if entry[2] == summary_key and entry[0] > now:
+                    store_map.move_to_end(cache_key)
+                    return entry[3]
+                if allow_stale and entry[1] > now:
+                    store_map.move_to_end(cache_key)
+                    stale_result = entry[3]
         locks_map = getattr(cache, "_handle_card_ratings_locks", None)
         if not isinstance(locks_map, dict):
             locks_map = {}
@@ -1064,17 +1148,24 @@ def handle_card_ratings(cache, public, snapshot, handle, *, overview_counts=None
             handle_lock = Lock()
             locks_map[key] = handle_lock
 
+    if stale_result is not None:
+        _trigger_handle_card_ratings_refresh(
+            cache, refresh_lock, handle_lock, cache_key, public, snapshot, handle,
+            overview_counts=overview_counts, site_rankings=site_rankings, credited_gaps=credited_gaps,
+        )
+        return stale_result
+
     with handle_lock:
         now = time.monotonic()
         with refresh_lock:
             summary_key = _share_summary_key(cache, public, overview_counts, site_rankings)
-            cache_key = (key, summary_key)
+            cache_key = (key, _share_structural_key(summary_key))
             store_map = getattr(cache, "_handle_card_ratings_cache", None)
             if isinstance(store_map, OrderedDict):
                 entry = store_map.get(cache_key)
-                if entry is not None and entry[0] > now:
+                if entry is not None and entry[2] == summary_key and entry[0] > now:
                     store_map.move_to_end(cache_key)
-                    return entry[1]
+                    return entry[3]
         result = _build_handle_card_ratings(
             cache, public, snapshot, handle,
             overview_counts=overview_counts, site_rankings=site_rankings, credited_gaps=credited_gaps,
@@ -1082,15 +1173,9 @@ def handle_card_ratings(cache, public, snapshot, handle, *, overview_counts=None
         now_done = time.monotonic()
         with refresh_lock:
             current_key = _share_summary_key(cache, public, overview_counts, site_rankings)
-            if current_key == summary_key:
-                store_map = getattr(cache, "_handle_card_ratings_cache", None)
-                if not isinstance(store_map, OrderedDict):
-                    store_map = OrderedDict()
-                    cache._handle_card_ratings_cache = store_map
-                store_map[cache_key] = (now_done + HANDLE_CARD_RATINGS_TTL, result)
-                store_map.move_to_end(cache_key)
-                while len(store_map) > HANDLE_CARD_RATINGS_MAX:
-                    store_map.popitem(last=False)
+            _store_handle_card_ratings_locked(
+                cache, cache_key, summary_key, current_key, result, now_done,
+            )
         return result
 
 

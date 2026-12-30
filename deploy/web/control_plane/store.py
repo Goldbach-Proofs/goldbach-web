@@ -178,6 +178,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._write_epoch: int = 0
         self._catalogue_epoch: int = 0
         self._points_epoch: int = 0
+        self._project_epoch: int = 0
         # isolation_level=None => autocommit mode so every transaction is explicitly BEGIN IMMEDIATE / COMMIT / ROLLBACK
         if self.three_db_lifecycle is not None:
             from .three_db import connect_store
@@ -265,19 +266,30 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 self._task_list_cache.clear()
                 self._task_detail_cache.clear()
 
-    def _invalidate_read_caches(self, *, catalogue: bool = True, points: bool = False) -> None:
+    def _invalidate_read_caches(
+        self,
+        *,
+        catalogue: bool = True,
+        points: bool = False,
+        project: bool = False,
+    ) -> None:
         self._write_epoch += 1
         self._pending_counts_cache = None
-        with self._task_read_cache_lock:
-            self._submissions_list_cache.clear()
-            if catalogue:
+        if catalogue:
+            with self._task_read_cache_lock:
+                self._submissions_list_cache.clear()
                 self._task_list_cache.clear()
                 self._task_detail_cache.clear()
                 self._desks_cache = None
                 self._hidden_desk_slugs_cache = None
-        if catalogue:
             self._catalogue_epoch += 1
             self._points_epoch += 1
+            self._project_epoch += 1
+            proj_lock = getattr(self, "_project_overview_lock", None)
+            proj_cache = getattr(self, "_project_overview_cache", None)
+            if proj_lock is not None and proj_cache is not None:
+                with proj_lock:
+                    proj_cache.clear()
             self._overview_cache = {}
             with self._battle_topology_lock:
                 self._battle_topology_cache.clear()
@@ -290,10 +302,18 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         else:
             # Operational writes (submissions, jobs, CI progress/rejections, tokens, projects)
             # do not modify desks, tasks, verified_proofs, hard flags, battle topologies, or
-            # accepted contributor points. Keep catalogue and points caches warm unless a
-            # points-mutating write (e.g. post-commit impact settlement) explicitly sets points=True.
+            # accepted contributor points. Keep catalogue, public submissions micro-cache,
+            # project overview cache (unless project=True), and points caches warm unless an
+            # explicit flag requests immediate invalidation.
             proofs_entry = self._overview_cache.get("proofs")
             self._overview_cache = {"proofs": proofs_entry} if proofs_entry is not None else {}
+            if project:
+                self._project_epoch += 1
+                proj_lock = getattr(self, "_project_overview_lock", None)
+                proj_cache = getattr(self, "_project_overview_cache", None)
+                if proj_lock is not None and proj_cache is not None:
+                    with proj_lock:
+                        proj_cache.clear()
             if points:
                 self._points_epoch += 1
                 with self._scoring_cache_lock:
@@ -448,7 +468,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
 
         now = time.monotonic()
         with self._task_read_cache_lock:
-            epoch = self._write_epoch
+            epoch = self._catalogue_epoch
             entry = self._submissions_list_cache.get(key)
             if entry is not None and entry[0] == epoch and now < entry[1]:
                 self._submissions_list_cache.move_to_end(key)
@@ -465,7 +485,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             with key_lock:
                 now = time.monotonic()
                 with self._task_read_cache_lock:
-                    epoch = self._write_epoch
+                    epoch = self._catalogue_epoch
                     entry = self._submissions_list_cache.get(key)
                     if entry is not None and entry[0] == epoch and now < entry[1]:
                         self._submissions_list_cache.move_to_end(key)
@@ -475,7 +495,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
                 done = time.monotonic()
                 with self._task_read_cache_lock:
-                    if self._write_epoch == start_epoch:
+                    if self._catalogue_epoch == start_epoch:
                         self._submissions_list_cache[key] = (start_epoch, done + ttl, raw, etag)
                         self._submissions_list_cache.move_to_end(key)
                         while len(self._submissions_list_cache) > SUBMISSIONS_LIST_CACHE_MAX:
@@ -562,6 +582,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         changed: Callable[[], bool] | None = None,
         catalogue: bool | Callable[[], bool] = True,
         points: bool | Callable[[], bool] = False,
+        project: bool | Callable[[], bool] = False,
     ) -> Iterator[None]:
         """Explicit BEGIN IMMEDIATE write transaction with guaranteed ROLLBACK on error."""
         pending_fences = None
@@ -581,7 +602,10 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             did_catalogue = catalogue() if callable(catalogue) else bool(catalogue)
             if changed is None or changed():
                 did_points = points() if callable(points) else bool(points)
-                self._invalidate_read_caches(catalogue=did_catalogue, points=did_points)
+                did_project = project() if callable(project) else bool(project)
+                self._invalidate_read_caches(
+                    catalogue=did_catalogue, points=did_points, project=did_project,
+                )
             if after_commit is not None:
                 after_commit()
             if self.three_db_lifecycle is not None:

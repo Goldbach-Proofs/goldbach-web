@@ -29,7 +29,10 @@ class Worker:
 
     @contextmanager
     def _store_tx(self):
-        if hasattr(self.store, "_catalogue_epoch"):
+        if hasattr(self.store, "_project_epoch"):
+            with self.store._tx(catalogue=False, project=True):
+                yield
+        elif hasattr(self.store, "_catalogue_epoch"):
             with self.store._tx(catalogue=False):
                 yield
         else:
