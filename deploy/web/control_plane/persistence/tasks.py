@@ -100,6 +100,8 @@ class TaskMixin:
         return flags, ratings
 
     def _hydrate_task(self, row: dict[str, Any], topologies, *, now: int | None = None) -> dict[str, Any]:
+        if row["status"] == "open" and self.ci_closing(row["id"], row["statement_sha256"]):
+            row = dict(row, status="closed", closed_reason="merged_pending_settlement")
         deps = json.loads(row["depends_on_json"] or "[]")
         imports = json.loads(row["imports_json"] or "[]")
         meta = json.loads(row["metadata_json"] or "{}")
@@ -312,6 +314,10 @@ class TaskMixin:
         if status and status != "all":
             clauses.append("t.status = ?")
             params.append(status)
+        closing = self._ci_closing
+        if status == "open" and closing:
+            clauses.append("(t.id || ':' || t.statement_sha256) NOT IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps([k + ":" + v for k, v in closing.items()]))
         if vis == "public":
             clauses.append("t.visibility = 'public'")
             clauses.append("d.visibility = 'public'")
@@ -358,6 +364,10 @@ class TaskMixin:
             row = page.get(task_id)
             if row is None:
                 continue
+            if row["status"] == "open" and self.ci_closing(task_id, row["statement_sha256"]):
+                if status == "open":
+                    continue
+                row.update(status="closed", closed_reason="merged_pending_settlement")
             if summary:
                 result["tasks"].append({
                     "id": row["id"], "desk": row["desk"], "status": row["status"],

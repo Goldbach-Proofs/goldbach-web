@@ -102,9 +102,13 @@ class ControlPlane:
             on_event_applied=self._handle_ci_v4_event_outcome,
             on_archived_applied=self._handle_ci_v4_archived_outcome,
         )
+        self.ci_inbox = None
         self.project_workers = {}
         if start_ci_v4_dispatcher:
             from .project_worker import start_workers
+            if getattr(store, "three_db_lifecycle", None) is not None:
+                from .ci_inbox import CiInbox
+                self.ci_inbox = CiInbox(self)
             self.project_workers = start_workers(store, self.public_origin)
             self._assembly_scan_thread = threading.Thread(
                 target=self._legacy_assembly_scan_loop,
@@ -113,6 +117,8 @@ class ControlPlane:
             )
             self._assembly_scan_thread.start()
             self.ci_v4_dispatcher.start()
+            if self.ci_inbox is not None:
+                self.ci_inbox.start()
 
     def dispatch_mode(self) -> str:
         return self.store.current_dispatch_mode()
@@ -472,6 +478,8 @@ class ControlPlane:
         # Drain any running dispatch and background refresh before allowing maintenance to copy the database.
         for worker in self.project_workers.values():
             worker.stop.set()
+        if self.ci_inbox is not None:
+            self.ci_inbox.close()
         for worker in self.project_workers.values():
             worker.thread.join()
         if self._assembly_scan_thread is not None:

@@ -146,6 +146,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._battle_topology_lock = threading.Lock()
         self._battle_topology_cache: dict[str, tuple] = {}
         self._battle_topology_pg_ttl_s: float = BATTLE_TOPOLOGY_PG_TTL_S
+        self._ci_closing = {}
         self._task_read_cache_lock = threading.Lock()
         self._task_list_cache: OrderedDict[tuple[Any, ...], tuple[int, float, bytes, str]] = OrderedDict()
         self._task_list_inflight: dict[tuple[Any, ...], tuple[threading.Lock, int]] = {}
@@ -247,6 +248,17 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         except sqlite3.Error:
             changes = -1
         return (self._catalogue_epoch, changes)
+
+    def ci_closing(self, task_id, sha):
+        return self._ci_closing.get(task_id) == sha and bool(sha)
+
+    def set_ci_closing(self, tasks):
+        with self._task_read_cache_lock:
+            if self._ci_closing != tasks:
+                self._ci_closing = tasks
+                self._catalogue_epoch += 1
+                self._task_list_cache.clear()
+                self._task_detail_cache.clear()
 
     def _invalidate_read_caches(self, *, catalogue: bool = True, points: bool = False) -> None:
         self._write_epoch += 1
@@ -1027,6 +1039,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 row = db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
                 if not row:
                     raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
+                if self.ci_closing(task_id, row["statement_sha256"]):
+                    raise StoreError("task_not_open", "Proof merged, settlement in progress", status=409)
                 if row["status"] != "open":
                     raise StoreError("task_not_open", f"task {task_id!r} is already {row['status']}", status=409)
 
@@ -1228,6 +1242,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
                 if not row:
                     raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
+                if self.ci_closing(task_id, row["statement_sha256"]):
+                    raise StoreError("task_not_open", "Proof merged, settlement in progress", status=409)
                 if row["status"] != "open":
                     raise StoreError("task_not_open", f"task {task_id!r} is already {row['status']}", status=409)
                 if row["desk"] != desk or row["statement_sha256"] != task_statement_sha256:
