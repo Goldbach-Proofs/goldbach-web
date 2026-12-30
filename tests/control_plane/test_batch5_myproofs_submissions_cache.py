@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from deploy.web import board, my_proofs
+from deploy.web import board, my_proofs, share
 from deploy.web.control_plane import router
 from deploy.web.control_plane.routes import submissions as submissions_route
 from deploy.web.control_plane.routes.request import Request
@@ -137,6 +137,124 @@ class Batch5MyProofsAndSubmissionsCacheTests(unittest.TestCase):
             my_proofs.build(app, handle="Octocat", state="public", page=1, limit=1)
             self.assertEqual(counts(), (3, 4))
 
+    def test_my_proofs_swr_serves_stale_on_verdict_move_and_hard_invalidates_on_catalogue(self):
+        app, store, desk, cache, counts, _entered, _release, _block = self._make_my_proofs_app()
+        store._my_proofs_swr_enabled = True
+        bg_started = threading.Event()
+        bg_release = threading.Event()
+        version = [1]
+        orig_list = store.list_accepted_submissions
+
+        def dynamic_list(*, handle, public_only=False):
+            rows = orig_list(handle=handle, public_only=public_only)
+            if version[0] == 2:
+                bg_started.set()
+                bg_release.wait(timeout=5.0)
+                return rows + [{
+                    "id": "sub-3", "desk": "goldbach", "task_id": "L-3", "kind": "prove",
+                    "module": "Goldbach.Three", "handle": handle, "points_awarded": 30,
+                    "created_at": 140, "finished_at": 150,
+                }]
+            return rows
+
+        store.list_accepted_submissions = dynamic_list
+        ratings = {
+            "L-1": {"rarity": "SSR", "power": 70},
+            "L-2": {"rarity": "R", "power": 40},
+            "L-3": {"rarity": "UR", "power": 90},
+        }
+        with patch.object(my_proofs, "_share_rating_map", return_value=ratings):
+            # Cold build caches page 1.
+            first = my_proofs.build(app, handle="Octocat", state="public", page=1, limit=2)
+            self.assertEqual(first["total"], 2)
+            self.assertEqual(counts(), (1, 1))
+
+            # Cross-desk accepted verdict moves verdict_gen: SWR returns cached page
+            # immediately without blocking on slow DB refresh and updates in background.
+            version[0] = 2
+            cache.verdict_gen[desk] = cache.verdict_gen.get(desk, 0) + 1
+            t0 = time.monotonic()
+            stale = my_proofs.build(app, handle="Octocat", state="public", page=1, limit=2)
+            self.assertLess(time.monotonic() - t0, 0.2)
+            self.assertEqual(stale["total"], 2)
+            self.assertTrue(bg_started.wait(timeout=3.0))
+
+            # Duplicate poll while background refresh is active does not spawn a second build.
+            stale2 = my_proofs.build(app, handle="Octocat", state="public", page=1, limit=2)
+            self.assertEqual(stale2["total"], 2)
+            self.assertEqual(counts()[0], 2)
+
+            # Release background refresh and confirm updated cache is served.
+            bg_release.set()
+            deadline = time.monotonic() + 3.0
+            refreshed = None
+            while time.monotonic() < deadline:
+                refreshed = my_proofs.build(app, handle="Octocat", state="public", page=1, limit=2)
+                if refreshed["total"] == 3:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(refreshed["total"], 3)
+
+            # Catalogue epoch change (e.g., hiding a desk) bypasses SWR and rebuilds synchronously.
+            version[0] = 1
+            store._catalogue_epoch += 1
+            hard = my_proofs.build(app, handle="Octocat", state="public", page=1, limit=2)
+            self.assertEqual(hard["total"], 2)
+
+    def test_handle_card_ratings_swr_and_mid_build_retention(self):
+        cache = board.BoardCache()
+
+        class _Desk:
+            slug = "goldbach"
+
+        desk = _Desk()
+        public = [(desk, "Goldbach")]
+        builds = 0
+        bg_started = threading.Event()
+        bg_release = threading.Event()
+
+        def fake_build(*args, **kwargs):
+            nonlocal builds
+            builds += 1
+            if builds == 1:
+                # Simulate another desk accepting a verdict mid-build.
+                cache.invalidate(desk, verdicts=True, soft=True)
+            elif builds == 2:
+                bg_started.set()
+                bg_release.wait(timeout=5.0)
+            return {
+                "totals": {"accepted": builds, "desks": 1, "points": 10 * builds},
+                "highest": "UR",
+                "grades": {"UR": builds},
+                "desk_counts": {"goldbach": builds},
+                "credited": {"goldbach": {f"L-{builds}"}},
+                "ratings": {"goldbach": {f"L-{builds}": {"rarity": "UR", "power": 70}}},
+            }
+
+        with patch.object(share, "_build_handle_card_ratings", side_effect=fake_build):
+            # Build 1 has a mid-build verdict move: stored soft-stale instead of discarded.
+            r1 = share.handle_card_ratings(cache, public, lambda _d: {}, "Octocat", allow_stale=True)
+            self.assertEqual(r1["totals"]["accepted"], 1)
+            self.assertEqual(builds, 1)
+
+            # Immediate next SWR caller receives soft-stale result without blocking and refreshes in bg.
+            t0 = time.monotonic()
+            r2 = share.handle_card_ratings(cache, public, lambda _d: {}, "Octocat", allow_stale=True)
+            self.assertLess(time.monotonic() - t0, 0.2)
+            self.assertEqual(r2["totals"]["accepted"], 1)
+            self.assertTrue(bg_started.wait(timeout=3.0))
+
+            bg_release.set()
+            deadline = time.monotonic() + 3.0
+            r3 = None
+            while time.monotonic() < deadline:
+                r3 = share.handle_card_ratings(cache, public, lambda _d: {}, "Octocat", allow_stale=True)
+                if r3["totals"]["accepted"] == 2:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(r3["totals"]["accepted"], 2)
+            self.assertEqual(builds, 2)
+
     def test_public_submissions_list_cache_single_flight_etag_and_write_invalidation(self):
         with tempfile.TemporaryDirectory() as folder:
             store = PlatformStore(Path(folder) / "cp")
@@ -188,8 +306,16 @@ class Batch5MyProofsAndSubmissionsCacheTests(unittest.TestCase):
                     self.assertEqual(body_304, b"")
                     self.assertEqual(calls, 1)
 
-                    # Non-catalogue write (_tx(catalogue=False)) bumps _write_epoch & invalidates immediately.
+                    # Unrelated operational write (_tx(catalogue=False)) must NOT churn the public micro-cache.
                     with store._tx(catalogue=False):
+                        pass
+                    status_still_304, body_still_304, _ = run_req({"If-None-Match": etag})
+                    self.assertEqual(status_still_304, 304)
+                    self.assertEqual(body_still_304, b"")
+                    self.assertEqual(calls, 1)
+
+                    # Catalogue/visibility write (_tx(catalogue=True)) bumps _catalogue_epoch & invalidates immediately.
+                    with store._tx(catalogue=True):
                         pass
                     status_fresh, body_fresh, _ = run_req()
                     self.assertEqual(status_fresh, 200)
