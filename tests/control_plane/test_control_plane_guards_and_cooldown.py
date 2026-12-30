@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 import unittest
@@ -14,6 +15,51 @@ from deploy.web.control_plane.store import PlatformStore, StoreError  # noqa: E4
 
 
 class StaticGuardBoundsTest(unittest.TestCase):
+    def test_frozen_topological_closure_is_entry_header_only(self) -> None:
+        entry = "lean/Conjectures/Goldbach/TestGuard.lean"
+        stmt = "by\n  exact ∀ s : Set ℝ, _root_.closure s = _root_.closure s"
+        header = f"theorem Conjectures.Goldbach.TestGuard : ({stmt}) := by"
+        source = f"import Mathlib\n\n{header}\n  intro s\n  rfl\n"
+
+        def guard(src, *, statement=stmt, kind="prove", helper=None):
+            files = {entry: src.encode() if isinstance(src, str) else src}
+            if helper:
+                files[entry[:-5] + "/Aux.lean"] = helper.encode()
+            return policy.static_guard_files(
+                files, entry_file=entry, kind=kind, task_statement=statement,
+                task_imports=[], verified_modules=set(),
+            )
+
+        self.assertTrue(guard(source)["ok"])
+        self.assertTrue(guard(source.replace(" : (by", " : ¬ (by"), kind="refute")["ok"])
+        self.assertFalse(guard(source, statement="")["ok"])
+        self.assertFalse(guard(source, kind="cut")["ok"])
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, "proof.lean")
+            padded = source.replace("\n\n", "\n-- " + "x" * 65490 + "\n")
+            path.write_bytes(padded.encode())
+            self.assertTrue(guard(path)["ok"])
+            self.assertEqual(path.read_bytes(), padded.encode())
+        for invalid in (
+            source.replace("TestGuard", "Other"),
+            source.replace("Set ℝ", "Set ℚ"),
+            source.replace(":= by", ":= byx"),
+            source + "example : True := by exact _root_.True.intro\n",
+            source + "#check Nat\n",
+            source + "theorem extra : True := by sorry\n",
+            source + header,
+            f"import Mathlib\n/- {header} -/\ntheorem x : True := by trivial\n",
+            source.replace("  rfl", "  exact Eq.refl (_root_.closure s)"),
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(guard(invalid)["ok"])
+        for name in ("closureAux", "closure'", "closure.foo", "IO", "other"):
+            bad = stmt.replace("closure", name)
+            self.assertFalse(guard(source.replace(stmt, bad), statement=bad)["ok"])
+        with_helper = source.replace("import Mathlib", "import Mathlib\nimport Conjectures.Goldbach.TestGuard.Aux")
+        errors = guard(with_helper, helper=source)["errors"]
+        self.assertTrue(any("Aux.lean: forbidden" in e for e in errors), errors)
+
     def _guard(self, src: str) -> dict:
         entry = "lean/Conjectures/Goldbach/TestGuard.lean"
         return policy.static_guard_files(
@@ -106,6 +152,30 @@ class CompileErrorSoftCooldownTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.store.close()
         self._tmp.cleanup()
+
+    def test_prepare_and_submit_qualified_closure(self) -> None:
+        task_id = "L-goldbach-t1"
+        stmt = "∀ s : Set ℝ, _root_.closure s = _root_.closure s"
+        digest = hashlib.sha256(stmt.encode()).hexdigest()
+        with self.store._tx():
+            self.store._conn.execute(
+                "UPDATE tasks SET statement = ?, statement_sha256 = ? WHERE id = ?", (stmt, digest, task_id)
+            )
+        target = self.store.prepare_task_target(task_id)
+        self.assertEqual(target["statement_sha256"], digest)
+        proof = target["template"].replace("  sorry", "  intro s\n  rfl")
+        self.assertIn(f"({stmt}) := by", proof)
+
+        def submit(src):
+            return self.store.create_submission(
+                task_id=task_id, kind="prove", actor=self.actor_dict,
+                files={target["target_file"]: src.encode()},
+            )
+
+        with self.assertRaises(StoreError) as ctx:
+            submit(proof.replace("  rfl", "  exact Eq.refl (_root_.closure s)"))
+        self.assertEqual(ctx.exception.code, "static_guard_failed")
+        self.assertTrue(submit(proof))
 
     def _insert_sub(self, sub_id: str, task_id: str, state: str, diag: str, ts: int, *, error_code: str = "") -> None:
         with self.store._tx():
