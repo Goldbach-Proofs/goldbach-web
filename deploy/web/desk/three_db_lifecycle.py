@@ -768,6 +768,9 @@ class Lifecycle:
                 "source": snap["source"],
                 "is_cut": snap["is_cut"],
             }
+            closing = getattr(self, "ci_closing", None)
+            if closing is not None and closing(gap, task["statement_sha256"]):
+                return closed("merged_pending_settlement")
             if ticket is not None and task != ticket:
                 return error(409, "stale_task_version")
             info = self._display_info(db, task, ts, catalogue, preloaded=snap)

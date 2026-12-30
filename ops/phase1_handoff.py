@@ -183,7 +183,7 @@ class Handoff:
                 # The live health probe must see the actual writer, never standby success.
                 slots, timeout = self.probes, 120
             else:
-                callback = method == b'POST' and path in ('/api/v1/ci-v4/events', '/api/v1/ci-v4/archived')
+                callback = method == b'POST' and path in ('/api/v1/ci-v4/events', '/api/v1/ci-v4/archived', '/api/v1/ci-v4/batch')
                 slots, timeout = (self.callbacks, 25) if callback else (self.waiters, 2)
             if slots.acquire(blocking=False):
                 try:

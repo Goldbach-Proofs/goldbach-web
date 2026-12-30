@@ -162,6 +162,14 @@ def _read_ci_webhook(req: Request) -> dict[str, Any]:
     return body
 
 
+def ci_batch(req: Request) -> None:
+    body = _read_ci_webhook(req)
+    if req.plane.ci_inbox is None:
+        raise StoreError("unsupported", "CI inbox unavailable", status=404)
+    accepted = req.plane.ci_inbox.accept(body.get("events"))
+    req.send_json(202, {"accepted": accepted})
+
+
 def ci_event(req: Request) -> None:
     body = _read_ci_webhook(req)
     if body.get("event_type") == "leck_observation":

@@ -41,7 +41,7 @@ def classify_route_group(route):
     if route.startswith("/api/v1/"):
         if route.startswith("/api/v1/console/"):
             return "console"
-        if route in ("/api/v1/ci-v4/events", "/api/v1/ci-v4/archived"):
+        if route in ("/api/v1/ci-v4/events", "/api/v1/ci-v4/archived", "/api/v1/ci-v4/batch"):
             return "ci_callback"
         return "control_plane"
     if route.startswith("/internal/ops"):
