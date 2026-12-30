@@ -111,7 +111,7 @@ def _static_guard_compact(lang: str) -> str:
             f"native_decide/bv_decide、非 @[simp] 属性及非上限类 set_option；上限类 set_option 须在安全范围内且 maxHeartbeats 单文件 ≤ 1000 次；"
             f"严禁不带 +kernel 的 interval_cases/fin_cases ... <;> try decide 爆内存写法，须先用 omega/norm_num 过滤无效分支或改用 decide +kernel；"
             f"严禁包含 sorryAx/非法公理或篡改源码；"
-            f"资源上限（统一 GRH 档 8C / {MEM_LIMIT_GIB} GiB）：依赖编译 {DEP_COMPILE_TIMEOUT_MIN} 分钟 / 源码编译 {SOURCE_TIMEOUT_MIN} 分钟 / "
+            f"资源上限（第三方库重算档 8C / {MEM_LIMIT_GIB} GiB）：依赖编译 {DEP_COMPILE_TIMEOUT_MIN} 分钟 / 源码编译 {SOURCE_TIMEOUT_MIN} 分钟 / "
             f"内核复核 {KERNEL_TIMEOUT_MIN} 分钟 / 单次硬超时 {JOB_TIMEOUT_MIN} 分钟 / "
             f"物理内存 {MEM_LIMIT_GIB} GiB，"
             f"异常记入审核日志并回传诊断，确凿恶意滥用按 GitHub UID 人工封禁）。"
@@ -121,7 +121,7 @@ def _static_guard_compact(lang: str) -> str:
         f"a%b, sorry/admit/axiom/unsafe/partial/native_decide/bv_decide, non-@[simp] attributes, and non-limit set_option; "
         f"limit set_option values must stay within allowed bounds with <=1000 maxHeartbeats lines/file; "
         f"OOM proof-bomb patterns like interval_cases/fin_cases ... <;> try decide without +kernel are blocked—filter invalid cases with omega/norm_num first or use decide +kernel; "
-        f"sorryAx, illegal axioms, or source tampering are prohibited; resource limits (unified GRH tier, 8C / {MEM_LIMIT_GIB} GiB): "
+        f"sorryAx, illegal axioms, or source tampering are prohibited; resource limits (library compute tier, 8C / {MEM_LIMIT_GIB} GiB): "
         f"{DEP_COMPILE_TIMEOUT_MIN} min dep compile / {SOURCE_TIMEOUT_MIN} min source compile / "
         f"{KERNEL_TIMEOUT_MIN} min kernel replay / {JOB_TIMEOUT_MIN} min hard job ceiling / "
         f"{MEM_LIMIT_GIB} GiB RAM; anomalies are logged for audit with diagnostics "
@@ -454,7 +454,7 @@ CLI 内置 3 个技能。选一条，把引号里的请求交给 Agent，换上�
 
 先读 gap.brief、gap.source、gap.depends_on、gap.statement 和 gap.imports。用 `{CLI_CMD} imports GreenTao --limit 5` 试搜，或在 {imports_url} 查找已验证模块。核对原始签名、量词与假设，再决定能否复用。{scope_note_zh}
 
-每行只写一个 import。跨研究台引用社区模块时，直接与间接依赖合计最多 {COMMUNITY_CLOSURE_MAX} 个。其他项目导入按任务许可。锁定的 grh_show_term 包里的 Main、Statements、Lib.* 和 New.* 可直接使用。
+每行只写一个 import。跨研究台引用社区模块时，直接与间接依赖合计最多 {COMMUNITY_CLOSURE_MAX} 个。其他项目导入按任务许可。锁定的 grh_show_term 包里的 Main、Statements、Lib.* 和 New.* 可直接使用。可直接导入已登记的 gln 模块（GaussianModel.*、AutomorphicForms.*、ResearchSupport.DeltaGln.*），例如 import ResearchSupport.DeltaGln.NativeMain。无 Mathlib 任务除外。
 
 要了解已有尝试，打开 prepare 返回的 discussion.search_url，用完整题号查找讨论。引用论文、外部代码或他人思路时要核对许可，并在提交说明或讨论中注明来源和用到的步骤。
 
@@ -693,7 +693,7 @@ Return the lemma version, proof or counterexample, compilation status and remain
 
 Read gap.brief, gap.source, gap.depends_on, gap.statement and gap.imports. Try `{CLI_CMD} imports GreenTao --limit 5` or search {imports_url} for verified modules. Read the source signatures, quantifiers and assumptions before relying on a result. {scope_note_en}
 
-Write one import per line. Direct and indirect community imports across desks are limited to {COMMUNITY_CLOSURE_MAX} modules in total. Check the task permissions for other project imports. Main, Statements, Lib.* and New.* from the pinned grh_show_term package are available directly.
+Write one import per line. Direct and indirect community imports across desks are limited to {COMMUNITY_CLOSURE_MAX} modules in total. Check the task permissions for other project imports. Main, Statements, Lib.* and New.* from the pinned grh_show_term package are available directly. Registered gln modules under GaussianModel.*, AutomorphicForms.* and ResearchSupport.DeltaGln.* are available, e.g. import ResearchSupport.DeltaGln.NativeMain. Excludes Mathlib-free tasks.
 
 Use discussion.search_url from prepare and the full task ID to look for earlier attempts. Check licenses and credit papers, external code or other contributors’ ideas in the submission notes or discussion. Specify which steps you used.
 
