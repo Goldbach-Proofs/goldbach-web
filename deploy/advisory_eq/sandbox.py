@@ -17,6 +17,11 @@ What the sandbox does (Linux, bubblewrap):
   readable by the invoking user (SSH keys, cloud credentials, tokens,
   browser profiles, agent sockets), which is a confidentiality leak, not
   containment;
+* for a **generated probe input** specifically, `probe_command` narrows that
+  further: instead of the artifact directory it mounts read-only the single
+  generated file that is `argv[-1]`, so concurrent tasks cannot read or
+  overwrite each other's artifacts through the shared directory
+  (`command` keeps the directory-wide writable mount for workspace use);
 * a dedicated throwaway `HOME`/`TMPDIR` on tmpfs per execution; the probe can
   write only inside its designated workspace;
 * the environment is built from an **allowlist** — no host variables are
@@ -47,6 +52,7 @@ and probe side effects, nothing else.
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -245,14 +251,51 @@ class BubblewrapSandbox:
     # -- invocation --------------------------------------------------------- #
 
     def command(self, argv, cwd=None, cpu_seconds=120):
-        """Wrap one probe command. Returns the argv to hand to subprocess.run."""
+        """Wrap one probe command. Returns the argv to hand to subprocess.run.
+
+        Workspace shape: the artifact directory (`probe_dir`) is bind-mounted
+        **writable**, which is what a probe run needs for its own outputs and
+        what `run_probe` uses for cwd-based runs. Because every concurrent
+        task shares that directory, this shape gives each probe read/write
+        access to the other tasks' artifacts; a run over untrusted statements
+        should use `probe_command` for the generated input instead.
+        """
+        return self._wrap(argv, self._mounts(), cwd=cwd, cpu_seconds=cpu_seconds)
+
+    def probe_command(self, argv, cwd=None, cpu_seconds=120):
+        """Wrap the real Lean call on ONE generated input file.
+
+        Defensive isolation: `argv[-1]` is the generated `.lean` file for this
+        probe. It is the only artifact mounted — read-only, at its own path —
+        and the artifact directory is **not** mounted at all, so a probe
+        cannot enumerate, read or overwrite the artifacts other concurrent
+        tasks share the same directory with. Everything else (system trees,
+        extra read-only mounts, the trusted toolchain, the throwaway
+        HOME/TMPDIR, cleared environment, rlimits) is identical to `command`,
+        because both share `_wrap`/`_ro_binds`.
+
+        `cwd` follows `command`'s behaviour; for real probes pass a directory
+        that is itself mounted (the Lean checkout), since an unmounted cwd
+        does not exist inside the namespace.
+
+        Fail closed: `_probe_input` raises `SandboxUnavailable` rather than
+        falling back to a directory mount when the input is missing, is not a
+        plain regular file, is reached through a symlink, or lies outside the
+        designated artifact directory.
+        """
+        input_path = self._probe_input(argv)
+        return self._wrap(argv, self._ro_binds() + ["--ro-bind", str(input_path), str(input_path)],
+                          cwd=cwd, cpu_seconds=cpu_seconds)
+
+    def _wrap(self, argv, mounts, cwd=None, cpu_seconds=120):
+        """Build the shell + bwrap argv from an already-computed mount list."""
         bwrap = [self.bwrap, "--die-with-parent", "--new-session", "--unshare-all", "--clearenv"]
         # Mount order matters: tmpfs /tmp must be established BEFORE any bind
         # below it (the probe directory often lives under /tmp), otherwise the
         # tmpfs would shadow the probe workspace.
         bwrap += ["--proc", "/proc", "--dev", "/dev",
                   "--tmpfs", "/tmp", "--dir", "/tmp/advisory-home"]
-        bwrap += self._mounts()
+        bwrap += mounts
         # Throwaway HOME/TMPDIR: lake and Lean resolve olean lookup from
         # $HOME, so an empty HOME breaks import resolution. The directory is
         # created fresh inside the namespace; no host file is visible there.
@@ -310,6 +353,16 @@ class BubblewrapSandbox:
 
     def _mounts(self):
         """Minimal read-only system mounts + writable probe dir. Never `/`."""
+        return self._ro_binds() + ["--bind", str(self.probe_dir), str(self.probe_dir)]
+
+    def _ro_binds(self):
+        """The read-only mount list shared by `command` and `probe_command`.
+
+        System trees (only those that exist), the caller's extra read-only
+        paths, and the trusted Lean checkout. The writable artifact-directory
+        bind is deliberately NOT here — `command` appends it, `probe_command`
+        replaces it with a single read-only input file.
+        """
         if self.lean_dir is not None and not self.lean_dir.is_dir():
             # Fail closed: a lean_dir that does not exist must never silently
             # degrade to a broad mount or an unmounted run.
@@ -324,10 +377,73 @@ class BubblewrapSandbox:
             args += ["--ro-bind", str(path), str(path)]
         if self.lean_dir is not None:
             args += ["--ro-bind", str(self.lean_dir), str(self.lean_dir)]
-        args += ["--bind", str(self.probe_dir), str(self.probe_dir)]
         return args
 
-    def describe(self):
+    def _probe_input(self, argv):
+        """Resolve and validate the single generated input file `argv[-1]`.
+
+        Returns the absolute host path to mount read-only, or raises
+        `SandboxUnavailable`. The contract is exactly the shape
+        `run_probe` builds (`[*lean_cmd, str(probe_path)]`), so the last token
+        is the generated probe file, never a tool flag.
+
+        Fail-closed checks, in order:
+        * `argv` must be non-empty and its last token a non-blank string;
+        * the token must be an **absolute** path — a relative one would be
+          resolved against the caller's cwd, which may be a different tree
+          than the artifact directory and would silently widen the mount;
+        * the final component must not be a symlink (`lstat`): the sandbox
+          mounts the file the caller designated, not wherever a link points;
+        * it must be an existing **regular** file — not a directory, socket,
+          fifo or device;
+        * the fully-resolved path (symlinked parent dirs included, `..`
+          collapsed) must lie inside the designated artifact directory
+          (`probe_dir`, real-path compared), so no link or traversal escapes.
+        The mount target is the literal token Lean is handed, keeping source
+        and destination identical inside the namespace.
+        """
+        if not argv:
+            raise SandboxUnavailable("probe_command requires a non-empty argv")
+        raw = argv[-1]
+        if not isinstance(raw, str) or not raw.strip():
+            raise SandboxUnavailable(
+                f"probe_command expected argv[-1] to be the generated input "
+                f"file path, got {raw!r}")
+        if not os.path.isabs(raw):
+            raise SandboxUnavailable(
+                f"probe input {raw!r} is not an absolute path; refusing to "
+                "guess it against a cwd and mount the wrong file")
+        path = Path(raw)
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise SandboxUnavailable(
+                f"probe input {raw} could not be inspected ({exc.__class__.__name__}); "
+                "refusing to run with a missing input") from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise SandboxUnavailable(
+                f"probe input {raw} is a symlink; refusing to follow it into "
+                "an unmounted location")
+        if not stat.S_ISREG(info.st_mode):
+            raise SandboxUnavailable(
+                f"probe input {raw} is not a regular file; refusing to mount it")
+        real = os.path.realpath(str(path))
+        root = os.path.realpath(str(self.probe_dir))
+        if real != root and not real.startswith(root + os.sep):
+            raise SandboxUnavailable(
+                f"probe input {raw} resolves to {real}, outside the artifact "
+                f"dir {self.probe_dir}; refusing to mount a path outside it")
+        return path
+
+    def describe(self, input_only=False):
+        """Describe the isolation shape honestly.
+
+        `input_only=True` describes what `probe_command` actually mounts for a
+        generated Lean probe: the artifact directory is NOT mounted at all and
+        each run adds one read-only bind for the single generated input file
+        (shown as the `probe_input` field). The default (False) describes
+        `command`'s workspace shape: writable artifact directory.
+        """
         limits = {
             "cpu_seconds_plus_grace": CPU_GRACE_SECONDS,
             "file_size_mb": self.file_size_mb,
@@ -340,6 +456,21 @@ class BubblewrapSandbox:
         ro += [str(p) for p in self.extra_ro if p]
         if self.lean_dir is not None:
             ro.append(str(self.lean_dir))
+        if input_only:
+            return {
+                "tool": self.name,
+                "network": "unshared",
+                "environment": "cleared (allowlist only)",
+                "read_only": ro,
+                # Accurate for probe_command: no writable artifact mount; the
+                # only per-run writable trees are the tmpfs HOME/TMPDIR.
+                "read_write": [],
+                "probe_input": "single generated file, mounted read-only per "
+                               "run; the artifact directory is not mounted "
+                               "(concurrent tasks cannot see each other's "
+                               "artifacts)",
+                "limits": limits,
+            }
         return {
             "tool": self.name,
             "network": "unshared",
