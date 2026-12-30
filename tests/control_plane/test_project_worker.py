@@ -430,6 +430,87 @@ class WorkerTest(unittest.TestCase):
         with self.assertRaisesRegex(StoreError, "report requires new commit"):
             w.submit(2, 11)
 
+    def test_old_change_requests_cannot_mask_current_reviews_or_block_publication(self):
+        w, api = self.worker, self.api
+        w.submit(1, 10)
+        api.approve()
+        approval = api.reviews[0]
+        # One stale veto by a different reviewer, another by the same reviewer
+        # submitted on an old commit after approving the current head.
+        for uid in (2, 3):
+            api.reviews.append(dict(approval, user=dict(id=uid), state="CHANGES_REQUESTED",
+                                    commit_id="a"*40, id=11+uid))
+        w.sync(10)
+        w.sync(10)
+        self.assertTrue(api.pr["merged"])
+        with w.transaction() as p:
+            task = p.claim(2, "T000001")
+        api.prepare(11, 2, task["single_file"], {}, "Task: liuxiv/T000001"+REPORT)
+        w.submit(2, 11)
+        api.approve()
+        api.reviews.append(dict(api.reviews[0], user=dict(id=1), state="CHANGES_REQUESTED",
+                                commit_id="b"*40, id=14))
+        w.sync(11)
+        self.assertEqual(len(api.jobs), 1)
+        with patch.object(w.stop, "wait", side_effect=[False, True]):
+            w.poll()
+        self.assertEqual(api.actions, ["pulls/10/merge", "pulls/11/merge"])
+        self.assertEqual(len(api.jobs), 1)
+
+    def test_current_objection_survives_late_review_on_older_head(self):
+        w, api = self.worker, self.api
+        w.submit(1, 10)
+        api.approve()
+        approval = api.reviews[0]
+        api.reviews.extend([
+            dict(approval, user=dict(id=2), state="CHANGES_REQUESTED", id=11),
+            dict(approval, user=dict(id=2), commit_id="f"*40, id=12),
+        ])
+        w.sync(10)
+        with w.transaction() as p:
+            self.assertEqual(p.get("pr", 10)["state"], "changes")
+        self.assertFalse(api.actions)
+
+    def test_approval_for_another_head_never_dispatches_or_merges(self):
+        w, api = self.worker, self.api
+        w.submit(1, 10)
+        api.approve()
+        api.reviews[0]["commit_id"] = "a"*40
+        w.sync(10)
+        with w.transaction() as p:
+            self.assertEqual(p.get("pr", 10)["state"], "review")
+        self.assertFalse(api.actions)
+        self.assertFalse(api.jobs)
+
+    def test_current_objection_arriving_between_ci_and_merge_still_blocks(self):
+        self.reviewed_implementation()
+        w, api = self.worker, self.api
+        w.sync(11)
+        api.reviews.append(dict(api.reviews[0], user=dict(id=1), state="CHANGES_REQUESTED", id=11))
+        w.sync(11)
+        with w.transaction() as p:
+            self.assertEqual(p.get("pr", 11)["state"], "changes")
+        self.assertFalse(api.pr["merged"])
+
+    def test_delayed_review_requires_membership_at_submission_not_at_poll(self):
+        w, api = self.worker, self.api
+        w.submit(1, 10)
+        api.approve()
+        with w.transaction() as p:
+            exp = p.member(3)["expires"]
+        with patch("time.time", return_value=exp+10):
+            with w.transaction() as p:
+                p.join(3, "Member-3")
+            valid = api.reviews[0]["submitted_at"]
+            api.reviews[0]["submitted_at"] = datetime.fromtimestamp(exp+5, timezone.utc).isoformat()
+            w.sync(10)
+            with w.transaction() as p:
+                self.assertEqual(p.get("pr", 10)["state"], "review")
+            api.reviews[0]["submitted_at"] = valid
+            w.sync(10)
+            with w.transaction() as p:
+                self.assertEqual(p.get("pr", 10)["state"], "verified")
+
     def test_revoke_before_merge_and_revise(self):
         w, api = self.worker, self.api
         w.submit(1, 10)
