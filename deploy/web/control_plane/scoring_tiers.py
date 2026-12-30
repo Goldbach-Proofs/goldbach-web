@@ -397,12 +397,12 @@ def _cached_config_for_store(store: Any) -> dict[str, Any]:
             entry = getattr(store, "_scoring_tiers_cache", None)
             if entry is not None and now_mono < entry[0]:
                 return entry[1]
-        start_epoch = getattr(store, "_write_epoch", 0)
+        start_epoch = getattr(store, "_catalogue_epoch", getattr(store, "_write_epoch", 0))
         with store._read_core(short=True) as db:
             cfg, meta = get_config_on_conn(db)
         done_mono = time.monotonic()
         with lock:
-            if getattr(store, "_write_epoch", 0) == start_epoch:
+            if getattr(store, "_catalogue_epoch", getattr(store, "_write_epoch", 0)) == start_epoch:
                 store._scoring_tiers_cache = (done_mono + ttl, cfg, meta)
         return cfg
     with store._read_core(short=True) as db:

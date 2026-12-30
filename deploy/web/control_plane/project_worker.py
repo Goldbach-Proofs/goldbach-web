@@ -28,14 +28,34 @@ class Worker:
         self.thread = threading.Thread(target=self.loop, daemon=True, name="project-"+slug)
 
     @contextmanager
+    def _store_tx(self):
+        if hasattr(self.store, "_catalogue_epoch"):
+            with self.store._tx(catalogue=False):
+                yield
+        else:
+            with self.store._tx():
+                yield
+
+    @contextmanager
+    def readonly(self):
+        require(self.cfg["phase"] == "active", "preview")
+        read_core = getattr(self.store, "_read_core", None)
+        if callable(read_core):
+            with read_core() as db:
+                yield Project(db, self.slug, self.cfg, int(time.time()), read_only=True)
+        else:
+            with self.transaction() as project:
+                yield project
+
+    @contextmanager
     def transaction(self):
         require(self.cfg["phase"] == "active", "preview")
-        with self.store._tx():
+        with self._store_tx():
             yield Project(self.store._conn, self.slug, self.cfg, int(time.time()))
 
     def submit(self, uid, number):
         require(type(number) is int and 0 < number < 10**10, "invalid_pr")
-        with self.transaction() as project:
+        with self.readonly() as project:
             project.member(uid)
         pr = self.api(f"pulls/{number}")
         require(pr["number"] == number)
@@ -54,7 +74,7 @@ class Worker:
         # Verify the real installation before exposing claims. No network calls
         # under the core writer lock or on the web application's startup path.
         self.api.check_installation()
-        with self.store._tx():
+        with self._store_tx():
             db = self.store._conn
             require(db.execute("SELECT 1 FROM main.desks WHERE slug=? AND visibility='public'",
                                (self.slug,)).fetchone(), "unpublished_desk")
@@ -79,7 +99,7 @@ class Worker:
     def poll(self):
         while not self.stop.wait(30):
             try:
-                with self.transaction() as project:
+                with self.readonly() as project:
                     pending = [r for r in project.rows("pr") if r["state"] not in ("merged", "closed")]
                 # Inspect pending CI results before polling idle revisions.
                 priority = {"verified": 0, "ci": 1, "review": 2}

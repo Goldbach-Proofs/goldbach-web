@@ -182,7 +182,7 @@ class AssemblyMixin:
         """Idempotently queue a CI assembly job for a completed legacy Desk reduction."""
         target_key = f"legacy_asm:{desk}:{legacy_run}:{plan_hash[:16]}"
         now = int(time.time())
-        with self._tx():
+        with self._tx(catalogue=False):
             parent = self._conn.execute(
                 "SELECT status, imports_json, metadata_json FROM tasks WHERE id = ?", (parent_id,),
             ).fetchone()

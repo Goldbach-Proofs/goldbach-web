@@ -117,7 +117,16 @@ def participant(req: Request, slug: str, action: str):
         except (ValueError, OSError, KeyError) as exc:
             raise StoreError("github_error", "Unable to validate GitHub PR", status=422) from exc
         return req.send_json(200, result)
-    with req.store._tx():
+    if action == "work":
+        # Serve read-only work polls off PlatformStore._lock whenever the member
+        # already has a revision or reserved draft, falling back to a non-catalogue
+        # write transaction only when reserving a fresh proposal draft ID.
+        with req.store._read_core() as db:
+            project = Project(db, slug, cfg, int(time.time()), read_only=True)
+            result = project.work(uid, allow_create_draft=False)
+        if result is not None:
+            return req.send_json(200, result)
+    with req.store._tx(catalogue=False):
         project = Project(req.store._conn, slug, cfg, int(time.time()))
         if action == "join":
             project.join(uid, ident["handle"])

@@ -180,7 +180,7 @@ class TaskMixin:
 
         if hasattr(db, "pg"):
             ttl = float(getattr(self, "_battle_topology_pg_ttl_s", 10.0) or 0.0)
-            start_epoch = getattr(self, "_write_epoch", 0)
+            start_epoch = getattr(self, "_catalogue_epoch", getattr(self, "_write_epoch", 0))
             now_mono = time.monotonic()
             cached = {}
             to_verify = []
@@ -202,7 +202,9 @@ class TaskMixin:
             missing = []
             verified_at = time.monotonic()
             with lock:
-                epoch_unchanged = getattr(self, "_write_epoch", 0) == start_epoch
+                epoch_unchanged = (
+                    getattr(self, "_catalogue_epoch", getattr(self, "_write_epoch", 0)) == start_epoch
+                )
                 for desk in to_verify:
                     entry = cache.get(desk)
                     if entry is not None and entry[0] == fps[desk]:
@@ -235,7 +237,7 @@ class TaskMixin:
             changes = int(getattr(db, "total_changes", 0) or 0)
         except (IndexError, TypeError, ValueError, sqlite3.Error):
             return ({}, task_ratings.public_battle_rows_for_desks(db, desks), {})
-        token = ("sqlite", id(db), getattr(self, "_write_epoch", 0), changes, db_ver)
+        token = ("sqlite", id(db), getattr(self, "_catalogue_epoch", getattr(self, "_write_epoch", 0)), changes, db_ver)
         cached = {}
         missing = []
         with lock:
@@ -262,7 +264,7 @@ class TaskMixin:
         lock, cache = self._battle_topology_cache_state()
         if lock is not None and cacheable:
             with lock:
-                current_epoch = getattr(self, "_write_epoch", 0)
+                current_epoch = getattr(self, "_catalogue_epoch", getattr(self, "_write_epoch", 0))
                 for desk, token in cacheable.items():
                     if isinstance(token, tuple) and len(token) == 3 and isinstance(token[0], tuple) and token[0][0] == "pg":
                         fp_token, start_epoch, checked_at = token
@@ -323,6 +325,7 @@ class TaskMixin:
             clauses.append("(t.id LIKE ? OR t.statement LIKE ? OR t.metadata_json LIKE ?)")
             params.extend([q, q, q])
         now = int(time.time())
+        open_only = status == "open"
         total, page_ids = _task_reads.ranked_ids(
             self,
             clauses,
@@ -333,6 +336,7 @@ class TaskMixin:
             limit=limit,
             exclude_challenges=exclude_challenges,
             sort=sort_key,
+            open_only=open_only,
         )
         result = {"total": total, "limit": limit, "offset": offset, "tasks": []}
         if not page_ids:
@@ -345,7 +349,7 @@ class TaskMixin:
             rows = _task_reads.task_rows(
                 db, clauses, params, page_ids=page_ids,
                 flags=flags, ratings=ratings, summary=summary, desk=desk,
-                exclude_challenges=exclude_challenges,
+                exclude_challenges=exclude_challenges, open_only=open_only,
             )
             battle_plan = ({}, [], {}) if summary else self._load_public_battle_graph_on_conn(db, rows)
         topologies = {} if summary else self._resolve_public_battle_topologies(battle_plan)

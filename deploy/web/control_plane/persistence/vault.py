@@ -62,7 +62,7 @@ class VaultMixin:
             with self._read_core() as db:
                 return {"verified_imports_count": _queue_reads.verified_proof_count(db)}
 
-        return self._cached_counts("proofs", count)["verified_imports_count"]
+        return self._cached_counts("proofs", count, catalogue_only=True)["verified_imports_count"]
 
     def _verified_imports_map_from_db_locked(self) -> dict[str, str]:
         # Let the driver decode rows in batches without retaining a second

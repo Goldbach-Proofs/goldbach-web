@@ -517,23 +517,29 @@ class SubmissionsMixin:
             if is_superseded:
                 gap.update(claims_closed=True, claims_closed_reason="superseded_by_parent")
 
-        ref_row = conn.execute(
-            "SELECT pr, head, run_id, handle, target_module FROM goldbach_leases "
-            "WHERE kind='refute' AND verdict='ACCEPTED' AND gap=? ORDER BY run_id ASC LIMIT 1",
-            (gap_id,),
+        settled_row = conn.execute(
+            """
+            SELECT r.has_ref, r.pr, r.head, r.run_id, r.handle, r.target_module,
+                   (SELECT certificate FROM assembled_proofs WHERE gap=? LIMIT 1) AS asm_cert
+            FROM (SELECT 1) AS _one
+            LEFT JOIN (
+                SELECT 1 AS has_ref, pr, head, run_id, handle, target_module FROM goldbach_leases
+                WHERE kind='refute' AND verdict='ACCEPTED' AND gap=? ORDER BY run_id ASC LIMIT 1
+            ) r ON TRUE
+            """,
+            (gap_id, gap_id),
         ).fetchone()
-        if ref_row is not None:
+        if settled_row is not None and settled_row[0] is not None:
             gap["refutation"] = {
                 "status": "verified",
-                "pr": ref_row[0],
-                "head": ref_row[1],
-                "run_id": ref_row[2],
-                "handle": ref_row[3],
-                "module": ref_row[4],
+                "pr": settled_row[1],
+                "head": settled_row[2],
+                "run_id": settled_row[3],
+                "handle": settled_row[4],
+                "module": settled_row[5],
             }
-        asm_row = conn.execute("SELECT certificate FROM assembled_proofs WHERE gap=?", (gap_id,)).fetchone()
-        if asm_row is not None:
-            gap["assembly"] = json.loads(asm_row[0])
+        if settled_row is not None and settled_row[6] is not None:
+            gap["assembly"] = json.loads(settled_row[6])
 
         gap["cut_reason"] = (
             "settled" if gap.get("refutation") or gap.get("assembly")
@@ -564,8 +570,24 @@ class SubmissionsMixin:
         if cutoff is not None:
             if (now if now is not None else int(time.time())) >= cutoff:
                 return error(409, "reward_window_closed")
-        elif gap.get("refutation") or self.gap_is_resolved(conn, gap_id):
+        elif gap.get("refutation") or gap.get("assembly"):
             return error(409, "task_closed")
+        else:
+            keys = tuple(self.resolution_group({gap_id}))
+            if len(keys) == 1 and getattr(conn, "desk_slug", None):
+                # assembled_proofs and accepted refutation for gap_id were already checked above.
+                proved = conn.execute(
+                    """SELECT 1 FROM verdicts
+                       WHERE json_extract(CAST(body AS TEXT),'$.lemma_id')=?
+                         AND json_extract(CAST(body AS TEXT),'$.verdict')='ACCEPTED'
+                         AND COALESCE(json_extract(CAST(body AS TEXT),'$.kind'),'prove')='prove'
+                       LIMIT 1""",
+                    (gap_id,),
+                ).fetchone() is not None
+                if proved:
+                    return error(409, "task_closed")
+            elif self.gap_is_resolved(conn, gap_id):
+                return error(409, "task_closed")
         if kind == "cut":
             if gap.get("cut_reason"):
                 return error(409, gap["cut_reason"])

@@ -7,6 +7,7 @@ import threading
 import time
 
 from ..desk.three_db_lifecycle import Lifecycle, LifecycleError, _connect
+from . import policy
 from .errors import StoreError
 from .store import PlatformStore
 
@@ -419,6 +420,66 @@ def record_native_refutation(db, task, sub, job_id, entry_sha, now):
          sub['handle'], now, now, now, run, sub['module'], now))
 
 
+def _archive_module_candidates(db, job_kind, data, ref, module):
+    """Return exact primary-key candidates for verified_proofs when files metadata is available."""
+    if job_kind == 'assembly':
+        return [module]
+    raw_files = data.get('files') if isinstance(data, dict) else None
+    if not isinstance(raw_files, list) or not raw_files:
+        sub = db.execute("SELECT files_json FROM submissions WHERE id=?", (ref,)).fetchone()
+        if sub and sub[0]:
+            try:
+                raw_files = json.loads(sub[0])
+            except (TypeError, ValueError):
+                raw_files = None
+    if not isinstance(raw_files, list) or not raw_files:
+        return None
+    prefix = module + '.'
+    seen = set()
+    out = []
+    for item in raw_files:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get('path') or '').strip()
+        if not path.endswith('.lean'):
+            continue
+        try:
+            mod = policy.relpath_to_module(path)
+        except ValueError:
+            continue
+        if (mod == module or mod.startswith(prefix)) and mod not in seen:
+            seen.add(mod)
+            out.append(mod)
+    if module not in seen:
+        out.append(module)
+    return out
+
+
+def _select_archive_proof_rows(db, desk, ref, module, candidates):
+    """Fetch verified_proofs rows for a submission via PK index whenever candidates are known."""
+    if candidates:
+        if hasattr(db, 'pg'):
+            safe = [m for m in candidates if '\0' not in m]
+            return db.execute(
+                """SELECT module,archived_commit_sha FROM verified_proofs
+                   WHERE desk=? AND submission_id=? AND module = ANY(?::text[])
+                   ORDER BY module""",
+                (desk, ref, safe),
+            ).fetchall()
+        return db.execute(
+            """SELECT module,archived_commit_sha FROM verified_proofs
+               WHERE desk=? AND submission_id=? AND module IN (SELECT value FROM json_each(?))
+               ORDER BY module""",
+            (desk, ref, json.dumps(candidates)),
+        ).fetchall()
+    return db.execute(
+        """SELECT module,archived_commit_sha FROM verified_proofs
+           WHERE desk=? AND submission_id=? AND (module=? OR instr(module,? || '.')=1)
+           ORDER BY module""",
+        (desk, ref, module, module),
+    ).fetchall()
+
+
 def archive_job(store, job_id, module, payload, now):
     """Archive only this job's modules and receipt, atomically with the event ID."""
     import re
@@ -437,9 +498,8 @@ def archive_job(store, job_id, module, payload, now):
     data = json.loads(job['payload_json'])
     if job['kind'] == 'assembly':
         ref = 'legacy_asm:' + str(data.get('legacy_run', ref)) if data.get('legacy_assembly') else 'asm:' + ref
-    rows = db.execute("""SELECT module,archived_commit_sha FROM verified_proofs
-        WHERE desk=? AND submission_id=? AND (module=? OR instr(module,? || '.')=1)
-        ORDER BY module""", (job['desk'], ref, module, module)).fetchall()
+    candidates = _archive_module_candidates(db, job['kind'], data, ref, module)
+    rows = _select_archive_proof_rows(db, job['desk'], ref, module, candidates)
     reconciled_race = False
     apply_desk_binding = bool(data.get('desk_submission_id'))
     if not rows and job['kind'] == 'verify' and data.get('module') == module and data.get('task_id'):
@@ -450,16 +510,16 @@ def archive_job(store, job_id, module, payload, now):
             WHERE desk=? AND task_id=? AND module=?""", (job['desk'], data['task_id'], module)).fetchall()
         if len(rival_refs) == 1:
             rival_ref = rival_refs[0][0]
-            rival_rows = db.execute("""SELECT module,archived_commit_sha FROM verified_proofs
-                WHERE desk=? AND submission_id=? AND (module=? OR instr(module,? || '.')=1)
-                ORDER BY module""", (job['desk'], rival_ref, module, module)).fetchall()
+            rival_job = db.execute("""SELECT payload_json FROM jobs
+                WHERE desk=? AND target_id=? AND kind='verify' LIMIT 1""", (job['desk'], rival_ref)).fetchone()
+            rival_data = json.loads(rival_job['payload_json']) if rival_job else None
+            rival_candidates = _archive_module_candidates(db, 'verify', rival_data, rival_ref, module)
+            rival_rows = _select_archive_proof_rows(db, job['desk'], rival_ref, module, rival_candidates)
             if rival_rows and all(row[1] in (None, sha) for row in rival_rows):
                 ref = rival_ref
                 rows = rival_rows
                 reconciled_race = True
-                rival_job = db.execute("""SELECT payload_json FROM jobs
-                    WHERE desk=? AND target_id=? AND kind='verify' LIMIT 1""", (job['desk'], rival_ref)).fetchone()
-                apply_desk_binding = bool(rival_job and json.loads(rival_job['payload_json']).get('desk_submission_id'))
+                apply_desk_binding = bool(rival_data and rival_data.get('desk_submission_id'))
     modules = [row[0] for row in rows]
     if module not in modules or any(row[1] not in (None, sha) for row in rows):
         raise StoreError('invalid_archive', 'module or previous archive does not match job', status=409)

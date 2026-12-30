@@ -450,7 +450,10 @@ def transaction(lifecycle, desk, *, write=False):
 
         pg = connect(path, read_only=not write, pooled=True, before_checkout=lock_writer if write else None)
         db = stack.enter_context(closing(pg or sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=10)))
-        if lifecycle._identity(db) != lifecycle._workspace:
+        if pg is not None:
+            if pg.workspace != lifecycle._workspace:
+                raise LifecycleError('工作副本批次不匹配')
+        elif lifecycle._identity(db) != lifecycle._workspace:
             raise LifecycleError('工作副本批次不匹配')
         db.row_factory = sqlite3.Row
         if pg is None:
