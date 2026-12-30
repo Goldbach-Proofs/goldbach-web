@@ -85,8 +85,15 @@ class ControlPlane:
         # errors use a longer negative TTL so a slow log endpoint is not retried on
         # every poll, while empty/not-yet-created logs use a short TTL and busy local
         # semaphore skips are not cached.
-        self._ci_log_cache: dict[tuple[str, int], tuple[float, float, dict[str, Any] | None, float]] = {}
+        self._ci_log_cache: dict[tuple[str, int, str], tuple[float, float, dict[str, Any] | None, float]] = {}
         self._ci_log_cache_lock = threading.Lock()
+        self._ci_log_inflight: dict[tuple[str, int, str], tuple[threading.Event, list[dict[str, Any] | None]]] = {}
+        self._async_legacy_assembly_scan = bool(start_ci_v4_dispatcher)
+        self._assembly_scan_lock = threading.Lock()
+        self._assembly_scan_cond = threading.Condition(self._assembly_scan_lock)
+        self._assembly_scan_desks: set[str] = set()
+        self._assembly_scan_stop = False
+        self._assembly_scan_thread: threading.Thread | None = None
         self.ci_v4_dispatcher = ci_v4.CiV4Dispatcher(
             self.store,
             public_origin=self.public_origin,
@@ -99,6 +106,12 @@ class ControlPlane:
         if start_ci_v4_dispatcher:
             from .project_worker import start_workers
             self.project_workers = start_workers(store, self.public_origin)
+            self._assembly_scan_thread = threading.Thread(
+                target=self._legacy_assembly_scan_loop,
+                name="legacy-assembly-scan",
+                daemon=True,
+            )
+            self._assembly_scan_thread.start()
             self.ci_v4_dispatcher.start()
 
     def dispatch_mode(self) -> str:
@@ -160,10 +173,11 @@ class ControlPlane:
             self.ci_v4_dispatcher.cancel_remote_async(v4_id, reason=reason)
         return list(res.get("cancelled_job_ids") or ())
 
-    _CI_LOG_SUCCESS_CACHE_S = 3.0
+    _CI_LOG_SUCCESS_CACHE_S = 6.0
     _CI_LOG_TERMINAL_SUCCESS_CACHE_S = 300.0
     _CI_LOG_EMPTY_CACHE_S = 2.0
     _CI_LOG_FAILURE_CACHE_S = 12.0
+    _CI_LOG_INFLIGHT_WAIT_S = 3.0
     _CI_LOG_CACHE_MAX_ENTRIES = 512
     _CI_LOG_ACTIVE_JOB_STATES = frozenset({"queued", "running"})
 
@@ -183,49 +197,75 @@ class ControlPlane:
         client = self.ci_v4_dispatcher.client
         key = (job_id, int(max_bytes), "terminal" if terminal else "active")
         started_at = time.monotonic()
+        inflight_entry: tuple[threading.Event, list[dict[str, Any] | None]] | None = None
+        leader_event: threading.Event | None = None
+        leader_holder: list[dict[str, Any] | None] | None = None
         with self._ci_log_cache_lock:
             entry = self._ci_log_cache.get(key)
             if entry is not None and started_at - entry[0] < entry[3]:
                 return dict(entry[2]) if entry[2] else None
-        if hasattr(client, "fetch_job_log_tail_with_status"):
-            outcome, log_data = client.fetch_job_log_tail_with_status(job_id, max_bytes=max_bytes)
-        else:
-            log_data = client.fetch_job_log_tail(job_id, max_bytes=max_bytes)
-            outcome = "ok" if log_data else ("error" if client.token else "unconfigured")
-        if outcome == "ok" and log_data:
-            ttl = self._CI_LOG_TERMINAL_SUCCESS_CACHE_S if terminal else self._CI_LOG_SUCCESS_CACHE_S
-        elif outcome == "empty":
-            ttl = self._CI_LOG_EMPTY_CACHE_S
-        elif outcome == "error" and client.token:
-            ttl = self._CI_LOG_FAILURE_CACHE_S
-        else:
-            ttl = 0.0
-        if ttl > 0:
-            stored_at = time.monotonic()
-            with self._ci_log_cache_lock:
-                existing = self._ci_log_cache.get(key)
-                should_store = True
-                if existing is not None and stored_at - existing[0] < existing[3]:
-                    # Never let an older fetch overwrite a newer fetch, and never let
-                    # a failed/empty read clobber an unexpired successful log entry.
-                    if started_at < existing[1] or (existing[2] and not log_data):
-                        should_store = False
-                if should_store:
-                    self._ci_log_cache.pop(key, None)
-                    self._ci_log_cache[key] = (
-                        stored_at,
-                        started_at,
-                        dict(log_data) if log_data else None,
-                        ttl,
-                    )
-                if len(self._ci_log_cache) > self._CI_LOG_CACHE_MAX_ENTRIES:
-                    self._ci_log_cache = {
-                        k: v for k, v in self._ci_log_cache.items()
-                        if stored_at - v[0] < v[3]
-                    }
-                    while len(self._ci_log_cache) > self._CI_LOG_CACHE_MAX_ENTRIES:
-                        self._ci_log_cache.pop(next(iter(self._ci_log_cache)))
-        return log_data
+            inflight_map = getattr(self, "_ci_log_inflight", None)
+            if isinstance(inflight_map, dict):
+                inflight_entry = inflight_map.get(key)
+                if inflight_entry is None:
+                    leader_event = threading.Event()
+                    leader_holder = [None]
+                    inflight_map[key] = (leader_event, leader_holder)
+        if inflight_entry is not None:
+            wait_event, holder = inflight_entry
+            if wait_event.wait(timeout=self._CI_LOG_INFLIGHT_WAIT_S):
+                shared = holder[0]
+                return dict(shared) if shared else None
+            return None
+        try:
+            if hasattr(client, "fetch_job_log_tail_with_status"):
+                outcome, log_data = client.fetch_job_log_tail_with_status(job_id, max_bytes=max_bytes)
+            else:
+                log_data = client.fetch_job_log_tail(job_id, max_bytes=max_bytes)
+                outcome = "ok" if log_data else ("error" if client.token else "unconfigured")
+            if outcome == "ok" and log_data:
+                ttl = self._CI_LOG_TERMINAL_SUCCESS_CACHE_S if terminal else self._CI_LOG_SUCCESS_CACHE_S
+            elif outcome == "empty":
+                ttl = self._CI_LOG_EMPTY_CACHE_S
+            elif outcome == "error" and client.token:
+                ttl = self._CI_LOG_FAILURE_CACHE_S
+            else:
+                ttl = 0.0
+            if ttl > 0:
+                stored_at = time.monotonic()
+                with self._ci_log_cache_lock:
+                    existing = self._ci_log_cache.get(key)
+                    should_store = True
+                    if existing is not None and stored_at - existing[0] < existing[3]:
+                        # Never let an older fetch overwrite a newer fetch, and never let
+                        # a failed/empty read clobber an unexpired successful log entry.
+                        if started_at < existing[1] or (existing[2] and not log_data):
+                            should_store = False
+                    if should_store:
+                        self._ci_log_cache.pop(key, None)
+                        self._ci_log_cache[key] = (
+                            stored_at,
+                            started_at,
+                            dict(log_data) if log_data else None,
+                            ttl,
+                        )
+                    if len(self._ci_log_cache) > self._CI_LOG_CACHE_MAX_ENTRIES:
+                        self._ci_log_cache = {
+                            k: v for k, v in self._ci_log_cache.items()
+                            if stored_at - v[0] < v[3]
+                        }
+                        while len(self._ci_log_cache) > self._CI_LOG_CACHE_MAX_ENTRIES:
+                            self._ci_log_cache.pop(next(iter(self._ci_log_cache)))
+            if leader_holder is not None:
+                leader_holder[0] = dict(log_data) if log_data else None
+            return log_data
+        finally:
+            if leader_event is not None:
+                with self._ci_log_cache_lock:
+                    inflight_map = getattr(self, "_ci_log_inflight", None)
+                    if isinstance(inflight_map, dict) and inflight_map.get(key) == (leader_event, leader_holder):
+                        inflight_map.pop(key, None)
+                leader_event.set()
 
     def fetch_ci_v4_log_fields(
         self,
@@ -340,6 +380,40 @@ class ControlPlane:
                 # Wake dispatcher in case an accepted child proof unlocked a ready legacy assembly job
                 self.ci_v4_dispatcher.wake()
 
+    def _legacy_assembly_scan_loop(self) -> None:
+        while True:
+            with self._assembly_scan_cond:
+                while not self._assembly_scan_desks and not self._assembly_scan_stop:
+                    self._assembly_scan_cond.wait(timeout=1.0)
+                if not self._assembly_scan_desks and self._assembly_scan_stop:
+                    return
+                batch = set(self._assembly_scan_desks)
+                self._assembly_scan_desks.clear()
+            if self.app_view is None:
+                continue
+            try:
+                queued = bridge.enqueue_ready_legacy_assemblies(
+                    self.app_view, self.store, desk_slugs=batch
+                )
+                if queued:
+                    self.ci_v4_dispatcher.wake()
+            except Exception:
+                LOG.exception("Background legacy assembly scan failed for desks=%s", sorted(batch))
+
+    def _schedule_legacy_assembly_scan(self, desks: set[str]) -> list[str]:
+        if not desks or self.app_view is None:
+            return []
+        if not getattr(self, "_async_legacy_assembly_scan", False):
+            return bridge.enqueue_ready_legacy_assemblies(
+                self.app_view, self.store, desk_slugs=desks
+            )
+        with self._assembly_scan_cond:
+            if self._assembly_scan_stop:
+                return []
+            self._assembly_scan_desks.update(desks)
+            self._assembly_scan_cond.notify()
+        return []
+
     def _handle_ci_v4_archived_outcome(self, res: dict[str, Any]) -> None:
         entries = res.get("entries") or []
         if entries and not res.get("duplicate"):
@@ -349,9 +423,7 @@ class ControlPlane:
                     bridge.sync_archived_to_desk(self.app_view, self.store, entries)
                 desks = self.store.archived_proof_desks(res.get("modules") or [])
                 if desks:
-                    queued_asms = bridge.enqueue_ready_legacy_assemblies(
-                        self.app_view, self.store, desk_slugs=desks
-                    )
+                    queued_asms = self._schedule_legacy_assembly_scan(desks)
             nudged = self.store.nudge_waiting_ci_v4_assemblies()
             if queued_asms or nudged:
                 self.ci_v4_dispatcher.wake()
@@ -402,6 +474,12 @@ class ControlPlane:
             worker.stop.set()
         for worker in self.project_workers.values():
             worker.thread.join()
+        if self._assembly_scan_thread is not None:
+            with self._assembly_scan_cond:
+                self._assembly_scan_stop = True
+                self._assembly_scan_cond.notify_all()
+            self._assembly_scan_thread.join()
+            self._assembly_scan_thread = None
         self.ci_v4_dispatcher.stop(timeout=None)
         stop_points_refresh = getattr(self.store, "_stop_scoring_points_refresh", None)
         if callable(stop_points_refresh):
