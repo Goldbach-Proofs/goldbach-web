@@ -46,6 +46,33 @@ class ProofPublicationTests(unittest.TestCase):
             "plain_statement": {"zh": "测试", "en": "Test"},
         }])
 
+    def test_owner_receipt(self):
+        import hmac
+        import time
+        from ops import import_owner_proof as op
+        source = f"import Mathlib\ntheorem {self.module} : 1 + 1 = 2 := by decide\n"
+        proof = dict(task=self.task_id, module=self.module, source=source,
+                     statement_sha256=op.digest(b"1 + 1 = 2"),
+                     manifest=dict(module=self.module, theorem=self.module, axioms=[],
+                                   entry_sha256=op.digest(source.encode())))
+        receipt = dict(owner=103875245, repo=op.REPO, pr=1, review=2, handle="alice", uid=3,
+                       head="a"*40, merge="b"*40, proofs=[proof])
+        body = json.dumps(receipt).encode()
+        raw = hmac.new(b"test", op.DOMAIN + body, "sha256").hexdigest().encode() + b"\n" + body
+        with self.assertRaises(ValueError):
+            op.validate(raw + b"x", b"test")
+        now = int(time.time())
+        with self.store._tx(points=True):
+            self.db.execute("INSERT OR IGNORE INTO desk_sequences(desk,entity,last_id) VALUES('goldbach','goldbach_leases',0)")
+            result = op.intake(self.store, op.validate(raw, b"test"), now)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(self.store.get_task(self.task_id)["status"], "proved")
+        self.assertEqual(self.store._verified_modules({self.module}), {self.module})
+        with self.store._tx(points=True):
+            self.assertEqual(op.intake(self.store, receipt, now), [])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM goldbach_leases WHERE gap=?",
+                                         (self.task_id,)).fetchone()[0], 1)
+
     def submit(self, helpers):
         self.entry = policy.module_to_relpath(self.module)
         self.sources = {
