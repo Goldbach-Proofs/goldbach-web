@@ -80,13 +80,18 @@ class Worker:
         while not self.stop.wait(30):
             try:
                 with self.transaction() as project:
-                    numbers = [r["number"] for r in project.rows("pr")
-                               if r["state"] not in ("merged", "closed")]
-                for number in numbers:
+                    pending = [r for r in project.rows("pr") if r["state"] not in ("merged", "closed")]
+                # Inspect pending CI results before polling idle revisions.
+                priority = {"verified": 0, "ci": 1, "review": 2}
+                for item in sorted(pending, key=lambda r: priority.get(r["state"], 3)):
+                    number = item["number"]
                     if self.stop.is_set():
                         return
                     try:
-                        self.sync(number)
+                        if self.sync(number) == "verified" and not self.stop.is_set():
+                            # Re-fetch the head, reviews and main before merging, without
+                            # waiting another full poll cycle after a successful result.
+                            self.sync(number)
                     except Exception as exc:
                         LOG.warning("Project %s PR %s deferred (%s)", self.slug, number,
                                     exc.code if isinstance(exc, StoreError) else type(exc).__name__)
@@ -119,7 +124,7 @@ class Worker:
     def sync(self, n):
         with self.lease(n) as acquired:
             if acquired:
-                self._sync(n, acquired)
+                return self._sync(n, acquired)
 
     def _sync(self, n, lease):
         key, owner, task_id, pending = lease
@@ -185,7 +190,12 @@ class Worker:
         require(len(reviews) < 100, "incomplete_review_history")
         latest = {}
         for review in sorted(reviews, key=lambda r: (r.get("submitted_at") or "", r["id"])):
+            # Filter before reducing by reviewer. A late review of a previous
+            # commit must neither mask a current approval nor veto this revision.
             if review["state"] in ("APPROVED", "DISMISSED", "CHANGES_REQUESTED"):
+                require(review.get("commit_id"), "incomplete_review_history")
+                if review["commit_id"] != head:
+                    continue
                 submitted = int(datetime.fromisoformat(review["submitted_at"].replace("Z", "+00:00")).timestamp())
                 latest[review["user"]["id"]] = dict(review, submitted=submitted)
         with self.transaction() as project:
@@ -199,12 +209,11 @@ class Worker:
                     return
             validate_body(project, pr, p["spec"])
             for uid, r in latest.items():
-                if uid == p["author"] or r["commit_id"] != head:
+                if uid == p["author"]:
                     continue
-                m = project.get("member", uid)
-                if r["state"] == "DISMISSED" or (m and
-                        max(p["registered"], m["joined"]) <= r["submitted"] < m["expires"] and
-                        m["expires"] > project.now and (r.get("body") or "").strip()):
+                if r["state"] == "DISMISSED" or (
+                        p["registered"] <= r["submitted"] and (r.get("body") or "").strip()
+                        and project.review_member(uid, r["submitted"])):
                     record_review(project, n, r)
             p = project.get("pr", n)
             if p["state"] not in ("ci", "verified"):
@@ -218,7 +227,7 @@ class Worker:
             receipt = project.get("dispatch", n)
             if cmd["action"] == "validate_specification":
                 project.verify(n, head, True)
-                return
+                return "verified"
         # GitHub keeps the PR's original base snapshot even after main advances.
         base = main_revision(api)
         if cmd["action"] == "merge":
@@ -289,9 +298,11 @@ class Worker:
                 project.save("pr", n, p)
                 project.verify(n, head, False)
             elif result.get("phase") == "accepted" and result.get("base"):
-                project.verify(n, head, True)
+                p = project.verify(n, head, True)
             if result != receipt:
                 project.save("dispatch", n, result)
+            if p["state"] == "verified":
+                return "verified"
 
     def finish(self, pr):
         n, head = pr["number"], pr["head"]["sha"]
