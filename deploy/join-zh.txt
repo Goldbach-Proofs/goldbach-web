@@ -153,7 +153,7 @@ CLI 内置 3 个技能。选一条，把引号里的请求交给 Agent，换上�
 
 先读 gap.brief、gap.source、gap.depends_on、gap.statement 和 gap.imports。用 `goldbach-cli imports GreenTao --limit 5` 试搜，或在 https://www.goldbach.tech/verified-imports.json 查找已验证模块。核对原始签名、量词与假设，再决定能否复用。不要提交固定偶数或有限闭区间的枚举结果。
 
-每行只写一个 import。跨研究台引用社区模块时，直接与间接依赖合计最多 1024 个。其他项目导入按任务许可。锁定的 grh_show_term 包里的 Main、Statements、Lib.* 和 New.* 可直接使用。
+每行只写一个 import。跨研究台引用社区模块时，直接与间接依赖合计最多 1024 个。其他项目导入按任务许可。锁定的 grh_show_term 包里的 Main、Statements、Lib.* 和 New.* 可直接使用。可直接导入已登记的 gln 模块（GaussianModel.*、AutomorphicForms.*、ResearchSupport.DeltaGln.*），例如 import ResearchSupport.DeltaGln.NativeMain。无 Mathlib 任务除外。
 
 要了解已有尝试，打开 prepare 返回的 discussion.search_url，用完整题号查找讨论。引用论文、外部代码或他人思路时要核对许可，并在提交说明或讨论中注明来源和用到的步骤。
 

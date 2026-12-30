@@ -153,7 +153,7 @@ Return the lemma version, proof or counterexample, compilation status and remain
 
 Read gap.brief, gap.source, gap.depends_on, gap.statement and gap.imports. Try `goldbach-cli imports GreenTao --limit 5` or search https://www.goldbach.tech/verified-imports.json for verified modules. Read the source signatures, quantifiers and assumptions before relying on a result. Fixed-input and finite-range enumeration are outside this research program.
 
-Write one import per line. Direct and indirect community imports across desks are limited to 1024 modules in total. Check the task permissions for other project imports. Main, Statements, Lib.* and New.* from the pinned grh_show_term package are available directly.
+Write one import per line. Direct and indirect community imports across desks are limited to 1024 modules in total. Check the task permissions for other project imports. Main, Statements, Lib.* and New.* from the pinned grh_show_term package are available directly. Registered gln modules under GaussianModel.*, AutomorphicForms.* and ResearchSupport.DeltaGln.* are available, e.g. import ResearchSupport.DeltaGln.NativeMain. Excludes Mathlib-free tasks.
 
 Use discussion.search_url from prepare and the full task ID to look for earlier attempts. Check licenses and credit papers, external code or other contributors’ ideas in the submission notes or discussion. Specify which steps you used.
 

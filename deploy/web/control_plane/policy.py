@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
+from .libraries import MODULES, PACKS
 from .lean_source import (
     Cursor,
     LeanSource,
@@ -266,6 +267,9 @@ ALWAYS_ALLOWED_IMPORT_PREFIXES = (
     "ResearchSupport.Defs",
 )
 
+LIBRARY_HINTS = sorted({m.split(".")[0] + "." if not m.startswith("ResearchSupport.")
+                        else ".".join(m.split(".")[:2]) + "." for m in MODULES})
+
 GRH_IMPORT_PREFIXES = (
     "Main",
     "Statements",
@@ -505,7 +509,7 @@ def is_import_allowed(
     verified_modules: Container[str],
     bundle_modules: set[str],
 ) -> bool:
-    if mod in bundle_modules or mod in task_imports or mod in verified_modules:
+    if mod in MODULES or mod in bundle_modules or mod in task_imports or mod in verified_modules:
         return True
     if mod == "Mathlib" or mod.startswith("Mathlib."):
         return True
@@ -742,7 +746,7 @@ def static_guard_files(
                 errors.append(f"{relpath}: import {mod!r} is not in allowed Mathlib/GRH/verified/bundle imports")
             if mod not in bundle_modules:
                 all_external_imports.add(mod)
-            if any(mod == p or (p.endswith(".") and mod.startswith(p)) for p in GRH_IMPORT_PREFIXES):
+            if mod in MODULES or any(mod == p or (p.endswith(".") and mod.startswith(p)) for p in GRH_IMPORT_PREFIXES):
                 uses_grh = True
 
         errors.extend(f"{relpath}: {error}" for error in scan.option_errors)
@@ -1152,7 +1156,10 @@ def export_policy_document(
         "min_cut_premises": MIN_CUT_PREMISES,
         "max_cut_premises": MAX_CUT_PREMISES,
         "max_cut_depth": MAX_CUT_DEPTH,
-        "always_allowed_import_prefixes": list(ALWAYS_ALLOWED_IMPORT_PREFIXES),
+        # CLI preflight uses namespace hints. Authoritative checks use exact names.
+        "always_allowed_import_prefixes": [*ALWAYS_ALLOWED_IMPORT_PREFIXES, *LIBRARY_HINTS],
+        "lean_libraries": {name: {"revision": rev, "modules": count}
+                           for name, (rev, _, count) in PACKS.items()},
         "allowed_attr_pattern": ALLOWED_ATTR_RE.pattern,
         "allowed_set_option_pattern": ALLOWED_SET_OPTION_RE.pattern,
         "invisible_char_pattern": INVISIBLE_CHAR_RE.pattern,
