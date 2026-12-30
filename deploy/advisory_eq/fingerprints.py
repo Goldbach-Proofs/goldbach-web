@@ -91,14 +91,15 @@ def group_by_fingerprint(statements):
 def group_by_token_pattern(statements):
     """Group (item_id, statement) pairs by digit-masked token fingerprint.
 
-    Items already sharing a plain fingerprint are excluded here: an exact
-    textual match is strictly stronger information than a masked one.
+    Groups are raw masked matches over every statement. Members that also
+    share a plain fingerprint are deliberately NOT excluded here: dropping
+    whole members would also drop their numeric variants — the very pairs the
+    masked layer exists for. The caller applies priority per pair
+    (exact > fingerprint > token-pattern) and filters plain-matching pairs
+    itself.
     """
-    plain = {i for ids in group_by_fingerprint(statements).values() for i in ids}
     groups = {}
     for item_id, statement in statements:
-        if item_id in plain:
-            continue
         fp = token_fingerprint(statement)
         groups.setdefault(fp, []).append(item_id)
     return {fp: ids for fp, ids in sorted(groups.items()) if len(ids) >= 2}

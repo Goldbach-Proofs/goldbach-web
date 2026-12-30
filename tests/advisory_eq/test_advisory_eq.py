@@ -89,8 +89,10 @@ class NormalizerTests(unittest.TestCase):
                  ("c", "∀ n : ℕ, n + 1 = n"), ("d", "∀ n : ℕ, n + 2 = n")]
         exact = fingerprints.group_by_fingerprint(items)
         self.assertEqual(sorted(exact.values()), sorted([["a", "b"]]))
+        # Raw masked groups keep every member (numeric variants included);
+        # the caller applies exact > fingerprint > token-pattern per pair.
         masked = fingerprints.group_by_token_pattern(items)
-        self.assertEqual(sorted(masked.values()), sorted([["c", "d"]]))
+        self.assertEqual(sorted(masked.values()), sorted([["a", "b", "c", "d"]]))
 
 
 class ManifestTests(unittest.TestCase):
@@ -202,9 +204,13 @@ class ProbeGenerationTests(unittest.TestCase):
             # The compiled proof's axiom set is checked, not just the tactic
             # exit status: admit compiles without Lean's sorry warning.
             self.assertIn("#print axioms adv_iff", iff_text)
-            # pair key is content-derived and stable
-            self.assertEqual(info["key"], lean_probe.pair_key(self.STATEMENT,
-                                                              "∀ m : ℕ, m + 0 = m"))
+            # pair key is content-derived and stable, covering environment
+            # and budgets as well as both statements; the kind is the suffix
+            expected_key = lean_probe.pair_key(
+                self.STATEMENT, "∀ m : ℕ, m + 0 = m", ["Mathlib"])
+            self.assertEqual(info["key"], expected_key)
+            self.assertEqual(info["defeq"]["path"].name, expected_key + "-defeq.lean")
+            self.assertEqual(info["iff"]["path"].name, expected_key + "-iff.lean")
 
     def test_multiline_statements_are_refused(self):
         multiline = "∀ n : ℕ,\n  n + 0 = n"
@@ -302,11 +308,18 @@ class ProbeGenerationTests(unittest.TestCase):
             "f.lean:6:33: error: Unknown identifier `foo`\n" + mismatch, spans, 9,
             kind="defeq"), "parse-failed")
         # A *warning* on a statement line must not be mistaken for an error:
-        # this pair elaborated, it is just not defeq.
+        # this pair elaborated, it is just not defeq. The positive control
+        # carries the full calibrated mismatch body (see test_classification
+        # for every shape the gate must refuse).
         self.assertEqual(lean_probe.classify_output(
-            "f.lean:6:0: warning: declaration uses 'sorry'\n"
+            "f.lean:6:0: warning: declaration uses 'sorry'\n" + mismatch,
+            spans, 9, kind="defeq"), "not-defeq")
+        # An incomplete fragment — a located error without the full has-type /
+        # expected-type evidence — is a failed probe, never a not-defeq
+        # observation (a probe failure is not a mathematical conclusion).
+        self.assertEqual(lean_probe.classify_output(
             "f.lean:9:3: error: Type mismatch", spans, 9, kind="defeq"),
-            "not-defeq")
+            "probe-failed")
 
     def test_resource_budget_failures_are_distinguishable(self):
         spans = [(6, 6), (7, 7)]
@@ -351,35 +364,46 @@ class HintCollectionTests(unittest.TestCase):
         return {"schema": manifest_mod.MANIFEST_SCHEMA, "parents": [parent]}
 
     def test_exact_and_token_pattern_rows(self):
-        rows, probe_pairs = run_check.collect_hints(self.doc())
+        rows, probe_pairs, incompatible = run_check.collect_hints(self.doc())
         exact = [row for row in rows if row["check_level"] == "exact"]
         tokens = [row for row in rows if row["check_level"] == "token-pattern"]
-        self.assertEqual(len(exact), 1)
-        self.assertEqual(sorted(exact[0]["child_ids"]), ["c1", "c2"])
-        self.assertEqual(len(tokens), 1)
-        self.assertEqual(sorted(tokens[0]["child_ids"]), ["c3", "c4"])
-        # exact groups never go to the lean stage; masked matches do
-        self.assertEqual(sorted(probe_pairs), [("c3", "c4")])
+        # Exact pairs are locked individually: c1/c2 is byte-identical, and the
+        # numeric variants c3/c4 pair with every member of that group (never
+        # dropped with it), at token-pattern.
+        self.assertEqual([sorted(row["child_ids"]) for row in exact], [["c1", "c2"]])
+        self.assertEqual([sorted(row["child_ids"]) for row in tokens],
+                         [["c1", "c3"], ["c1", "c4"], ["c2", "c3"],
+                          ["c2", "c4"], ["c3", "c4"]])
+        # exact groups never go to the lean stage; masked matches do, each
+        # hint pair carrying its parent's context
+        self.assertEqual(sorted(probe_pairs),
+                         [("P", "c1", "c3"), ("P", "c1", "c4"), ("P", "c2", "c3"),
+                          ("P", "c2", "c4"), ("P", "c3", "c4")])
+        self.assertEqual(incompatible, [])
 
     def test_whitespace_variant_is_probed_without_hint_row(self):
         doc = {"schema": manifest_mod.MANIFEST_SCHEMA, "parents": [
             {"parent_task_id": "P", "candidates": [
                 {"task_id": "c1", "statement": "∀ n : ℕ, n + 0 = n"},
                 {"task_id": "c2", "statement": "∀ n : ℕ,  n + 0 = n"}]}]}
-        rows, probe_pairs = run_check.collect_hints(doc)
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
         # not byte-identical (no exact row); the normalized fingerprint matches,
         # so the pair is sent to the lean stage whose verdict replaces the hint
         self.assertEqual(rows, [])
-        self.assertEqual(sorted(probe_pairs), [("c1", "c2")])
+        self.assertEqual(sorted(probe_pairs), [("P", "c1", "c2")])
+        self.assertEqual(incompatible, [])
 
     def test_cross_parent_exact_reports_cross_parent(self):
         doc = self.doc()
         doc["parents"].append({"parent_task_id": "Q", "candidates": [
             {"task_id": "q1", "statement": "∀ n : ℕ, n + 0 = n"}]})
-        rows, _ = run_check.collect_hints(doc)
+        rows, _, incompatible = run_check.collect_hints(doc)
         exact = [row for row in rows if row["check_level"] == "exact"]
+        # One row per byte-identical digest group, all members listed.
+        self.assertEqual(len(exact), 1)
         self.assertEqual(exact[0]["parent_task_id"], "cross-parent")
         self.assertEqual(sorted(exact[0]["child_ids"]), ["c1", "c2", "q1"])
+        self.assertEqual(incompatible, [])
 
     def test_lean_pairs_cover_parent_ancestor_and_explicit(self):
         doc = self.doc(statement="True",
@@ -403,12 +427,12 @@ class HintCollectionTests(unittest.TestCase):
         doc = {"schema": manifest_mod.MANIFEST_SCHEMA, "parents": [
             {"parent_task_id": "P", "statement": "True",
              "candidates": [{"task_id": "c1", "statement": "True"}]}]}
-        rows, probe_pairs = run_check.collect_hints(doc)
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
         exact = [row for row in rows if row["check_level"] == "exact"]
-        self.assertEqual(len(exact), 1)
+        self.assertEqual([sorted(row["child_ids"]) for row in exact], [["P", "c1"]])
         self.assertEqual(exact[0]["relation"], "premise-vs-parent")
-        self.assertEqual(sorted(exact[0]["child_ids"]), ["P", "c1"])
         self.assertEqual(probe_pairs, [])
+        self.assertEqual(incompatible, [])
 
 
 class ProbePipelineTests(unittest.TestCase):
@@ -448,8 +472,11 @@ class ProbePipelineTests(unittest.TestCase):
                     self.pair(), args, env, cache, probe_dir, None)
             self.assertEqual(defeq["outcome"], "ok")
             self.assertEqual(iff["reason"], "probe-failed")
-            self.assertEqual(artifact, lean_probe.pair_key(
-                "∀ n : ℕ, n + 0 = n", "∀ m : ℕ, m + 0 = m") + "-defeq.lean")
+            expected_key = lean_probe.pair_key(
+                "∀ n : ℕ, n + 0 = n", "∀ m : ℕ, m + 0 = m", [])
+            self.assertEqual(artifact, expected_key + "-defeq.lean")
+            self.assertTrue((probe_dir / artifact).is_file())
+            self.assertIn("theorem adv_defeq", (probe_dir / artifact).read_text(encoding="utf-8"))
 
     def test_user_supplied_proof_is_embedded_under_by_and_run(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -863,7 +890,12 @@ class NoLeanEndToEndTests(unittest.TestCase):
             out = Path(tmp) / "report.json"
             code = run_check.run(["--fixtures", "--no-lean", "--out", str(out),
                                   "--probe-dir", str(Path(tmp) / "probes")])
-            self.assertEqual(code, 0)
+            # A --fixtures run whose
+            # expectations are not met exits 1 even without --strict-fixtures
+            # and even under --no-lean; layers 0/1 cannot settle the Lean-level
+            # expectations, so the run must not read as a green matrix. The
+            # report is still written and carries every hint row below.
+            self.assertEqual(code, 1)
             report = json.loads(out.read_text(encoding="utf-8"))
             self.assertEqual(report["schema"], report_mod.REPORT_SCHEMA)
             self.assertIn("not-run", report["checker"]["lean_version"])

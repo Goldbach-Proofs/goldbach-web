@@ -5,10 +5,26 @@ Usage:
   python -m deploy.advisory_eq.run_check --fixtures --out report.json   # fixture matrix
   python -m deploy.advisory_eq.run_check --manifest cuts.json --no-lean  # layers 0/1 only
 
-Everything here is advisory: the report is written to disk and printed as text;
-exit code 0 means "the tool ran", not "the premises are equivalent". A nonzero
-exit code signals an infrastructure problem (bad manifest, lean binary absent
-when probes were requested), never a lint verdict.
+Exit codes (a status of the run, never a mathematical verdict):
+
+  0  the run did everything it was asked to do and, with fixtures, every
+     expectation matched. A manifest run reaches 0 even when every row came
+     back `unknown` -- `unknown` is an observation, not a failure.
+  1  a `--fixtures` run whose matrix is not genuinely green: an expectation
+     mismatch, an empty/edited-out expectation set, or a Lean stage that could
+     not finish (tool absent, sandbox died, pairs capped away) leaving rows no
+     bare `unknown` expectation may absorb. Any `--fixtures` run does this, with
+     or without `--strict-fixtures` (kept for compatibility, now a no-op) and
+     with or without `--no-lean`. A `--manifest` run never takes this path:
+     unknown rows there stay advisory and exit 0.
+  2  bad CLI input (a negative --max-pairs / --sandbox-memory-mb, or a
+     non-positive --timeout / --jobs), or a manifest that refuses to start
+     without OS isolation.
+
+The report is written and printed before the process exits, whatever the code,
+so a failing run is still the evidence for why it failed. A green fixture
+matrix is not a mathematical audit: it shows the lint behaves as designed on
+hand-built cases, and says nothing about the cuts a manifest describes.
 
 Lean probes on a manifest run inside an OS sandbox (sandbox.py). If bubblewrap
 is unavailable, a manifest run refuses to start (exit 2) unless
@@ -22,6 +38,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -34,7 +52,43 @@ DEFAULT_MAX_PAIRS = 200
 DEFAULT_JOBS = 4
 MAX_JOBS = 8
 DEFAULT_SANDBOX_MEMORY_MB = 8192
-TIMEOUT_REASONS = {"timeout", "subprocess-timeout", "signal-kill"}
+TIMEOUT_REASONS = report_mod.TIMEOUT_REASONS
+# docs §5 pair selection priority: premise-vs-parent, premise-vs-ancestor,
+# explicit_pairs, then hint pairs (premise-vs-premise).
+RELATION_PRIORITY = {
+    "premise-vs-parent": 0,
+    "premise-vs-ancestor": 1,
+    "explicit-pair": 2,
+    "premise-vs-premise": 3,
+}
+# A cap or infrastructure failure is not a fixture's expected `unknown`.
+NON_VERDICT_REASONS = report_mod.INFRA_REASONS | {"skipped-cap"}
+
+
+def _pos_int(name):
+    """argparse type factory: strictly positive ints; anything else exits 2."""
+    def check(value):
+        try:
+            number = int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{name} must be an integer, got {value!r}")
+        if number < 1:
+            raise argparse.ArgumentTypeError(f"{name} must be >= 1, got {number}")
+        return number
+    return check
+
+
+def _nonneg_int(name):
+    """argparse type factory: non-negative ints; anything else exits 2."""
+    def check(value):
+        try:
+            number = int(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{name} must be an integer, got {value!r}")
+        if number < 0:
+            raise argparse.ArgumentTypeError(f"{name} must be >= 0, got {number}")
+        return number
+    return check
 
 
 # --------------------------------------------------------------------------- #
@@ -67,81 +121,274 @@ def _relation_for(ids, parent_id, ancestor_ids):
     return "premise-vs-premise"
 
 
-def _parent_of(doc):
-    mapping = {}
+def _effective_env(parent):
+    """The environment a parent's statements are elaborated in.
+
+    Both sides of a pair are elaborated in ONE environment (docs §4, layer 2:
+    the parent's `imports`, `Mathlib` by default, and its `probe` bounds), so
+    compatibility must compare the effective environment, not merely the raw
+    manifest field. lean_probe._prelude renders an empty import list as
+    `import Mathlib`, so an omitted `imports` field and `imports=[]` are the
+    same environment as an explicit ["Mathlib"].
+    """
+    imports = tuple(parent.get("imports") or ())
+    return (imports or ("Mathlib",),
+            tuple(sorted((parent.get("probe") or {}).items())))
+
+
+def _occurrences(doc):
+    """Yield (parent, item_id) for every statement occurrence.
+
+    The same task id may legitimately appear under several parents ("same id,
+    same text, multiple contexts"); each (parent, id) occurrence keeps its
+    own identity, so a later parent never overwrites an earlier one.
+    """
     for parent in doc["parents"]:
-        pid = parent["parent_task_id"]
+        ids = []
         if parent.get("statement"):
-            mapping[pid] = pid
+            ids.append(parent["parent_task_id"])
         for anc in parent.get("ancestors") or []:
-            mapping[anc["task_id"]] = pid
+            ids.append(anc["task_id"])
         for cand in parent["candidates"]:
-            mapping[cand["task_id"]] = pid
-    return mapping
+            ids.append(cand["task_id"])
+        for item_id in ids:
+            yield parent, item_id
+
+
+def _parent_of(doc):
+    """Map every statement task id to its parent(s), in document order."""
+    occurrences = {}
+    for parent, item_id in _occurrences(doc):
+        occurrences.setdefault(item_id, []).append(parent)
+    return occurrences
+
+
+def _cross_parent_context(occurrences, id_i, id_j):
+    """Resolve the report label without shadowing a real `cross-parent` ID."""
+    left, right = occurrences[id_i], occurrences[id_j]
+    # collect_hints emits a triple per shared parent. A real parent with
+    # this name must retain its own imports even if another parent came first.
+    for parent in left:
+        if parent["parent_task_id"] == "cross-parent" and parent in right:
+            return parent
+    # A synthetic cross-parent hint was selected only if every context agrees.
+    if len({_effective_env(parent) for parent in left + right}) != 1:
+        raise manifest_mod.ManifestError("incompatible hint reached the Lean stage")
+    return left[0]
 
 
 def collect_hints(doc):
-    """Layer 0 + layer 1 rows. Exact > token-pattern; fingerprint groups only
-    decide which pairs the lean stage probes.
+    """Layer 0 + layer 1 hint rows and the pairs they enqueue.
 
-    Returns (rows, probe_pair_ids). All statements (candidates, ancestors and
-    the parent itself) participate in grouping: a premise byte-identical to its
-    parent is itself a finding worth reporting.
+    Returns (rows, probe_pair_ids, incompatible_pairs). probe_pair_ids are
+    (parent_task_id, id_i, id_j) triples: the same id pair co-occurring under
+    two parents is kept once per parent with that parent's context, so the
+    join stage never has to guess a context from traversal order. All
+    statements (candidates, ancestors and the parent itself) participate: a
+    premise byte-identical to its parent is itself a finding.
+
+    Registration is per pair with fixed priority (exact text > plain
+    fingerprint > numeric mask): every statement participates in all three
+    groupings, a pair keeps the strongest level that matches it, and is
+    registered once per (parent, pair). Numeric variants of an exact group
+    member are therefore still paired with every member, never dropped with
+    the group. `exact` qualifies byte identity only, never depends on the
+    environment, and never participates in Lean. Same-parent pairs are
+    registered before cross-parent ones (the shared parent is the stronger
+    context, and a cross-parent combination of a pair that co-occurs under
+    one parent is absorbed by that same-parent registration); cross-parent
+    pairs are compared only when all their occurrence environments match, and
+    mismatches are returned in `incompatible_pairs` as independent
+    (id_i, id_j) tuples for the caller to record as
+    `unknown` / `environment-mismatch` rows — never silently defaulted to
+    Mathlib.
     """
-    rows, probe_pairs = [], []
-    all_items = list(manifest_mod.iter_statements(doc))
-    by_id = {item_id: text for item_id, text in all_items}
-    parent_of = _parent_of(doc)
+    rows, probe_pairs, incompatible_pairs = [], [], []
+    seen = set()
+    exact_pairs = set()
+    same_parent_pairs = set()
+    cross_done = set()
+    occs = list(_occurrences(doc))
+    by_id = {item_id: text for item_id, text in manifest_mod.iter_statements(doc)}
     ancestor_ids = {anc["task_id"]
                     for parent in doc["parents"]
                     for anc in parent.get("ancestors") or []}
 
-    # Layer 0: byte-identical statement text (register() by_statement semantics).
-    raw_groups = {}
-    for item_id, text in all_items:
-        raw_groups.setdefault(report_mod.statement_digest(text), []).append(item_id)
-    exact_done = set()
-    for _digest, ids in sorted(raw_groups.items()):
+    def emit(level, pair, parent_id):
+        ids = sorted(pair)
+        if level in ("exact", "token-pattern"):
+            rows.append(_hint_row(parent_id, ids, by_id, level,
+                                  _relation_for(ids, parent_id, ancestor_ids)))
+        if level != "exact":
+            probe_pairs.append((parent_id, ids[0], ids[1]))
+
+    def register_same_parent(level, id_i, id_j, parent):
+        if id_i == id_j:
+            return
+        pair = frozenset((id_i, id_j))
+        if pair in exact_pairs:
+            return
+        key = (parent["parent_task_id"], pair)
+        if key in seen:
+            return
+        seen.add(key)
+        same_parent_pairs.add(pair)
+        emit(level, pair, parent["parent_task_id"])
+
+    def register_cross(level, pair, combos):
+        if pair in exact_pairs or pair in same_parent_pairs:
+            # Settled at exact, or already registered under a co-occurring
+            # parent (same text, same environment): a cross-parent
+            # combination adds no comparison.
+            return
+        if pair in cross_done:
+            return
+        cross_done.add(pair)
+        envs = {_effective_env(parent) for combo in combos for parent in combo}
+        if len(envs) == 1:
+            key = ("cross-parent", pair)
+            if key in seen:
+                return
+            seen.add(key)
+            emit(level, pair, "cross-parent")
+        else:
+            key = ("incompatible", pair)
+            if key in seen:
+                return
+            seen.add(key)
+            id_i, id_j = sorted(pair)
+            incompatible_pairs.append((id_i, id_j))
+
+    def register_group(members, level):
+        # Same-parent pairs first (stronger context), then cross-parent ones.
+        by_parent = {}
+        for parent, item_id in members:
+            by_parent.setdefault(parent["parent_task_id"], []).append((parent, item_id))
+        for pid in sorted(by_parent):
+            bucket = by_parent[pid]
+            for a in range(len(bucket)):
+                for b in range(a + 1, len(bucket)):
+                    register_same_parent(level, bucket[a][1], bucket[b][1],
+                                         bucket[a][0])
+        cross_by_pair = {}
+        pids = sorted(by_parent)
+        for a in range(len(pids)):
+            for b in range(a + 1, len(pids)):
+                for parent_a, id_a in by_parent[pids[a]]:
+                    for parent_b, id_b in by_parent[pids[b]]:
+                        if id_a == id_b:
+                            continue
+                        pair = frozenset((id_a, id_b))
+                        cross_by_pair.setdefault(pair, []).append((parent_a, parent_b))
+        for pair, combos in sorted(cross_by_pair.items(),
+                                   key=lambda item: sorted(item[0])):
+            register_cross(level, pair, combos)
+
+    # Layer 0: byte-identical groups. One exact row per digest group
+    # (original shape), environment-independent; the group's pairs are
+    # settled here and never probed.
+    digest_groups = {}
+    for parent, item_id in occs:
+        digest_groups.setdefault(report_mod.statement_digest(by_id[item_id]),
+                                 []).append((parent, item_id))
+    for _digest, members in sorted(digest_groups.items()):
+        if len(members) < 2:
+            continue
+        ids, seen_ids = [], set()
+        occurrence_parents = set()
+        for parent, item_id in members:
+            occurrence_parents.add(parent["parent_task_id"])
+            if item_id in seen_ids:
+                continue
+            seen_ids.add(item_id)
+            ids.append(item_id)
         if len(ids) < 2:
             continue
-        parent_id = _common_parent(parent_of, ids)
+        # The row's parent is the union of all occurrence parents of the
+        # group's ids: a single parent when the group lives entirely under
+        # it, otherwise "cross-parent" (never the first parent by traversal).
+        parents = sorted(occurrence_parents)
+        parent_id = parents[0] if len(parents) == 1 else "cross-parent"
         rows.append(_hint_row(parent_id, ids, by_id, "exact",
                               _relation_for(ids, parent_id, ancestor_ids)))
-        exact_done.update(ids)
+        for a in range(len(ids)):
+            for b in range(a + 1, len(ids)):
+                exact_pairs.add(frozenset((ids[a], ids[b])))
 
-    # Layer 1 (and the masked layer 0 variant) over the remainder, grouped
-    # globally; rows are split per parent so each row names one parent.
-    remaining = [(i, t) for i, t in all_items if i not in exact_done]
-    fp_groups = fingerprints.group_by_fingerprint(remaining)
-    mask_groups = fingerprints.group_by_token_pattern(remaining)
-    for _fp, ids in sorted(mask_groups.items()):
-        for parent_id, member_ids in _split_by_parent(parent_of, ids):
-            rows.append(_hint_row(parent_id, member_ids, by_id, "token-pattern",
-                                  _relation_for(member_ids, parent_id, ancestor_ids)))
-        _enqueue_pairs(probe_pairs, ids)
-    # Textual-fingerprint matches are hints only; they never become a level.
-    for _fp, ids in sorted(fp_groups.items()):
-        _enqueue_pairs(probe_pairs, ids)
-    return rows, probe_pairs
-
-
-def _common_parent(parent_of, ids):
-    parents = sorted({parent_of[i] for i in ids if i in parent_of})
-    return parents[0] if len(parents) == 1 else "cross-parent"
-
-
-def _split_by_parent(parent_of, ids):
-    buckets = {}
-    for item_id in ids:
-        buckets.setdefault(parent_of.get(item_id, "?"), []).append(item_id)
-    return sorted(buckets.items())
+    # Layer 1 (and the masked layer 0 variant): plain fingerprint first
+    # (probe-only hints), then numeric mask (token-pattern rows + probes).
+    # Per-pair priority: pairs settled at exact or plain fingerprint are
+    # skipped by the mask pass.
+    fp_groups = {}
+    for parent, item_id in occs:
+        fp_groups.setdefault(fingerprints.normalize(by_id[item_id])[0],
+                             []).append((parent, item_id))
+    for _fp, members in sorted(fp_groups.items()):
+        register_group(members, "fingerprint")
+    mask_groups = {}
+    for parent, item_id in occs:
+        mask_groups.setdefault(fingerprints.token_fingerprint(by_id[item_id]),
+                               []).append((parent, item_id))
+    for _fp, members in sorted(mask_groups.items()):
+        register_group(members, "token-pattern")
+    return rows, probe_pairs, incompatible_pairs
 
 
-def _enqueue_pairs(probe_pairs, ids):
-    ordered = sorted(ids)
-    for a in range(len(ordered)):
-        for b in range(a + 1, len(ordered)):
-            probe_pairs.append((ordered[a], ordered[b]))
+def environment_mismatch_rows(incompatible_pairs, doc):
+    """Independent unknown rows for cross-parent pairs whose effective
+    environments differ.
+
+    These pairs are never probed under a guessed environment (no silent
+    Mathlib default); the rows are hint-stage findings present in layers 0/1
+    reports as well, and count as unchecked targets in the coverage
+    section. `hinted` marks the row as originating from the hint stage.
+    """
+    stmt_by_id = {item_id: text for item_id, text in manifest_mod.iter_statements(doc)}
+    rows = []
+    for id_i, id_j in incompatible_pairs:
+        rows.append(report_mod.pair_row(
+            "cross-parent", "premise-vs-premise", id_i, id_j,
+            "unknown", "environment-mismatch", stmt_by_id[id_i], stmt_by_id[id_j],
+            extra={"hinted": True}))
+    return rows
+
+
+def join_hint_pairs(lean_pairs, hint_pair_ids, doc):
+    """Merge hint pairs into the lean stage with their inherited contexts.
+
+    hint_pair_ids are (parent_task_id, id_i, id_j) triples from collect_hints;
+    dedup is per (parent, pair), so the same id pair co-occurring under two
+    parents yields one probe per parent with that parent's ordered
+    imports/probe config — never guessed from traversal order. Cross-parent
+    pairs were enqueued only under one identical effective environment, so
+    either parent's config is the same. Manifest pairs keep their docs §5
+    priority; a hint pair already covered by a manifest pair under the same
+    parent is not duplicated. Environment mismatches never reach this list
+    (collect_hints routes them to incompatible_pairs; run() records them
+    separately).
+    """
+    parents_by_pid = {parent["parent_task_id"]: parent for parent in doc["parents"]}
+    occurrences = _parent_of(doc)
+    stmt_by_id = {item_id: text for item_id, text in manifest_mod.iter_statements(doc)}
+    seen = {(pair["parent_task_id"], frozenset(pair["ids"])) for pair in lean_pairs}
+    out = list(lean_pairs)
+    for parent_id, id_i, id_j in hint_pair_ids:
+        key = (parent_id, frozenset((id_i, id_j)))
+        if key in seen:
+            continue
+        seen.add(key)
+        parent = (_cross_parent_context(occurrences, id_i, id_j)
+                  if parent_id == "cross-parent" else parents_by_pid[parent_id])
+        out.append({
+            "relation": "premise-vs-premise",
+            "parent_task_id": parent_id,
+            "ids": [id_i, id_j],
+            "statements": [stmt_by_id[id_i], stmt_by_id[id_j]],
+            "imports": list(parent.get("imports", [])),
+            "probe": dict(parent.get("probe") or {}),
+            "iff_proof": None,
+        })
+    return out
 
 
 def collect_lean_pairs(doc):
@@ -207,6 +454,51 @@ def _probeable_pairs(pairs):
 # Lean stage
 # --------------------------------------------------------------------------- #
 
+# Directories/suffixes that are never part of the local source signature.
+_SOURCE_EXCLUDE_DIRS = {".lake", ".git", ".venv", "__pycache__", "node_modules"}
+_SOURCE_SUFFIXES = {".lean", ".leanignore", ".json", ".toml", ".yaml", ".yml"}
+_SOURCE_NAMES = {"lakefile.lean", "lakefile.toml", "lean-toolchain"}
+
+
+def _local_source_digest(lean_dir):
+    """Lightweight summary of the local Lean project source/config.
+
+    Hashes lean-toolchain, the lakefile(s), lake-manifest.json and every
+    .lean/config file under lean_dir, streaming each file through
+    hashlib.file_digest. Build/dependency trees (.lake, .git, ...) are pruned
+    from the walk in place — never scanned, never capped — and symlinked
+    directories are not traversed (os.walk default) and symlinked files are
+    skipped, so only real in-project sources contribute. This catches edits to
+    the project's own sources/config so a cache written against different
+    sources is not reused; it is deliberately NOT a claim that the whole
+    environment is captured (external toolchains and linked libraries are
+    outside the digest).
+    """
+    root = Path(lean_dir) if lean_dir else None
+    if root is None or not root.is_dir():
+        return {"sha256": None, "files": 0}
+    hasher = hashlib.sha256()
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(name for name in dirnames
+                             if name not in _SOURCE_EXCLUDE_DIRS)
+        for name in sorted(filenames):
+            if name not in _SOURCE_NAMES and Path(name).suffix not in _SOURCE_SUFFIXES:
+                continue
+            path = Path(dirpath) / name
+            if path.is_symlink():
+                continue  # linked content lives outside the project's own sources
+            rel = path.relative_to(root).as_posix()
+            try:
+                with open(path, "rb") as handle:
+                    digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            except OSError:
+                digest = "unreadable"
+            hasher.update(f"{rel}\0{digest}\n".encode("utf-8"))
+            count += 1
+    return {"sha256": hasher.hexdigest(), "files": count}
+
+
 class EnvInfo:
     """Versions and hashes forming the cache key (never trusted from cache)."""
 
@@ -219,12 +511,15 @@ class EnvInfo:
         if manifest_path.is_file():
             self.mathlib_manifest_sha256 = hashlib.sha256(
                 manifest_path.read_bytes()).hexdigest()
+        self.local_source = _local_source_digest(self.lean_dir)
 
     def as_dict(self):
         return {
             "lean_version": self.lean_version,
             "lean_command": " ".join(self.lean_cmd),
             "mathlib_manifest_sha256": self.mathlib_manifest_sha256,
+            "local_source_sha256": self.local_source["sha256"],
+            "local_source_files": self.local_source["files"],
         }
 
 
@@ -248,9 +543,16 @@ def subprocess_run_version(lean_cmd, lean_dir):
 class PairCache:
     """JSON cache keyed by the full environment + pair content.
 
-    Entries are reused only when lean version, Mathlib manifest hash, checker,
-    normalizer and probe versions all match the current run; otherwise the
-    whole cache is discarded (rechecked, never partially reused).
+    Diagnostic only: probe helpers re-run every pair on
+    every invocation and never read an outcome back from here — the file just
+    records what fresh runs produced. Entries are still loaded under the old
+    invalidation contract — valid whole-run only when lean version, local
+    source digest, Mathlib manifest hash, checker, normalizer and probe
+    versions all match — so a cache written against different
+    sources/environment is discarded, and a corrupt file loads as empty
+    instead of crashing the run. Flushes are lock-guarded and atomic (unique
+    tmp file + os.replace), safe against concurrent worker flushes and
+    interrupted writes.
     """
 
     def __init__(self, path, env_dict):
@@ -259,31 +561,46 @@ class PairCache:
         if self.path and self.path.is_file():
             try:
                 stored = json.loads(self.path.read_text(encoding="utf-8"))
-                if stored.get("env") == env_dict and \
-                        stored.get("versions") == _versions():
-                    self.data = stored.get("entries", {})
-            except (json.JSONDecodeError, OSError):
-                pass
+                entries = stored.get("entries", {}) if isinstance(stored, dict) else {}
+                if isinstance(stored, dict) and stored.get("env") == env_dict and \
+                        stored.get("versions") == _versions() and \
+                        isinstance(entries, dict):
+                    self.data = entries
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+                self.data = {}
         self.env = env_dict
+        self._lock = threading.Lock()
 
     @staticmethod
     def key(kind, stmt_i, stmt_j, imports, probe_cfg, iff_proof):
-        blob = json.dumps([kind, stmt_i, stmt_j, sorted(imports), probe_cfg, iff_proof],
+        # imports keep their order: the generated probe file pastes them in
+        # list order, so a reordered import list is a different probe.
+        blob = json.dumps([kind, stmt_i, stmt_j, list(imports), probe_cfg, iff_proof],
                           ensure_ascii=False, sort_keys=True)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
     def get(self, key):
-        return self.data.get(key)
+        with self._lock:
+            return self.data.get(key)
 
     def put(self, key, value):
-        self.data[key] = value
+        with self._lock:
+            self.data[key] = value
 
     def flush(self):
         if not self.path:
             return
-        self.path.write_text(json.dumps({
-            "env": self.env, "versions": _versions(), "entries": self.data,
-        }, ensure_ascii=False, indent=1), encoding="utf-8")
+        with self._lock:
+            payload = json.dumps({
+                "diagnostic": "probe outcomes are re-checked on every run; "
+                              "this file records those runs, it is not a "
+                              "verdict source",
+                "env": self.env, "versions": _versions(), "entries": self.data,
+            }, ensure_ascii=False, indent=1)
+            tmp = self.path.with_name(
+                self.path.name + f".tmp.{os.getpid()}.{uuid.uuid4().hex}")
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(str(tmp), str(self.path))
 
 
 def _versions():
@@ -307,7 +624,12 @@ def _artifact_relpath(path, probe_dir):
 
 
 def _probe_pair(pair, args, env, cache, probe_dir, probe_sandbox):
-    """Run both probes for one pair; returns (defeq_result, iff_result, artifact)."""
+    """Run both probes for one pair; returns (defeq_result, iff_result, artifact, key).
+
+    The cache is diagnostic-only: both probes run unconditionally and the fresh
+    results are the verdict, even when a disk entry claims otherwise (a
+    forged, stale, or wrong-environment cache can never short-circuit a pair).
+    """
     stmt_i, stmt_j = pair["statements"]
     probe_cfg = pair["probe"] or {}
     max_heartbeats = probe_cfg.get("max_heartbeats", lean_probe.DEFAULT_MAX_HEARTBEATS)
@@ -317,9 +639,6 @@ def _probe_pair(pair, args, env, cache, probe_dir, probe_sandbox):
     cache_key = PairCache.key("pair", stmt_i, stmt_j, imports,
                               {"hb": max_heartbeats, "rd": max_rec_depth,
                                "t": timeout}, pair["iff_proof"])
-    cached = cache.get(cache_key)
-    if cached:
-        return cached["defeq"], cached["iff"], cached.get("artifact"), cache_key
 
     try:
         info = lean_probe.write_probes(
@@ -332,21 +651,23 @@ def _probe_pair(pair, args, env, cache, probe_dir, probe_sandbox):
 
     defeq = lean_probe.run_probe(env.lean_cmd, info["defeq"]["path"], timeout,
                                  cwd=env.lean_dir, sandbox=probe_sandbox)
+    iff = lean_probe.run_probe(env.lean_cmd, info["iff"]["path"], timeout,
+                               cwd=env.lean_dir, sandbox=probe_sandbox)
+    # Match pair_level's priority even when both probes succeeded.
+    artifact = None
+    for side, result in (("defeq", defeq), ("iff", iff)):
+        if result["outcome"] == "ok":
+            artifact = _artifact_relpath(info[side]["path"], probe_dir)
+            result["source_sha256"] = info[side]["source_sha256"]
+            break
     if defeq["outcome"] == "failed" and not defeq.get("reason"):
-        # A layer-2 failure after the statements elaborated is a precise
-        # not-defeq observation, not a generic probe failure.
         defeq["reason"] = lean_probe.classify_output(
             defeq["output"], info["defeq"]["statement_spans"],
             info["defeq"]["probe_line"], kind="defeq")
-    iff = lean_probe.run_probe(env.lean_cmd, info["iff"]["path"], timeout,
-                               cwd=env.lean_dir, sandbox=probe_sandbox)
-    artifact = None
-    if iff["outcome"] == "ok":
-        artifact = _artifact_relpath(info["iff"]["path"], probe_dir)
-    if artifact is None and defeq["outcome"] == "ok":
-        # Every verified row must be replayable: when the bounded searcher did
-        # not produce an iff proof, the defeq probe itself is the artifact.
-        artifact = _artifact_relpath(info["defeq"]["path"], probe_dir)
+        if defeq["reason"] == "probe-failed":
+            # Unlike the bounded iff search, an unrecognized reflexivity
+            # failure does not confirm that the check even ran to completion.
+            defeq["reason"] = "tool-failed"
     if iff["outcome"] == "failed" and not iff.get("reason"):
         iff["reason"] = lean_probe.classify_output(
             iff["output"], info["iff"]["statement_spans"], info["iff"]["probe_line"])
@@ -355,25 +676,31 @@ def _probe_pair(pair, args, env, cache, probe_dir, probe_sandbox):
 
 
 def _user_iff_probe(pair, args, env, cache, probe_dir, probe_sandbox):
-    """Layer 3 with a user-supplied iff proof (kernel checks it; never trusted)."""
+    """Layer 3 with a user-supplied iff proof (kernel checks it; never trusted).
+
+    Cache-diagnostic semantics mirror _probe_pair: the probe file is written
+    and run on every call; a disk entry never stands in for the kernel check.
+    """
     stmt_i, stmt_j = pair["statements"]
     proof = pair["iff_proof"]
     probe_cfg = pair["probe"] or {}
     timeout = probe_cfg.get("timeout_seconds", args.timeout)
     cache_key = PairCache.key("user-iff", stmt_i, stmt_j, pair["imports"],
-                              {"t": timeout}, proof)
-    cached = cache.get(cache_key)
-    if cached:
-        return cached, cache_key
+                              {"hb": probe_cfg.get("max_heartbeats",
+                                                   lean_probe.DEFAULT_MAX_HEARTBEATS),
+                               "rd": probe_cfg.get("max_rec_depth",
+                                                   lean_probe.DEFAULT_MAX_REC_DEPTH),
+                               "t": timeout}, proof)
     try:
         lean_probe.check_embeddable(stmt_i)
         lean_probe.check_embeddable(stmt_j)
         lean_probe.check_proof_embeddable(proof)
         text, spans, probe_line = _user_iff_file(pair["imports"], stmt_i, stmt_j, proof,
                                                  probe_cfg)
-        key = lean_probe.pair_key(stmt_i, stmt_j) + "-user-iff"
-        path = probe_dir / f"{key}.lean"
-        path.write_text(text, encoding="utf-8", newline="\n")
+        key = lean_probe.pair_key(stmt_i, stmt_j, pair["imports"],
+                                  probe_cfg.get("max_heartbeats"),
+                                  probe_cfg.get("max_rec_depth"), proof)
+        path = lean_probe.write_probe_file(probe_dir, key, "user-iff", text)
     except lean_probe.UnsafeEmbedding as exc:
         return ({"outcome": "failed", "reason": "unsafe-embedding", "exit_code": None,
                  "output": str(exc), "duration_s": 0.0,
@@ -384,6 +711,7 @@ def _user_iff_probe(pair, args, env, cache, probe_dir, probe_sandbox):
         result["reason"] = lean_probe.classify_output(result["output"], spans, probe_line)
     if result["outcome"] == "ok":
         result["artifact"] = _artifact_relpath(path, probe_dir)
+        result["source_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
     cache.put(cache_key, result)
     return result, cache_key
 
@@ -398,13 +726,59 @@ def _user_iff_file(imports, stmt_i, stmt_j, proof, probe_cfg):
     spans, physical = lean_probe._statement_blocks(lines, physical, stmt_i, stmt_j)
     lines.append("")
     probe_line = physical + 2
-    lines.append("theorem adv_iff : adv_left ↔ adv_right := by")
-    for proof_line in proof.splitlines() or ["sorry"]:
+    if not proof.strip():
+        raise lean_probe.UnsafeEmbedding("proof has no content lines")
+    lines.append(f"theorem {lean_probe.IFF_THEOREM} : adv_left ↔ adv_right := by")
+    for proof_line in proof.splitlines():
         lines.append(f"  {proof_line}")
     # The kernel axiom set is part of the verdict: `admit` compiles without
     # Lean's syntax-based sorry warning, but leaves sorryAx in this list.
-    lines += ["", "#print axioms adv_iff"]
+    lines += ["", f"#print axioms {lean_probe.IFF_THEOREM}"]
     return "\n".join(lines) + "\n", spans, probe_line
+
+
+def _artifact_matches(probe_dir, artifact, expected):
+    """Bind the reported proof to the original generated bytes, not just a name."""
+    if not artifact or not expected or Path(artifact).name != artifact:
+        return False
+    path = probe_dir / artifact
+    try:
+        return (not path.is_symlink() and path.is_file()
+                and hashlib.sha256(path.read_bytes()).hexdigest() == expected)
+    except OSError:
+        return False
+
+
+def _result_row(pair, defeq, iff, artifact, probe_dir):
+    user_proof = bool(pair.get("iff_proof"))
+    if user_proof:
+        level, reason = ("iff-proved", None) if iff["outcome"] == "ok" else (
+            "unknown", iff.get("reason") or "probe-failed")
+    else:
+        level, reason = report_mod.pair_level(defeq, iff)
+    digest = None
+    if level in ("defeq", "iff-proved"):
+        winner = defeq if level == "defeq" else iff
+        digest = winner.get("source_sha256")
+        if not _artifact_matches(probe_dir, artifact, digest):
+            level, reason, artifact, digest = "unknown", "artifact-mismatch", None, None
+    row = report_mod.pair_row(pair["parent_task_id"], pair["relation"], *pair["ids"],
+                              level, reason, *pair["statements"], artifact=artifact)
+    if digest:
+        row["proof_artifact_sha256"] = digest
+    detail = row.setdefault("detail", {})
+    detail["imports"] = pair["imports"] or ["Mathlib"]
+    if pair.get("probe"):
+        detail["probe_config"] = dict(pair["probe"])
+    if user_proof:
+        detail["iff_proof"] = ("user-supplied, kernel-checked" if level == "iff-proved"
+                               else "user-supplied, not verified")
+    for label, result in (("defeq_probe", defeq), ("iff_probe", iff)):
+        detail[label] = {k: result[k] for k in ("outcome", "reason", "exit_code", "duration_s",
+                                               "sandbox", "theorem", "axioms") if k in result}
+        if result["outcome"] not in ("ok", "skipped") and result.get("output"):
+            detail[label]["output"] = result["output"][-1200:]
+    return row
 
 
 # --------------------------------------------------------------------------- #
@@ -413,13 +787,28 @@ def _user_iff_file(imports, stmt_i, stmt_j, proof, probe_cfg):
 
 def run(argv=None):
     args = _parse_args(argv)
-    if args.manifest:
-        doc, fixture_doc = manifest_mod.load_manifest(args.manifest), None
-    else:
-        doc, fixture_doc = manifest_mod.load_fixture_manifest()
+    try:
+        if args.manifest:
+            doc, provenance = manifest_mod.load_manifest_with_provenance(args.manifest)
+            fixture_doc = None
+        else:
+            doc, fixture_doc, provenance = manifest_mod.load_fixture_manifest_with_provenance()
+    except (manifest_mod.ManifestError, OSError) as exc:
+        print(f"advisory-eq: {exc}", file=sys.stderr)
+        return 2
 
     probe_dir = Path(args.probe_dir).resolve()
     if not args.no_lean:
+        # Reject unsupported runs before even invoking `lake env lean --version`.
+        try:
+            probe_policy = sandbox_mod.resolve_probe_policy(
+                "manifest" if args.manifest else "fixtures",
+                allow_unisolated=args.allow_unisolated_lean)
+        except sandbox_mod.SandboxUnavailable as exc:
+            print(f"advisory-eq: {exc}", file=sys.stderr)
+            return 2
+        if probe_policy.note:
+            print(f"advisory-eq: {probe_policy.note}", file=sys.stderr)
         probe_dir.mkdir(parents=True, exist_ok=True)
         env = EnvInfo(args.lean_cmd.split(), Path(args.lean_dir).resolve() if args.lean_dir else None)
     else:
@@ -438,58 +827,41 @@ def run(argv=None):
         env.as_dict() if env else {"lean_version": "not-run (layers 0/1 only)"},
         limits), "production_records": production_records, "pairs": []}
 
-    hint_rows, hint_pair_ids = collect_hints(doc)
+    report["provenance"] = provenance
+    hint_rows, hint_pair_ids, incompatible_pairs = collect_hints(doc)
     report["pairs"].extend(hint_rows)
+    report["pairs"].extend(environment_mismatch_rows(incompatible_pairs, doc))
 
-    if args.no_lean:
-        if fixture_doc:
+    # Count the same targets even when Lean is disabled or the cap is zero.
+    lean_pairs = _probeable_pairs(collect_lean_pairs(doc))
+    lean_pairs = join_hint_pairs(lean_pairs, hint_pair_ids, doc)
+    target_count = len(lean_pairs) + len(incompatible_pairs)
+
+    def finish():
+        if fixture_doc is not None:
             report["expectation_check"] = _check_expectations(fixture_doc, report)
+        report_mod.finalize_report(report, lean_enabled=not args.no_lean, target_count=target_count)
+        code = _fixture_exit_code(report)
         report_mod.write_report(report, Path(args.out))
         print(report_mod.render_text(report))
-        return 0
+        return code
 
-    # Untrusted manifest statements never reach Lean without OS isolation.
-    try:
-        probe_policy = sandbox_mod.resolve_probe_policy(
-            "manifest" if args.manifest else "fixtures",
-            allow_unisolated=args.allow_unisolated_lean)
-    except sandbox_mod.SandboxUnavailable as exc:
-        print(f"advisory-eq: {exc}", file=sys.stderr)
-        return 2
-    if probe_policy.note:
-        print(f"advisory-eq: {probe_policy.note}", file=sys.stderr)
+    if args.no_lean:
+        return finish()
+
     probe_sandbox = sandbox_mod.build_sandbox(
         probe_policy, env.lean_dir, probe_dir,
         extra_ro=[Path.home() / ".elan"],
         memory_mb=args.sandbox_memory_mb or None)
     report["resource_limits"]["sandbox"] = {
         **probe_policy.as_dict(),
-        "limits": probe_sandbox.describe() if probe_sandbox else None,
+        "limits": probe_sandbox.describe(input_only=True) if probe_sandbox else None,
     }
 
-    lean_pairs = collect_lean_pairs(doc)
-    # Byte-identical pairs are settled at layer 0 by the hint rows above; they
-    # are never probed (a probe could only restate `Iff.rfl`). This also keeps
-    # a premise that literally repeats its parent from showing twice.
-    lean_pairs = _probeable_pairs(lean_pairs)
-    # Hint-group pairs join the lean stage, deduped against manifest pairs.
-    stmt_by_id = {item_id: text for item_id, text in manifest_mod.iter_statements(doc)}
-    relation_of = {}
-    for pair in lean_pairs:
-        relation_of[frozenset(pair["ids"])] = pair
-    for id_i, id_j in hint_pair_ids:
-        if frozenset((id_i, id_j)) in relation_of:
-            continue
-        lean_pairs.append({
-            "relation": "premise-vs-premise",
-            "parent_task_id": _common_parent(_parent_of(doc), [id_i, id_j]),
-            "ids": [id_i, id_j],
-            "statements": [stmt_by_id[id_i], stmt_by_id[id_j]],
-            "imports": [], "probe": {}, "iff_proof": None,
-        })
-
-    # Deterministic order, then cap. Over-cap pairs are recorded as skipped.
-    lean_pairs.sort(key=lambda p: (p["relation"], p["statements"][0], p["statements"][1]))
+    # Deterministic order (docs §5 priority), then cap. Over-cap pairs are
+    # recorded as skipped.
+    lean_pairs.sort(key=lambda p: (RELATION_PRIORITY.get(p["relation"], 99),
+                                   p["statements"][0], p["statements"][1]))
     capped = lean_pairs[:args.max_pairs]
     cache = PairCache(args.cache_file, env.as_dict())
 
@@ -515,67 +887,59 @@ def run(argv=None):
             "unknown", "skipped-cap", pair["statements"][0], pair["statements"][1]))
 
     for pair, defeq, iff, artifact in results:
-        if pair.get("iff_proof"):
-            level = "iff-proved" if iff["outcome"] == "ok" else "unknown"
-            reason = None if iff["outcome"] == "ok" else \
-                iff.get("reason") or iff.get("outcome")
-            row = report_mod.pair_row(
-                pair["parent_task_id"], pair["relation"], pair["ids"][0], pair["ids"][1],
-                level, reason, pair["statements"][0], pair["statements"][1],
-                artifact=iff.get("artifact"))
-            detail = row.setdefault("detail", {})
-            detail["iff_proof"] = ("user-supplied, kernel-checked"
-                                   if iff["outcome"] == "ok"
-                                   else "user-supplied, rejected by the kernel check")
-            detail["iff_probe"] = {"outcome": iff["outcome"],
-                                   "duration_s": iff.get("duration_s")}
-            if iff["outcome"] not in ("ok", "skipped") and iff.get("output"):
-                detail["iff_probe"]["output"] = iff["output"][-1200:]
-        else:
-            level, reason = report_mod.pair_level(defeq, iff)
-            if reason == "probe-failed" and defeq and defeq.get("reason"):
-                reason = defeq["reason"]
-            row = report_mod.pair_row(
-                pair["parent_task_id"], pair["relation"], pair["ids"][0], pair["ids"][1],
-                level, reason, pair["statements"][0], pair["statements"][1],
-                artifact=artifact)
-            extra = {}
-            if pair.get("probe"):
-                # The manifest may override the global defaults per parent;
-                # echo the effective override so the row is self-describing.
-                extra["probe_config"] = dict(pair["probe"])
-            for label, result in (("defeq_probe", defeq), ("iff_probe", iff)):
-                if result and result.get("outcome"):
-                    extra[label] = {"outcome": result["outcome"],
-                                    "duration_s": result.get("duration_s")}
-                    if result["outcome"] not in ("ok", "skipped") and result.get("output"):
-                        extra[label]["output"] = result["output"][-1200:]
-            if extra:
-                row["detail"] = {**row.get("detail", {}), **extra}
-        report["pairs"].append(row)
+        report["pairs"].append(_result_row(pair, defeq, iff, artifact, probe_dir))
     report["pairs"].extend(skipped_rows)
     cache.flush()
 
-    if fixture_doc:
-        report["expectation_check"] = _check_expectations(fixture_doc, report)
-    report_mod.write_report(report, Path(args.out))
-    print(report_mod.render_text(report))
-    if report.get("expectation_check"):
-        failed = report["expectation_check"]["fail"]
-        if failed and args.strict_fixtures:
-            print("expectation mismatch (strict mode): exiting 1")
-            return 1
+    return finish()
+
+
+def _fixture_exit_code(report):
+    """Exit code for a finished run: 0 only when a fixture matrix truly passed.
+
+    A manifest run keeps exiting 0 on `unknown` rows -- `unknown` is an
+    observation about the statements, not a failed check. A `--fixtures` run
+    is self-auditing, so anything short of every expectation genuinely met
+    exits 1: a mismatch, an empty expectation set, or a row whose reason shows
+    the pair was capped away or the tooling failed (the run was truncated or
+    never really probed, which must not read as a green fixture matrix).
+    `--strict-fixtures` no longer changes this; it is accepted for
+    compatibility with existing callers.
+    """
+    check = report.get("expectation_check")
+    if not check:
+        return 0
+    if check["fail"] or not check["pass"]:
+        print(f"fixture expectations not met (pass={check['pass']} "
+              f"fail={check['fail']}): exiting 1", file=sys.stderr)
+        return 1
+    blocked = sorted({row.get("detail", {}).get("reason") for row in report["pairs"]}
+                     & NON_VERDICT_REASONS)
+    if blocked:
+        print(f"fixture run incomplete, pairs not checked ({', '.join(blocked)}): "
+              "exiting 1", file=sys.stderr)
+        return 1
+    if report.get("process_success") is False:
+        # The winning layer can prove a pair even if the other probe broke.
+        print("fixture run had a probe infrastructure failure: exiting 1", file=sys.stderr)
+        return 1
     return 0
 
 
 def _check_expectations(fixture_doc, report):
-    """Non-blocking comparison of fixture expectations with achieved levels.
+    """Compare fixture expectations with achieved levels; never a Lean verdict.
 
     A case either names one expected level (any row under its parent may
     match) or pins expectations per unordered task-id pair. The per-pair form
     is required when one parent intentionally mixes outcomes, e.g. the
     witness-scope fixture (exact duplicate, weaker premise, free-variable
     premise) -- "some row was unknown" would not prove anything there.
+
+    An expectation of bare `unknown` (no reason) means "the probes ran and told
+    us nothing", so a row whose reason shows the pair was never checked
+    (`skipped-cap`) or whose tooling failed (`tool-unavailable`,
+    `sandbox-failed`) does not satisfy it: a cap or an infrastructure problem
+    must not read as a passed case.
     """
     expectations = manifest_mod.fixture_expectations(fixture_doc)
     mismatches, passed = [], 0
@@ -587,7 +951,9 @@ def _check_expectations(fixture_doc, report):
     def matches(row, want_level, want_reason):
         if row["check_level"] != want_level:
             return False
-        return not want_reason or reason_of(row) == want_reason
+        if want_reason:
+            return reason_of(row) == want_reason
+        return reason_of(row) not in NON_VERDICT_REASONS
 
     for case, expected in sorted(expectations.items()):
         parent_id = f"fixture-{case}"
@@ -633,21 +999,22 @@ def _parse_args(argv):
     parser.add_argument("--lean-cmd", default="lake env lean", dest="lean_cmd",
                         help="command used to run one probe file")
     parser.add_argument("--no-lean", action="store_true", help="layers 0/1 only, no probes")
-    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
-                        help=f"per-probe subprocess timeout (default {DEFAULT_TIMEOUT}s)")
-    parser.add_argument("--max-pairs", type=int, default=DEFAULT_MAX_PAIRS,
-                        help=f"maximum probed pairs (default {DEFAULT_MAX_PAIRS})")
-    parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS,
-                        help=f"parallel probes, capped at {MAX_JOBS} (default {DEFAULT_JOBS})")
+    parser.add_argument("--timeout", type=_pos_int("--timeout"), default=DEFAULT_TIMEOUT,
+                        help=f"per-probe subprocess timeout (default {DEFAULT_TIMEOUT}s; must be >= 1)")
+    parser.add_argument("--max-pairs", type=_nonneg_int("--max-pairs"), default=DEFAULT_MAX_PAIRS,
+                        help=f"maximum probed pairs (default {DEFAULT_MAX_PAIRS}; must be >= 0)")
+    parser.add_argument("--jobs", type=_pos_int("--jobs"), default=DEFAULT_JOBS,
+                        help=f"parallel probes, capped at {MAX_JOBS} (default {DEFAULT_JOBS}; must be >= 1)")
     parser.add_argument("--cache-file", default=None,
                         help="probe result cache (invalidated on any environment change)")
     parser.add_argument("--strict-fixtures", action="store_true",
-                        help="exit 1 when fixture expectations mismatch (test mode only)")
+                        help="compatibility flag: a fixture mismatch already exits 1 "
+                             "by default; this flag changes nothing")
     parser.add_argument("--allow-unisolated-lean", action="store_true",
                         help="DANGEROUS: run manifest probes without OS isolation when "
                              "bubblewrap is unavailable (untrusted statements can execute "
                              "code on this machine)")
-    parser.add_argument("--sandbox-memory-mb", type=int,
+    parser.add_argument("--sandbox-memory-mb", type=_nonneg_int("--sandbox-memory-mb"),
                         default=DEFAULT_SANDBOX_MEMORY_MB,
                         help="cgroup v2 memory cap for the probe sandbox "
                              f"(default {DEFAULT_SANDBOX_MEMORY_MB} MiB; 0 disables; "

@@ -1,0 +1,328 @@
+"""Regression tests for context-aware hint pairing (advisory-eq).
+
+These tests pin the pairing contract that the hint rows, the hint probe pairs
+and the cross-parent environment-mismatch channel must jointly satisfy:
+
+- a pair is registered at most once across hint rows / probe pairs /
+  incompatible pairs (dedup);
+- `exact` qualifies byte identity only and never depends on the environment:
+  one row per byte-identical digest group, numeric variants still pair with
+  every member of the group (token-pattern) instead of being dropped with it;
+- same-parent pairs inherit the parent's ordered imports and probe config;
+- cross-parent pairs are compared only when their effective environments
+  match (an omitted `imports` field and `imports=[]` both mean Mathlib,
+  exactly as lean_probe renders them; the probe config is part of the
+  environment);
+- environment mismatches become independent `unknown` / `environment-mismatch`
+  rows, never a Mathlib-defaulted probe, and appear in layers 0/1 reports too;
+- the same task id may occur under several parents (same id, same text); the
+  comparison context is the co-occurring parent, never a later-write
+  overwrite.
+
+Run from the repository root:
+  python -m unittest tests.advisory_eq.test_hint_context
+"""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from deploy.advisory_eq import manifest as manifest_mod
+from deploy.advisory_eq import run_check
+
+
+def manifest(parents):
+    return {"schema": manifest_mod.MANIFEST_SCHEMA, "parents": parents}
+
+
+def parent(pid, candidates, **extra):
+    return {"parent_task_id": pid,
+            "candidates": [{"task_id": tid, "statement": text}
+                           for tid, text in candidates],
+            **extra}
+
+
+class HintContextTests(unittest.TestCase):
+    def test_numeric_variants_pair_with_every_exact_group_member(self):
+        doc = manifest([parent("P", [("c1", "x^2 ≤ 4"), ("c2", "x^2 ≤ 4"),
+                                     ("c3", "x^3 ≤ 4")])])
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        exact = [sorted(row["child_ids"]) for row in rows
+                 if row["check_level"] == "exact"]
+        tokens = [sorted(row["child_ids"]) for row in rows
+                  if row["check_level"] == "token-pattern"]
+        # The exact group settles c1/c2; the numeric variant is not dropped
+        # with the group and pairs with both members.
+        self.assertEqual(exact, [["c1", "c2"]])
+        self.assertEqual(tokens, [["c1", "c3"], ["c2", "c3"]])
+        self.assertEqual(sorted(probe_pairs),
+                         [("P", "c1", "c3"), ("P", "c2", "c3")])
+        self.assertEqual(incompatible, [])
+
+    def test_each_pair_registered_once_across_all_channels(self):
+        doc = manifest([parent("P", [("c1", "x^2 ≤ 4"), ("c2", "x^2 ≤ 4"),
+                                     ("c3", "x^3 ≤ 4"), ("c4", "x^4 ≤ 4")])])
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        row_keys = [(row["parent_task_id"], frozenset(row["child_ids"]))
+                    for row in rows]
+        probe_keys = [(pid, frozenset((a, b))) for pid, a, b in probe_pairs]
+        self.assertEqual(len(row_keys), len(set(row_keys)))
+        self.assertEqual(len(probe_pairs), len(set(probe_keys)))
+        # Token-pattern rows are also probed (the probe may upgrade the
+        # verdict); exact rows are settled at layer 0 and never probed.
+        exact_keys = [(row["parent_task_id"], frozenset(row["child_ids"]))
+                      for row in rows if row["check_level"] == "exact"]
+        self.assertEqual(set(exact_keys) & set(probe_keys), set())
+        self.assertEqual(incompatible, [])
+        all_keys = set(row_keys) | set(probe_keys)
+        self.assertEqual(len(all_keys), 6)  # all pairs of {c1..c4}
+
+    def test_whitespace_variant_is_probe_only_not_a_hint_row(self):
+        doc = manifest([parent("P", [("c1", "∀ n : ℕ, n + 0 = n"),
+                                     ("c2", "∀ n : ℕ,  n + 0 = n")])])
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        self.assertEqual(rows, [])
+        self.assertEqual(sorted(probe_pairs), [("P", "c1", "c2")])
+        self.assertEqual(incompatible, [])
+
+    def test_relation_priority_matches_docs_section_5(self):
+        # Cap consumption follows docs §5: parent, ancestor, explicit, hints.
+        ordered = [name for name, _rank in sorted(run_check.RELATION_PRIORITY.items(),
+                                                  key=lambda item: item[1])]
+        self.assertEqual(ordered, ["premise-vs-parent", "premise-vs-ancestor",
+                                   "explicit-pair", "premise-vs-premise"])
+
+    def test_same_parent_pair_inherits_ordered_imports_and_probe(self):
+        doc = manifest([parent("P", [("c1", "n ≥ 0"), ("c2", "n ≥ 1")],
+                               imports=["Mathlib", "Init"],
+                               probe={"timeout_seconds": 30})])
+        _rows, probe_pairs, _incompatible = run_check.collect_hints(doc)
+        joined = run_check.join_hint_pairs([], probe_pairs, doc)
+        self.assertEqual(len(joined), 1)
+        pair = joined[0]
+        self.assertEqual(pair["parent_task_id"], "P")
+        self.assertEqual(pair["relation"], "premise-vs-premise")
+        self.assertEqual(pair["ids"], ["c1", "c2"])
+        self.assertEqual(pair["imports"], ["Mathlib", "Init"])
+        self.assertEqual(pair["probe"], {"timeout_seconds": 30})
+
+    def test_cross_parent_label_is_also_a_legal_manifest_id(self):
+        doc = manifest([parent("P", [("a", "n ≥ 0"), ("b", "n ≥ 1")], imports=["Mathlib"]),
+                        parent("cross-parent", [("a", "n ≥ 0"), ("b", "n ≥ 1")], imports=["Init"])])
+        manifest_mod.parse_manifest(doc)
+        _, hints, incompatible = run_check.collect_hints(doc)
+        self.assertEqual(incompatible, [])
+        pairs = run_check.join_hint_pairs([], hints, doc)
+        self.assertCountEqual([(p["parent_task_id"], p["imports"]) for p in pairs],
+                              [("P", ["Mathlib"]), ("cross-parent", ["Init"])])
+
+    def test_hint_pair_already_covered_by_manifest_pair_not_duplicated(self):
+        doc = manifest([parent("P", [("c1", "n ≥ 0"), ("c2", "n ≥ 1")])])
+        lean_pairs = [{
+            "relation": "explicit-pair", "parent_task_id": "P",
+            "ids": ["c1", "c2"], "statements": ["n ≥ 0", "n ≥ 1"],
+            "imports": [], "probe": {}, "iff_proof": None,
+        }]
+        joined = run_check.join_hint_pairs(lean_pairs, [("P", "c1", "c2")], doc)
+        self.assertEqual([pair["relation"] for pair in joined],
+                         ["explicit-pair"])
+
+    def test_cross_parent_same_effective_env_allows_comparison(self):
+        doc = manifest([parent("P", [("c1", "True")]),
+                        parent("Q", [("q1", "True")], imports=["Mathlib"])])
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        exact = [row for row in rows if row["check_level"] == "exact"]
+        self.assertEqual([sorted(row["child_ids"]) for row in exact],
+                         [["c1", "q1"]])
+        self.assertEqual(exact[0]["parent_task_id"], "cross-parent")
+        self.assertEqual(probe_pairs, [])
+        self.assertEqual(incompatible, [])
+
+    def test_cross_parent_imports_mismatch_is_environment_mismatch(self):
+        # Byte identity is exact regardless of environment; a non-identical
+        # masked match is where the environment decides comparability.
+        doc = manifest([parent("P", [("c1", "n ≥ 0")], imports=["Mathlib"]),
+                        parent("Q", [("q1", "n ≥ 1")], imports=["Init"])])
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        self.assertEqual(rows, [])
+        self.assertEqual(probe_pairs, [])
+        self.assertEqual(incompatible, [("c1", "q1")])
+        mismatch = run_check.environment_mismatch_rows(incompatible, doc)
+        self.assertEqual(len(mismatch), 1)
+        self.assertEqual(mismatch[0]["check_level"], "unknown")
+        self.assertEqual(mismatch[0]["detail"]["reason"], "environment-mismatch")
+        self.assertEqual(mismatch[0]["parent_task_id"], "cross-parent")
+        self.assertEqual(sorted(mismatch[0]["child_ids"]), ["c1", "q1"])
+        self.assertTrue(mismatch[0]["detail"].get("hinted"))
+
+    def test_cross_parent_imports_order_mismatch_is_incompatible(self):
+        doc = manifest([parent("P", [("c1", "n ≥ 0")], imports=["A", "B"]),
+                        parent("Q", [("q1", "n ≥ 1")], imports=["B", "A"])])
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        self.assertEqual(rows, [])
+        self.assertEqual(probe_pairs, [])
+        self.assertEqual(incompatible, [("c1", "q1")])
+
+    def test_cross_parent_probe_config_mismatch_is_incompatible(self):
+        doc = manifest([parent("P", [("c1", "n ≥ 0")],
+                               probe={"timeout_seconds": 30}),
+                        parent("Q", [("q1", "n ≥ 1")],
+                               probe={"timeout_seconds": 60})])
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        self.assertEqual(rows, [])
+        self.assertEqual(probe_pairs, [])
+        self.assertEqual(incompatible, [("c1", "q1")])
+
+    def test_omitted_probe_equals_empty_probe(self):
+        doc = manifest([parent("P", [("c1", "n ≥ 0")]),
+                        parent("Q", [("q1", "n ≥ 1")], probe={})])
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        tokens = [row for row in rows if row["check_level"] == "token-pattern"]
+        self.assertEqual([sorted(row["child_ids"]) for row in tokens],
+                         [["c1", "q1"]])
+        self.assertEqual(sorted(probe_pairs), [("cross-parent", "c1", "q1")])
+        self.assertEqual(incompatible, [])
+
+    def test_empty_imports_list_equals_mathlib_default(self):
+        # lean_probe renders [] as `import Mathlib`, so an omitted imports
+        # field and imports=[] are the same effective environment.
+        doc = manifest([parent("P", [("c1", "n ≥ 0")]),
+                        parent("Q", [("q1", "n ≥ 1")], imports=[])])
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        tokens = [row for row in rows if row["check_level"] == "token-pattern"]
+        self.assertEqual([sorted(row["child_ids"]) for row in tokens],
+                         [["c1", "q1"]])
+        self.assertEqual(tokens[0]["parent_task_id"], "cross-parent")
+        self.assertEqual(sorted(probe_pairs), [("cross-parent", "c1", "q1")])
+        self.assertEqual(incompatible, [])
+
+    def test_omitted_empty_and_explicit_mathlib_imports_are_equal(self):
+        # Three-way: an omitted imports field, imports=[] and imports=["Mathlib"]
+        # are one effective environment, so every cross-parent pair is comparable.
+        doc = manifest([parent("P", [("a", "n ≥ 0")]),
+                        parent("Q", [("b", "n ≥ 1")], imports=[]),
+                        parent("R", [("c", "n ≥ 2")], imports=["Mathlib"])])
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        self.assertEqual(len(probe_pairs), 3)
+        self.assertEqual({pid for pid, _a, _b in probe_pairs}, {"cross-parent"})
+        self.assertEqual(incompatible, [])
+        self.assertEqual(len(rows), 3)  # one token-pattern row per cross pair
+
+    def test_byte_identical_cross_parent_is_exact_regardless_of_environment(self):
+        # exact qualifies byte identity only: differing environments never
+        # downgrade a byte-identical pair.
+        doc = manifest([parent("P", [("c1", "True")], imports=["Mathlib"]),
+                        parent("Q", [("q1", "True")], imports=["Init"])])
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        exact = [row for row in rows if row["check_level"] == "exact"]
+        self.assertEqual([sorted(row["child_ids"]) for row in exact],
+                         [["c1", "q1"]])
+        self.assertEqual(exact[0]["parent_task_id"], "cross-parent")
+        self.assertEqual(probe_pairs, [])
+        self.assertEqual(incompatible, [])
+
+    def test_two_disjoint_exact_groups_in_one_parent_stay_separate(self):
+        # A=A and B=B are two byte-identical groups in one parent; they only
+        # share a digit-masked pattern, so A and B are never merged into one
+        # exact row and never marked exact with each other.
+        doc = manifest([parent("P", [("a1", "x^2 ≤ 4"), ("a2", "x^2 ≤ 4"),
+                                     ("b1", "x^3 ≤ 4"), ("b2", "x^3 ≤ 4")])])
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        exact = [sorted(row["child_ids"]) for row in rows
+                 if row["check_level"] == "exact"]
+        tokens = [sorted(row["child_ids"]) for row in rows
+                  if row["check_level"] == "token-pattern"]
+        self.assertEqual(exact, [["a1", "a2"], ["b1", "b2"]])
+        self.assertEqual(tokens, [["a1", "b1"], ["a1", "b2"],
+                                  ["a2", "b1"], ["a2", "b2"]])
+        self.assertEqual(sorted(probe_pairs),
+                         [("P", "a1", "b1"), ("P", "a1", "b2"),
+                          ("P", "a2", "b1"), ("P", "a2", "b2")])
+        self.assertEqual(incompatible, [])
+
+    def test_pair_under_two_parents_keeps_one_probe_per_parent(self):
+        # The same id pair co-occurs under P and Q (same ids, same texts).
+        # Each parent provides its own comparison context: P's hint must not
+        # swallow Q's, and the choice must not depend on traversal order.
+        doc = manifest([parent("P", [("m", "n ≥ 0"), ("n", "n ≥ 1")],
+                               imports=["Mathlib"]),
+                        parent("Q", [("m", "n ≥ 0"), ("n", "n ≥ 1")],
+                               imports=["Init"])])
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        self.assertEqual(sorted((row["parent_task_id"], sorted(row["child_ids"]))
+                                for row in rows
+                                if row["check_level"] == "token-pattern"),
+                         [("P", ["m", "n"]), ("Q", ["m", "n"])])
+        self.assertEqual(sorted(probe_pairs),
+                         [("P", "m", "n"), ("Q", "m", "n")])
+        self.assertEqual(incompatible, [])
+        joined = run_check.join_hint_pairs([], probe_pairs, doc)
+        by_parent = {pair["parent_task_id"]: pair for pair in joined}
+        self.assertEqual(sorted(by_parent), ["P", "Q"])
+        self.assertEqual(by_parent["P"]["imports"], ["Mathlib"])
+        self.assertEqual(by_parent["Q"]["imports"], ["Init"])
+
+    def test_same_id_multiple_parents_uses_cooccurring_parent(self):
+        # b appears in P and in the LATER parent Q; the byte-identical group
+        # is reported once (exact is environment-independent text identity),
+        # and the pair never enters the lean/incompatible channels. The row
+        # names "cross-parent" because the group spans two parents — exactly
+        # the original per-digest-group shape, not a traversal-order guess.
+        doc = manifest([parent("P", [("a", "x = 0"), ("b", "x = 0")],
+                               imports=["Mathlib"]),
+                        parent("Q", [("b", "x = 0")], imports=["Init"])])
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        exact = [row for row in rows if row["check_level"] == "exact"]
+        self.assertEqual([sorted(row["child_ids"]) for row in exact],
+                         [["a", "b"]])
+        self.assertEqual(exact[0]["parent_task_id"], "cross-parent")
+        self.assertEqual(probe_pairs, [])
+        self.assertEqual(incompatible, [])
+
+    def test_same_id_same_text_across_parents_is_not_double_reported(self):
+        # G: same id, same text, multiple contexts. b's text occurs under P
+        # and Q; the byte-identical group lists each id once (never compared
+        # with itself) and produces a single row.
+        doc = manifest([parent("P", [("a", "x = 0"), ("b", "x = 0")]),
+                        parent("Q", [("b", "x = 0"), ("c", "x = 0")])])
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        exact = [(row["parent_task_id"], sorted(row["child_ids"]))
+                 for row in rows if row["check_level"] == "exact"]
+        self.assertEqual(exact, [("cross-parent", ["a", "b", "c"])])
+        self.assertEqual(probe_pairs, [])
+        self.assertEqual(incompatible, [])
+
+
+class RunWiringTests(unittest.TestCase):
+    def run_no_lean(self, doc):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest_path = Path(tmp) / "manifest.json"
+            manifest_path.write_text(json.dumps(doc), encoding="utf-8")
+            out = Path(tmp) / "report.json"
+            code = run_check.run(["--manifest", str(manifest_path),
+                                  "--no-lean", "--out", str(out),
+                                  "--probe-dir", str(Path(tmp) / "probes")])
+            self.assertEqual(code, 0)
+            return json.loads(out.read_text(encoding="utf-8"))
+
+    def test_no_lean_report_carries_environment_mismatch_rows(self):
+        doc = manifest([parent("P", [("c1", "n ≥ 0")], imports=["Mathlib"]),
+                        parent("Q", [("q1", "n ≥ 1")], imports=["Init"])])
+        report = self.run_no_lean(doc)
+        mismatch = [row for row in report["pairs"]
+                    if row.get("detail", {}).get("reason") == "environment-mismatch"]
+        self.assertEqual(len(mismatch), 1)
+        self.assertEqual(mismatch[0]["check_level"], "unknown")
+        self.assertEqual(sorted(mismatch[0]["child_ids"]), ["c1", "q1"])
+
+    def test_no_lean_report_has_no_duplicate_pair_rows(self):
+        doc = manifest([parent("P", [("c1", "x^2 ≤ 4"), ("c2", "x^2 ≤ 4"),
+                                     ("c3", "x^3 ≤ 4")])])
+        report = self.run_no_lean(doc)
+        pair_keys = [frozenset(row["child_ids"]) for row in report["pairs"]]
+        self.assertEqual(len(pair_keys), len(set(pair_keys)))
+
+
+if __name__ == "__main__":
+    unittest.main()
