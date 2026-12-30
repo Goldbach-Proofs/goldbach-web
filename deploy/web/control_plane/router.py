@@ -88,6 +88,8 @@ class ControlPlane:
         self._ci_log_cache: dict[tuple[str, int, str], tuple[float, float, dict[str, Any] | None, float]] = {}
         self._ci_log_cache_lock = threading.Lock()
         self._ci_log_inflight: dict[tuple[str, int, str], tuple[threading.Event, list[dict[str, Any] | None]]] = {}
+        self._ci_log_swr_enabled = bool(start_ci_v4_dispatcher)
+        self._ci_log_swr_refreshing: set[tuple[str, int, str]] = set()
         self._async_legacy_assembly_scan = bool(start_ci_v4_dispatcher)
         self._assembly_scan_lock = threading.Lock()
         self._assembly_scan_cond = threading.Condition(self._assembly_scan_lock)
@@ -183,7 +185,8 @@ class ControlPlane:
     _CI_LOG_TERMINAL_SUCCESS_CACHE_S = 300.0
     _CI_LOG_EMPTY_CACHE_S = 2.0
     _CI_LOG_FAILURE_CACHE_S = 12.0
-    _CI_LOG_INFLIGHT_WAIT_S = 3.0
+    _CI_LOG_STALE_WINDOW_S = 30.0
+    _CI_LOG_INFLIGHT_WAIT_S = 1.0
     _CI_LOG_CACHE_MAX_ENTRIES = 512
     _CI_LOG_ACTIVE_JOB_STATES = frozenset({"queued", "running"})
 
@@ -199,24 +202,123 @@ class ControlPlane:
             for k in stale_keys:
                 cache.pop(k, None)
 
-    def _fetch_log_tail_cached(self, job_id: str, max_bytes: int, *, terminal: bool = False) -> dict[str, Any] | None:
+    def _fetch_log_tail_remote(
+        self,
+        job_id: str,
+        max_bytes: int,
+        key: tuple[str, int, str],
+        *,
+        terminal: bool,
+        started_at: float,
+    ) -> dict[str, Any] | None:
         client = self.ci_v4_dispatcher.client
+        if hasattr(client, "fetch_job_log_tail_with_status"):
+            outcome, log_data = client.fetch_job_log_tail_with_status(job_id, max_bytes=max_bytes)
+        else:
+            log_data = client.fetch_job_log_tail(job_id, max_bytes=max_bytes)
+            outcome = "ok" if log_data else ("error" if client.token else "unconfigured")
+        if outcome == "ok" and log_data:
+            ttl = self._CI_LOG_TERMINAL_SUCCESS_CACHE_S if terminal else self._CI_LOG_SUCCESS_CACHE_S
+        elif outcome == "empty":
+            ttl = self._CI_LOG_EMPTY_CACHE_S
+        elif outcome == "error" and client.token:
+            ttl = self._CI_LOG_FAILURE_CACHE_S
+        else:
+            ttl = 0.0
+        if ttl > 0:
+            stored_at = time.monotonic()
+            with self._ci_log_cache_lock:
+                existing = self._ci_log_cache.get(key)
+                should_store = True
+                if existing is not None and stored_at - existing[0] < existing[3]:
+                    # Never let an older fetch overwrite a newer fetch, and never let
+                    # a failed/empty read clobber an unexpired successful log entry.
+                    if started_at < existing[1] or (existing[2] and not log_data):
+                        should_store = False
+                if should_store:
+                    self._ci_log_cache.pop(key, None)
+                    self._ci_log_cache[key] = (
+                        stored_at,
+                        started_at,
+                        dict(log_data) if log_data else None,
+                        ttl,
+                    )
+                if len(self._ci_log_cache) > self._CI_LOG_CACHE_MAX_ENTRIES:
+                    self._ci_log_cache = {
+                        k: v for k, v in self._ci_log_cache.items()
+                        if stored_at - v[0] < v[3]
+                    }
+                    while len(self._ci_log_cache) > self._CI_LOG_CACHE_MAX_ENTRIES:
+                        self._ci_log_cache.pop(next(iter(self._ci_log_cache)))
+        return log_data
+
+    def _fetch_log_tail_cached(self, job_id: str, max_bytes: int, *, terminal: bool = False) -> dict[str, Any] | None:
         key = (job_id, int(max_bytes), "terminal" if terminal else "active")
         started_at = time.monotonic()
         inflight_entry: tuple[threading.Event, list[dict[str, Any] | None]] | None = None
         leader_event: threading.Event | None = None
         leader_holder: list[dict[str, Any] | None] | None = None
+        stale_payload: dict[str, Any] | None = None
+        spawn_swr = False
         with self._ci_log_cache_lock:
             entry = self._ci_log_cache.get(key)
             if entry is not None and started_at - entry[0] < entry[3]:
                 return dict(entry[2]) if entry[2] else None
-            inflight_map = getattr(self, "_ci_log_inflight", None)
-            if isinstance(inflight_map, dict):
-                inflight_entry = inflight_map.get(key)
-                if inflight_entry is None:
-                    leader_event = threading.Event()
-                    leader_holder = [None]
-                    inflight_map[key] = (leader_event, leader_holder)
+            # For active status polls in production, serve a recently cached log
+            # immediately while refreshing asynchronously in a single background
+            # thread so slow upstream CI log reads never stall HTTP worker threads.
+            if (
+                not terminal
+                and getattr(self, "_ci_log_swr_enabled", False)
+                and entry is not None
+                and entry[2]
+                and (started_at - entry[0]) < self._CI_LOG_STALE_WINDOW_S
+            ):
+                stale_payload = dict(entry[2])
+                inflight_map = getattr(self, "_ci_log_inflight", None)
+                swr_set = getattr(self, "_ci_log_swr_refreshing", None)
+                if (
+                    isinstance(swr_set, set)
+                    and key not in swr_set
+                    and (not isinstance(inflight_map, dict) or key not in inflight_map)
+                ):
+                    swr_set.add(key)
+                    spawn_swr = True
+            else:
+                inflight_map = getattr(self, "_ci_log_inflight", None)
+                if isinstance(inflight_map, dict):
+                    inflight_entry = inflight_map.get(key)
+                    if inflight_entry is None:
+                        leader_event = threading.Event()
+                        leader_holder = [None]
+                        inflight_map[key] = (leader_event, leader_holder)
+        if stale_payload is not None:
+            if spawn_swr:
+                def _bg_refresh() -> None:
+                    try:
+                        self._fetch_log_tail_remote(
+                            job_id, max_bytes, key, terminal=False, started_at=started_at,
+                        )
+                    except Exception:
+                        pass
+                    finally:
+                        with self._ci_log_cache_lock:
+                            swr_set = getattr(self, "_ci_log_swr_refreshing", None)
+                            if isinstance(swr_set, set):
+                                swr_set.discard(key)
+
+                try:
+                    threading.Thread(
+                        target=_bg_refresh,
+                        name=f"ci-log-{job_id[:16]}",
+                        daemon=True,
+                    ).start()
+                except RuntimeError:
+                    with self._ci_log_cache_lock:
+                        swr_set = getattr(self, "_ci_log_swr_refreshing", None)
+                        if isinstance(swr_set, set):
+                            swr_set.discard(key)
+            return stale_payload
         if inflight_entry is not None:
             wait_event, holder = inflight_entry
             if wait_event.wait(timeout=self._CI_LOG_INFLIGHT_WAIT_S):
@@ -224,44 +326,9 @@ class ControlPlane:
                 return dict(shared) if shared else None
             return None
         try:
-            if hasattr(client, "fetch_job_log_tail_with_status"):
-                outcome, log_data = client.fetch_job_log_tail_with_status(job_id, max_bytes=max_bytes)
-            else:
-                log_data = client.fetch_job_log_tail(job_id, max_bytes=max_bytes)
-                outcome = "ok" if log_data else ("error" if client.token else "unconfigured")
-            if outcome == "ok" and log_data:
-                ttl = self._CI_LOG_TERMINAL_SUCCESS_CACHE_S if terminal else self._CI_LOG_SUCCESS_CACHE_S
-            elif outcome == "empty":
-                ttl = self._CI_LOG_EMPTY_CACHE_S
-            elif outcome == "error" and client.token:
-                ttl = self._CI_LOG_FAILURE_CACHE_S
-            else:
-                ttl = 0.0
-            if ttl > 0:
-                stored_at = time.monotonic()
-                with self._ci_log_cache_lock:
-                    existing = self._ci_log_cache.get(key)
-                    should_store = True
-                    if existing is not None and stored_at - existing[0] < existing[3]:
-                        # Never let an older fetch overwrite a newer fetch, and never let
-                        # a failed/empty read clobber an unexpired successful log entry.
-                        if started_at < existing[1] or (existing[2] and not log_data):
-                            should_store = False
-                    if should_store:
-                        self._ci_log_cache.pop(key, None)
-                        self._ci_log_cache[key] = (
-                            stored_at,
-                            started_at,
-                            dict(log_data) if log_data else None,
-                            ttl,
-                        )
-                    if len(self._ci_log_cache) > self._CI_LOG_CACHE_MAX_ENTRIES:
-                        self._ci_log_cache = {
-                            k: v for k, v in self._ci_log_cache.items()
-                            if stored_at - v[0] < v[3]
-                        }
-                        while len(self._ci_log_cache) > self._CI_LOG_CACHE_MAX_ENTRIES:
-                            self._ci_log_cache.pop(next(iter(self._ci_log_cache)))
+            log_data = self._fetch_log_tail_remote(
+                job_id, max_bytes, key, terminal=terminal, started_at=started_at,
+            )
             if leader_holder is not None:
                 leader_holder[0] = dict(log_data) if log_data else None
             return log_data
