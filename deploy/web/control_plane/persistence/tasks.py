@@ -332,18 +332,59 @@ class TaskMixin:
             params.extend([q, q, q])
         now = int(time.time())
         open_only = status == "open"
-        total, page_ids = _task_reads.ranked_ids(
-            self,
-            clauses,
-            params,
-            ready_only=ready_only,
-            now=now,
-            offset=offset,
-            limit=limit,
-            exclude_challenges=exclude_challenges,
-            sort=sort_key,
-            open_only=open_only,
-        )
+        if (
+            vis == "public"
+            and not query
+            and callable(getattr(type(self), "get_cached_public_ranked_task_ids", None))
+            and self._pg_task_read_cache_enabled()
+            and float(getattr(self, "_task_ranked_ids_cache_ttl_s", 0.0) or 0.0) > 0.0
+        ):
+            norm_status = status if (status and status != "all") else "all"
+            point_bucket = (
+                now // _task_reads.POINT_STEP_SECONDS
+                if sort_key in ("points_desc", "points_asc")
+                else 0
+            )
+            closing_key = tuple(sorted(closing.items())) if (status == "open" and closing) else ()
+            ranked_key = (
+                desk,
+                norm_status,
+                ready_only,
+                exclude_challenges,
+                sort_key,
+                point_bucket,
+                closing_key,
+            )
+            total, page_ids = self.get_cached_public_ranked_task_ids(
+                ranked_key,
+                offset=offset,
+                limit=limit,
+                loader=lambda fetch_limit: _task_reads.ranked_ids(
+                    self,
+                    clauses,
+                    params,
+                    ready_only=ready_only,
+                    now=now,
+                    offset=0,
+                    limit=fetch_limit,
+                    exclude_challenges=exclude_challenges,
+                    sort=sort_key,
+                    open_only=open_only,
+                ),
+            )
+        else:
+            total, page_ids = _task_reads.ranked_ids(
+                self,
+                clauses,
+                params,
+                ready_only=ready_only,
+                now=now,
+                offset=offset,
+                limit=limit,
+                exclude_challenges=exclude_challenges,
+                sort=sort_key,
+                open_only=open_only,
+            )
         result = {"total": total, "limit": limit, "offset": offset, "tasks": []}
         if not page_ids:
             return result
