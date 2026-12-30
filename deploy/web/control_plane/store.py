@@ -898,14 +898,14 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             target_file = task["file"]
             template = (
                 f"{header}"
-                f"theorem {target_module} : ({task['statement']}) := by\n"
+                f"{policy.task_theorem_header(target_module, task['statement'], kind)}\n"
                 f"  sorry\n"
             )
         elif kind == "refute":
             target_module, target_file = policy.refute_module_for(task["desk"], task["id"])
             template = (
                 f"{header}"
-                f"theorem {target_module} : ¬ ({task['statement']}) := by\n"
+                f"{policy.task_theorem_header(target_module, task['statement'], kind)}\n"
                 f"  sorry\n"
             )
         else:
@@ -1235,6 +1235,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 source_files,
                 entry_file=entry_file,
                 kind=kind,
+                task_statement=task_statement,
                 task_imports=task_imports,
                 verified_modules=(self._baseline_verified_imports.keys() | baseline_modules
                                   if baseline_modules else self._baseline_verified_imports),
