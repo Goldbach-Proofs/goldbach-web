@@ -35,10 +35,30 @@ not recompute or approximate those decisions: the register() logic stays the
 only authority, and these records are rendered in a separate, clearly
 non-Lean report section. Omitting the field means "no production data",
 never "no duplicate".
+
+Optional binding fields (verified by the loader, never inferred):
+
+- `statement_sha256` on a parent / candidate / ancestor entry must equal the
+  sha256 of that entry's `statement` over its original UTF-8 bytes -- no
+  normalization, no trimming. A wrong or malformed digest is a load error.
+- `snapshot_sha256` at the top level is the maintainer's declared digest of
+  the upstream dump this manifest was assembled from. The loader checks its
+  format and reports it as UNVERIFIED in provenance: this tool never fetches,
+  opens, or verifies the snapshot (or any other path named in the manifest).
+
+Id binding is manifest-global: one task id names exactly one statement text
+across all parents and roles, because run_check indexes statements by id --
+two bindings for one id used to collapse to last-write-wins. Repeated
+references to the same id and text stay allowed (context grouping is the
+hint layer's job). Within one parent, unknown `probe` keys and
+`explicit_pairs` referencing ids this parent does not carry statements for
+are load errors, not report echoes.
 """
 
+import hashlib
 import json
 import re
+from pathlib import Path
 
 from . import MANIFEST_SCHEMA
 
@@ -46,6 +66,9 @@ _ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 # Production ledger labels (state/reason) are short machine strings; never
 # free text, never contributor data.
 _LABEL_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,64}\Z")
+# Supplied digests are lowercase hex sha256 -- no pretty-printed or
+# uppercase-hash manifests silently becoming "some other encoding".
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 MAX_STATEMENT_LENGTH = 2000  # mirrors register()/validate_children
 MAX_PRODUCTION_RUNS = 50
 
@@ -67,6 +90,72 @@ def _validate_id(value, where):
     if not isinstance(value, str) or not _ID_RE.match(value):
         raise ManifestError(f"{where}: bad task id {value!r}")
     return value
+
+
+def _digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _check_optional_digest(entry, key, where):
+    """A supplied digest must be lowercase hex sha256; returns it or None."""
+    value = entry.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _SHA256_RE.match(value):
+        raise ManifestError(f"{where}.{key} must be a 64-char lowercase hex sha256")
+    return value
+
+
+def _verify_statement_digest(entry, statement, where, counter):
+    """If the entry declares statement_sha256, it must bind the exact bytes.
+
+    The comparison is over the statement's original UTF-8 encoding: neither
+    whitespace nor the fingerprint normalizer gets a vote here. `counter` is
+    the provenance stats dict, incremented so reports can say how much of the
+    manifest was hash-confirmed rather than silently trusting the text.
+    """
+    declared = _check_optional_digest(entry, "statement_sha256", where)
+    if declared is None:
+        counter["statement_sha256_missing"] += 1
+        return
+    if declared != _digest(statement):
+        raise ManifestError(
+            f"{where}.statement_sha256 does not match the statement's "
+            f"original UTF-8 bytes")
+    counter["statement_sha256_verified"] += 1
+
+
+def _bind_statement(bindings, task_id, text, where):
+    """One id must map to one statement text across the whole manifest.
+
+    run_check builds a by_id dict over iter_statements() output; without this
+    check two parents (or a parent statement and a same-named candidate) could
+    bind one id to two texts and the last write would silently win. Repeated
+    bindings of the same text stay allowed.
+    """
+    previous = bindings.get(task_id)
+    if previous is None:
+        bindings[task_id] = text
+    elif previous != text:
+        raise ManifestError(
+            f"{where}: task id {task_id!r} is bound to a different statement "
+            f"elsewhere in the manifest (one id must name one statement)")
+
+
+def _no_duplicate_keys(pairs):
+    """json object_pairs_hook: duplicate keys are an error, not last-write-wins.
+
+    A manifest with `{"statement": "A", "statement": "B"}` parses to one value
+    under stock json.load; whichever survives changes the check outcome with
+    no trace in the document. The manifest is an evidence input, so ambiguity
+    is rejected at the parse boundary.
+    """
+    seen = set()
+    for key, _value in pairs:
+        if key in seen:
+            raise ManifestError(f"duplicate JSON key {key!r} in one object")
+        seen.add(key)
+    return dict(pairs)
 
 
 def _validate_entry(entry, where):
@@ -112,7 +201,7 @@ def _validate_production_runs(group, where):
                 _validate_id(task_id, f"{rwhere}.premise_task_ids[{idpos - 1}]")
 
 
-def _validate_grouping(group, where):
+def _validate_grouping(group, where, local_ids):
     imports = group.get("imports", [])
     if not isinstance(imports, list) or any(not isinstance(m, str) for m in imports):
         raise ManifestError(f"{where}: imports must be a list of module name strings")
@@ -122,6 +211,15 @@ def _validate_grouping(group, where):
     if probe is not None:
         if not isinstance(probe, dict):
             raise ManifestError(f"{where}: probe must be an object")
+        # Only the keys run_check actually interprets are allowed: an unknown
+        # key rides through into report rows verbatim as probe_config and must
+        # not become an unvalidated channel from the manifest into the report.
+        unknown = sorted(k for k in probe
+                         if k not in ("timeout_seconds", "max_heartbeats",
+                                      "max_rec_depth"))
+        if unknown:
+            raise ManifestError(
+                f"{where}.probe has unknown key(s): {', '.join(repr(k) for k in unknown)}")
         bounds = {"timeout_seconds": (1, 600), "max_heartbeats": (100, 10_000_000),
                   "max_rec_depth": (32, 10_000)}
         for key, (low, high) in bounds.items():
@@ -143,31 +241,128 @@ def _validate_grouping(group, where):
                     or len(entry["pair"]) != 2 \
                     or any(not isinstance(v, str) for v in entry["pair"]):
                 raise ManifestError(f"{ewhere}: pair must be [task_id, task_id]")
+            # Every reference must resolve to a statement this parent carries.
+            # collect_lean_pairs looks pair ids up inside one parent only, so a
+            # ghost or cross-parent id is a dangling reference here -- caught
+            # at load time, not deep inside the probe pipeline.
+            for task_id in entry["pair"]:
+                if task_id not in local_ids:
+                    raise ManifestError(
+                        f"{ewhere}: references task id {task_id!r} that this "
+                        f"parent does not carry a statement for")
             proof = entry.get("iff_proof")
             if proof is not None and (not isinstance(proof, str) or not proof.strip()):
                 raise ManifestError(f"{ewhere}: iff_proof must be a non-empty string")
 
 
+def _read_manifest_bytes(path):
+    """Read a manifest exactly once; return the raw bytes and decoded text.
+
+    The bytes are hashed as-read (never re-serialized), so the recorded
+    manifest_sha256 identifies this input document even where it is
+    whitespace/encoding significant.
+    """
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError as exc:
+        raise ManifestError(f"{path}: cannot read manifest: {exc}") from None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ManifestError(f"{path}: manifest is not valid UTF-8: {exc}") from None
+    return raw, text
+
+
+def _parse_manifest_json(text, source):
+    try:
+        return json.loads(text, object_pairs_hook=_no_duplicate_keys)
+    except ManifestError as exc:
+        raise ManifestError(f"{source}: {exc}") from None
+    except json.JSONDecodeError as exc:
+        raise ManifestError(f"{source}: not valid JSON: {exc}") from None
+
+
+def _provenance(raw, doc, stats):
+    """Provenance record for one manifest read.
+
+    manifest_sha256 covers the raw bytes exactly as read (once); the
+    statement counters come from parse_manifest's stats; a declared
+    snapshot_sha256 is reported UNVERIFIED -- this tool never fetches,
+    opens, or compares anything the manifest merely names.
+    """
+    snapshot = doc.get("snapshot_sha256")
+    provenance = {
+        "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+        "statements": stats["statements"],
+        "statement_sha256_verified": stats["statement_sha256_verified"],
+        "statement_sha256_missing": stats["statement_sha256_missing"],
+        "snapshot_sha256": snapshot,
+        "snapshot_verification": "unverified" if snapshot else "absent",
+    }
+    if snapshot:
+        provenance["snapshot_note"] = (
+            "snapshot_sha256 is declared by the manifest as the digest of its "
+            "upstream source dump; this tool never fetched, opened, or compared "
+            "that snapshot -- the digest is recorded as supplied, unverified")
+    return provenance
+
+
+def load_manifest_with_provenance(path):
+    """Load and validate a manifest; return (doc, provenance).
+
+    Provenance records what the loader actually looked at: the sha256 of the
+    manifest bytes as read (once), statement-hash coverage counts, and the
+    declared snapshot digest -- marked unverified, because the snapshot itself
+    is never touched. No path from inside the manifest is ever opened.
+    """
+    raw, text = _read_manifest_bytes(path)
+    source = str(path)
+    doc = _parse_manifest_json(text, source)
+    stats = {"statements": 0, "statement_sha256_verified": 0,
+             "statement_sha256_missing": 0}
+    parse_manifest(doc, source=source, stats=stats)
+    return doc, _provenance(raw, doc, stats)
+
+
 def load_manifest(path):
-    """Load and validate a manifest file. Returns the parsed document."""
-    with open(path, "r", encoding="utf-8") as handle:
-        try:
-            doc = json.load(handle)
-        except json.JSONDecodeError as exc:
-            raise ManifestError(f"{path}: not valid JSON: {exc}") from None
-    return parse_manifest(doc, source=str(path))
+    """Load and validate a manifest file. Returns the parsed document.
+
+    Schema @1 entry point; unchanged shape for callers that do not need
+    provenance. Use load_manifest_with_provenance() when a report must state
+    which input bytes were checked against which digests.
+    """
+    doc, _prov = load_manifest_with_provenance(path)
+    return doc
 
 
-def parse_manifest(doc, source="<manifest>"):
-    """Validate an already-parsed manifest document."""
+def parse_manifest(doc, source="<manifest>", stats=None):
+    """Validate an already-parsed manifest document.
+
+    `stats` (optional) receives statement-hash coverage counters so the
+    provenance wrappers can report how much of the manifest is digest-bound
+    without a second pass over the document.
+    """
+    if stats is None:
+        stats = {"statements": 0, "statement_sha256_verified": 0,
+                 "statement_sha256_missing": 0}
     if not isinstance(doc, dict):
         raise ManifestError(f"{source}: top level must be an object")
     if doc.get("schema") != MANIFEST_SCHEMA:
         raise ManifestError(f"{source}: schema must be {MANIFEST_SCHEMA!r}")
+    # A declared upstream-snapshot digest is metadata this tool cannot act on:
+    # it is format-checked here and labelled unverified in provenance. No
+    # snapshot file is opened, downloaded, or compared -- only the manifest.
+    snapshot = doc.get("snapshot_sha256")
+    if snapshot is not None and (not isinstance(snapshot, str)
+                                 or not _SHA256_RE.match(snapshot)):
+        raise ManifestError(f"{source}: snapshot_sha256 must be a 64-char "
+                            "lowercase hex sha256")
     parents = doc.get("parents")
     if not isinstance(parents, list) or not parents:
         raise ManifestError(f"{source}: parents must be a non-empty list")
     seen_ids = set()
+    bindings = {}  # manifest-global task id -> statement text (one id, one text)
     for pos, parent in enumerate(parents, 1):
         where = f"{source}: parents[{pos - 1}]"
         _validate_entry(parent, where)
@@ -178,19 +373,36 @@ def parse_manifest(doc, source="<manifest>"):
         candidates = parent.get("candidates")
         if not isinstance(candidates, list) or not candidates:
             raise ManifestError(f"{where}: candidates must be a non-empty list")
-        seen_children = set()
+        seen_children = {}  # within-parent candidate id -> statement text
+        local_ids = set()  # ids whose statement text this parent carries
+        if parent.get("statement"):
+            local_ids.add(pid)
         for cpos, cand in enumerate(candidates, 1):
             cwhere = f"{where}.candidates[{cpos - 1}]"
             _validate_entry(cand, cwhere)
             cid = _validate_id(cand.get("task_id"), f"{cwhere}.task_id")
-            if cid in seen_children:
-                raise ManifestError(f"{cwhere}: duplicate task_id {cid!r} within parent")
-            seen_children.add(cid)
-            _validate_statement(cand.get("statement"), f"{cwhere}.statement")
+            stmt = cand.get("statement")
+            _validate_statement(stmt, f"{cwhere}.statement")
+            # Re-listing the same candidate with the same text is allowed (a
+            # desk dump may reference one premise from several cut rows);
+            # re-listing it with different text is the collision run_check's
+            # by_id dict used to swallow.
+            if cid in seen_children and seen_children[cid] != stmt:
+                raise ManifestError(
+                    f"{cwhere}: duplicate task_id {cid!r} within parent bound "
+                    f"to a different statement")
+            seen_children[cid] = stmt
+            stats["statements"] += 1
+            _verify_statement_digest(cand, stmt, cwhere, stats)
+            _bind_statement(bindings, cid, stmt, cwhere)
+            local_ids.add(cid)
         for key in ("statement", "ancestors"):
             if key in parent and parent[key] is not None:
                 if key == "statement":
                     _validate_statement(parent[key], f"{where}.{key}")
+                    stats["statements"] += 1
+                    _verify_statement_digest(parent, parent[key], where, stats)
+                    _bind_statement(bindings, pid, parent[key], f"{where}.statement")
                 else:
                     if not isinstance(parent[key], list):
                         raise ManifestError(f"{where}.ancestors must be a list")
@@ -198,8 +410,19 @@ def parse_manifest(doc, source="<manifest>"):
                         awhere = f"{where}.ancestors[{apos - 1}]"
                         _validate_entry(anc, awhere)
                         _validate_id(anc.get("task_id"), f"{awhere}.task_id")
-                        _validate_statement(anc.get("statement"), f"{awhere}.statement")
-        _validate_grouping(parent, where)
+                        stmt = anc.get("statement")
+                        _validate_statement(stmt, f"{awhere}.statement")
+                        stats["statements"] += 1
+                        _verify_statement_digest(anc, stmt, awhere, stats)
+                        _bind_statement(bindings, anc["task_id"], stmt, awhere)
+                        local_ids.add(anc["task_id"])
+        # A parent entry may carry statement_sha256 only alongside a statement;
+        # an orphan digest would verify nothing while claiming to. An explicit
+        # null counts as absent (same convention as optional run labels).
+        if parent.get("statement_sha256") is not None \
+                and parent.get("statement") is None:
+            raise ManifestError(f"{where}.statement_sha256 requires a statement")
+        _validate_grouping(parent, where, local_ids)
         _validate_production_runs(parent, where)
     return doc
 
@@ -223,14 +446,30 @@ def iter_production_runs(doc):
             yield parent["parent_task_id"], run
 
 
-def load_fixture_manifest():
-    """The built-in fixture matrix as a manifest document (see fixtures/)."""
-    from pathlib import Path
+def load_fixture_manifest_with_provenance():
+    """Fixture matrix as load_manifest_with_provenance(), with provenance.
 
+    Returns (doc, fixture_doc, provenance). Both documents are the same object
+    (the fixture file is one manifest that also carries its expectations);
+    provenance describes the fixture file bytes as read once from disk.
+    """
     fixture_path = Path(__file__).parent / "fixtures" / "fixtures.json"
-    with open(fixture_path, "r", encoding="utf-8") as handle:
-        doc = json.load(handle)
-    return parse_manifest(doc, source=str(fixture_path)), doc
+    raw, text = _read_manifest_bytes(fixture_path)
+    source = str(fixture_path)
+    doc = _parse_manifest_json(text, source)
+    stats = {"statements": 0, "statement_sha256_verified": 0,
+             "statement_sha256_missing": 0}
+    parse_manifest(doc, source=source, stats=stats)
+    return doc, doc, _provenance(raw, doc, stats)
+
+
+def load_fixture_manifest():
+    """The built-in fixture matrix as a manifest document (see fixtures/).
+
+    @1 entry point, unchanged for existing callers; provenance-aware code uses
+    load_fixture_manifest_with_provenance().
+    """
+    return load_fixture_manifest_with_provenance()[:2]
 
 
 def fixture_expectations(doc):
