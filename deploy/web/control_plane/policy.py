@@ -531,7 +531,28 @@ class _LeanScan:
     theorem: bool = False
 
 
-def _scan_lean_source(content: bytes | bytearray | Path) -> _LeanScan:
+def task_theorem_header(module: str, statement: str, kind: str) -> str:
+    """Exact prefix shared by the target renderer and the entry-file guard."""
+    if kind not in ("prove", "refute"):
+        return ""
+    negation = "¬ " if kind == "refute" else ""
+    return f"theorem {module} : {negation}({statement}) := by"
+
+
+def _closure_offsets(cursor: Cursor, header: str) -> set[int]:
+    """Only the frozen target may qualify topological closure at the root."""
+    while cursor.search(re.compile(r"\btheorem\b")) is not None:
+        candidate = cursor.peek(len(header) + 1)
+        if candidate.startswith(header) and candidate[len(header):].isspace():
+            return {
+                cursor.character + m.start()
+                for m in re.finditer(r"\b_root_\.closure(?=\s|\()", header)
+            }
+        cursor.advance(len("theorem"))
+    return set()
+
+
+def _scan_lean_source(content: bytes | bytearray | Path, *, frozen_header: str = "") -> _LeanScan:
     with LeanSource(content) as source:
         scan = _LeanScan(source.inspect(INVISIBLE_CHAR_RE))
         if scan.facts.invalid_utf8 is not None:
@@ -559,6 +580,10 @@ def _scan_lean_source(content: bytes | bytearray | Path) -> _LeanScan:
                     if kind == "malformed":
                         scan.import_errors.append(f"line {number}: malformed or body import statement")
             scan.bomb_line = tactic_bomb_line(stripped)
+            # Never accept a header found only inside a comment. Ordinary tasks
+            # do not need an extra pass. Cursor keeps archive scans bounded.
+            if "_root_.closure" in frozen_header and not _closure_offsets(Cursor(stripped), frozen_header):
+                frozen_header = ""
 
         max_hb_count = 0
         for option in iter_options(source.text, tuple(SET_OPTION_BOUNDS)):
@@ -580,11 +605,17 @@ def _scan_lean_source(content: bytes | bytearray | Path) -> _LeanScan:
             strip_allowed_attributes(source.text, attributes_removed)
             strip_allowed_options(attributes_removed, cleaned, tuple(SET_OPTION_BOUNDS))
             attributes_removed.close()
+            allowed = set()
+            if "_root_.closure" in frozen_header:
+                allowed = _closure_offsets(Cursor(cleaned), frozen_header)
             cursor = Cursor(cleaned)
             # The hash-command suffix is consumed separately so even its diagnostic
             # cannot retain an arbitrarily long run of lowercase characters.
             bounded_forbidden = re.compile(FORBIDDEN_RE.pattern.replace(r"#[a-z_]{3,}", r"#[a-z_]{3}"))
             match = cursor.search(bounded_forbidden)
+            while match is not None and match.group(0) == "_root_" and cursor.character in allowed:
+                cursor.advance(len("_root_"))
+                match = cursor.search(bounded_forbidden)
             if match is not None:
                 if match.group(0).startswith("#"):
                     first = cursor.mark()
@@ -604,6 +635,7 @@ def static_guard_files(
     kind: str,
     task_imports: list[str] | set[str],
     verified_modules: Container[str],
+    task_statement: str = "",
     resolve_verified: Callable[[set[str]], set[str]] | None = None,
     limits: BundleLimits = STANDARD_BUNDLE_LIMITS,
 ) -> dict[str, Any]:
@@ -680,7 +712,14 @@ def static_guard_files(
     uses_grh = False
 
     for relpath, content in sorted(files.items()):
-        scan = _scan_lean_source(content)
+        try:
+            cur_mod = relpath_to_module(relpath)
+        except ValueError:
+            cur_mod = ""
+        frozen_header = ""
+        if relpath == entry_file and cur_mod and "_root_.closure" in task_statement:
+            frozen_header = task_theorem_header(cur_mod, task_statement, kind)
+        scan = _scan_lean_source(content, frozen_header=frozen_header)
         if scan.facts.invalid_utf8 is not None:
             errors.append(f"{relpath}: invalid UTF-8 ({scan.facts.invalid_utf8})")
             continue
@@ -689,10 +728,6 @@ def static_guard_files(
         imports = scan.imports
         for error in scan.import_errors:
             errors.append(f"{relpath}: {error}")
-        try:
-            cur_mod = relpath_to_module(relpath)
-        except ValueError:
-            cur_mod = ""
         if cur_mod:
             bundle_imports[cur_mod] = [m for m in imports if m in bundle_modules]
         for mod in imports:

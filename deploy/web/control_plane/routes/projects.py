@@ -1,4 +1,8 @@
 """Only opted-in desks expose project endpoints. Participants cannot send CI or review events."""
+from collections import OrderedDict
+import hashlib
+import json
+import threading
 import time
 
 from ...projects import PROJECTS, ROADMAPS, project_prompt, task_view
@@ -8,6 +12,76 @@ from ... import project_claims as claims
 from ...project_rewards import enrich, review, DEVELOP, REVIEW
 from ..project import Project, entries, imports
 from .request import Request
+
+PROJECT_OVERVIEW_CACHE_TTL_S = 5.0
+PROJECT_OVERVIEW_CACHE_MAX = 64
+_PROJECT_CACHE_INIT_LOCK = threading.Lock()
+
+
+def _project_cache_state(store):
+    lock = getattr(store, "_project_overview_lock", None)
+    if lock is not None:
+        return lock, store._project_overview_cache, store._project_overview_inflight
+    with _PROJECT_CACHE_INIT_LOCK:
+        lock = getattr(store, "_project_overview_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            store._project_overview_lock = lock
+            store._project_overview_cache = OrderedDict()
+            store._project_overview_inflight = {}
+        return lock, store._project_overview_cache, store._project_overview_inflight
+
+
+def _cached_project_overview_json(store, key, builder):
+    ttl = float(getattr(store, "_project_overview_cache_ttl_s", PROJECT_OVERVIEW_CACHE_TTL_S) or 0.0)
+    pg_enabled = callable(getattr(store, "_pg_task_read_cache_enabled", None)) and store._pg_task_read_cache_enabled()
+    if ttl <= 0.0 or not pg_enabled:
+        raw = json.dumps(builder(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return raw, '"' + hashlib.sha256(raw).hexdigest() + '"'
+
+    lock, cache, inflight = _project_cache_state(store)
+    now = time.monotonic()
+    with lock:
+        epoch = getattr(store, "_write_epoch", 0)
+        entry = cache.get(key)
+        if entry is not None and entry[0] == epoch and now < entry[1]:
+            cache.move_to_end(key)
+            return entry[2], entry[3]
+        flight = inflight.get(key)
+        if flight is None:
+            key_lock = threading.Lock()
+            inflight[key] = (key_lock, 1)
+        else:
+            key_lock = flight[0]
+            inflight[key] = (key_lock, flight[1] + 1)
+    try:
+        with key_lock:
+            now = time.monotonic()
+            with lock:
+                epoch = getattr(store, "_write_epoch", 0)
+                entry = cache.get(key)
+                if entry is not None and entry[0] == epoch and now < entry[1]:
+                    cache.move_to_end(key)
+                    return entry[2], entry[3]
+                start_epoch = epoch
+            raw = json.dumps(builder(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+            done = time.monotonic()
+            with lock:
+                if getattr(store, "_write_epoch", 0) == start_epoch:
+                    cache[key] = (start_epoch, done + ttl, raw, etag)
+                    cache.move_to_end(key)
+                    while len(cache) > PROJECT_OVERVIEW_CACHE_MAX:
+                        cache.popitem(last=False)
+            return raw, etag
+    finally:
+        with lock:
+            flight = inflight.get(key)
+            if flight is not None:
+                if flight[1] <= 1:
+                    inflight.pop(key, None)
+                else:
+                    inflight[key] = (flight[0], flight[1] - 1)
 
 
 def config(req, slug):
@@ -82,20 +156,39 @@ def progress(store, slug, now):
     return enrich(result, tasks, pulls, now)
 
 
-def overview(req: Request, slug: str):
-    cfg = config(req, slug)
-    lang = "zh" if req.param("lang") == "zh" else "en"
-    board = progress(req.store, slug, int(time.time())) if cfg["phase"] == "active" else []
-    view = req.param("view")
-    payload = page(board, view, query=req.param("q"), stage=req.param("lane"),
-                   number=req.int_param("page", 1), task=req.param("id"), order=req.param("sort") or "default") if view else {"progress": board}
+def _build_overview_payload(store, slug: str, cfg: dict, *, lang: str, view: str,
+                            query: str, stage: str, number: int, task: str, order: str) -> dict:
+    board = progress(store, slug, int(time.time())) if cfg["phase"] == "active" else []
+    payload = page(board, view, query=query, stage=stage,
+                   number=number, task=task, order=order) if view else {"progress": board}
     if view and view != "board":
-        return req.send_json(200, payload)
+        return payload
     payload["intervals"] = dict(development=DEVELOP, review=REVIEW)
     if route := ROADMAPS.get(slug, {}).get(lang):
         payload["roadmap"] = route
-    req.send_json(200, dict(project=slug, **cfg, **payload, prompt=project_prompt(slug, lang),
-                            guide=project_prompt(slug, lang, full=True)))
+    return dict(project=slug, **cfg, **payload, prompt=project_prompt(slug, lang),
+                guide=project_prompt(slug, lang, full=True))
+
+
+def overview(req: Request, slug: str):
+    cfg = config(req, slug)
+    lang = "zh" if req.param("lang") == "zh" else "en"
+    view = req.param("view")
+    query = req.param("q")
+    stage = req.param("lane")
+    number = req.int_param("page", 1)
+    task = req.param("id")
+    order = req.param("sort") or "default"
+    builder = lambda: _build_overview_payload(
+        req.store, slug, cfg, lang=lang, view=view,
+        query=query, stage=stage, number=number, task=task, order=order,
+    )
+    if callable(getattr(type(req.plane), "_send_conditional_raw_json", None)):
+        key = (slug, cfg["phase"], lang, view, query, stage, number, task, order)
+        raw, etag = _cached_project_overview_json(req.store, key, builder)
+        req.plane._send_conditional_raw_json(req.handler, raw, etag)
+        return
+    req.send_json(200, builder())
 
 
 def participant(req: Request, slug: str, action: str):

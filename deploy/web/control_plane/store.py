@@ -72,6 +72,8 @@ TASK_LIST_CACHE_MAX = 512
 TASK_DETAIL_CACHE_TTL_S = 15.0
 TASK_MISSING_CACHE_TTL_S = 30.0
 TASK_DETAIL_CACHE_MAX = 2048
+SUBMISSIONS_LIST_CACHE_TTL_S = 3.0
+SUBMISSIONS_LIST_CACHE_MAX = 256
 DESKS_CACHE_TTL_S = 15.0
 HARD_FLAGS_CACHE_TTL_S = 15.0
 VERIFIED_PROOF_COUNT_PG_TTL_S = 15.0
@@ -154,6 +156,9 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._task_list_cache_ttl_s: float = TASK_LIST_CACHE_TTL_S
         self._task_detail_cache_ttl_s: float = TASK_DETAIL_CACHE_TTL_S
         self._task_missing_cache_ttl_s: float = TASK_MISSING_CACHE_TTL_S
+        self._submissions_list_cache: OrderedDict[tuple[Any, ...], tuple[int, float, bytes, str]] = OrderedDict()
+        self._submissions_list_inflight: dict[tuple[Any, ...], tuple[threading.Lock, int]] = {}
+        self._submissions_list_cache_ttl_s: float = SUBMISSIONS_LIST_CACHE_TTL_S
         self._desks_cache: tuple[int, float, bytes, str] | None = None
         self._desks_inflight_lock = threading.Lock()
         self._desks_cache_ttl_s: float = DESKS_CACHE_TTL_S
@@ -263,17 +268,19 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
     def _invalidate_read_caches(self, *, catalogue: bool = True, points: bool = False) -> None:
         self._write_epoch += 1
         self._pending_counts_cache = None
+        with self._task_read_cache_lock:
+            self._submissions_list_cache.clear()
+            if catalogue:
+                self._task_list_cache.clear()
+                self._task_detail_cache.clear()
+                self._desks_cache = None
+                self._hidden_desk_slugs_cache = None
         if catalogue:
             self._catalogue_epoch += 1
             self._points_epoch += 1
             self._overview_cache = {}
             with self._battle_topology_lock:
                 self._battle_topology_cache.clear()
-            with self._task_read_cache_lock:
-                self._task_list_cache.clear()
-                self._task_detail_cache.clear()
-                self._desks_cache = None
-                self._hidden_desk_slugs_cache = None
             with self._active_hard_flags_lock:
                 self._active_hard_flags_cache = None
             with self._scoring_cache_lock:
@@ -428,6 +435,60 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     while len(self._task_detail_cache) > TASK_DETAIL_CACHE_MAX:
                         self._task_detail_cache.popitem(last=False)
         return task, raw
+
+    def get_cached_public_submissions_json(
+        self,
+        key: tuple[Any, ...],
+        builder: Callable[[], dict[str, Any]],
+    ) -> tuple[bytes, str]:
+        ttl = float(getattr(self, "_submissions_list_cache_ttl_s", 0.0) or 0.0)
+        if ttl <= 0.0 or not self._pg_task_read_cache_enabled():
+            raw = json.dumps(builder(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return raw, '"' + hashlib.sha256(raw).hexdigest() + '"'
+
+        now = time.monotonic()
+        with self._task_read_cache_lock:
+            epoch = self._write_epoch
+            entry = self._submissions_list_cache.get(key)
+            if entry is not None and entry[0] == epoch and now < entry[1]:
+                self._submissions_list_cache.move_to_end(key)
+                return entry[2], entry[3]
+            flight = self._submissions_list_inflight.get(key)
+            if flight is None:
+                key_lock = threading.Lock()
+                self._submissions_list_inflight[key] = (key_lock, 1)
+            else:
+                key_lock = flight[0]
+                self._submissions_list_inflight[key] = (key_lock, flight[1] + 1)
+
+        try:
+            with key_lock:
+                now = time.monotonic()
+                with self._task_read_cache_lock:
+                    epoch = self._write_epoch
+                    entry = self._submissions_list_cache.get(key)
+                    if entry is not None and entry[0] == epoch and now < entry[1]:
+                        self._submissions_list_cache.move_to_end(key)
+                        return entry[2], entry[3]
+                    start_epoch = epoch
+                raw = json.dumps(builder(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+                done = time.monotonic()
+                with self._task_read_cache_lock:
+                    if self._write_epoch == start_epoch:
+                        self._submissions_list_cache[key] = (start_epoch, done + ttl, raw, etag)
+                        self._submissions_list_cache.move_to_end(key)
+                        while len(self._submissions_list_cache) > SUBMISSIONS_LIST_CACHE_MAX:
+                            self._submissions_list_cache.popitem(last=False)
+                return raw, etag
+        finally:
+            with self._task_read_cache_lock:
+                flight = self._submissions_list_inflight.get(key)
+                if flight is not None:
+                    if flight[1] <= 1:
+                        self._submissions_list_inflight.pop(key, None)
+                    else:
+                        self._submissions_list_inflight[key] = (flight[0], flight[1] - 1)
 
     @contextmanager
     def _read_core(self, *, short: bool = False):
@@ -837,14 +898,14 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             target_file = task["file"]
             template = (
                 f"{header}"
-                f"theorem {target_module} : ({task['statement']}) := by\n"
+                f"{policy.task_theorem_header(target_module, task['statement'], kind)}\n"
                 f"  sorry\n"
             )
         elif kind == "refute":
             target_module, target_file = policy.refute_module_for(task["desk"], task["id"])
             template = (
                 f"{header}"
-                f"theorem {target_module} : ¬ ({task['statement']}) := by\n"
+                f"{policy.task_theorem_header(target_module, task['statement'], kind)}\n"
                 f"  sorry\n"
             )
         else:
@@ -1174,6 +1235,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 source_files,
                 entry_file=entry_file,
                 kind=kind,
+                task_statement=task_statement,
                 task_imports=task_imports,
                 verified_modules=(self._baseline_verified_imports.keys() | baseline_modules
                                   if baseline_modules else self._baseline_verified_imports),

@@ -6,7 +6,9 @@ fetch each task detail separately.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import re
+from threading import Lock
 import time
 from typing import Any
 
@@ -18,6 +20,11 @@ else:
 HANDLE_RE = re.compile(r"^(?=.{1,39}$)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$")
 DEFAULT_PAGE_SIZE = 200
 MAX_PAGE_SIZE = 200
+MY_PROOFS_HISTORY_TTL = 60.0
+MY_PROOFS_HISTORY_MAX = 256
+MY_PROOFS_PAGE_TTL = 60.0
+MY_PROOFS_PAGE_MAX = 256
+_MY_PROOFS_FALLBACK_LOCK = Lock()
 GRADE_KEYS = ("EX", "UR", "SSR", "SR", "R", "N", "C")
 GRADE_RANK = {key: index for index, key in enumerate(GRADE_KEYS)}
 VALID_SORTS = ("recent", "grade", "power", "alpha")
@@ -303,15 +310,130 @@ def empty_payload(state: str, *, page: int = 1, limit: int = DEFAULT_PAGE_SIZE) 
     }
 
 
-def build(app: Any, *, handle: str, state: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE,
-          grade: str = "all", desk: str = "all", sort: str = "recent", query: str = "",
-          lang: str = "zh") -> dict[str, Any]:
-    store = getattr(getattr(app, "CONTROL_PLANE", None), "store", None)
-    if store is None:
-        raise ValueError("control plane store unavailable")
-    page = max(1, int(page or 1))
-    limit = max(1, min(MAX_PAGE_SIZE, int(limit or DEFAULT_PAGE_SIZE)))
-    submissions = store.list_accepted_submissions(handle=handle, public_only=True)
+def _cache_sig(app: Any, store: Any) -> tuple[Any, ...] | None:
+    """Return a version signature that changes on accepted verdicts or catalogue updates."""
+    cache = getattr(app, "BOARD_CACHE", None)
+    verdict_gen = getattr(cache, "verdict_gen", None)
+    if cache is None or not isinstance(verdict_gen, dict):
+        return None
+    desks = getattr(app, "DESKS", None)
+    if not isinstance(desks, dict) or not desks:
+        return None
+    hidden = set(store.hidden_desk_slugs()) if hasattr(store, "hidden_desk_slugs") else set()
+    profiles = {"goldbach", *(getattr(app, "PROBLEMS", None) or {})}
+    public = [desk for slug, desk in desks.items() if slug in profiles and slug not in hidden]
+    if not public:
+        return None
+    rejection_gen = getattr(cache, "rejection_gen", None)
+    if isinstance(rejection_gen, dict):
+        verdict_sig = tuple(verdict_gen.get(desk, 0) - rejection_gen.get(desk, 0) for desk in public)
+    else:
+        verdict_sig = tuple(verdict_gen.get(desk, 0) for desk in public)
+    public_key = tuple(id(desk) for desk in public)
+    cat_epoch = getattr(store, "_catalogue_epoch", getattr(store, "_write_epoch", 0))
+    return (public_key, verdict_sig, cat_epoch)
+
+
+def _cached_run(
+    cache: Any,
+    cache_attr: str,
+    inflight_attr: str,
+    key: tuple[Any, ...],
+    ttl: float,
+    maxsize: int,
+    sig_fn: Any,
+    start_sig: tuple[Any, ...],
+    builder: Any,
+) -> Any:
+    refresh_lock = getattr(cache, "refresh_lock", None) or _MY_PROOFS_FALLBACK_LOCK
+    now = time.monotonic()
+    with refresh_lock:
+        store_map = getattr(cache, cache_attr, None)
+        if isinstance(store_map, OrderedDict):
+            entry = store_map.get(key)
+            if entry is not None and entry[0] > now:
+                store_map.move_to_end(key)
+                return entry[1]
+        inflight = getattr(cache, inflight_attr, None)
+        if not isinstance(inflight, dict):
+            inflight = {}
+            setattr(cache, inflight_attr, inflight)
+        flight = inflight.get(key)
+        if flight is None:
+            key_lock = Lock()
+            inflight[key] = (key_lock, 1)
+        else:
+            key_lock = flight[0]
+            inflight[key] = (key_lock, flight[1] + 1)
+    try:
+        with key_lock:
+            now = time.monotonic()
+            with refresh_lock:
+                store_map = getattr(cache, cache_attr, None)
+                if isinstance(store_map, OrderedDict):
+                    entry = store_map.get(key)
+                    if entry is not None and entry[0] > now:
+                        store_map.move_to_end(key)
+                        return entry[1]
+            value = builder()
+            now_done = time.monotonic()
+            if sig_fn() == start_sig:
+                with refresh_lock:
+                    store_map = getattr(cache, cache_attr, None)
+                    if not isinstance(store_map, OrderedDict):
+                        store_map = OrderedDict()
+                        setattr(cache, cache_attr, store_map)
+                    store_map[key] = (now_done + ttl, value)
+                    store_map.move_to_end(key)
+                    while len(store_map) > maxsize:
+                        store_map.popitem(last=False)
+            return value
+    finally:
+        with refresh_lock:
+            inflight = getattr(cache, inflight_attr, None)
+            if isinstance(inflight, dict):
+                flight = inflight.get(key)
+                if flight is not None:
+                    if flight[1] <= 1:
+                        inflight.pop(key, None)
+                    else:
+                        inflight[key] = (flight[0], flight[1] - 1)
+
+
+def _accepted_submissions(app: Any, store: Any, handle: str, sig: tuple[Any, ...] | None) -> list[dict[str, Any]]:
+    if sig is None:
+        return store.list_accepted_submissions(handle=handle, public_only=True)
+    cache = getattr(app, "BOARD_CACHE", None)
+    cached = _cached_run(
+        cache,
+        "_my_proofs_history_cache",
+        "_my_proofs_history_inflight",
+        (handle.lower(), sig),
+        MY_PROOFS_HISTORY_TTL,
+        MY_PROOFS_HISTORY_MAX,
+        lambda: _cache_sig(app, store),
+        sig,
+        lambda: tuple(store.list_accepted_submissions(handle=handle, public_only=True)),
+    )
+    return list(cached)
+
+
+def _build_uncached(
+    app: Any,
+    store: Any,
+    *,
+    handle: str,
+    state: str,
+    page: int,
+    limit: int,
+    grade_filter: str,
+    desk_filter: str,
+    sort_key: str,
+    needle: str,
+    lang: str,
+    sig: tuple[Any, ...] | None,
+) -> dict[str, Any]:
+    submissions = _accepted_submissions(app, store, handle, sig)
     share_stats = _share_card_stats(app, store, handle)
     if share_stats is not None:
         credited = share_stats["credited"]
@@ -336,21 +458,15 @@ def build(app: Any, *, handle: str, state: str, page: int = 1, limit: int = DEFA
         entries = (_fallback_entries(store, submissions) if ratings is None
                    else _fast_entries(store, submissions, ratings))
         stats = _stats(entries)
-    grade_filter = str(grade or "all").strip()
     if grade_filter in VALID_GRADES and grade_filter not in ("all", "none"):
         entries = [entry for entry in entries if entry["rarity"] == grade_filter]
     elif grade_filter == "none":
         entries = [entry for entry in entries if not entry["rarity"]]
-    desk_filter = str(desk or "all").strip()
     if desk_filter and desk_filter != "all":
         entries = [entry for entry in entries if entry["desk"] == desk_filter]
-    needle = str(query or "").strip().lower()
     if needle:
         _hydrate_entries(store, entries)
         entries = [entry for entry in entries if entry.get("task") is not None and needle in _search_text(entry)]
-    sort_key = str(sort or "recent").strip().lower()
-    if sort_key not in VALID_SORTS:
-        sort_key = "recent"
     if sort_key == "alpha":
         _hydrate_entries(store, entries)
         entries.sort(key=lambda entry: (_title_of(entry, lang).casefold(), -entry["accepted_at"]))
@@ -395,3 +511,44 @@ def build(app: Any, *, handle: str, state: str, page: int = 1, limit: int = DEFA
         "stats": stats,
         "items": items,
     }
+
+
+def build(app: Any, *, handle: str, state: str, page: int = 1, limit: int = DEFAULT_PAGE_SIZE,
+          grade: str = "all", desk: str = "all", sort: str = "recent", query: str = "",
+          lang: str = "zh") -> dict[str, Any]:
+    store = getattr(getattr(app, "CONTROL_PLANE", None), "store", None)
+    if store is None:
+        raise ValueError("control plane store unavailable")
+    page = max(1, int(page or 1))
+    limit = max(1, min(MAX_PAGE_SIZE, int(limit or DEFAULT_PAGE_SIZE)))
+    grade_filter = str(grade or "all").strip()
+    desk_filter = str(desk or "all").strip()
+    needle = str(query or "").strip().lower()
+    sort_key = str(sort or "recent").strip().lower()
+    if sort_key not in VALID_SORTS:
+        sort_key = "recent"
+    sig = _cache_sig(app, store)
+    if sig is None:
+        return _build_uncached(
+            app, store, handle=handle, state=state, page=page, limit=limit,
+            grade_filter=grade_filter, desk_filter=desk_filter, sort_key=sort_key,
+            needle=needle, lang=lang, sig=None,
+        )
+    cache = getattr(app, "BOARD_CACHE", None)
+    page_key = (handle.lower(), state, page, limit, grade_filter, desk_filter, sort_key, needle, lang, sig)
+    payload = _cached_run(
+        cache,
+        "_my_proofs_page_cache",
+        "_my_proofs_page_inflight",
+        page_key,
+        MY_PROOFS_PAGE_TTL,
+        MY_PROOFS_PAGE_MAX,
+        lambda: _cache_sig(app, store),
+        sig,
+        lambda: _build_uncached(
+            app, store, handle=handle, state=state, page=page, limit=limit,
+            grade_filter=grade_filter, desk_filter=desk_filter, sort_key=sort_key,
+            needle=needle, lang=lang, sig=sig,
+        ),
+    )
+    return {**payload, "fetched_at": int(time.time())}
