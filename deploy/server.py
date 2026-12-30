@@ -645,6 +645,20 @@ def share_card_payload(desk, identity, lang):
             if THREE_DB_DIR
             else None
         ),
+        credited_gaps=(
+            (lambda accepted_desks, target_handle: _share.three_db_share_credited_gaps(
+                CONTROL_PLANE.store, accepted_desks, target_handle
+            ))
+            if THREE_DB_DIR
+            else None
+        ),
+        top_lemmas=(
+            (lambda accepted_desks, target_handle, card_lang: _share.three_db_share_top_lemmas(
+                CONTROL_PLANE.store, accepted_desks, target_handle, card_lang
+            ))
+            if THREE_DB_DIR
+            else None
+        ),
     )
 
 

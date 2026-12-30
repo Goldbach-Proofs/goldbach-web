@@ -1168,22 +1168,27 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             )
             if not guard["ok"]:
                 raise StoreError("static_guard_failed", "; ".join(guard["errors"]), status=422, details=guard["errors"])
-            if ci_v4.submission_tar_size(norm_files) > limits.max_decompressed_bytes:
+            tar_bytes = ci_v4.submission_tar_size(norm_files)
+            if tar_bytes > limits.max_decompressed_bytes:
                 raise StoreError(
                     "decompressed_payload_too_large",
                     f"CI tar exceeds {limits.max_decompressed_bytes} bytes before compression",
                     status=413,
                 )
-            try:
-                ci_v4.submission_tar_gz_size(
-                    norm_files, max_bytes=limits.max_bundle_archive_bytes,
-                )
-            except ci_v4.SubmissionArchiveTooLarge as exc:
-                raise StoreError(
-                    "compressed_payload_too_large",
-                    f"compressed CI bundle exceeds {limits.max_bundle_archive_bytes} bytes",
-                    status=413,
-                ) from exc
+            # Worst-case RFC 1951/1952 gzip expansion is <0.1% + 23 bytes (5 bytes per
+            # 64 KiB stored block + 18-byte gzip header/trailer). Skip the compresslevel=9
+            # size pass when the uncompressed tar is already strictly below the archive cap.
+            if tar_bytes + (tar_bytes // 1000) + 1024 > limits.max_bundle_archive_bytes:
+                try:
+                    ci_v4.submission_tar_gz_size(
+                        norm_files, max_bytes=limits.max_bundle_archive_bytes,
+                    )
+                except ci_v4.SubmissionArchiveTooLarge as exc:
+                    raise StoreError(
+                        "compressed_payload_too_large",
+                        f"compressed CI bundle exceeds {limits.max_bundle_archive_bytes} bytes",
+                        status=413,
+                    ) from exc
 
             # Validate every destination path strictly under bundle_root before writing
             file_records: list[dict[str, Any]] = []

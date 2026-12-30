@@ -15,6 +15,7 @@ from uuid import uuid4
 from .display_reads import DisplayReads
 from .protocol import (HEARTBEAT_BONUS_POINTS, HEARTBEAT_BONUS_SECONDS, WORKBENCH_WINDOW,
                        canonical_handle, error, positive_id)
+from .sqlite_util import db_write_lock
 
 CORE = "goldbach.sqlite3"
 ACTIVITY = "activity.sqlite3"
@@ -95,7 +96,7 @@ def _connect(path, write=False, *, spare_for=None):
     pg = connect(path, read_only=not write, pooled=True, spare_for=spare_for)
     if pg is not None:
         return pg
-    db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=10)
+    db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=30)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
     if write:
@@ -249,8 +250,8 @@ def initialize_working_copy(directory, *, confirm_working_copy=False):
                 mapped_formal_leases=formal, legacy_cut_bindings=cuts, unmapped_tasks=missing)
 
 
-def account_heartbeat(db, row, uid, handle, desk, now, gap_info):
-    """Account and build the response inside the same write transaction as the lease."""
+def _credit_heartbeat_locked(db, row, uid, handle, desk, now):
+    """Apply heartbeat bonus credit writes inside the activity write transaction."""
     row_lease_id, row_gap, row_sha, created_at, renewed_at, expires_at, credited_hours = row
     elapsed = max(0, renewed_at - created_at)
     completed_hours = elapsed // HEARTBEAT_BONUS_SECONDS
@@ -269,6 +270,12 @@ def account_heartbeat(db, row, uid, handle, desk, now, gap_info):
             (completed_hours, handle, row_lease_id),
         )
         credited_hours = completed_hours
+    return (row_lease_id, row_gap, row_sha, created_at, expires_at, elapsed, credited_hours, credited_now)
+
+
+def _build_heartbeat_payload(db, credited, uid, desk, now, gap_info):
+    """Read post-commit aggregates and assemble the heartbeat response payload."""
+    row_lease_id, row_gap, row_sha, created_at, expires_at, elapsed, credited_hours, credited_now = credited
     total_bonus = db.execute(
         "SELECT COALESCE(SUM(points), 0) FROM display_heartbeat_credits WHERE desk=? AND github_uid=?",
         (desk, uid),
@@ -295,6 +302,12 @@ def account_heartbeat(db, row, uid, handle, desk, now, gap_info):
     if gap_info["reward_closes_at"] is not None:
         payload["reward_closes_at"] = gap_info["reward_closes_at"]
     return 200, payload
+
+
+def account_heartbeat(db, row, uid, handle, desk, now, gap_info):
+    """Account and build the response inside the same write transaction as the lease."""
+    credited = _credit_heartbeat_locked(db, row, uid, handle, desk, now)
+    return _build_heartbeat_payload(db, credited, uid, desk, now, gap_info)
 
 
 class Lifecycle:
@@ -330,24 +343,37 @@ class Lifecycle:
     @contextmanager
     def _db(self, path, phase=None, *, spare_for=None):
         _paths(path.parent)
-        with closing(_connect(path, bool(phase), spare_for=spare_for)) as db:
-            if self._workspace is not None:
-                if hasattr(db, "pg"):
-                    # core_postgres._validate() already verified (schema, workspace_id)
-                    # against lifecycle_workspace on this checkout.
-                    _require(db.workspace == self._workspace, "工作副本批次不匹配")
-                else:
-                    _require(self._identity(db) == self._workspace, "工作副本批次不匹配")
-            with db:
-                # A borrowed PostgreSQL reader must see the visibility check,
-                # reductions and their premises in the same committed snapshot.
-                begin = "BEGIN ISOLATION LEVEL REPEATABLE READ" if spare_for is not None else "BEGIN"
-                db.execute("BEGIN IMMEDIATE" if phase else begin)
-                yield db
-                if phase:
-                    self._checkpoint(phase + ".before_commit")
-            if phase:
-                self._checkpoint(phase + ".after_commit")
+        lock_ctx = db_write_lock(path) if (phase and path == self.activity_path) else nullcontext()
+        with lock_ctx:
+            with closing(_connect(path, bool(phase), spare_for=spare_for)) as db:
+                if self._workspace is not None:
+                    if hasattr(db, "pg"):
+                        # core_postgres._validate() already verified (schema, workspace_id)
+                        # against lifecycle_workspace on this checkout.
+                        _require(db.workspace == self._workspace, "工作副本批次不匹配")
+                    else:
+                        _require(self._identity(db) == self._workspace, "工作副本批次不匹配")
+                with db:
+                    # A borrowed PostgreSQL reader must see the visibility check,
+                    # reductions and their premises in the same committed snapshot.
+                    begin = "BEGIN ISOLATION LEVEL REPEATABLE READ" if spare_for is not None else "BEGIN"
+                    if phase:
+                        for attempt in range(3):
+                            try:
+                                db.execute("BEGIN IMMEDIATE")
+                                break
+                            except sqlite3.OperationalError as exc:
+                                msg = str(exc).lower()
+                                if attempt >= 2 or ("locked" not in msg and "busy" not in msg):
+                                    raise
+                                time.sleep(0.05 * (attempt + 1))
+                    else:
+                        db.execute(begin)
+                    yield db
+                    if phase:
+                        self._checkpoint(phase + ".before_commit")
+        if phase:
+            self._checkpoint(phase + ".after_commit")
 
     @staticmethod
     def _find_task(db, desk, gap):
@@ -818,4 +844,8 @@ class Lifecycle:
                     if active["task_rev"] is None:
                         return error(409, "unmapped_display_lease")
                     return 409, dict(error="already_reporting", lease_id=active[0], desk=active[1], gap=active[2])
-            return account_heartbeat(db,row,uid,handle,desk,ts,info)
+            credited = _credit_heartbeat_locked(db, row, uid, handle, desk, ts)
+        # Run read-only aggregate queries after releasing the activity write lock so
+        # concurrent display renewals do not queue behind 37k-row credit scans.
+        with self.activity_reader() as rdb:
+            return _build_heartbeat_payload(rdb, credited, uid, desk, ts, info)

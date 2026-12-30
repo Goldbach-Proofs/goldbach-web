@@ -75,8 +75,9 @@ class RankingsRefreshTests(unittest.TestCase):
 
     def test_stale_window_ends_during_failed_start(self):
         self.cache.rankings_snapshots[self.desk] = (100, self.old)
+        expired_at = 100 + share.RANKINGS_STALE_MAX + 40
         with patch.object(share, "Thread", side_effect=RuntimeError), patch.object(share, "time") as clock:
-            clock.monotonic.side_effect = [101, 200, 201, 202]
+            clock.monotonic.side_effect = [101, expired_at, expired_at + 1, expired_at + 2]
             self.assertEqual(self.read(), self.new)
         self.assertNotIn(self.desk, self.cache.rankings_refreshing)
         self.desk.public_status.assert_called_once_with()
