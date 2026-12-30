@@ -186,6 +186,7 @@ class ControlPlane:
     _CI_LOG_EMPTY_CACHE_S = 2.0
     _CI_LOG_FAILURE_CACHE_S = 12.0
     _CI_LOG_STALE_WINDOW_S = 30.0
+    _CI_LOG_STATUS_TIMEOUT_S = 0.75
     _CI_LOG_INFLIGHT_WAIT_S = 1.0
     _CI_LOG_CACHE_MAX_ENTRIES = 512
     _CI_LOG_ACTIVE_JOB_STATES = frozenset({"queued", "running"})
@@ -212,10 +213,19 @@ class ControlPlane:
         started_at: float,
     ) -> dict[str, Any] | None:
         client = self.ci_v4_dispatcher.client
-        if hasattr(client, "fetch_job_log_tail_with_status"):
-            outcome, log_data = client.fetch_job_log_tail_with_status(job_id, max_bytes=max_bytes)
+        timeout_s = getattr(self, "_CI_LOG_STATUS_TIMEOUT_S", ControlPlane._CI_LOG_STATUS_TIMEOUT_S)
+        fetch_with_status = getattr(client, "fetch_job_log_tail_with_status", None)
+        if fetch_with_status is not None:
+            if getattr(fetch_with_status, "__func__", None) is ci_v4.CiV4Client.fetch_job_log_tail_with_status:
+                outcome, log_data = fetch_with_status(job_id, max_bytes=max_bytes, timeout_s=timeout_s)
+            else:
+                outcome, log_data = fetch_with_status(job_id, max_bytes=max_bytes)
         else:
-            log_data = client.fetch_job_log_tail(job_id, max_bytes=max_bytes)
+            fetch_tail = client.fetch_job_log_tail
+            if getattr(fetch_tail, "__func__", None) is ci_v4.CiV4Client.fetch_job_log_tail:
+                log_data = fetch_tail(job_id, max_bytes=max_bytes, timeout_s=timeout_s)
+            else:
+                log_data = fetch_tail(job_id, max_bytes=max_bytes)
             outcome = "ok" if log_data else ("error" if client.token else "unconfigured")
         if outcome == "ok" and log_data:
             ttl = self._CI_LOG_TERMINAL_SUCCESS_CACHE_S if terminal else self._CI_LOG_SUCCESS_CACHE_S
@@ -367,7 +377,13 @@ class ControlPlane:
         if use_cache:
             log_data = self._fetch_log_tail_cached(str(job_info["id"]), max_bytes, terminal=is_terminal_job)
         else:
-            log_data = self.ci_v4_dispatcher.client.fetch_job_log_tail(str(job_info["id"]), max_bytes=max_bytes)
+            client = self.ci_v4_dispatcher.client
+            timeout_s = getattr(self, "_CI_LOG_STATUS_TIMEOUT_S", ControlPlane._CI_LOG_STATUS_TIMEOUT_S)
+            fetch_tail = client.fetch_job_log_tail
+            if getattr(fetch_tail, "__func__", None) is ci_v4.CiV4Client.fetch_job_log_tail:
+                log_data = fetch_tail(str(job_info["id"]), max_bytes=max_bytes, timeout_s=timeout_s)
+            else:
+                log_data = fetch_tail(str(job_info["id"]), max_bytes=max_bytes)
         if log_data:
             out.update(log_data)
         return out

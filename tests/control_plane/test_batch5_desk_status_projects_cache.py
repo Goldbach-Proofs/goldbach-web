@@ -1,5 +1,5 @@
 """Batch 5 PR 2 regression tests:
-- Tightened CI v4 log fetch timeout (_LOG_TIMEOUT_S <= 1.0) & inflight wait
+- Tightened ControlPlane status CI v4 log fetch timeout (_CI_LOG_STATUS_TIMEOUT_S <= 1.0) & inflight wait
 - Stale-While-Revalidate (SWR) for active /api/desk/status CI log polls when dispatcher is enabled
 - Pre-encoded LRU + single-flight + ETag/304 + write_epoch invalidation for GET /api/v1/projects/<slug>
 """
@@ -32,8 +32,30 @@ class _FakeHandler:
 
 class Batch5DeskStatusAndProjectsCacheTests(unittest.TestCase):
     def test_ci_log_timeout_and_swr_active_poll_return_immediately(self):
-        self.assertLessEqual(ci_v4._LOG_TIMEOUT_S, 1.0)
+        self.assertLessEqual(router.ControlPlane._CI_LOG_STATUS_TIMEOUT_S, 1.0)
         self.assertLessEqual(router.ControlPlane._CI_LOG_INFLIGHT_WAIT_S, 1.5)
+        self.assertEqual(ci_v4._LOG_TIMEOUT_S, 2.5)
+
+        # Verify real CiV4Client receives the tighter ControlPlane status timeout budget.
+        seen_timeouts: list[float] = []
+        real_client = ci_v4.CiV4Client(base_url="https://ci.invalid", token="ci-token")
+        cp_budget = router.ControlPlane.__new__(router.ControlPlane)
+        cp_budget.ci_v4_dispatcher = SimpleNamespace(client=real_client)
+        cp_budget._ci_log_cache = {}
+        cp_budget._ci_log_cache_lock = threading.Lock()
+        cp_budget._ci_log_inflight = {}
+        cp_budget._ci_log_swr_enabled = False
+        cp_budget._ci_log_swr_refreshing = set()
+
+        def capture_get(job_id, *, offset, limit, timeout_s):
+            seen_timeouts.append(timeout_s)
+            return 200, {"job_id": job_id, "total_bytes": 2, "content": "ok"}
+
+        with patch.object(real_client, "get_job_log", side_effect=capture_get):
+            out = cp_budget._fetch_log_tail_cached("job-budget", 4096, terminal=False)
+        self.assertEqual(out["ci_log"], "ok")
+        self.assertEqual(len(seen_timeouts), 1)
+        self.assertLessEqual(seen_timeouts[0], router.ControlPlane._CI_LOG_STATUS_TIMEOUT_S)
 
         now = [100.0]
         bg_started = threading.Event()
