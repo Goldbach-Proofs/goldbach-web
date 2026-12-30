@@ -18,19 +18,28 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-# Calibrated steady-state warning thresholds based on Batch 4 (142b2dd) baseline.
+# Calibrated steady-state warning thresholds based on Batch 7 (c0fe77f7) + PG 4-index baseline.
 GROUP_AVG_WARN_MS = {
-    "console": 300.0,
-    "control_plane": 150.0,
-    "ci_callback": 500.0,
-    "desk_write": 400.0,
-    "other": 400.0,
-    "overview": 250.0,
-    "task_detail": 350.0,
-    "tasks": 450.0,
-    "html": 200.0,
-    "platform": 150.0,
+    "console": 250.0,
+    "control_plane": 100.0,
+    "ci_callback": 250.0,
+    "desk_write": 300.0,
+    "other": 250.0,
+    "overview": 120.0,
+    "task_detail": 200.0,
+    "tasks": 300.0,
+    "html": 150.0,
+    "platform": 120.0,
+    "static": 250.0,
 }
+
+REQUIRED_PG_HOT_INDEXES = (
+    "idx_submissions_active_state",
+    "idx_submissions_accepted_lower_handle",
+    "idx_submissions_created_id",
+    "idx_task_hard_flags_approved_lower_flagger",
+    "goldbach_leases_direct_uid_time",
+)
 
 
 def _load_env_file(path: Path) -> dict[str, str]:
@@ -84,7 +93,7 @@ def dq_request(
         qs = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None and v != ""})
         if qs:
             full_url = f"{full_url}?{qs}"
-    headers = {"User-Agent": "goldbach-perf-guard/1.0", "Accept": "application/json"}
+    headers = {"User-Agent": "goldbach-perf-guard/1.1", "Accept": "application/json"}
     if token:
         headers["X-Data-Token"] = token
     data = None
@@ -104,7 +113,7 @@ def public_health_fallback(public_base: str, reason: str) -> int:
     try:
         req = urllib.request.Request(
             public_base.rstrip("/") + "/health",
-            headers={"User-Agent": "goldbach-perf-guard/1.0"},
+            headers={"User-Agent": "goldbach-perf-guard/1.1"},
         )
         with urllib.request.urlopen(req, timeout=15.0) as resp:
             h = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -128,7 +137,6 @@ def main() -> int:
 
     dq_base, dq_token = resolve_dq_connection()
     if not dq_token and dq_base == "http://127.0.0.1:18960":
-        # Try local loopback gateway briefly; fall back gracefully if not running on this host.
         try:
             wm = dq_request(dq_base, dq_token, "api/v1/infra/web-metrics", timeout=3.0)
         except Exception as exc:
@@ -163,8 +171,8 @@ def main() -> int:
         alerts.append(f"SQLite errors detected (check activity.sqlite3 lock): {db.get('sqlite_errors')}")
     if (pg_pool.get("timeouts") or 0) > 0:
         alerts.append(f"PostgreSQL pool timeouts detected: {pg_pool.get('timeouts')}")
-    if uptime >= 120 and float(summary.get("avg_latency_ms") or 0.0) > 150.0:
-        alerts.append(f"Overall avg latency high: {summary.get('avg_latency_ms')} ms (>150ms)")
+    if uptime >= 180 and float(summary.get("avg_latency_ms") or 0.0) > 100.0:
+        alerts.append(f"Overall avg latency high: {summary.get('avg_latency_ms')} ms (>100ms)")
 
     print("\n=== 2. Route Group Latency & Errors ===")
     by_grp = (metrics.get("latency_ms") or {}).get("by_route_group") or {}
@@ -180,7 +188,7 @@ def main() -> int:
         errs = errs_grp.get(grp) or {}
         e5 = int(errs.get("5xx") or 0)
         e429 = int(errs.get("429") or 0)
-        thresh = GROUP_AVG_WARN_MS.get(grp, 500.0)
+        thresh = GROUP_AVG_WARN_MS.get(grp, 300.0)
         flag = ""
         gt10_alert = gt10 >= 5 or (cnt >= 10 and gt10 / cnt >= 0.005)
         if e5 > 0 or gt10_alert or (uptime >= 180 and cnt >= 20 and avg > thresh):
@@ -202,26 +210,24 @@ def main() -> int:
         f"PG Pool: reuse={summary.get('pg_pool_reuse_pct')}% busy={pg_pool.get('busy')}/{pg_pool.get('limit')} "
         f"idle={pg_pool.get('idle')} timeouts={pg_pool.get('timeouts')} wait_ms={float(pg_pool.get('wait_ms') or 0):.1f}"
     )
-    if uptime >= 180 and duty > 50.0:
-        alerts.append(f"BoardCache build duty cycle high: {duty:.1f}% (>50%)")
+    if uptime >= 180 and duty > 35.0:
+        alerts.append(f"BoardCache build duty cycle high: {duty:.1f}% (>35%)")
 
-    print("\n=== 4. PostgreSQL Core Table Scans (Active Schema) ===")
+    print("\n=== 4. PostgreSQL Core Table Scans & Hot Indexes (Active Schema) ===")
     try:
         sch = dq_request(
             dq_base, dq_token, "api/v1/query/sql",
             method="POST",
             body={
                 "source": "pg_ro",
-                "sql": (
-                    "SELECT table_schema FROM information_schema.tables "
-                    "WHERE table_name = 'submissions' AND table_schema LIKE 'core_%' LIMIT 1"
-                ),
-                "limit": 5,
+                "sql": "SELECT current_schema()",
+                "limit": 1,
                 "format": "json",
             },
         )
         schema = (sch.get("rows") or [[""]])[0][0]
         if schema:
+            print(f"  active_schema={schema}")
             stats = dq_request(
                 dq_base, dq_token, "api/v1/query/sql",
                 method="POST",
@@ -229,8 +235,8 @@ def main() -> int:
                     "source": "pg_ro",
                     "sql": (
                         "SELECT relname, n_live_tup, seq_scan, idx_scan, n_tup_upd "
-                        f"FROM pg_stat_user_tables WHERE schemaname = '{schema}' "
-                        "AND relname IN ('submissions','tasks','goldbach_leases','leck_observation_events','api_tokens','task_hard_flags') "
+                        "FROM pg_stat_user_tables WHERE schemaname = current_schema() "
+                        "AND relname IN ('submissions','tasks','goldbach_leases','leck_observation_events','api_tokens','task_hard_flags','verified_proofs') "
                         "ORDER BY seq_scan DESC"
                     ),
                     "limit": 20,
@@ -240,6 +246,40 @@ def main() -> int:
             for row in stats.get("rows") or []:
                 rel, live, seq, idx, upd = row
                 print(f"  {rel:25s} rows={live:7d} seq_scan={seq:9d} idx_scan={idx:11d} upd={upd:9d}")
+
+            idx_list = ", ".join(f"'{name}'" for name in REQUIRED_PG_HOT_INDEXES)
+            idx_res = dq_request(
+                dq_base, dq_token, "api/v1/query/sql",
+                method="POST",
+                body={
+                    "source": "pg_ro",
+                    "sql": (
+                        "SELECT c.relname, i.indisvalid, COALESCE(s.idx_scan, 0) AS idx_scan "
+                        "FROM pg_index i "
+                        "JOIN pg_class c ON c.oid = i.indexrelid "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "LEFT JOIN pg_stat_user_indexes s ON s.indexrelid = c.oid "
+                        f"WHERE n.nspname = current_schema() AND c.relname IN ({idx_list}) "
+                        "ORDER BY c.relname"
+                    ),
+                    "limit": 20,
+                    "format": "json",
+                },
+            )
+            found: dict[str, tuple[bool, int]] = {}
+            for name, valid, scans in idx_res.get("rows") or []:
+                found[str(name)] = (bool(valid), int(scans or 0))
+            print("  Hot-path indexes:")
+            for name in REQUIRED_PG_HOT_INDEXES:
+                if name not in found:
+                    print(f"    {name:44s} MISSING [ALERT]")
+                    alerts.append(f"Missing PG hot-path index on {schema}: {name}")
+                else:
+                    valid, scans = found[name]
+                    flag = "" if valid else " [ALERT]"
+                    if not valid:
+                        alerts.append(f"Invalid PG hot-path index on {schema}: {name} (indisvalid=false)")
+                    print(f"    {name:44s} valid={str(valid):5s} idx_scan={scans:9d}{flag}")
     except Exception as exc:
         print(f"  (pg_ro query skipped: {exc})")
 
@@ -274,7 +314,7 @@ def main() -> int:
 
     print("\n=== Triage Verdict ===")
     if not alerts:
-        print("OK: All health, latency, error, BoardCache, and PG pool checks within steady-state thresholds.")
+        print("OK: All health, latency, error, BoardCache, PG pool, and hot-index checks within steady-state thresholds.")
         return 0
     print(f"ALERTS ({len(alerts)}):")
     for item in alerts:
