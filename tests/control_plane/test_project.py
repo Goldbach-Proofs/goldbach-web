@@ -444,6 +444,22 @@ class ProjectTest(unittest.TestCase):
                              [("liuxiv", i, 1) for i in [1, 3, 2, 3]])
             self.assertTrue(all(c["settled"] for c in p.rows("credit")))
 
+    def test_reuse_before_proposing_or_proving_across_project_instructions(self):
+        from unittest.mock import patch
+        self.roles()
+        for phase in ("active", "preview"):
+            with patch.dict(self.cfg, phase=phase):
+                work = self.p.work(1)
+                for lang, priority in (("zh", "优先复用已有 Lean 定义和定理"),
+                                       ("en", "Reuse existing Lean definitions and theorems whenever possible")):
+                    for text in (render_home_prompt(None, self.p.slug, lang),
+                                 render_join_guide(None, self.p.slug, lang), work["instructions"][lang]):
+                        self.assertEqual(text.count(priority), 1)
+                        for term in ("module_index", "dependency_imports", "Conjectures.*", "main",
+                                     "Mathlib", "import ", "#check"):
+                            self.assertIn(term, text)
+                    self.assertNotIn(priority, render_home_prompt(None, "langlands", lang))
+
     def test_project_mission_is_consistent_across_board_guide_and_cli(self):
         from unittest.mock import patch
         from deploy.web.projects import project_mission
