@@ -19,7 +19,7 @@ ENV_BASES = {
 
 def fetch(base: str, path: str, *, method: str = "GET", headers: dict[str, str] | None = None,
           data: bytes | None = None, timeout: float = 15.0) -> tuple[int, dict[str, str], bytes, float]:
-    hdrs = {"Accept-Encoding": "gzip", "User-Agent": "goldbach-perf-guard/1.0", **(headers or {})}
+    hdrs = {"Accept-Encoding": "gzip", "User-Agent": "goldbach-perf-guard/1.1", **(headers or {})}
     req = urllib.request.Request(base.rstrip("/") + path, method=method, headers=hdrs, data=data)
     t0 = time.monotonic()
     try:
@@ -47,7 +47,7 @@ def run_probes(base: str, *, warn_ms: float = 1500.0) -> int:
     def check(label: str, ok: bool, detail: str, ms: float) -> None:
         tag = "PASS" if ok else "FAIL"
         slow = " [SLOW]" if ok and ms > warn_ms else ""
-        print(f"[{tag}]{slow} {label:42s} {ms:7.1f} ms | {detail}")
+        print(f"[{tag}]{slow} {label:46s} {ms:7.1f} ms | {detail}")
         if not ok:
             failures.append(f"{label}: {detail}")
         elif slow:
@@ -66,12 +66,12 @@ def run_probes(base: str, *, warn_ms: float = 1500.0) -> int:
         ms,
     )
 
-    # 2. Frontend HTML shell & Gate sanity
+    # 2. Frontend HTML shell & Gate sanity (should stay lightweight SPA shell, not 145 KB legacy SSR)
     for page in ("/", "/problems/legendre/"):
         st, hdrs, raw, ms = fetch(base, page)
         check(
             f"GET {page}",
-            st == 200 and len(raw) > 200,
+            st == 200 and 200 < len(raw) < 30000,
             f"status={st} bytes={len(raw)} lang={hdrs.get('content-language', '-')}",
             ms,
         )
@@ -102,7 +102,33 @@ def run_probes(base: str, *, warn_ms: float = 1500.0) -> int:
         st304, _, _, ms304 = fetch(base, "/api/records?view=summary&page=1&limit=12", headers={"If-None-Match": etag_rec})
         check("GET /api/records?view=summary (304)", st304 == 304, f"status={st304}", ms304)
 
-    # 5. Board read paths (/api/overview, /api/task-page, /api/task, /api/frontend/site)
+    # 5. Batch 5-6 public cached APIs (/api/v1/submissions, /api/v1/projects/liuxiv) + ETag/304
+    st, hdrs, raw, ms = fetch(base, "/api/v1/submissions?limit=10")
+    subs = json.loads(raw).get("submissions", []) if st == 200 else []
+    etag_sub = hdrs.get("etag")
+    check(
+        "GET /api/v1/submissions?limit=10",
+        st == 200 and isinstance(subs, list),
+        f"status={st} n={len(subs)} etag={bool(etag_sub)}",
+        ms,
+    )
+    if etag_sub:
+        st304, _, _, ms304 = fetch(base, "/api/v1/submissions?limit=10", headers={"If-None-Match": etag_sub})
+        check("GET /api/v1/submissions (304)", st304 == 304, f"status={st304}", ms304)
+
+    st, hdrs, raw, ms = fetch(base, "/api/v1/projects/liuxiv?lang=zh&view=board")
+    etag_proj = hdrs.get("etag")
+    check(
+        "GET /api/v1/projects/liuxiv?view=board",
+        st == 200 and len(raw) > 100,
+        f"status={st} bytes={len(raw)} etag={bool(etag_proj)}",
+        ms,
+    )
+    if etag_proj:
+        st304, _, _, ms304 = fetch(base, "/api/v1/projects/liuxiv?lang=zh&view=board", headers={"If-None-Match": etag_proj})
+        check("GET /api/v1/projects/liuxiv (304)", st304 == 304, f"status={st304}", ms304)
+
+    # 6. Board read paths (/api/overview, /api/task-page, /api/task, /api/frontend/site)
     st, _, raw, ms = fetch(base, "/api/overview")
     check("GET /api/overview", st == 200 and len(raw) > 100, f"status={st} bytes={len(raw)}", ms)
 
@@ -119,22 +145,35 @@ def run_probes(base: str, *, warn_ms: float = 1500.0) -> int:
     st, _, raw, ms = fetch(base, "/api/frontend/site?lang=zh")
     check("GET /api/frontend/site?lang=zh", st == 200 and len(raw) > 100, f"status={st} bytes={len(raw)}", ms)
 
-    # 6. Rankings & My Proofs (cold + warm cache probe)
+    # 7. Rankings & My Proofs (paged by 36 matching frontend PAGE_SIZE; cold + warm cache probe)
     st, _, raw, ms = fetch(base, "/api/rankings?mode=all_time&limit=3")
     items = json.loads(raw).get("items", []) if st == 200 else []
     check("GET /api/rankings", st == 200, f"status={st} items={len(items)}", ms)
     handle = items[0]["handle"] if items else "CGandGameEngineLearner"
-    st1, _, raw1, ms1 = fetch(base, f"/api/frontend/my-proofs?handle={handle}&lang=zh")
+    mp_path = f"/api/frontend/my-proofs?handle={handle}&lang=zh&limit=36"
+    st1, _, raw1, ms1 = fetch(base, mp_path)
     mp = json.loads(raw1) if st1 == 200 else {}
-    st2, _, _, ms2 = fetch(base, f"/api/frontend/my-proofs?handle={handle}&lang=zh")
+    st2, _, _, ms2 = fetch(base, mp_path)
+    mp_items = mp.get("items") or []
     check(
         f"GET /api/frontend/my-proofs ({handle})",
-        st1 == 200 and st2 == 200 and mp.get("handle", "").lower() == handle.lower(),
-        f"cold={ms1:.0f}ms warm={ms2:.0f}ms accepted={mp.get('accepted_count')} total={mp.get('total')}",
+        st1 == 200 and st2 == 200 and mp.get("handle", "").lower() == handle.lower() and len(mp_items) <= 36,
+        f"cold={ms1:.0f}ms warm={ms2:.0f}ms items={len(mp_items)} accepted={mp.get('accepted_count')} total={mp.get('total')}",
         ms2,
     )
 
-    # 7. Auth-gated control-plane & desk routes (must cleanly 401/403, never 500/503)
+    # 8. Isolated 404 negative-cache fast path (Batch 7 #589)
+    neg_path = "/api/v1/tasks/nonexistent-perf-guard-probe"
+    st404_1, _, _, ms404_1 = fetch(base, neg_path)
+    st404_2, _, _, ms404_2 = fetch(base, neg_path)
+    check(
+        "GET /api/v1/tasks/<missing> (404 cache)",
+        st404_1 == 404 and st404_2 == 404,
+        f"first={st404_1}({ms404_1:.0f}ms) second={st404_2}({ms404_2:.0f}ms)",
+        ms404_2,
+    )
+
+    # 9. Auth-gated control-plane & desk routes (must cleanly 401/403, never 500/503)
     for method, path, body, expected in (
         ("GET", "/api/v1/tasks?limit=10", None, {401, 403}),
         ("GET", "/api/v1/console/session", None, {401, 403}),
