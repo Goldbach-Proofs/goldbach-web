@@ -35,6 +35,9 @@ FOREGROUND_SLOT_WAIT_S = 2.0
 SNAPSHOT_REFRESH_COALESCE_S = 10.0
 SNAPSHOT_REFRESH_COALESCE_MAX_S = 120.0
 SNAPSHOT_REFRESH_BUILD_MULT = 20.0
+PREWARM_SYNC_BUDGET_S = 10.0
+PREWARM_SYNC_MAX_DESKS = 6
+PREWARM_YIELD_S = 0.05
 CLAIM_COUNTS_TTL = 5
 RESOLVED_CACHE_TTL = 60.0
 GLOBAL_GRAPH_TTL = 120.0
@@ -394,6 +397,23 @@ class BoardCache:
     def invalidate_claim_counts(self, desk):
         with self.refresh_lock:
             self._invalidate_claim_counts_locked(desk, soft=True)
+
+    def invalidate_rankings(self, desk, *, soft=True):
+        """Invalidate only a desk's rankings cache (e.g. display heartbeat bonus points).
+
+        Heartbeat bonuses never change tasks, dependencies, verdicts, or claim counts,
+        so preserve snapshots, _scope_refs_cache, and global_graph.
+        """
+        with self.refresh_lock:
+            rankings_entry = self.rankings_snapshots.pop(desk, None)
+            if soft:
+                if rankings_entry is not None:
+                    self.rankings_snapshots_stale[desk] = (
+                        min(rankings_entry[0], time.monotonic()),
+                        rankings_entry[1],
+                    )
+            else:
+                self.rankings_snapshots_stale.pop(desk, None)
 
 
 def desk_claim_counts_refresh(cache, desk):
@@ -1531,6 +1551,110 @@ def desk_has_task(cache, desk, gap_id):
 
 def board_snapshot(app, desk):
     return board_snapshot_bundle(app, desk)[0]
+
+
+def warm_desks(
+    app,
+    *,
+    sync_budget_s=PREWARM_SYNC_BUDGET_S,
+    sync_max_desks=PREWARM_SYNC_MAX_DESKS,
+    background=True,
+    stop_event=None,
+    yield_s=PREWARM_YIELD_S,
+):
+    """Warm primary and hottest desks within a bounded sync budget, then prewarm the rest in background."""
+    cache = app.BOARD_CACHE
+    started = time.monotonic()
+    primary = getattr(app, "DESK", None)
+    if primary is not None:
+        board_snapshot(app, primary)
+
+    desks = getattr(app, "DESKS", None) or {}
+    if not isinstance(desks, dict) or not desks:
+        return None
+
+    hidden = set()
+    cp = getattr(app, "CONTROL_PLANE", None)
+    store = getattr(cp, "store", None) if cp is not None else None
+    hidden_fn = getattr(store, "hidden_desk_slugs", None)
+    if callable(hidden_fn):
+        try:
+            hidden = set(hidden_fn() or ())
+        except Exception:
+            hidden = set()
+
+    candidates = [
+        (slug, desk)
+        for slug, desk in desks.items()
+        if desk is not primary and slug not in hidden
+    ]
+    candidates.sort(key=lambda item: (-len(getattr(item[1], "gaps", None) or ()), item[0]))
+
+    sync_limit = max(0, int(sync_max_desks) - (1 if primary is not None else 0))
+    remaining = []
+    warmed_sync = 0
+    for _slug, desk in candidates:
+        if (
+            warmed_sync < sync_limit
+            and (stop_event is None or not stop_event.is_set())
+            and (time.monotonic() - started) < sync_budget_s
+        ):
+            with cache.refresh_lock:
+                already_warm = desk in cache.snapshots
+            if not already_warm:
+                try:
+                    board_snapshot(app, desk)
+                except Exception:
+                    pass
+            warmed_sync += 1
+        else:
+            remaining.append(desk)
+
+    if stop_event is None or not stop_event.is_set():
+        try:
+            global_graph_snapshot(cache, desks)
+        except Exception:
+            pass
+
+    if not background or not remaining or (stop_event is not None and stop_event.is_set()):
+        return None
+
+    def _warm_rest():
+        for desk in remaining:
+            if stop_event is not None:
+                if yield_s > 0.0:
+                    if stop_event.wait(yield_s):
+                        return
+                elif stop_event.is_set():
+                    return
+            elif yield_s > 0.0:
+                time.sleep(yield_s)
+            if getattr(app, "BOARD_CACHE", cache) is not cache:
+                return
+            with cache.refresh_lock:
+                entry = cache.snapshots.get(desk)
+                if entry and entry[0] > time.monotonic():
+                    continue
+            try:
+                with cache.background_build:
+                    if stop_event is not None and stop_event.is_set():
+                        return
+                    if getattr(app, "BOARD_CACHE", cache) is not cache:
+                        return
+                    with cache.refresh_lock:
+                        entry = cache.snapshots.get(desk)
+                        if entry and entry[0] > time.monotonic():
+                            continue
+                    rebuild_snapshot(app, desk, if_stale=True, background=True, cache=cache)
+            except Exception:
+                continue
+
+    thread = Thread(target=_warm_rest, name="board-prewarm", daemon=True)
+    try:
+        thread.start()
+    except RuntimeError:
+        return None
+    return thread
 
 
 def _listing_page(available, blocked, load, offset, limit):
