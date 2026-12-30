@@ -69,9 +69,13 @@ LECK_BUDGET_CACHE_TTL_S = 60.0
 BATTLE_TOPOLOGY_PG_TTL_S = 10.0
 TASK_LIST_CACHE_TTL_S = 15.0
 TASK_LIST_CACHE_MAX = 512
+TASK_RANKED_IDS_CACHE_TTL_S = 15.0
+TASK_RANKED_IDS_CACHE_MAX = 32
+TASK_RANKED_IDS_PREFIX_LIMIT = 500
 TASK_DETAIL_CACHE_TTL_S = 15.0
 TASK_MISSING_CACHE_TTL_S = 30.0
 TASK_DETAIL_CACHE_MAX = 2048
+TASK_MISSING_CACHE_MAX = 2048
 SUBMISSIONS_LIST_CACHE_TTL_S = 3.0
 SUBMISSIONS_LIST_CACHE_MAX = 256
 DESKS_CACHE_TTL_S = 15.0
@@ -152,8 +156,14 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._task_read_cache_lock = threading.Lock()
         self._task_list_cache: OrderedDict[tuple[Any, ...], tuple[int, float, bytes, str]] = OrderedDict()
         self._task_list_inflight: dict[tuple[Any, ...], tuple[threading.Lock, int]] = {}
-        self._task_detail_cache: OrderedDict[tuple[Any, ...], tuple[int, float, dict[str, Any] | None, bytes | None]] = OrderedDict()
+        self._task_ranked_ids_cache: OrderedDict[
+            tuple[Any, ...], tuple[int, float, int, tuple[str, ...], bool]
+        ] = OrderedDict()
+        self._task_ranked_ids_inflight: dict[tuple[Any, ...], tuple[threading.Lock, int]] = {}
+        self._task_detail_cache: OrderedDict[tuple[Any, ...], tuple[int, float, dict[str, Any], bytes]] = OrderedDict()
+        self._task_missing_cache: OrderedDict[str, tuple[int, float]] = OrderedDict()
         self._task_list_cache_ttl_s: float = TASK_LIST_CACHE_TTL_S
+        self._task_ranked_ids_cache_ttl_s: float = TASK_RANKED_IDS_CACHE_TTL_S
         self._task_detail_cache_ttl_s: float = TASK_DETAIL_CACHE_TTL_S
         self._task_missing_cache_ttl_s: float = TASK_MISSING_CACHE_TTL_S
         self._submissions_list_cache: OrderedDict[tuple[Any, ...], tuple[int, float, bytes, str]] = OrderedDict()
@@ -264,7 +274,9 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 self._ci_closing = tasks
                 self._catalogue_epoch += 1
                 self._task_list_cache.clear()
+                self._task_ranked_ids_cache.clear()
                 self._task_detail_cache.clear()
+                self._task_missing_cache.clear()
 
     def _invalidate_read_caches(
         self,
@@ -279,7 +291,9 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             with self._task_read_cache_lock:
                 self._submissions_list_cache.clear()
                 self._task_list_cache.clear()
+                self._task_ranked_ids_cache.clear()
                 self._task_detail_cache.clear()
+                self._task_missing_cache.clear()
                 self._desks_cache = None
                 self._hidden_desk_slugs_cache = None
             self._catalogue_epoch += 1
@@ -412,6 +426,80 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     else:
                         self._task_list_inflight[key] = (flight[0], flight[1] - 1)
 
+    def get_cached_public_ranked_task_ids(
+        self,
+        key: tuple[Any, ...],
+        *,
+        offset: int,
+        limit: int,
+        loader: Callable[[int | None], tuple[int, list[str]]],
+    ) -> tuple[int, list[str]]:
+        ttl = float(getattr(self, "_task_ranked_ids_cache_ttl_s", 0.0) or 0.0)
+        if ttl <= 0.0 or not self._pg_task_read_cache_enabled():
+            total, ids = loader(offset + limit)
+            return total, ids[offset:offset + limit]
+
+        needed = offset + limit
+        now = time.monotonic()
+        with self._task_read_cache_lock:
+            epoch = self._catalogue_epoch
+            entry = self._task_ranked_ids_cache.get(key)
+            if entry is not None and entry[0] == epoch and now < entry[1]:
+                total, ids_tuple, complete = entry[2], entry[3], entry[4]
+                if complete or needed <= len(ids_tuple):
+                    self._task_ranked_ids_cache.move_to_end(key)
+                    return total, list(ids_tuple[offset:needed])
+            flight = self._task_ranked_ids_inflight.get(key)
+            if flight is None:
+                key_lock = threading.Lock()
+                self._task_ranked_ids_inflight[key] = (key_lock, 1)
+            else:
+                key_lock = flight[0]
+                self._task_ranked_ids_inflight[key] = (key_lock, flight[1] + 1)
+
+        try:
+            with key_lock:
+                now = time.monotonic()
+                with self._task_read_cache_lock:
+                    epoch = self._catalogue_epoch
+                    entry = self._task_ranked_ids_cache.get(key)
+                    if entry is not None and entry[0] == epoch and now < entry[1]:
+                        total, ids_tuple, complete = entry[2], entry[3], entry[4]
+                        if complete or needed <= len(ids_tuple):
+                            self._task_ranked_ids_cache.move_to_end(key)
+                            return total, list(ids_tuple[offset:needed])
+                    start_epoch = epoch
+                fetch_limit = (
+                    TASK_RANKED_IDS_PREFIX_LIMIT
+                    if needed <= TASK_RANKED_IDS_PREFIX_LIMIT
+                    else None
+                )
+                total, fetched_ids = loader(fetch_limit)
+                ids_tuple = tuple(fetched_ids)
+                complete = fetch_limit is None or len(ids_tuple) >= total
+                done = time.monotonic()
+                with self._task_read_cache_lock:
+                    if self._catalogue_epoch == start_epoch:
+                        self._task_ranked_ids_cache[key] = (
+                            start_epoch,
+                            done + ttl,
+                            total,
+                            ids_tuple,
+                            complete,
+                        )
+                        self._task_ranked_ids_cache.move_to_end(key)
+                        while len(self._task_ranked_ids_cache) > TASK_RANKED_IDS_CACHE_MAX:
+                            self._task_ranked_ids_cache.popitem(last=False)
+                return total, list(ids_tuple[offset:needed])
+        finally:
+            with self._task_read_cache_lock:
+                flight = self._task_ranked_ids_inflight.get(key)
+                if flight is not None:
+                    if flight[1] <= 1:
+                        self._task_ranked_ids_inflight.pop(key, None)
+                    else:
+                        self._task_ranked_ids_inflight[key] = (flight[0], flight[1] - 1)
+
     def get_cached_public_task_detail(
         self,
         task_id: str,
@@ -430,25 +518,35 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             entry = self._task_detail_cache.get(key)
             if entry is not None and entry[0] == epoch and now < entry[1]:
                 self._task_detail_cache.move_to_end(key)
-                cached_task, cached_raw = entry[2], entry[3]
-                return (None if cached_task is None else dict(cached_task)), cached_raw
+                return dict(entry[2]), entry[3]
+            miss = self._task_missing_cache.get(task_id)
+            if miss is not None and miss[0] == epoch and now < miss[1]:
+                self._task_missing_cache.move_to_end(task_id)
+                return None, None
             start_epoch = epoch
 
         task = loader()
-        raw = (
-            json.dumps(task, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            if task is not None
-            else None
-        )
-        ttl = missing_ttl if task is None else detail_ttl
-        if ttl > 0.0:
+        if task is None:
+            if missing_ttl > 0.0:
+                done = time.monotonic()
+                with self._task_read_cache_lock:
+                    if self._catalogue_epoch == start_epoch:
+                        self._task_missing_cache[task_id] = (start_epoch, done + missing_ttl)
+                        self._task_missing_cache.move_to_end(task_id)
+                        while len(self._task_missing_cache) > TASK_MISSING_CACHE_MAX:
+                            self._task_missing_cache.popitem(last=False)
+            return None, None
+
+        raw = json.dumps(task, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if detail_ttl > 0.0:
             done = time.monotonic()
             with self._task_read_cache_lock:
                 if self._catalogue_epoch == start_epoch:
+                    self._task_missing_cache.pop(task_id, None)
                     self._task_detail_cache[key] = (
                         start_epoch,
-                        done + ttl,
-                        None if task is None else dict(task),
+                        done + detail_ttl,
+                        dict(task),
                         raw,
                     )
                     self._task_detail_cache.move_to_end(key)
