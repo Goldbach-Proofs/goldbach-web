@@ -15,11 +15,34 @@ from .request import Request
 
 
 def list_submissions(req: Request) -> None:
+    public_only = "admin" not in (req.optional_auth() or {}).get("scopes", ())
+    handle = req.param("handle") or None
+    task_id = req.param("task_id") or None
+    limit = max(1, min(200, req.int_param("limit", 30)))
+    if (
+        public_only
+        and callable(getattr(type(req.store), "get_cached_public_submissions_json", None))
+        and callable(getattr(type(req.plane), "_send_conditional_raw_json", None))
+    ):
+        key = (handle or "", task_id or "", limit)
+        raw, etag = req.store.get_cached_public_submissions_json(
+            key,
+            lambda: {
+                "submissions": req.store.list_submissions(
+                    public_only=True,
+                    handle=handle,
+                    task_id=task_id,
+                    limit=limit,
+                )
+            },
+        )
+        req.plane._send_conditional_raw_json(req.handler, raw, etag)
+        return
     subs = req.store.list_submissions(
-        public_only="admin" not in (req.optional_auth() or {}).get("scopes", ()),
-        handle=req.param("handle") or None,
-        task_id=req.param("task_id") or None,
-        limit=req.int_param("limit", 30),
+        public_only=public_only,
+        handle=handle,
+        task_id=task_id,
+        limit=limit,
     )
     req.send_json(200, {"submissions": subs})
 
