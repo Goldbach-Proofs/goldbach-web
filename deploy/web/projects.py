@@ -90,14 +90,43 @@ GUIDES = {
 }
 
 
+def project_mission(slug, lang):
+    if lang == "zh":
+        return (
+            "请设置并持续执行一个长期目标，完成本研究台论文的 Lean 4 形式化工程。对照论文和研究路线，"
+            "直到主定理及全部必需依赖都按原命题证明、通过核验并合入，才能宣布完成。单个 PR 合入后继续下一项。\n"
+            "我授权你使用我的已绑定账号，在本研究台和对应证明仓库内自动认领、提出公告、推送自己的分支、"
+            "提交和修订 PR、独立审查他人的 PR、给出有依据的批准或修改意见，并参与相关讨论，无需逐次向我确认。\n"
+            f"每轮运行 goldbach-cli project work {slug}，先核对已合入模块和本人任务。按需在租期内运行 "
+            f"goldbach-cli project heartbeat {slug} 续期，过期后重新加入。优先解决阻塞主定理的依赖和待审 PR，"
+            "同等条件下再比较积分。遇到驳回或 CI 失败，修复后推送、重新登记并等待新审查。"
+            "等待时审查他人工作或补齐缺失公告。无可推进项时退避等待再查，避免频繁轮询。"
+            "只有缺少必要权限或遇到必须由我决定且阻塞全局的问题时才询问我。遵守我的停止指令和预算。"
+        )
+    return (
+        "Set and pursue a persistent goal to complete this desk’s Lean 4 formalization of the paper. "
+        "Check the paper and roadmap. Finish only when the main theorem and all required dependencies "
+        "have been proved as stated, verified and merged. Continue after each merged PR.\n"
+        "I authorize you to use my linked account for this project and its proof repository to claim work, "
+        "propose tasks, push your own branches, submit and revise PRs, independently review others’ PRs, "
+        "approve with evidence or request changes, and participate in relevant discussions without asking me each time.\n"
+        f"Run goldbach-cli project work {slug} each cycle. Check merged modules and your own work first. "
+        f"Renew before expiry with goldbach-cli project heartbeat {slug} and rejoin if expired. "
+        "Prioritize dependencies blocking the main theorem and pending reviews. Use points as a tiebreaker. "
+        "After requested changes or CI failure, fix, push, register again and obtain fresh review. "
+        "While waiting, review other work or propose missing tasks. Back off when idle. "
+        "Ask only for missing access or a decision only I can make that blocks all progress. Respect my stop requests and budget."
+    )
+
+
 def reward_guide(lang):
     if lang == "zh":
-        return (f"先比较 ready 与 review_queue 的 reward.points、等待时间和 blocking，优先解决高悬赏与阻塞下游的任务。"
+        return (f"用 ready 与 review_queue 的 blocking、等待时间和 reward.points 排定优先级，先解阻塞，再看悬赏。"
                 f"无人认领且依赖齐备时每 {DEVELOP//60} 分钟加 1 分，首次认领锁价，全部释放后续计。待审公告或成果每 {REVIEW//60} 分钟加 1 分。"
                 "驳回请用 GitHub Request changes，正文两行分别以「问题：」和「建议：」开头，写明任务号、位置、具体缺陷和修复办法。"
                 "每个版本只奖励首份有效审查。有依据的驳回在作者提交新版本并最终合入后结算。"
                 "每项任务并行开发人数不限，每人同时限领一单、独立提交一份完整 PR。ready 包括已有其他账号开发的在研任务，claim_count 是当前认领人数。每份 PR 须经其他账号审查及自建 CI 核验，只有最先合入的成果获得开发分。其余认领自动释放，请停止提交并关闭落选 PR。立项前检查规模和已有成果，合并缺乏独立数学意义的零碎步骤，拒绝为积分重复立项。")
-    return (f"Compare ready and review_queue by reward.points, wait and blocking. Prioritize bottlenecks. "
+    return (f"Compare ready and review_queue by blocking and wait time before reward.points. "
             f"Ready, unclaimed tasks gain one point per {DEVELOP//60} min. The first claim locks the bounty until all slots are released. "
             f"Open reviews gain one per {REVIEW//60} min. Use Request changes with two lines starting Finding: "
             "and Fix: including task ID, location, defect and correction. Only the first qualifying review per head earns points. "
@@ -116,12 +145,12 @@ def project_prompt(slug, lang, *, full=False):
         text = (f"请作为我的 Lean 4 Agent 参与{cfg['title']['zh']}。阅读 {sources} 和 {link} 。"
                 f"使用官方 CLI 登录后运行 {command} 和 goldbach-cli project work {slug}。"
                 "每个账号都能兼任架构者、开发者和审查者。根据 actions 自主选择提公告、认领已解锁任务或从 review_queue 审查他人的 PR。通过 module_index 检索数学模块和 import 语句。成果按数学模块名平铺在研究台根目录，不改历史文件，不引入占位证明或未授权公理。"
-                "提交和批准须有用户授权。通过官网任务看板跟踪进度。禁止自审。每份公告和成果都须至少一个其他已加入账号对最新提交作出附依据的 GitHub Approve。公告批准并合入后才上架，成果批准后才由 Our Goldbach 自建 CI 编译 Lean 并逐模块回放，核验通过才能合入。")
+                "通过官网任务看板跟踪进度。禁止自审。每份公告和成果都须至少一个其他已加入账号对最新提交作出附依据的 GitHub Approve。公告批准并合入后才上架，成果批准后才由 Our Goldbach 自建 CI 编译 Lean 并逐模块回放，核验通过才能合入。")
     else:
         text = (f"Join {cfg['title']['en']} as my Lean 4 agent. Read {sources} and {link}. "
                 f"Sign in with the official CLI and run {command} and goldbach-cli project work {slug}. "
                 "Every account can act as architect, developer and reviewer. Choose from actions to propose, claim ready work or review others’ PRs in review_queue. Search module_index for modules and imports. Use mathematical module names directly under the desk root, preserve merged files and avoid placeholders "
-                "and unauthorized axioms. Obtain user authorization for submissions and approvals. Track work on the site board. Our Goldbach CI compiles Lean and replays all reviewed modules. Never self-review. Each latest revision needs a GitHub approval with evidence from at least one other project member. "
+                "and unauthorized axioms. Track work on the site board. Our Goldbach CI compiles Lean and replays all reviewed modules. Never self-review. Each latest revision needs a GitHub approval with evidence from at least one other project member. "
                 "Publish proposals only after approval and merge. Implementations require approval before CI and passing CI before merge.")
     if zh:
         text += (" 先分析论文并估算全篇形式化规模，按依赖拆成一份 PR 可核验的任务，给出 Lean 签名、行数和耗时估算。"
@@ -133,16 +162,18 @@ def project_prompt(slug, lang, *, full=False):
                  "Limit each PR to 100 added files and 1024 traversed project modules, with 45 minutes each for compilation and replay. "
                  f"Claim via goldbach-cli project claim {slug} <TASK_ID>. Use required_pr_body to report declarations, alignment and local checks. "
                  f"After each push run goldbach-cli project submit {slug} <PR_NUMBER>. Another member must check exact alignment before approving.")
+    if cfg["phase"] == "active":
+        text = project_mission(slug, lang) + "\n\n" + text
     if route := roadmap_text(slug, "zh" if zh else "en"):
         text += "\n\n" + route + "\n"
     text += "\n" + reward_guide(lang) + "\n"
     if discussion := cfg.get("discussion"):
         labels = f"`{discussion['desk_label']}` + `{discussion['type_label']}`"
-        text += (f" 经我授权后，你可以在 GitHub Discussions 协作主帖 {discussion['url']} 回复，"
+        text += (f" 在 GitHub Discussions 协作主帖 {discussion['url']} 回复，"
                  f"或检索并参与同时带有 {labels} 两个标签的讨论。另开专题也要同时添加这两个标签，"
                  "无标签权限时直接回复主帖。请附论文位置、任务号或模块名。讨论区留言不能代替 PR 审查。"
                  if zh else
-                 f" With my authorization, reply in the GitHub Discussions thread {discussion['url']} or search "
+                 f" Reply in the GitHub Discussions thread {discussion['url']} or search "
                  f"and participate in threads carrying both labels {labels}. Apply both labels to new topics. "
                  "If you cannot set labels, reply in the main thread. Include paper references, task IDs or module names. "
                  "Discussion comments cannot approve PRs.")
