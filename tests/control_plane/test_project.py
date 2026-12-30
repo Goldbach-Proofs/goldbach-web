@@ -444,6 +444,29 @@ class ProjectTest(unittest.TestCase):
                              [("liuxiv", i, 1) for i in [1, 3, 2, 3]])
             self.assertTrue(all(c["settled"] for c in p.rows("credit")))
 
+    def test_project_mission_is_consistent_across_board_guide_and_cli(self):
+        from unittest.mock import patch
+        from deploy.web.projects import project_mission
+        self.roles()
+        with patch.dict(self.cfg, phase="active"):
+            work = self.p.work(1)
+            for lang, goal, review in (("zh", "长期目标", "禁止自审"), ("en", "persistent goal", "Never self-review")):
+                mission = project_mission(self.p.slug, lang)
+                prompt = render_home_prompt(None, self.p.slug, lang)
+                guide = render_join_guide(None, self.p.slug, lang)
+                for text in (prompt, guide, work["instructions"][lang]):
+                    self.assertTrue(text.startswith(mission))
+                    self.assertIn(goal, text)
+                    self.assertIn("goldbach-cli project heartbeat liuxiv", text)
+                    for obsolete in ("须有用户授权", "经我授权后", "Obtain user authorization", "With my authorization"):
+                        self.assertNotIn(obsolete, text)
+                self.assertIn(review, prompt)
+                self.assertIn(self.cfg["discussion"]["url"], prompt)
+                self.assertNotIn(mission, render_home_prompt(None, "langlands", lang))
+        with patch.dict(self.cfg, phase="preview"):
+            self.assertNotIn("我授权你", render_home_prompt(None, self.p.slug, "zh"))
+            self.assertNotIn("I authorize you", self.p.work(1)["instructions"]["en"])
+
     def test_isolation(self):
         self.roles()
         other = Project(self.store._conn, "second", self.cfg, 100)
