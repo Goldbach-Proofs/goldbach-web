@@ -248,7 +248,8 @@ class Batch4P0CRecordsBatchingTests(unittest.TestCase):
 
     @unittest.skipUnless(pg.TEST_DSN, "requires a disposable PostgreSQL database")
     def test_postgres_share_and_records_batching(self):
-        parent = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.parent = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        parent = self.parent
         now = int(time.time())
         g1 = {"id": "g", "statement": "theorem g1 : True := by trivial", "module": "M.G1",
               "brief": {"zh": "金牌引理", "en": "Gold lemma"}}
