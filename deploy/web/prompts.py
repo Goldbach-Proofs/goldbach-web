@@ -19,16 +19,19 @@ except ImportError:
 DEFAULT_PUBLIC_SITE = "https://www.goldbach.tech/"
 REPO_URL = "https://github.com/CGandGameEngineLearner/goldbach-proofs"
 if __package__:
+    from .control_plane.libraries import MODULES
     from .registry import (
         CLI_INSTALL, CLI_PACKAGE_URL, CLI_RELEASES_URL, CLI_REPO_URL, CLI_SKILLS_ZIP,
         PROOF_SKILLS, TOOLKIT_SKILLS,
     )
 else:
+    from control_plane.libraries import MODULES
     from registry import (
         CLI_INSTALL, CLI_PACKAGE_URL, CLI_RELEASES_URL, CLI_REPO_URL, CLI_SKILLS_ZIP,
         PROOF_SKILLS, TOOLKIT_SKILLS,
     )
 
+LIBRARY_ENTRIES = ", ".join(sorted(m for m in MODULES if "." not in m))
 CLI_CMD = "goldbach-cli"
 TOOLKIT_URL = "https://github.com/goldbach-proofs-resources/goldbach-grh-circle-toolkit"
 DEP_CACHE_RELEASE_URL = f"{REPO_URL}/releases/tag/dep-lib-v1.3"
@@ -129,8 +132,8 @@ def _static_guard_compact(lang: str) -> str:
     )
 
 
-REUSE_ZH = "不要因题难就换题。以解决完整命题为目标，先用 goldbach-cli imports 关键词 跨研究台搜索已验收引理，查 Mathlib 和其他猜想的证明，再按需检索 GitHub、arXiv。核对假设、许可和来源，优先复用。遇到难题，为节省 token，建议先从仓库已有 Lean 代码、其他猜想的证明和其他领域的方法中找灵感，快速在纸面推演关键步骤。找到能推出原题的路线后，再完整形式化、验证并按授权提交。先按数学内容重述目标，别被猜想名劝退。C → T 只给出充分条件。本地 Agent 以开放猜想 C 为由申请停题前，必须附上冻结目标 T → C 的 Lean 证明源码、编译命令和成功日志。主 Agent 须在锁定环境复编通过，排除额外假设和循环依赖。缺证、未编译或失败一律记为缺前置引理，保留待派发，换路继续。遇阻先写出最小缺口，尝试辅助引理或换路线。获准且预算允许时，让子 Agent 先独立提方案再看失败记录，分工证明不同引理。否则单独换法复查。仅主 Agent 报备和提交。回到原题验证，特例不算完成。暂停时留下 Lean 目标、已试路线和下一步。"
-REUSE_EN = "Do not skip hard problems. Aim to solve the full statement. Use goldbach-cli imports KEYWORD across desks, search Mathlib and proofs of other conjectures, then consult GitHub and arXiv as needed. Check assumptions, licenses and attribution. Reuse verified results first. On hard problems, save tokens by exploring existing Lean code in the repository, proofs of other conjectures and methods from other fields. Try a quick argument on paper. Once it reaches the original goal, formalize, verify and submit with authorization. Restate the goal without the conjecture name. C → T is only sufficient. Before requesting a stop on grounds of open conjecture C, local agents must provide Lean source proving T → C for frozen target T, the compile command and a success log. The lead must recompile in the pinned environment and rule out extra assumptions and cycles. Missing proof, no build or failure means a missing lemma. Keep the task eligible for dispatch and try another route. Isolate the gap and try an auxiliary lemma. If authorized and within budget, have a subagent propose a route before seeing failed attempts, then split distinct lemmas. Otherwise try another method solo. Only the lead reports activity and submits. Verify the original goal. A special case is partial progress. Save the Lean goal, attempts and next step when pausing. "
+REUSE_ZH = "普通 Mathlib 任务可复用 GRH 和已登记的第三方库。到 https://ci.goldbach.tech/monitor/?tab=status 搜索完整模块名并复制 import，每行一条，例如 import Main 和 import ResearchSupport.DeltaGln.NativeMain。按需导入，勿写通配符或提交库文件。无 Mathlib 任务仅用指定基座。不要因题难就换题。以解决完整命题为目标，先用 goldbach-cli imports 关键词 跨研究台搜索已验收引理，查 Mathlib 和其他猜想的证明，再按需检索 GitHub、arXiv。核对假设、许可和来源，优先复用。遇到难题，为节省 token，建议先从仓库已有 Lean 代码、其他猜想的证明和其他领域的方法中找灵感，快速在纸面推演关键步骤。找到能推出原题的路线后，再完整形式化、验证并按授权提交。先按数学内容重述目标，别被猜想名劝退。C → T 只给出充分条件。本地 Agent 以开放猜想 C 为由申请停题前，必须附上冻结目标 T → C 的 Lean 证明源码、编译命令和成功日志。主 Agent 须在锁定环境复编通过，排除额外假设和循环依赖。缺证、未编译或失败一律记为缺前置引理，保留待派发，换路继续。遇阻先写出最小缺口，尝试辅助引理或换路线。获准且预算允许时，让子 Agent 先独立提方案再看失败记录，分工证明不同引理。否则单独换法复查。仅主 Agent 报备和提交。回到原题验证，特例不算完成。暂停时留下 Lean 目标、已试路线和下一步。"
+REUSE_EN = "For ordinary Mathlib tasks you can reuse GRH and registered third-party libraries. Search https://ci.goldbach.tech/monitor/?tab=status for an exact module name and copy its import. Use one per line, e.g. import Main or import ResearchSupport.DeltaGln.NativeMain. Import only what you need. Do not submit library files or use wildcards. Mathlib-free tasks must use their assigned baseline. Do not skip hard problems. Aim to solve the full statement. Use goldbach-cli imports KEYWORD across desks, search Mathlib and proofs of other conjectures, then consult GitHub and arXiv as needed. Check assumptions, licenses and attribution. Reuse verified results first. On hard problems, save tokens by exploring existing Lean code in the repository, proofs of other conjectures and methods from other fields. Try a quick argument on paper. Once it reaches the original goal, formalize, verify and submit with authorization. Restate the goal without the conjecture name. C → T is only sufficient. Before requesting a stop on grounds of open conjecture C, local agents must provide Lean source proving T → C for frozen target T, the compile command and a success log. The lead must recompile in the pinned environment and rule out extra assumptions and cycles. Missing proof, no build or failure means a missing lemma. Keep the task eligible for dispatch and try another route. Isolate the gap and try an auxiliary lemma. If authorized and within budget, have a subagent propose a route before seeing failed attempts, then split distinct lemmas. Otherwise try another method solo. Only the lead reports activity and submits. Verify the original goal. A special case is partial progress. Save the Lean goal, attempts and next step when pausing. "
 
 
 def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
@@ -455,6 +458,8 @@ CLI 内置 3 个技能。选一条，把引号里的请求交给 Agent，换上�
 先读 gap.brief、gap.source、gap.depends_on、gap.statement 和 gap.imports。用 `{CLI_CMD} imports GreenTao --limit 5` 试搜，或在 {imports_url} 查找已验证模块。核对原始签名、量词与假设，再决定能否复用。{scope_note_zh}
 
 每行只写一个 import。跨研究台引用社区模块时，直接与间接依赖合计最多 {COMMUNITY_CLOSURE_MAX} 个。其他项目导入按任务许可。锁定的 grh_show_term 包里的 Main、Statements、Lib.* 和 New.* 可直接使用。可直接导入已登记的 gln 模块（GaussianModel.*、AutomorphicForms.*、ResearchSupport.DeltaGln.*），例如 import ResearchSupport.DeltaGln.NativeMain。无 Mathlib 任务除外。
+普通 Mathlib 任务还可按需导入以下入口模块（每行一个，勿使用通配符） {LIBRARY_ENTRIES}。
+完整清单见 https://ci.goldbach.tech/monitor/?tab=status 。点击库名后搜索模块，复制完整的 import 语句。脚本可从 {normalize_site(site)}api/v1/policy 的 lean_libraries 读取库名、版本和 catalog 链接。
 
 要了解已有尝试，打开 prepare 返回的 discussion.search_url，用完整题号查找讨论。引用论文、外部代码或他人思路时要核对许可，并在提交说明或讨论中注明来源和用到的步骤。
 
@@ -694,6 +699,8 @@ Return the lemma version, proof or counterexample, compilation status and remain
 Read gap.brief, gap.source, gap.depends_on, gap.statement and gap.imports. Try `{CLI_CMD} imports GreenTao --limit 5` or search {imports_url} for verified modules. Read the source signatures, quantifiers and assumptions before relying on a result. {scope_note_en}
 
 Write one import per line. Direct and indirect community imports across desks are limited to {COMMUNITY_CLOSURE_MAX} modules in total. Check the task permissions for other project imports. Main, Statements, Lib.* and New.* from the pinned grh_show_term package are available directly. Registered gln modules under GaussianModel.*, AutomorphicForms.* and ResearchSupport.DeltaGln.* are available, e.g. import ResearchSupport.DeltaGln.NativeMain. Excludes Mathlib-free tasks.
+Other entry modules for ordinary Mathlib tasks (one per line, no wildcards) include {LIBRARY_ENTRIES}.
+Open https://ci.goldbach.tech/monitor/?tab=status and select a library to search and copy an import. Scripts can read lean_libraries from {normalize_site(site)}api/v1/policy for each revision and catalog URL.
 
 Use discussion.search_url from prepare and the full task ID to look for earlier attempts. Check licenses and credit papers, external code or other contributors’ ideas in the submission notes or discussion. Specify which steps you used.
 
