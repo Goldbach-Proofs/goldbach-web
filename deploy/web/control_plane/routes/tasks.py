@@ -56,8 +56,6 @@ def list_tasks(req: Request) -> None:
     if (
         not for_console
         and eff_vis == "public"
-        and not access["can_view_reserve"]
-        and not access["can_view_deleted"]
         and callable(getattr(type(req.store), "get_cached_public_task_list_json", None))
         and callable(getattr(type(req.plane), "_send_conditional_raw_json", None))
     ):
@@ -77,7 +75,8 @@ def list_tasks(req: Request) -> None:
                 summary=summary,
                 query=query,
                 visibility="public",
-                **access,
+                can_view_reserve=False,
+                can_view_deleted=False,
                 limit=limit,
                 offset=offset,
             ),

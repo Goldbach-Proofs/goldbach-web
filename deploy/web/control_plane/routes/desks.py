@@ -14,11 +14,30 @@ def list_desks(req: Request) -> None:
     can_view_reserve = is_admin or ("publish" in scopes)
     vis = (req.param("visibility") or "").strip().lower() or None
     inc = req.param("include_hidden") in ("1", "true", "yes")
+    is_public_only = False
     if is_admin:
-        desks_list = req.store.list_desks(include_hidden=inc, visibility=vis)
+        is_public_only = (not inc) and vis in (None, "public")
     elif can_view_reserve:
         if vis == "deleted":
             raise StoreError("forbidden", "viewing deleted desks requires admin scope", status=403)
+        is_public_only = (not inc) and vis not in ("reserve", "all")
+    else:
+        is_public_only = True
+
+    if (
+        is_public_only
+        and callable(getattr(type(req.store), "get_cached_public_desks_json", None))
+        and callable(getattr(type(req.plane), "_send_conditional_raw_json", None))
+    ):
+        raw, etag = req.store.get_cached_public_desks_json(
+            lambda: {"desks": req.store.list_desks(include_hidden=False, visibility="public")}
+        )
+        req.plane._send_conditional_raw_json(req.handler, raw, etag)
+        return
+
+    if is_admin:
+        desks_list = req.store.list_desks(include_hidden=inc, visibility=vis)
+    elif can_view_reserve:
         if vis == "reserve":
             desks_list = req.store.list_desks(include_hidden=True, visibility="reserve")
         elif inc or vis == "all":

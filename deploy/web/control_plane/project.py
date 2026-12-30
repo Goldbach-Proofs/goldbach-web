@@ -88,25 +88,35 @@ def entries(db, slug, kind):
 class Project:
     """Run each command inside one core write transaction. Keep task desks untouched."""
 
-    def __init__(self, db, slug, config, now):
+    def __init__(self, db, slug, config, now, *, read_only: bool = False):
         self.db, self.slug, self.config, self.now = db, slug, config, now
         # PostgreSQL's runtime role has DML only. Its existing writer transaction
         # already takes the core advisory lock. Preserve legacy SQLite project data.
         self.pg = getattr(db, "pg", None) is not None
+        self._has_sqlite_table = True
         if not self.pg:
-            db.execute(DDL)
+            if read_only:
+                self._has_sqlite_table = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_entries'"
+                ).fetchone() is not None
+            else:
+                db.execute(DDL)
 
     def get(self, kind, key):
         if self.pg:
             row = self.db.execute("SELECT value_json FROM main.control_plane_settings WHERE key=?",
                                   (_prefix(self.slug, kind)+"a:"+str(key),)).fetchone()
         else:
+            if not self._has_sqlite_table:
+                return None
             row = self.db.execute(
                 "SELECT payload FROM project_entries WHERE project=? AND kind=? AND key_id=?",
                 (self.slug, kind, str(key))).fetchone()
         return json.loads(row[0]) if row else None
 
     def rows(self, kind):
+        if not self.pg and not self._has_sqlite_table:
+            return []
         return entries(self.db, self.slug, kind)
 
     def save(self, kind, key, value):
@@ -152,33 +162,43 @@ class Project:
         return self.save("member", uid, dict(uid=uid, handle=handle, roles=list(GUIDES),
                                              joined=self.now, expires=self.now + LEASE))
 
-    def proposal_id(self, uid):
+    def proposal_id(self, uid, *, pulls=None, tasks_by_id=None):
         """Reserve a stable draft number inside the same transaction as work()."""
         draft = self.get("draft", uid)
         if draft:
             return draft
         serial = self.get("serial", "proposal") or 0
-        used = {r["task"] for r in self.rows("pr")}
+        pr_rows = self.rows("pr") if pulls is None else pulls
+        used = {r["task"] for r in pr_rows}
         while True:
             serial += 1
             task = f"T{serial:06d}"
-            if task not in used and not self.get("task", task) and not self.get("reserved", task):
+            exists = (task in tasks_by_id) if tasks_by_id is not None else bool(self.get("task", task))
+            if task not in used and not exists and not self.get("reserved", task):
                 break
         self.save("serial", "proposal", serial)
         self.save("reserved", task, uid)
         return self.save("draft", uid, task)
 
-    def work(self, uid):
+    def work(self, uid, *, allow_create_draft: bool = True):
         m = self.member(uid)
         tasks, pulls = self.rows("task"), self.rows("pr")
+        tasks_by_id = {t["id"]: t for t in tasks}
         proposals = [p for p in pulls if p["kind"] == "proposal" and p["state"] not in ("merged", "closed")]
         revision = next((p for p in proposals if p["author"] == uid
                          and p["state"] in ("changes", "outdated", "failed")), None)
-        draft = revision["task"] if revision else self.proposal_id(uid)
+        if revision:
+            draft = revision["task"]
+        else:
+            draft = self.get("draft", uid)
+            if not draft:
+                if not allow_create_draft:
+                    return None
+                draft = self.proposal_id(uid, pulls=pulls, tasks_by_id=tasks_by_id)
         mine = next((t for t in tasks if claims.find(t, uid, self.now)), None)
         display = {t["id"]: task_view(self.slug, self.config, t) for t in tasks}
         # Developer suggestions always quote the task bounty, even during another PR's review.
-        rewards.enrich(display.values(), {t["id"]: t for t in tasks}, {}, self.now)
+        rewards.enrich(display.values(), tasks_by_id, {}, self.now)
         ready = []
         for t in tasks:
             row = display[t["id"]]
@@ -191,7 +211,7 @@ class Project:
                 row["state"] = "published"
             if t is mine:
                 row.update(claims.find(t, uid, self.now))
-            elif self.ready(t):
+            elif self.ready(t, tasks_by_id=tasks_by_id):
                 ready.append(row)
         ready.sort(key=lambda t: (-t["reward"]["points"], -t["blocking"], t["id"]))
         reviews = sorted((p for p in pulls if p["state"] == "review" and p["author"] != uid
@@ -240,15 +260,24 @@ class Project:
             result["revise_pr"] = revision["number"]
         if mine:
             result["task"] = display[mine["id"]]
-            result["dependency_imports"] = [line for d in mine["dependencies"] for line in imports(self.get("task", d))]
+            result["dependency_imports"] = [
+                line for d in mine["dependencies"]
+                for line in imports(tasks_by_id[d] if d in tasks_by_id else self.get("task", d))
+            ]
             result["required_pr_body"] = pr_body(self.slug, mine)
         if reviews and reviews[0]["kind"] == "implementation":
             result["approved_task"] = display[reviews[0]["task"]]
         return result
 
-    def ready(self, t):
-        return (t["state"] in ("published", "claimed")
-                and all(self.get("task", dep)["state"] == "done" for dep in t["dependencies"]))
+    def ready(self, t, *, tasks_by_id=None):
+        if t["state"] not in ("published", "claimed"):
+            return False
+        if tasks_by_id is not None:
+            return all(
+                (tasks_by_id[dep] if dep in tasks_by_id else self.get("task", dep))["state"] == "done"
+                for dep in t["dependencies"]
+            )
+        return all(self.get("task", dep)["state"] == "done" for dep in t["dependencies"])
 
     def claim(self, uid, task):
         m = self.member(uid)

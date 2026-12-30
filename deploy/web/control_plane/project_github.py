@@ -1,10 +1,15 @@
 """Repository-scoped GitHub App transport. No participant URLs or tokens."""
 import base64
+from collections import OrderedDict
+import http.client
+import io
 import json
 import os
 import re
+import ssl
 import threading
 import time
+import urllib.error
 import urllib.request
 
 from ..projects import CI_LIMITS
@@ -12,6 +17,18 @@ from .project import require, valid_module
 
 
 PERMISSIONS = {"contents": "write", "pull_requests": "read"}
+GITHUB_API_HOST = "api.github.com"
+_GITHUB_POOL_SIZE = 4
+_GITHUB_POOL_IDLE_S = 45.0
+_TREE_CACHE_MAX = 256
+_IMMUTABLE_TREE_RE = re.compile(r"git/trees/[0-9a-f]{40}")
+_RETRYABLE_KEEPALIVE_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    BrokenPipeError,
+    ConnectionResetError,
+)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -19,13 +36,106 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _KeepAlivePool:
+    """Small thread-safe HTTP/1.1 keep-alive pool for idempotent GitHub GET calls."""
+
+    def __init__(self, host: str = GITHUB_API_HOST, *, max_size: int = _GITHUB_POOL_SIZE,
+                 max_idle_s: float = _GITHUB_POOL_IDLE_S, timeout: float = 15.0):
+        self.host = host
+        self.max_size = max_size
+        self.max_idle_s = max_idle_s
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self._idle: list[tuple[http.client.HTTPSConnection, float]] = []
+        self._ctx = ssl.create_default_context()
+
+    def _new_conn(self) -> http.client.HTTPSConnection:
+        return http.client.HTTPSConnection(self.host, 443, timeout=self.timeout, context=self._ctx)
+
+    def acquire(self, *, allow_reuse: bool) -> tuple[http.client.HTTPSConnection, bool]:
+        if allow_reuse:
+            now = time.monotonic()
+            stale: list[http.client.HTTPSConnection] = []
+            chosen: http.client.HTTPSConnection | None = None
+            with self._lock:
+                while self._idle:
+                    conn, ts = self._idle.pop()
+                    if now - ts < self.max_idle_s:
+                        chosen = conn
+                        break
+                    stale.append(conn)
+            for conn in stale:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if chosen is not None:
+                return chosen, True
+        return self._new_conn(), False
+
+    def release(self, conn: http.client.HTTPSConnection) -> None:
+        drop = False
+        with self._lock:
+            if len(self._idle) < self.max_size:
+                self._idle.append((conn, time.monotonic()))
+            else:
+                drop = True
+        if drop:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+_POOL = _KeepAlivePool()
+
+
 def request(path, token, method="GET", data=None):
-    req = urllib.request.Request("https://api.github.com/" + path,
-        data=None if data is None else json.dumps(data).encode(), method=method,
-        headers={"Accept": "application/vnd.github+json", "Content-Type": "application/json",
-                 "X-GitHub-Api-Version": "2026-03-10", "Authorization": "Bearer " + token})
-    with urllib.request.build_opener(NoRedirect()).open(req, timeout=15) as response:
-        return json.load(response)
+    url = "https://" + GITHUB_API_HOST + "/" + path
+    req_path = "/" + path.lstrip("/")
+    body = None if data is None else json.dumps(data).encode("utf-8")
+    is_get = method.upper() == "GET"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "X-GitHub-Api-Version": "2026-03-10",
+        "Authorization": "Bearer " + token,
+        "User-Agent": "goldbach-project-worker",
+        "Connection": "keep-alive" if is_get else "close",
+    }
+    for attempt in range(2):
+        conn, reused = _POOL.acquire(allow_reuse=is_get and attempt == 0)
+        try:
+            conn.request(method, req_path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status, reason, resp_headers = resp.status, resp.reason, resp.headers
+            keep = is_get and not resp.will_close and (resp_headers.get("Connection") or "").lower() != "close"
+        except _RETRYABLE_KEEPALIVE_ERRORS:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if reused and is_get and attempt == 0:
+                continue
+            raise
+        except BaseException:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        if keep:
+            _POOL.release(conn)
+        else:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if status < 200 or status >= 300:
+            raise urllib.error.HTTPError(url, status, reason, resp_headers, io.BytesIO(raw))
+        return json.loads(raw.decode("utf-8"))
+    raise RuntimeError("unreachable")
 
 
 def jwt(app_id, key, now):
@@ -48,11 +158,20 @@ class GitHub:
         self.installation = int(os.environ["GOLDBACH_PROJECT_INSTALLATION_ID"])
         self.lock = threading.Lock()
         self.refresh = 0
+        self._tree_cache_lock = threading.Lock()
+        self._tree_cache: OrderedDict[str, dict] = OrderedDict()
 
     def check_installation(self):
         main_revision(self)
 
     def __call__(self, path, method="GET", data=None):
+        cacheable_tree = method == "GET" and data is None and bool(_IMMUTABLE_TREE_RE.fullmatch(path))
+        if cacheable_tree:
+            with self._tree_cache_lock:
+                cached = self._tree_cache.get(path)
+                if cached is not None:
+                    self._tree_cache.move_to_end(path)
+                    return {"truncated": False, "tree": [dict(entry) for entry in cached["tree"]]}
         with self.lock:
             now = int(time.time())
             if now >= self.refresh:
@@ -63,7 +182,16 @@ class GitHub:
                 require(all(reply["permissions"].get(k) == v for k, v in PERMISSIONS.items()), "missing_permissions")
                 self.token = reply["token"]
                 self.refresh = now + 3000
-        return request(f"repos/{self.repo}/{path}", self.token, method, data)
+            token = self.token
+        reply = request(f"repos/{self.repo}/{path}", token, method, data)
+        if cacheable_tree and isinstance(reply, dict) and not reply.get("truncated") and isinstance(reply.get("tree"), list):
+            snapshot_copy = {"truncated": False, "tree": [dict(entry) for entry in reply["tree"]]}
+            with self._tree_cache_lock:
+                self._tree_cache[path] = snapshot_copy
+                self._tree_cache.move_to_end(path)
+                while len(self._tree_cache) > _TREE_CACHE_MAX:
+                    self._tree_cache.popitem(last=False)
+        return reply
 
 
 def main_revision(read):

@@ -45,7 +45,12 @@ def settled_at_sql(pg: bool, alias: str = "t") -> str:
     )
 
 
-def _points_sql(pg: bool) -> str:
+def _points_sql(pg: bool, *, open_only: bool = False) -> str:
+    if open_only:
+        return (
+            f"MAX(1, COALESCE(t.points_base, 1)) + "
+            f"COALESCE(MAX(0, (? - COALESCE(NULLIF(t.opened_at, 0), ?)) / {POINT_STEP_SECONDS}), 0)"
+        )
     settled = settled_at_sql(pg, "t")
     return (
         f"MAX(1, COALESCE(t.points_base, 1)) + "
@@ -78,12 +83,12 @@ def _exclude_challenges_clause(pg: bool) -> str:
     return f"{_challenge_only_expr(False)} = 0"
 
 
-def _sort_spec(sort: str, *, pg: bool = False) -> tuple[str, str, bool]:
+def _sort_spec(sort: str, *, pg: bool = False, open_only: bool = False) -> tuple[str, str, bool]:
     """Return (sql_expr, sql_dir, uses_points_args) for a validated sort key."""
     if sort == "points_desc":
-        return _points_sql(pg), "DESC", True
+        return _points_sql(pg, open_only=open_only), "DESC", True
     if sort == "points_asc":
-        return _points_sql(pg), "ASC", True
+        return _points_sql(pg, open_only=open_only), "ASC", True
     if sort == "newest":
         return "COALESCE(NULLIF(t.opened_at, 0), t.created_at, 0)", "DESC", False
     if sort == "updated_desc":
@@ -102,20 +107,21 @@ def _readiness(db, deps: str) -> str:
     """
 
 
-def _postgres_ranked_ids(db, where, args, ready_only, offset, limit, *, sort: str = "points_desc"):
-    # The first offset+limit ready tasks outrank every non-ready task. Keep
-    # candidates ordered so PostgreSQL can stop the grouped dependency read
-    # once it fills that prefix. If it cannot, include the other two ranks.
-    # An exact ready-only count needs the full ranking even on the first page.
-    sort_expr, sort_dir, _ = _sort_spec(sort, pg=True)
+def _postgres_ranked_ids(db, where, args, ready_only, offset, limit, *,
+                         sort: str = "points_desc", open_only: bool = False):
+    # Separate dependency-free tasks (~89% of the open catalogue) from the
+    # small subset that needs LATERAL JSON expansion + dependency joins + GROUP BY.
+    # Avoid redundant full sorts on intermediate CTEs so PostgreSQL uses a Top-N
+    # heap sort on `ready` for the common first-page queries.
+    sort_expr, sort_dir, _ = _sort_spec(sort, pg=True, open_only=open_only)
     needed = min(offset + limit, 2**63 - 1)
     tally = "ranked WHERE readiness=0" if ready_only else "candidates"
     order = f"ORDER BY readiness, sort_key {sort_dir}, id"
     rows = db.execute(f"""
         WITH candidates AS MATERIALIZED (
             SELECT t.id COLLATE "C" AS id, t.depends_on_json, {sort_expr} AS sort_key
-            {_SOURCE} WHERE {where} ORDER BY sort_key {sort_dir}, id
-        ), ranked AS MATERIALIZED (
+            {_SOURCE} WHERE {where}
+        ), dep_ranked AS (
             SELECT t.id, t.sort_key,
                    MAX(CASE WHEN item.ord IS NULL THEN 0
                             WHEN dep.status='proved' THEN 0
@@ -126,9 +132,20 @@ def _postgres_ranked_ids(db, where, args, ready_only, offset, limit, *, sort: st
                 CASE WHEN t.depends_on_json NOT IN ('[]', '') THEN t.depends_on_json::json END
             ) WITH ORDINALITY item(value, ord) ON TRUE
             LEFT JOIN tasks dep ON dep.id = item.value
-            GROUP BY t.sort_key, t.id ORDER BY t.sort_key {sort_dir}, t.id
+            WHERE COALESCE(t.depends_on_json, '') NOT IN ('[]', '')
+            GROUP BY t.id, t.sort_key
+        ), ranked AS MATERIALIZED (
+            SELECT id, sort_key, 0 AS readiness
+            FROM candidates
+            WHERE COALESCE(depends_on_json, '') IN ('[]', '')
+            UNION ALL
+            SELECT id, sort_key, readiness
+            FROM dep_ranked
         ), ready AS MATERIALIZED (
-            SELECT * FROM ranked WHERE readiness=0 ORDER BY sort_key {sort_dir}, id LIMIT ?
+            SELECT id, sort_key, readiness
+            FROM ranked WHERE readiness=0
+            ORDER BY sort_key {sort_dir}, id
+            LIMIT ?
         )
         SELECT total, id
         FROM (SELECT COUNT(*) AS total FROM {tally}) tally
@@ -146,16 +163,18 @@ def _postgres_ranked_ids(db, where, args, ready_only, offset, limit, *, sort: st
 
 def ranked_ids(store, clauses: list[str], params: list[Any], *, ready_only: bool,
                now: int, offset: int, limit: int, exclude_challenges: bool = False,
-               sort: str = "points_desc") -> tuple[int, list[str]]:
+               sort: str = "points_desc", open_only: bool = False) -> tuple[int, list[str]]:
     """Rank narrow rows using one consistent snapshot, even across desks."""
     with store._read_core() as db:
         pg = hasattr(db, "pg")
-        sort_expr, sort_dir, uses_points_args = _sort_spec(sort, pg=pg)
+        sort_expr, sort_dir, uses_points_args = _sort_spec(sort, pg=pg, open_only=open_only)
         effective_clauses = [*clauses, _exclude_challenges_clause(pg)] if exclude_challenges else clauses
         where = " AND ".join(effective_clauses) or "TRUE"
         args = (now, now, *params) if uses_points_args else tuple(params)
         if pg:
-            return _postgres_ranked_ids(db, where, args, ready_only, offset, limit, sort=sort)
+            return _postgres_ranked_ids(
+                db, where, args, ready_only, offset, limit, sort=sort, open_only=open_only
+            )
         # On SQLite, looking up each scattered dependency evicts wide task
         # pages from the page cache. Scan once, including global dependency
         # states but only authorized candidates. Decode and sort off-lock.
@@ -188,7 +207,7 @@ def ranked_ids(store, clauses: list[str], params: list[Any], *, ready_only: bool
 
 def task_rows(db, clauses: list[str], params: list[Any], *, flags: bool, ratings: bool = False, summary: bool = False,
               desk: str | None = None, detail: bool = False, page_ids: list[str] | None = None,
-              exclude_challenges: bool = False):
+              exclude_challenges: bool = False, open_only: bool = False):
     """Recheck access and compute the page's latest readiness in one statement."""
     pg = hasattr(db, "pg")
     readiness = _readiness(db, "p.depends_on_json")
@@ -227,7 +246,11 @@ def task_rows(db, clauses: list[str], params: list[Any], *, flags: bool, ratings
         # Avoid a separate round trip for the common case of no cuts.
         fields.append("EXISTS (SELECT 1 FROM reductions cut WHERE cut.parent_id=p.id) AS _has_cuts")
         joins.append("LEFT JOIN verified_proofs v ON v.module=p.resolved_module AND p.resolved_module!=''")
-    settled_col = f"CASE WHEN t.status='open' THEN NULL ELSE {settled_at_sql(pg, 't')} END AS _settled_at"
+    settled_col = (
+        "CAST(NULL AS INTEGER) AS _settled_at"
+        if open_only
+        else f"CASE WHEN t.status='open' THEN NULL ELSE {settled_at_sql(pg, 't')} END AS _settled_at"
+    )
     columns = (f"{_SUMMARY}, {_challenge_only_expr(pg)} AS _challenge_only, {settled_col}" if summary
                else f"t.*, d.visibility AS _desk_visibility, {settled_col}")
     return db.execute(f"""
