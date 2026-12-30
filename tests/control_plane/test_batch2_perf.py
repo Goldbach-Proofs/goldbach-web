@@ -165,6 +165,12 @@ class Batch2TaskReadCacheAnd404Tests(unittest.TestCase):
         store.task_exists.assert_not_called()
 
     def test_public_task_list_cache_coalesces_serves_304_and_invalidates_on_write(self):
+        # All four readers and the conditional GET must request the same points
+        # bucket, including when the wall clock crosses a 180-second boundary.
+        now = time.time()
+        clock = mock.patch.object(task_routes, "time", SimpleNamespace(time=lambda: now))
+        clock.start()
+        self.addCleanup(clock.stop)
         with tempfile.TemporaryDirectory() as folder:
             store = PlatformStore(Path(folder) / "cp")
             try:
