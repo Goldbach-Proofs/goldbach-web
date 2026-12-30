@@ -267,8 +267,15 @@ ALWAYS_ALLOWED_IMPORT_PREFIXES = (
     "ResearchSupport.Defs",
 )
 
-LIBRARY_HINTS = sorted({m.split(".")[0] + "." if not m.startswith("ResearchSupport.")
-                        else ".".join(m.split(".")[:2]) + "." for m in MODULES})
+def _library_hint(module: str) -> str:
+    parts = module.split(".")
+    depth = 2 if parts[0] == "ResearchSupport" else 1
+    return ".".join(parts[:depth]) + "." if len(parts) > depth else module
+
+
+LIBRARY_HINTS = sorted({_library_hint(m) for m in MODULES})
+LIBRARY_ROOTS = {name: sorted({_library_hint(mod) for mod, library in MODULES.items() if name == library})
+                 for name in PACKS}
 
 GRH_IMPORT_PREFIXES = (
     "Main",
@@ -1158,7 +1165,8 @@ def export_policy_document(
         "max_cut_depth": MAX_CUT_DEPTH,
         # CLI preflight uses namespace hints. Authoritative checks use exact names.
         "always_allowed_import_prefixes": [*ALWAYS_ALLOWED_IMPORT_PREFIXES, *LIBRARY_HINTS],
-        "lean_libraries": {name: {"revision": rev, "modules": count}
+        "lean_libraries": {name: {"revision": rev, "modules": count, "imports": LIBRARY_ROOTS[name],
+                                  "catalog": f"https://ci.goldbach.tech/monitor/api/public/v1/libraries/{name}"}
                            for name, (rev, _, count) in PACKS.items()},
         "allowed_attr_pattern": ALLOWED_ATTR_RE.pattern,
         "allowed_set_option_pattern": ALLOWED_SET_OPTION_RE.pattern,
