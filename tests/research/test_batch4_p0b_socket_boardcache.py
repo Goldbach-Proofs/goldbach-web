@@ -15,7 +15,20 @@ from unittest.mock import patch
 
 from tests import ROOT
 from deploy.web import board
-from tests.operations.test_socket_server import load_socket_server
+
+
+def _class_attr_values(rel_path: str, class_name: str, attr_name: str) -> list[object]:
+    tree = ast.parse((ROOT / rel_path).read_text(encoding="utf-8"))
+    target_cls = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name
+    )
+    return [
+        stmt.value.value
+        for stmt in target_cls.body
+        if isinstance(stmt, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == attr_name for t in stmt.targets)
+        and isinstance(stmt.value, ast.Constant)
+    ]
 
 
 class _StubDesk:
@@ -27,20 +40,14 @@ class _StubDesk:
 
 class Batch4P0BSocketAndBoardCacheTests(unittest.TestCase):
     def test_socket_and_runtime_request_queue_size_raised_to_512(self):
-        socket_server = load_socket_server()
-        self.assertEqual(socket_server.Gateway.request_queue_size, 512)
-        tree = ast.parse((ROOT / "ops" / "runtime.py").read_text(encoding="utf-8"))
-        server_cls = next(
-            node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Server"
+        self.assertEqual(
+            _class_attr_values("ops/compose/socket_server.py", "Gateway", "request_queue_size"),
+            [512],
         )
-        queue_sizes = [
-            stmt.value.value
-            for stmt in server_cls.body
-            if isinstance(stmt, ast.Assign)
-            and any(isinstance(t, ast.Name) and t.id == "request_queue_size" for t in stmt.targets)
-            and isinstance(stmt.value, ast.Constant)
-        ]
-        self.assertEqual(queue_sizes, [512])
+        self.assertEqual(
+            _class_attr_values("ops/runtime.py", "Server", "request_queue_size"),
+            [512],
+        )
 
     def test_board_cache_coalescing_and_ttl_jitter(self):
         self.assertGreaterEqual(board.SNAPSHOT_REFRESH_COALESCE_S, 10.0)
