@@ -143,9 +143,6 @@ class HardFlagMixin:
         return out
 
     def active_hard_flags_for_desk(self, desk: str) -> dict[str, dict[str, Any]]:
-        cached = self._cached_all_active_hard_flags()
-        if cached is not None:
-            return {tid: dict(item) for tid, item in cached.items() if item.get("desk") == desk}
         return self._active_hard_flags_map(desk=desk)
 
     def active_hard_flag_for_task(self, task_id: str) -> dict[str, Any] | None:

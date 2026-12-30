@@ -179,7 +179,7 @@ class TaskMixin:
             return ({}, task_ratings.public_battle_rows_for_desks(db, desks), {})
 
         if hasattr(db, "pg"):
-            ttl = float(getattr(self, "_battle_topology_pg_ttl_s", 30.0) or 0.0)
+            ttl = float(getattr(self, "_battle_topology_pg_ttl_s", 10.0) or 0.0)
             start_epoch = getattr(self, "_catalogue_epoch", getattr(self, "_write_epoch", 0))
             now_mono = time.monotonic()
             cached = {}
