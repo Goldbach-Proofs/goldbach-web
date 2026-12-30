@@ -7,6 +7,7 @@ from functools import lru_cache
 import gzip
 import hashlib
 import json
+import random
 import re
 import sqlite3
 from threading import BoundedSemaphore, Event, Lock, Thread
@@ -28,14 +29,15 @@ from .share import RANKINGS_PAGE_SIZE, _store_rankings_snapshot, attach_zhihu_pr
 ENDPOINT = "L-goldbach-binary-pointwise-positivity"
 
 SNAPSHOT_TTL = 300
+SNAPSHOT_TTL_JITTER = 0.15
 SNAPSHOT_STALE_MAX = 600
 FOREGROUND_SLOT_WAIT_S = 2.0
-SNAPSHOT_REFRESH_COALESCE_S = 3.0
-SNAPSHOT_REFRESH_COALESCE_MAX_S = 60.0
-SNAPSHOT_REFRESH_BUILD_MULT = 15.0
+SNAPSHOT_REFRESH_COALESCE_S = 10.0
+SNAPSHOT_REFRESH_COALESCE_MAX_S = 120.0
+SNAPSHOT_REFRESH_BUILD_MULT = 20.0
 CLAIM_COUNTS_TTL = 5
 RESOLVED_CACHE_TTL = 60.0
-GLOBAL_GRAPH_TTL = 60.0
+GLOBAL_GRAPH_TTL = 120.0
 
 READINESS_ORDER = {"ready": 0, "deps_incomplete": 1, "awaiting_premises": 2, "blocked_refuted": 3}
 RETIRED_CLOSE_REASONS = frozenset({"cut_inactive", "superseded_by_parent"})
@@ -170,9 +172,10 @@ class BoardCache:
             else:
                 self._scope_refs_cache.pop(desk, None)
 
-    def invalidate(self, desk, *, verdicts=False, desks=None, soft=False, dependent_only=False):
-        with self.graph_lock:
-            self.global_graph = None
+    def invalidate(self, desk, *, verdicts=False, desks=None, soft=False, dependent_only=False, preserve_graph=False):
+        if not preserve_graph:
+            with self.graph_lock:
+                self.global_graph = None
         self._invalidate_views(desk, verdicts=verdicts, desks=desks, soft=soft, dependent_only=dependent_only)
 
     def invalidate_rejection(self, desk, desks):
@@ -1354,7 +1357,8 @@ def _build_snapshot(app, desk, *, background=False, stale_fallback=None, cache=N
     with cache.refresh_lock:
         now = time.monotonic()
         if cache.gen.get(desk, 0) == gen:
-            cache.snapshots[desk] = (now + SNAPSHOT_TTL, data, meta)
+            ttl = _snapshot_ttl_seconds()
+            cache.snapshots[desk] = (now + ttl, data, meta)
             return data, meta
         # A hard verdict invalidation must never resurrect a pre-verdict
         # snapshot. Keep newer fresh entries if another source installed one.
@@ -1597,16 +1601,72 @@ def available_tasks_cached(
     return {"problem": desk.slug, "available": len(available) - len(blocked), "tasks": tasks}
 
 
+def _snapshot_ttl_seconds():
+    jitter = max(0.0, min(0.5, float(SNAPSHOT_TTL_JITTER)))
+    if jitter <= 0.0:
+        return float(SNAPSHOT_TTL)
+    return float(SNAPSHOT_TTL) * (1.0 + random.uniform(0.0, jitter))
+
+
+def _cold_owner_index(app, owner):
+    """Lightweight gap view for a cold foreign three-DB desk without blocking in foreground."""
+    cache = getattr(app, "BOARD_CACHE", None)
+    now = time.monotonic()
+    resolved = set()
+    refuted = set()
+    if cache is not None:
+        with cache.refresh_lock:
+            res_entry = cache.resolved_cache.get(owner)
+            if res_entry is not None and res_entry[0] > now:
+                resolved = res_entry[1]
+            ref_entry = cache.refuted_cache.get(owner)
+            if ref_entry is not None and ref_entry[0] > now:
+                refuted = ref_entry[1]
+    out = {}
+    for gid, raw in owner.gaps.items():
+        if not isinstance(raw, dict):
+            continue
+        is_ref = gid in refuted or (
+            isinstance(raw.get("refutation"), dict) and raw["refutation"].get("status") == "verified"
+        )
+        is_res = gid in resolved or bool(raw.get("resolved")) or bool(raw.get("proved")) or is_ref
+        is_proved = bool(raw.get("proved")) or (is_res and not is_ref)
+        entry = {
+            "plain_statement": raw.get("plain_statement", {}),
+            "proved": is_proved,
+            "resolved": is_res,
+            "refutation": {"status": "verified"} if is_ref else raw.get("refutation"),
+        }
+        if "route_id" in raw:
+            entry["route_id"] = raw["route_id"]
+        elif hasattr(app, "TASK_ROUTE"):
+            entry["route_id"] = app.TASK_ROUTE.get(raw.get("route_parent", gid), "unclassified")
+        out[gid] = entry
+    return out
+
+
 def _dependency_nodes(app, target_ids, desk, by_id):
     # Keep one snapshot per owner for the whole response. Repeated links to
     # the same desk should neither recheck its cache nor mix its generations.
     indexes = {desk: by_id}
     nodes = {}
+    cache = getattr(app, "BOARD_CACHE", None)
     for gid in target_ids:
         owner = desk if gid in by_id else app.gap_desk(gid)
         if owner is not None and owner not in indexes:
-            _, meta = board_snapshot_bundle(app, owner)
-            indexes[owner] = meta["by_id"]
+            cached = _cached_snapshot(app, owner, time.monotonic(), cache=cache) if cache is not None else None
+            if cached is not None:
+                indexes[owner] = cached[1]["by_id"]
+            elif (
+                getattr(owner, "three_db_lifecycle", None) is not None
+                and isinstance(getattr(owner, "gaps", None), dict)
+            ):
+                indexes[owner] = _cold_owner_index(app, owner)
+                if cache is not None and getattr(app, "BOARD_CACHE", cache) is cache:
+                    trigger_background_refresh(app, owner)
+            else:
+                _, meta = board_snapshot_bundle(app, owner)
+                indexes[owner] = meta["by_id"]
         gap = indexes[owner].get(gid) if owner is not None else None
         ref = gap.get("refutation") if gap else None
         nodes[gid] = {
