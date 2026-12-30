@@ -121,7 +121,7 @@ class Batch4P0DTests(unittest.TestCase):
                 lock_acquirable_from_other_thread: list[bool] = []
                 orig_sync = three_db.sync_task_fences
 
-                def probe_sync(db, service):
+                def probe_sync(db, service, *, entries=None):
                     result_box: list[bool] = []
 
                     def try_lock():
@@ -134,7 +134,7 @@ class Batch4P0DTests(unittest.TestCase):
                     t.start()
                     t.join(timeout=2.0)
                     lock_acquirable_from_other_thread.extend(result_box)
-                    return orig_sync(db, service)
+                    return orig_sync(db, service, entries=entries)
 
                 with patch.object(three_db, "sync_task_fences", side_effect=probe_sync):
                     with store._tx(catalogue=True):

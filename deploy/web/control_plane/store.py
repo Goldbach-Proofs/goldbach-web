@@ -472,21 +472,14 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         finally:
             db.close()
 
-    def _sync_task_fences_unlocked(self) -> None:
+    def _sync_task_fences_unlocked(self, entries) -> None:
         lifecycle = self.three_db_lifecycle
         if lifecycle is None:
             return
-        from contextlib import closing
         from . import three_db
-        from ..desk.three_db_lifecycle import _connect
 
         with self._fence_sync_lock:
-            if getattr(self._conn, "pg", None) is not None:
-                with self._read_core(short=True) as db:
-                    three_db.sync_task_fences(db, lifecycle)
-            else:
-                with closing(_connect(lifecycle.core_path)) as db:
-                    three_db.sync_task_fences(db, lifecycle)
+            three_db.sync_task_fences(None, lifecycle, entries=entries)
 
     @contextmanager
     def _tx(
@@ -498,7 +491,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         points: bool | Callable[[], bool] = False,
     ) -> Iterator[None]:
         """Explicit BEGIN IMMEDIATE write transaction with guaranteed ROLLBACK on error."""
-        run_fence_sync = False
+        pending_fences = None
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             self._tx_thread = threading.get_ident()
@@ -518,9 +511,11 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 self._invalidate_read_caches(catalogue=did_catalogue, points=did_points)
             if after_commit is not None:
                 after_commit()
-            run_fence_sync = self.three_db_lifecycle is not None
-        if run_fence_sync:
-            self._sync_task_fences_unlocked()
+            if self.three_db_lifecycle is not None:
+                from . import three_db
+                pending_fences = three_db.pending_task_fence_entries(self._conn)
+        if pending_fences is not None:
+            self._sync_task_fences_unlocked(pending_fences)
 
     def close(self) -> None:
         with self._fence_sync_lock:
