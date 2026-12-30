@@ -207,8 +207,8 @@ class WorkerCountTests(GatewayTestCase):
         server = self.start_server(Recorder().serve, max_workers=3)
         self.assertEqual(server._pool._max_workers, 3)
 
-    def test_request_queue_size_stays_128(self):
-        self.assertEqual(socket_server.Gateway.request_queue_size, 128)
+    def test_request_queue_size_is_512(self):
+        self.assertEqual(socket_server.Gateway.request_queue_size, 512)
 
 
 class ConcurrencyTests(GatewayTestCase):
