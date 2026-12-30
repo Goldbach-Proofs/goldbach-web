@@ -109,7 +109,7 @@ class TokenMixin:
             row = db.execute("SELECT * FROM actors WHERE lower(handle) = lower(?)", (clean,)).fetchone()
             if row:
                 return dict(row)
-        with self._tx():
+        with self._tx(catalogue=False):
             row = self._conn.execute("SELECT * FROM actors WHERE lower(handle) = lower(?)", (clean,)).fetchone()
             if row:
                 return dict(row)
@@ -148,7 +148,7 @@ class TokenMixin:
         token_id = "tok_" + secrets.token_hex(8)
         now = int(time.time())
         expires_at = (now + ttl_seconds) if ttl_seconds else None
-        with self._tx():
+        with self._tx(catalogue=False):
             self._conn.execute(
                 "INSERT INTO api_tokens(id, actor_id, token_hash, scopes, label, created_at, expires_at) VALUES(?,?,?,?,?,?,?)",
                 (token_id, actor["id"], token_hash, ",".join(norm_scopes), label, now, expires_at),
@@ -180,7 +180,7 @@ class TokenMixin:
             scope_set.add("admin")
         norm_scopes = sorted(scope_set)
         now = int(time.time())
-        with self._tx():
+        with self._tx(catalogue=False):
             row = self._conn.execute(
                 """
                 SELECT t.id, t.scopes, t.revoked_at, t.expires_at, a.handle
@@ -222,7 +222,7 @@ class TokenMixin:
 
     def revoke_token(self, token_id: str, *, revoked_by: str = "admin") -> bool:
         now = int(time.time())
-        with self._tx():
+        with self._tx(catalogue=False):
             row = self._conn.execute(
                 "SELECT scopes, revoked_at, expires_at FROM api_tokens WHERE id = ?",
                 (token_id,),
@@ -377,7 +377,7 @@ class TokenMixin:
         touched = False
         # A timestamp-only write cannot change the overview or pending jobs.
         # Keep SQLite's total_changes invalidation for direct connection writes.
-        with self._tx(changed=lambda: touched and not postgres):
+        with self._tx(changed=lambda: touched and not postgres, catalogue=False):
             row = self._conn.execute(
                 f"""
                 SELECT t.id AS token_id, t.actor_id, t.scopes, t.expires_at, t.revoked_at,

@@ -78,6 +78,18 @@ class VerdictsMixin:
         # The accepted_lemma index permits an exact lookup without reading every verdict.
         keys = tuple(self.resolution_group({gap_id}))
         placeholders = ",".join("?" for _ in keys)
+        if getattr(conn, "desk_slug", None):
+            # Scoped three-DB/PostgreSQL connections always include the verdicts table;
+            # combine all three resolution checks into one round-trip.
+            return conn.execute(
+                f"""SELECT 1 WHERE EXISTS(SELECT 1 FROM assembled_proofs WHERE gap IN ({placeholders}))
+                    OR EXISTS(SELECT 1 FROM goldbach_leases WHERE kind='refute' AND verdict='ACCEPTED' AND gap IN ({placeholders}))
+                    OR EXISTS(SELECT 1 FROM verdicts
+                              WHERE json_extract(CAST(body AS TEXT),'$.lemma_id') IN ({placeholders})
+                                AND json_extract(CAST(body AS TEXT),'$.verdict')='ACCEPTED'
+                                AND COALESCE(json_extract(CAST(body AS TEXT),'$.kind'),'prove')='prove')""",
+                (*keys, *keys, *keys),
+            ).fetchone() is not None
         if conn.execute(f"SELECT 1 FROM assembled_proofs WHERE gap IN ({placeholders}) LIMIT 1", keys).fetchone():
             return True
         if conn.execute(

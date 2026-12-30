@@ -66,12 +66,15 @@ DEFAULT_FAILED_SUBMISSION_GC_RETENTION_SECONDS = 86400
 LECK_RETENTION_SECONDS = 30 * 86400
 LECK_MAX_EVENT_BYTES = 512 * 1024 * 1024
 LECK_BUDGET_CACHE_TTL_S = 60.0
-BATTLE_TOPOLOGY_PG_TTL_S = 10.0
-TASK_LIST_CACHE_TTL_S = 5.0
+BATTLE_TOPOLOGY_PG_TTL_S = 30.0
+TASK_LIST_CACHE_TTL_S = 15.0
 TASK_LIST_CACHE_MAX = 512
-TASK_DETAIL_CACHE_TTL_S = 5.0
-TASK_MISSING_CACHE_TTL_S = 10.0
+TASK_DETAIL_CACHE_TTL_S = 15.0
+TASK_MISSING_CACHE_TTL_S = 30.0
 TASK_DETAIL_CACHE_MAX = 2048
+DESKS_CACHE_TTL_S = 15.0
+HARD_FLAGS_CACHE_TTL_S = 15.0
+VERIFIED_PROOF_COUNT_PG_TTL_S = 15.0
 TERMINAL_FAILED_SUBMISSION_STATES = frozenset({"rejected", "superseded", "cancelled", "error"})
 
 DEFAULT_DESKS = (
@@ -149,6 +152,13 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._task_list_cache_ttl_s: float = TASK_LIST_CACHE_TTL_S
         self._task_detail_cache_ttl_s: float = TASK_DETAIL_CACHE_TTL_S
         self._task_missing_cache_ttl_s: float = TASK_MISSING_CACHE_TTL_S
+        self._desks_cache: tuple[int, float, bytes, str] | None = None
+        self._desks_inflight_lock = threading.Lock()
+        self._desks_cache_ttl_s: float = DESKS_CACHE_TTL_S
+        self._hidden_desk_slugs_cache: tuple[int, float, frozenset[str]] | None = None
+        self._active_hard_flags_lock = threading.Lock()
+        self._active_hard_flags_cache: tuple[int, float, dict[str, dict[str, Any]]] | None = None
+        self._hard_flags_cache_ttl_s: float = HARD_FLAGS_CACHE_TTL_S
         self._leck_bytes_lock = threading.Lock()
         self._leck_bytes_cache: tuple[float, tuple[int, int] | None, int] | None = None
         self._leck_table_ready: bool = False
@@ -159,6 +169,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._catalogue_features_ready: bool = False
         self._rating_board = RatingBoard()
         self._write_epoch: int = 0
+        self._catalogue_epoch: int = 0
         # isolation_level=None => autocommit mode so every transaction is explicitly BEGIN IMMEDIATE / COMMIT / ROLLBACK
         if self.three_db_lifecycle is not None:
             from .three_db import connect_store
@@ -228,25 +239,79 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             changes = -1
         return (self._write_epoch, changes)
 
-    def _invalidate_read_caches(self) -> None:
+    def _catalogue_change_token(self) -> tuple[int, int]:
+        try:
+            changes = int(getattr(self._conn, "total_changes", 0) or 0)
+        except sqlite3.Error:
+            changes = -1
+        return (self._catalogue_epoch, changes)
+
+    def _invalidate_read_caches(self, *, catalogue: bool = True) -> None:
         self._write_epoch += 1
         self._pending_counts_cache = None
-        self._overview_cache = {}
-        with self._battle_topology_lock:
-            self._battle_topology_cache.clear()
-        with self._task_read_cache_lock:
-            self._task_list_cache.clear()
-            self._task_detail_cache.clear()
-        with self._scoring_cache_lock:
-            self._scoring_tiers_cache = None
-            self._cp_points_cache.clear()
-            self._cp_impact_totals_cache = None
+        if catalogue:
+            self._catalogue_epoch += 1
+            self._overview_cache = {}
+            with self._battle_topology_lock:
+                self._battle_topology_cache.clear()
+            with self._task_read_cache_lock:
+                self._task_list_cache.clear()
+                self._task_detail_cache.clear()
+                self._desks_cache = None
+                self._hidden_desk_slugs_cache = None
+            with self._active_hard_flags_lock:
+                self._active_hard_flags_cache = None
+            with self._scoring_cache_lock:
+                self._scoring_tiers_cache = None
+                self._cp_points_cache.clear()
+                self._cp_impact_totals_cache = None
+        else:
+            # Operational writes (submissions, jobs, CI progress/rejections, tokens, projects)
+            # do not modify desks, tasks, verified_proofs, hard flags, or battle topologies.
+            # Keep catalogue caches warm while refreshing live queue/overview/points caches.
+            proofs_entry = self._overview_cache.get("proofs")
+            self._overview_cache = {"proofs": proofs_entry} if proofs_entry is not None else {}
+            with self._scoring_cache_lock:
+                self._cp_points_cache.clear()
+                self._cp_impact_totals_cache = None
 
     def _pg_task_read_cache_enabled(self) -> bool:
         return (
             hasattr(getattr(self, "_conn", None), "pg")
             and getattr(self, "_tx_thread", None) != threading.get_ident()
         )
+
+    def get_cached_public_desks_json(
+        self,
+        builder: Callable[[], dict[str, Any]],
+    ) -> tuple[bytes, str]:
+        ttl = float(getattr(self, "_desks_cache_ttl_s", 0.0) or 0.0)
+        if ttl <= 0.0 or not self._pg_task_read_cache_enabled():
+            raw = json.dumps(builder(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return raw, '"' + hashlib.sha256(raw).hexdigest() + '"'
+
+        now = time.monotonic()
+        with self._task_read_cache_lock:
+            epoch = self._catalogue_epoch
+            entry = self._desks_cache
+            if entry is not None and entry[0] == epoch and now < entry[1]:
+                return entry[2], entry[3]
+
+        with self._desks_inflight_lock:
+            now = time.monotonic()
+            with self._task_read_cache_lock:
+                epoch = self._catalogue_epoch
+                entry = self._desks_cache
+                if entry is not None and entry[0] == epoch and now < entry[1]:
+                    return entry[2], entry[3]
+                start_epoch = epoch
+            raw = json.dumps(builder(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+            done = time.monotonic()
+            with self._task_read_cache_lock:
+                if self._catalogue_epoch == start_epoch:
+                    self._desks_cache = (start_epoch, done + ttl, raw, etag)
+            return raw, etag
 
     def get_cached_public_task_list_json(
         self,
@@ -260,7 +325,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
 
         now = time.monotonic()
         with self._task_read_cache_lock:
-            epoch = self._write_epoch
+            epoch = self._catalogue_epoch
             entry = self._task_list_cache.get(key)
             if entry is not None and entry[0] == epoch and now < entry[1]:
                 self._task_list_cache.move_to_end(key)
@@ -277,7 +342,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             with key_lock:
                 now = time.monotonic()
                 with self._task_read_cache_lock:
-                    epoch = self._write_epoch
+                    epoch = self._catalogue_epoch
                     entry = self._task_list_cache.get(key)
                     if entry is not None and entry[0] == epoch and now < entry[1]:
                         self._task_list_cache.move_to_end(key)
@@ -287,7 +352,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
                 done = time.monotonic()
                 with self._task_read_cache_lock:
-                    if self._write_epoch == start_epoch:
+                    if self._catalogue_epoch == start_epoch:
                         self._task_list_cache[key] = (start_epoch, done + ttl, raw, etag)
                         self._task_list_cache.move_to_end(key)
                         while len(self._task_list_cache) > TASK_LIST_CACHE_MAX:
@@ -316,7 +381,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         key = (task_id, point_bucket)
         now = time.monotonic()
         with self._task_read_cache_lock:
-            epoch = self._write_epoch
+            epoch = self._catalogue_epoch
             entry = self._task_detail_cache.get(key)
             if entry is not None and entry[0] == epoch and now < entry[1]:
                 self._task_detail_cache.move_to_end(key)
@@ -334,7 +399,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         if ttl > 0.0:
             done = time.monotonic()
             with self._task_read_cache_lock:
-                if self._write_epoch == start_epoch:
+                if self._catalogue_epoch == start_epoch:
                     self._task_detail_cache[key] = (
                         start_epoch,
                         done + ttl,
@@ -402,7 +467,13 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             db.close()
 
     @contextmanager
-    def _tx(self, *, after_commit=None, changed: Callable[[], bool] | None = None) -> Iterator[None]:
+    def _tx(
+        self,
+        *,
+        after_commit=None,
+        changed: Callable[[], bool] | None = None,
+        catalogue: bool | Callable[[], bool] = True,
+    ) -> Iterator[None]:
         """Explicit BEGIN IMMEDIATE write transaction with guaranteed ROLLBACK on error."""
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -418,7 +489,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             finally:
                 self._tx_thread = None
             if changed is None or changed():
-                self._invalidate_read_caches()
+                did_catalogue = catalogue() if callable(catalogue) else bool(catalogue)
+                self._invalidate_read_caches(catalogue=did_catalogue)
             if after_commit is not None:
                 after_commit()
             if self.three_db_lifecycle is not None:
@@ -454,9 +526,25 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
 
     def hidden_desk_slugs(self) -> set[str]:
         """Return desk slugs that must NOT appear on the public frontend (reserve or deleted)."""
+        ttl = float(getattr(self, "_desks_cache_ttl_s", 0.0) or 0.0)
+        use_cache = ttl > 0.0 and self._pg_task_read_cache_enabled()
+        start_epoch = 0
+        if use_cache:
+            now_mono = time.monotonic()
+            with self._task_read_cache_lock:
+                start_epoch = self._catalogue_epoch
+                entry = self._hidden_desk_slugs_cache
+                if entry is not None and entry[0] == start_epoch and now_mono < entry[1]:
+                    return set(entry[2])
         with self._directory_reader() as db:
             rows = db.execute("SELECT slug FROM desks WHERE visibility != 'public'").fetchall()
-        return {r["slug"] for r in rows}
+        slugs = frozenset(r["slug"] for r in rows)
+        if use_cache:
+            done_mono = time.monotonic()
+            with self._task_read_cache_lock:
+                if self._catalogue_epoch == start_epoch:
+                    self._hidden_desk_slugs_cache = (start_epoch, done_mono + ttl, slugs)
+        return set(slugs)
 
     def _has_desk_profiles_locked(self) -> bool:
         return _conn_has_desk_profiles(self._conn)
@@ -1110,7 +1198,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 written_files.append(dest)
 
             # Phase 3: short atomic write transaction re-verifying invariants before commit.
-            with self._tx():
+            with self._tx(catalogue=False):
                 row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
                 if not row:
                     raise StoreError("task_not_found", f"task {task_id!r} not found", status=404)
@@ -1486,7 +1574,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         return [dict(r) for r in rows]
 
     def cancel_submission(self, submission_id: str, *, actor: dict[str, Any]) -> dict[str, Any]:
-        with self._tx():
+        with self._tx(catalogue=False):
             row = self._conn.execute("SELECT actor_id, state FROM submissions WHERE id = ?", (submission_id,)).fetchone()
             if not row:
                 raise StoreError("submission_not_found", "submission not found", status=404)
@@ -1541,7 +1629,9 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         is_superseded = "superseded" in clean_reason.lower()
         target_stage = "superseded" if is_superseded else "cancelled"
         target_sub_state = "superseded" if is_superseded else "cancelled"
-        with self._tx():
+        cancelled_job_ids: list[str] = []
+        cancelled_v4_job_ids: list[str] = []
+        with self._tx(changed=lambda: bool(cancelled_job_ids), catalogue=False):
             rows = self._conn.execute(
                 """
                 SELECT id, target_id, ci_backend, state, ci_v4_dispatched_at
@@ -1553,8 +1643,6 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             ).fetchall()
             if not rows:
                 return {"cancelled_job_ids": [], "_cancelled_v4_job_ids": []}
-            cancelled_job_ids: list[str] = []
-            cancelled_v4_job_ids: list[str] = []
             sub_ids: set[str] = set()
             for r in rows:
                 cancelled_job_ids.append(r["id"])
@@ -2075,7 +2163,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             # in the same bundle are excluded as own_modules by direct_imports()).
             sub_dir = self.submissions_dir / submission_id
             sources = {rel: policy.safe_join(sub_dir, rel) for rel in files}
-            with self._tx():
+            with self._tx(catalogue=False):
                 return impact_score.settle(
                     self._conn, desk=desk, task_id=task_id,
                     statement_sha256=statement_sha256, proof_submission_id=submission_id,
@@ -2086,7 +2174,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         except Exception as exc:
             LOG.exception("Impact credit failed for task %s submission %s", task_id, submission_id)
             try:
-                with self._tx():
+                with self._tx(catalogue=False):
                     impact_score.record_settlement_error(
                         self._conn, desk=desk, task_id=task_id,
                         statement_sha256=statement_sha256, proof_submission_id=submission_id,
@@ -2351,7 +2439,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         if not ids:
             return {}
         now = int(time.time())
-        with self._tx():
+        with self._tx(catalogue=False):
             for job_id in ids:
                 self._conn.execute(
                     """
@@ -2372,7 +2460,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
 
     def record_ci_v4_dispatch_error(self, job_id: str, error: str) -> None:
         now = int(time.time())
-        with self._tx():
+        with self._tx(catalogue=False):
             # Compute the 5, 10, 20, 40, 60 second backoff against the same
             # row that is still eligible, even if a callback arrived first.
             self._conn.execute(
@@ -2404,7 +2492,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             ).fetchone()
         if has_waiting is None:
             return 0
-        with self._tx():
+        with self._tx(catalogue=False):
             cur = self._conn.execute(
                 """
                 UPDATE jobs
@@ -2423,7 +2511,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         now = int(time.time())
         post_commit_writes: list[tuple[Path, bytes | Path]] = []
         rebuild_index = False
-        with self._tx():
+        with self._tx(catalogue=False):
             job = self._conn.execute("SELECT * FROM jobs WHERE id = ? AND ci_backend = 'v4'", (job_id,)).fetchone()
             if not job or job["state"] not in ("queued", "running"):
                 return None
@@ -2592,7 +2680,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
 
     def prune_leck_observations(self) -> None:
         cutoff = int(time.time()) - LECK_RETENTION_SECONDS
-        with self._tx():
+        with self._tx(catalogue=False):
             if self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='leck_observation_events'").fetchone():
                 self._conn.execute("DELETE FROM leck_observation_events WHERE received_at < ?", (cutoff,))
                 with self._leck_bytes_lock:
@@ -2647,7 +2735,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         # Duplicates and unknown jobs are read-only. A fresh receipt still
         # counts as a write, even when the job is already terminal.
         recorded = False
-        with self._tx(changed=lambda: recorded):
+        catalogue_changed = False
+        with self._tx(changed=lambda: recorded, catalogue=lambda: catalogue_changed):
             dup = self._conn.execute("SELECT 1 FROM ci_v4_events WHERE event_id = ?", (event_id,)).fetchone()
             if dup:
                 return {"ok": True, "duplicate": True, "job_id": parent_job_id, "event_type": event_type}
@@ -2851,6 +2940,15 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     leck_evidence = (validate_observation(observation), attempt, event_id)
                 outcome, post_commit_writes, rebuild_index = self._complete_job_locked(
                     job, body=body, now=now, leck_evidence=leck_evidence,
+                )
+                catalogue_changed = bool(
+                    rebuild_index
+                    or outcome.get("verdict") == "accepted"
+                    or outcome.get("published_tasks")
+                    or outcome.get("children")
+                    or outcome.get("parent_id")
+                    or outcome.get("affected_parents")
+                    or (job["kind"] == "verify" and body.get("verdict") == "accepted")
                 )
                 if job["kind"] == "verify" and job["target_id"] and outcome.get("verdict") != "accepted":
                     prune_sub_id = str(job["target_id"])
@@ -3312,10 +3410,29 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             **counts,
         }
 
-    def _cached_counts(self, scope: str, load: Callable[[], dict[str, Any]], variant: tuple = ()) -> dict[str, Any]:
-        """Share committed counts for two seconds. Callers copy mutable values before returning."""
+    def _cached_counts(
+        self,
+        scope: str,
+        load: Callable[[], dict[str, Any]],
+        variant: tuple = (),
+        *,
+        catalogue_only: bool = False,
+        ttl_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Share committed counts across concurrent readers. Callers copy mutable values before returning."""
         if self._tx_thread == threading.get_ident():
             return load()  # Neither read nor publish cached data from inside a transaction.
+
+        token_fn = self._catalogue_change_token if catalogue_only else self._conn_change_token
+        ttl = (
+            float(ttl_s)
+            if ttl_s is not None
+            else (
+                VERIFIED_PROOF_COUNT_PG_TTL_S
+                if catalogue_only and hasattr(getattr(self, "_conn", None), "pg")
+                else 2.0
+            )
+        )
 
         def lookup(version):
             entry = self._overview_cache.get(scope)
@@ -3323,17 +3440,17 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 return entry[2]
             return None
 
-        cached = lookup((self._conn_change_token(), variant))
+        cached = lookup((token_fn(), variant))
         if cached is not None:
             return cached
         with self._overview_locks[scope]:
-            version = (self._conn_change_token(), variant)
+            version = (token_fn(), variant)
             cached = lookup(version)
             if cached is not None:
                 return cached
             result = load()
-            if self._conn_change_token() == version[0]:
-                self._overview_cache[scope] = (time.monotonic() + 2.0, version, result)
+            if token_fn() == version[0]:
+                self._overview_cache[scope] = (time.monotonic() + ttl, version, result)
             return result
 
     def overview(self, *, public_only: bool = False) -> dict[str, Any]:

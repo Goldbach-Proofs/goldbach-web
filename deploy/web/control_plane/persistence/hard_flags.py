@@ -109,12 +109,52 @@ class HardFlagMixin:
             out[str(row["task_id"])] = self.format_hard_flag_public(row, resolved=resolved)
         return out
 
+    def _cached_all_active_hard_flags(self) -> dict[str, dict[str, Any]] | None:
+        ttl = float(getattr(self, "_hard_flags_cache_ttl_s", 0.0) or 0.0)
+        lock = getattr(self, "_active_hard_flags_lock", None)
+        if ttl <= 0.0 or lock is None or not self._pg_task_read_cache_enabled():
+            return None
+        now_mono = time.monotonic()
+        with lock:
+            epoch = getattr(self, "_catalogue_epoch", getattr(self, "_write_epoch", 0))
+            entry = getattr(self, "_active_hard_flags_cache", None)
+            if entry is not None and entry[0] == epoch and now_mono < entry[1]:
+                return entry[2]
+            start_epoch = epoch
+        with self._read_core(short=True) as db:
+            if not _conn_has_hard_flag_tables(db):
+                return {}
+            rows = db.execute(
+                f"""
+                SELECT {', '.join('f.' + key for key in _task_reads.PUBLIC_FLAG_FIELDS)}, t.status AS task_status
+                FROM task_hard_flags f
+                LEFT JOIN tasks t ON t.id = f.task_id
+                WHERE f.status IN ('pending_review', 'approved')
+                """
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            resolved = row["task_status"] in ("proved", "refuted")
+            out[str(row["task_id"])] = self.format_hard_flag_public(row, resolved=resolved)
+        done_mono = time.monotonic()
+        with lock:
+            if getattr(self, "_catalogue_epoch", getattr(self, "_write_epoch", 0)) == start_epoch:
+                self._active_hard_flags_cache = (start_epoch, done_mono + ttl, out)
+        return out
+
     def active_hard_flags_for_desk(self, desk: str) -> dict[str, dict[str, Any]]:
+        cached = self._cached_all_active_hard_flags()
+        if cached is not None:
+            return {tid: dict(item) for tid, item in cached.items() if item.get("desk") == desk}
         return self._active_hard_flags_map(desk=desk)
 
     def active_hard_flag_for_task(self, task_id: str) -> dict[str, Any] | None:
         if not task_id:
             return None
+        cached = self._cached_all_active_hard_flags()
+        if cached is not None:
+            item = cached.get(task_id)
+            return dict(item) if item is not None else None
         return self._active_hard_flags_map(task_id=task_id).get(task_id)
 
     def _supersede_pending_hard_flags_locked(self, task_id: str, now: int) -> int:

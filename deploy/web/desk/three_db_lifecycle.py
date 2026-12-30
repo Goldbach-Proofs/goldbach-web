@@ -332,7 +332,12 @@ class Lifecycle:
         _paths(path.parent)
         with closing(_connect(path, bool(phase), spare_for=spare_for)) as db:
             if self._workspace is not None:
-                _require(self._identity(db) == self._workspace, "工作副本批次不匹配")
+                if hasattr(db, "pg"):
+                    # core_postgres._validate() already verified (schema, workspace_id)
+                    # against lifecycle_workspace on this checkout.
+                    _require(db.workspace == self._workspace, "工作副本批次不匹配")
+                else:
+                    _require(self._identity(db) == self._workspace, "工作副本批次不匹配")
             with db:
                 # A borrowed PostgreSQL reader must see the visibility check,
                 # reductions and their premises in the same committed snapshot.
@@ -507,17 +512,22 @@ class Lifecycle:
             return {(g,s): n for g,s,n in db.execute(sql + " GROUP BY l.gap,l.statement_sha256",args)}
 
     @staticmethod
-    def _display_info(db, task, now, catalogue):
+    def _display_info(db, task, now, catalogue, *, preloaded=None):
         """Check the served catalogue as well as the authoritative core snapshot."""
         desk, gap = task["desk"], task["gap"]
-        if not db.execute("SELECT 1 FROM goldbach_task_openings WHERE desk=? AND gap=?", (desk,gap)).fetchone():
+        has_opening = (
+            bool(preloaded["has_opening"])
+            if preloaded is not None
+            else db.execute("SELECT 1 FROM goldbach_task_openings WHERE desk=? AND gap=?", (desk, gap)).fetchone() is not None
+        )
+        if not has_opening:
             return dict(closed=True, gap_status="removed")
         if task["status"] != "open":
             return dict(closed=True, gap_status=task["status"])
         if catalogue is not None:
             item = catalogue.get(gap)
             if item is None:
-                row = db.execute("SELECT descriptor FROM cut_tasks WHERE desk=? AND id=?", (desk,gap)).fetchone()
+                row = db.execute("SELECT descriptor FROM cut_tasks WHERE desk=? AND id=?", (desk, gap)).fetchone()
                 if not row:
                     return dict(closed=True, gap_status="removed")
                 if __package__.startswith("deploy."):
@@ -548,21 +558,48 @@ class Lifecycle:
             """, (desk, gap, desk, desk))
             if not any(catalogue is None or row[0] in catalogue for row in roots):
                 return dict(closed=True, gap_status="cut_inactive")
-        alias = db.execute("SELECT target FROM goldbach_resolution_targets WHERE desk=? AND gap=?",
-                           (desk,gap)).fetchone()
-        target = alias[0] if alias else gap
+        if (
+            preloaded is not None
+            and preloaded["alias_target"] is None
+            and not preloaded["has_reverse_alias"]
+        ):
+            cutoff = preloaded["direct_reward_closes_at"]
+            if cutoff is None:
+                if preloaded["direct_assembled"]:
+                    return dict(closed=True, gap_status="proved")
+                if preloaded["direct_refuted"]:
+                    return dict(closed=True, gap_status="refuted")
+                if preloaded["direct_proved"]:
+                    return dict(closed=True, gap_status="proved")
+            return dict(
+                active_claims=preloaded["active_claims"],
+                pending_verifications=preloaded["pending_verifications"],
+                reward_closes_at=cutoff,
+                gap_status="open" if cutoff is None else "reward_window_open",
+            )
+        alias_target = (
+            preloaded["alias_target"]
+            if preloaded is not None
+            else (
+                (row := db.execute(
+                    "SELECT target FROM goldbach_resolution_targets WHERE desk=? AND gap=?", (desk, gap)
+                ).fetchone())
+                and row[0]
+            )
+        )
+        target = alias_target if alias_target else gap
         target_sha = task["statement_sha256"]
-        if alias:
-            binding = db.execute("SELECT statement_sha256 FROM lifecycle_tasks WHERE desk=? AND id=?", (desk,target)).fetchone()
+        if alias_target:
+            binding = db.execute("SELECT statement_sha256 FROM lifecycle_tasks WHERE desk=? AND id=?", (desk, target)).fetchone()
             if not binding:
                 return dict(closed=True, gap_status="removed")
             target_sha = binding[0]
         pool = db.execute("SELECT closes_at FROM reward_pools WHERE desk=? AND target=? AND version=?",
-                          (desk,target,target_sha)).fetchone()
+                          (desk, target, target_sha)).fetchone()
         cutoff = pool[0] if pool else None
         if cutoff is None:
             keys = [target] + [r[0] for r in db.execute(
-                "SELECT gap FROM goldbach_resolution_targets WHERE desk=? AND target=?", (desk,target))]
+                "SELECT gap FROM goldbach_resolution_targets WHERE desk=? AND target=?", (desk, target))]
             params = ",".join("?" for _ in keys)
             checks = (
                 ("proved", f"SELECT 1 FROM assembled_proofs WHERE desk=? AND gap IN ({params})"),
@@ -573,14 +610,101 @@ class Lifecycle:
                                AND coalesce(json_extract(CAST(body AS TEXT),'$.kind'),'prove')='prove'"""),
             )
             for status, sql in checks:
-                if db.execute(sql + " LIMIT 1", (desk,*keys)).fetchone():
+                if db.execute(sql + " LIMIT 1", (desk, *keys)).fetchone():
                     return dict(closed=True, gap_status=status)
-        active, pending = db.execute("""SELECT count(*)-count(submitted_at),count(submitted_at)
-            FROM goldbach_leases WHERE desk=? AND gap=? AND (expires_at>? OR
-            (reward_pool_id IS NOT NULL AND received_at IS NOT NULL)) AND released_at IS NULL
-            AND finished_at IS NULL""", (desk,gap,now)).fetchone()
+        if preloaded is not None:
+            active, pending = preloaded["active_claims"], preloaded["pending_verifications"]
+        else:
+            active, pending = db.execute("""SELECT count(*)-count(submitted_at),count(submitted_at)
+                FROM goldbach_leases WHERE desk=? AND gap=? AND (expires_at>? OR
+                (reward_pool_id IS NOT NULL AND received_at IS NOT NULL)) AND released_at IS NULL
+                AND finished_at IS NULL""", (desk, gap, now)).fetchone()
         return dict(active_claims=active, pending_verifications=pending, reward_closes_at=cutoff,
                     gap_status="open" if cutoff is None else "reward_window_open")
+
+    @staticmethod
+    def _display_core_snapshot(db, uid, handle, desk, gap, ts):
+        """Fetch ban, task, opening, resolution status and lease counts in one core query."""
+        return db.execute(
+            """
+            WITH active_ban AS (
+                SELECT reason, expires_at FROM actor_bans
+                WHERE (actor_key IN (?,?) OR github_uid=? OR handle=?)
+                  AND (expires_at IS NULL OR expires_at>?)
+                ORDER BY CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END DESC, created_at DESC
+                LIMIT 1
+            ),
+            target_task AS (
+                SELECT desk, id AS gap, statement_sha256, task_rev, status, closing_event, source,
+                       EXISTS(SELECT 1 FROM cut_tasks c WHERE c.desk=t.desk AND c.id=t.id) AS is_cut
+                FROM lifecycle_tasks t
+                WHERE desk=? AND id=? AND statement_sha256<>''
+                LIMIT 1
+            ),
+            alias_row AS (
+                SELECT target FROM goldbach_resolution_targets WHERE desk=? AND gap=? LIMIT 1
+            ),
+            direct_pool AS (
+                SELECT r.closes_at FROM reward_pools r JOIN target_task t
+                  ON r.desk=t.desk AND r.target=t.gap AND r.version=t.statement_sha256
+                LIMIT 1
+            ),
+            lease_counts AS (
+                SELECT count(*) - count(submitted_at) AS active_claims,
+                       count(submitted_at) AS pending_verifications
+                FROM goldbach_leases
+                WHERE desk=? AND gap=?
+                  AND (expires_at>? OR (reward_pool_id IS NOT NULL AND received_at IS NOT NULL))
+                  AND released_at IS NULL AND finished_at IS NULL
+            )
+            SELECT
+                EXISTS(SELECT 1 FROM active_ban) AS has_ban,
+                (SELECT reason FROM active_ban) AS ban_reason,
+                (SELECT expires_at FROM active_ban) AS ban_expires_at,
+                t.desk, t.gap, t.statement_sha256, t.task_rev, t.status, t.closing_event, t.source, t.is_cut,
+                EXISTS(SELECT 1 FROM goldbach_task_openings o WHERE o.desk=? AND o.gap=?) AS has_opening,
+                (SELECT target FROM alias_row) AS alias_target,
+                EXISTS(SELECT 1 FROM goldbach_resolution_targets r WHERE r.desk=? AND r.target=?) AS has_reverse_alias,
+                (SELECT closes_at FROM direct_pool) AS direct_reward_closes_at,
+                CASE WHEN t.status = 'open'
+                      AND NOT EXISTS(SELECT 1 FROM alias_row)
+                      AND NOT EXISTS(SELECT 1 FROM goldbach_resolution_targets r WHERE r.desk=? AND r.target=?)
+                      AND (SELECT closes_at FROM direct_pool) IS NULL
+                      AND EXISTS(SELECT 1 FROM assembled_proofs WHERE desk=? AND gap=?)
+                     THEN 1 ELSE 0 END AS direct_assembled,
+                CASE WHEN t.status = 'open'
+                      AND NOT EXISTS(SELECT 1 FROM alias_row)
+                      AND NOT EXISTS(SELECT 1 FROM goldbach_resolution_targets r WHERE r.desk=? AND r.target=?)
+                      AND (SELECT closes_at FROM direct_pool) IS NULL
+                      AND EXISTS(SELECT 1 FROM goldbach_leases WHERE desk=? AND gap=? AND kind='refute' AND verdict='ACCEPTED')
+                     THEN 1 ELSE 0 END AS direct_refuted,
+                CASE WHEN t.status = 'open'
+                      AND NOT EXISTS(SELECT 1 FROM alias_row)
+                      AND NOT EXISTS(SELECT 1 FROM goldbach_resolution_targets r WHERE r.desk=? AND r.target=?)
+                      AND (SELECT closes_at FROM direct_pool) IS NULL
+                      AND EXISTS(SELECT 1 FROM verdicts WHERE desk=?
+                                 AND json_extract(CAST(body AS TEXT),'$.lemma_id')=?
+                                 AND json_extract(CAST(body AS TEXT),'$.verdict')='ACCEPTED'
+                                 AND coalesce(json_extract(CAST(body AS TEXT),'$.kind'),'prove')='prove')
+                     THEN 1 ELSE 0 END AS direct_proved,
+                lc.active_claims,
+                lc.pending_verifications
+            FROM (SELECT 1 AS _one) AS _seed
+            LEFT JOIN target_task t ON TRUE
+            CROSS JOIN lease_counts lc
+            """,
+            (
+                f"uid:{uid}", f"handle:{handle}", uid, handle, ts,
+                desk, gap,
+                desk, gap,
+                desk, gap, ts,
+                desk, gap,
+                desk, gap,
+                desk, gap, desk, gap,
+                desk, gap, desk, gap,
+                desk, gap, desk, gap,
+            ),
+        ).fetchone()
 
     def display(self, action, *, uid, handle, desk, gap=None, lease_id=None, now=None, ticket=None,
                 catalogue=None):
@@ -624,24 +748,29 @@ class Lifecycle:
 
         with self._db(self.core_path) as db:
             ts = _now(now)
-            ban_row = db.execute("""SELECT reason, expires_at FROM actor_bans WHERE
-                (actor_key IN (?,?) OR github_uid=? OR handle=?) AND (expires_at IS NULL OR expires_at>?)
-                ORDER BY CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END DESC, created_at DESC LIMIT 1""",
-                (f"uid:{uid}",f"handle:{handle}",uid,handle,ts)).fetchone()
-            if ban_row:
+            snap = self._display_core_snapshot(db, uid, handle, desk, gap, ts)
+            if snap["has_ban"]:
                 return 403, {
                     "error": "account_banned",
-                    "reason": ban_row["reason"] or "",
-                    "expires_at": ban_row["expires_at"],
-                    "permanent": ban_row["expires_at"] is None,
+                    "reason": snap["ban_reason"] or "",
+                    "expires_at": snap["ban_expires_at"],
+                    "permanent": snap["ban_expires_at"] is None,
                 }
-            try:
-                task = self._task(db,desk,gap)
-            except LifecycleError:
+            if snap["desk"] is None:
                 return error(404, "unknown_gap")
+            task = {
+                "desk": snap["desk"],
+                "gap": snap["gap"],
+                "statement_sha256": snap["statement_sha256"],
+                "task_rev": snap["task_rev"],
+                "status": snap["status"],
+                "closing_event": snap["closing_event"],
+                "source": snap["source"],
+                "is_cut": snap["is_cut"],
+            }
             if ticket is not None and task != ticket:
                 return error(409, "stale_task_version")
-            info = self._display_info(db,task,ts,catalogue)
+            info = self._display_info(db, task, ts, catalogue, preloaded=snap)
         sha, rev = task["statement_sha256"], task["task_rev"]
         if info.get("closed"):
             return closed(info["gap_status"])
