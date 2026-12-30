@@ -132,6 +132,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self.proofs_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.RLock()
+        self._fence_sync_lock = threading.Lock()
         self._tx_thread: int | None = None
         self._overview_locks = {scope: threading.Lock() for scope in ("public", "operator", "proofs")}
         self.stage_desk_visibility = None
@@ -471,6 +472,15 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         finally:
             db.close()
 
+    def _sync_task_fences_unlocked(self, entries) -> None:
+        lifecycle = self.three_db_lifecycle
+        if lifecycle is None:
+            return
+        from . import three_db
+
+        with self._fence_sync_lock:
+            three_db.sync_task_fences(None, lifecycle, entries=entries)
+
     @contextmanager
     def _tx(
         self,
@@ -481,6 +491,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         points: bool | Callable[[], bool] = False,
     ) -> Iterator[None]:
         """Explicit BEGIN IMMEDIATE write transaction with guaranteed ROLLBACK on error."""
+        pending_fences = None
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             self._tx_thread = threading.get_ident()
@@ -494,19 +505,22 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 raise
             finally:
                 self._tx_thread = None
+            did_catalogue = catalogue() if callable(catalogue) else bool(catalogue)
             if changed is None or changed():
-                did_catalogue = catalogue() if callable(catalogue) else bool(catalogue)
                 did_points = points() if callable(points) else bool(points)
                 self._invalidate_read_caches(catalogue=did_catalogue, points=did_points)
             if after_commit is not None:
                 after_commit()
             if self.three_db_lifecycle is not None:
-                from .three_db import sync_task_fences
-                sync_task_fences(self._conn, self.three_db_lifecycle)
+                from . import three_db
+                pending_fences = three_db.pending_task_fence_entries(self._conn)
+        if pending_fences is not None:
+            self._sync_task_fences_unlocked(pending_fences)
 
     def close(self) -> None:
-        with self._lock:
-            self._conn.close()
+        with self._fence_sync_lock:
+            with self._lock:
+                self._conn.close()
 
     def _audit_locked(self, action: str, actor_handle: str, target: str, detail: Any = None) -> None:
         self._conn.execute(
@@ -2663,7 +2677,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
 
         # Only the audit stream changes. Rebuilding scoring, task and queue
         # caches for every Leck call makes unrelated readers compete with CI.
-        with self._tx(changed=lambda: False):
+        with self._tx(changed=lambda: False, catalogue=False):
             job = self._conn.execute("SELECT kind, target_id FROM jobs WHERE id=?", (job_id,)).fetchone()
             if not job or job["kind"] != "verify" or not job["target_id"]:
                 raise StoreError("unknown_job", "unknown Leck observation job", status=404)

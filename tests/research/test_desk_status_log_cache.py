@@ -38,7 +38,7 @@ class DeskStatusLogCacheTests(unittest.TestCase):
         self.assertEqual(first.get("ci_log"), "hello")
         self.assertEqual(second.get("ci_log"), "hello")
         self.assertEqual(self.fetch.call_count, 1)
-        self.now[0] += 3.1
+        self.now[0] += router.ControlPlane._CI_LOG_SUCCESS_CACHE_S + 0.1
         self.call()
         self.assertEqual(self.fetch.call_count, 2)
 
@@ -219,7 +219,7 @@ class DeskStatusLogCacheTests(unittest.TestCase):
                 self.call()
             self.assertLessEqual(len(self.cp._ci_log_cache), 4)
             # Expired entries are purged on overflow using real TTL, not 5x TTL.
-            self.now[0] += 4.0
+            self.now[0] += router.ControlPlane._CI_LOG_SUCCESS_CACHE_S + 1.0
             self.store.get_ci_v4_job_for_desk_submission.return_value = {
                 "id": "job-fresh", "state": "running", "stage": "compiling", "ci_v4_dispatched_at": 1,
             }

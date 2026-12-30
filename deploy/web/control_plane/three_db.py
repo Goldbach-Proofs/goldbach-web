@@ -327,12 +327,18 @@ def connect_store(service):
         raise
 
 
-def sync_task_fences(db, service):
-    """Deliver ordered task changes after releasing the core writer. Replay on startup."""
+def pending_task_fence_entries(db):
+    """Fetch pending platform.task.v1 outbox rows using the partial pending index."""
     # seq is an integer primary key. ORDER BY +seq keeps its order but lets
     # SQLite sort the pending index instead of scanning all historical rows.
-    entries = db.execute("""SELECT event_id,payload_json FROM core_outbox
+    return db.execute("""SELECT event_id,payload_json FROM core_outbox
         WHERE kind=? AND processed_at IS NULL ORDER BY +seq""", (TASK_EVENT,)).fetchall()
+
+
+def sync_task_fences(db, service, *, entries=None):
+    """Deliver ordered task changes after releasing the core writer. Replay on startup."""
+    if entries is None:
+        entries = pending_task_fence_entries(db)
     if not entries:
         return
     now = int(time.time())
