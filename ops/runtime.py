@@ -532,7 +532,7 @@ def _load_site(snapshot, work):
 
 
 class Server(ThreadingHTTPServer):
-    request_queue_size=128
+    request_queue_size=512
     def finish_request(self,request,address):
         request.settimeout(30)
         request_handler()(request,address,self)

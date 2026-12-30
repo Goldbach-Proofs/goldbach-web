@@ -28,7 +28,7 @@ _OVERLOAD_RESPONSE = (
 
 class Gateway(socketserver.UnixStreamServer):
     daemon_threads = True
-    request_queue_size = 128
+    request_queue_size = 512
 
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, *, max_workers=None, max_queued=None):
         workers = max_workers or int(os.getenv("GOLDBACH_MAX_WORKERS", "64"))
