@@ -294,6 +294,7 @@ class TaskMixin:
         can_view_deleted: bool = False,
         limit: int = 50,
         offset: int = 0,
+        use_ranked_cache: bool = False,
     ) -> dict[str, Any]:
         limit = max(1, min(200, int(limit)))
         offset = max(0, int(offset))
@@ -333,7 +334,8 @@ class TaskMixin:
         now = int(time.time())
         open_only = status == "open"
         if (
-            vis == "public"
+            use_ranked_cache
+            and vis == "public"
             and not query
             and callable(getattr(type(self), "get_cached_public_ranked_task_ids", None))
             and self._pg_task_read_cache_enabled()

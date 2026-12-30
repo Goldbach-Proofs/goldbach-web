@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import tempfile
 import threading
 import time
@@ -11,7 +12,20 @@ from unittest import mock
 
 from deploy.web import core_postgres
 from deploy.web.control_plane import _task_reads, store as store_mod
+from deploy.web.control_plane.router import ControlPlane
+from deploy.web.control_plane.routes import tasks as task_routes
+from deploy.web.control_plane.routes.request import Request
 from deploy.web.control_plane.store import PlatformStore
+
+
+class _CaptureHandler:
+    def __init__(self, headers=None, body=b"{}"):
+        self.headers = dict(headers or {})
+        self.body = body
+        self.replies: list[tuple[int, bytes, str, dict]] = []
+
+    def reply(self, status, body, content_type="application/json", **kwargs):
+        self.replies.append((status, body, content_type, kwargs))
 
 
 class Batch7PostgresTaskReadsSqlTests(unittest.TestCase):
@@ -147,9 +161,25 @@ class Batch7RankedIdsPaginationCacheTests(unittest.TestCase):
                     mock.patch.object(store_mod, "TASK_RANKED_IDS_PREFIX_LIMIT", 5),
                     mock.patch.object(_task_reads, "ranked_ids", side_effect=counting_ranked),
                 ):
-                    # First shallow page fetches prefix of 5.
-                    p1 = store.list_tasks(
+                    # Default store.list_tasks() (use_ranked_cache=False) stays strict/uncached
+                    # and passes the exact requested limit to ranked_ids.
+                    strict = store.list_tasks(
                         desk="goldbach", status="all", sort="newest", summary=True, limit=2, offset=0
+                    )
+                    self.assertEqual(strict["total"], 12)
+                    self.assertEqual(len(strict["tasks"]), 2)
+                    self.assertEqual(seen_limits, [2])
+                    seen_limits.clear()
+
+                    # First shallow page with use_ranked_cache=True fetches prefix of 5.
+                    p1 = store.list_tasks(
+                        desk="goldbach",
+                        status="all",
+                        sort="newest",
+                        summary=True,
+                        limit=2,
+                        offset=0,
+                        use_ranked_cache=True,
                     )
                     self.assertEqual(p1["total"], 12)
                     self.assertEqual(len(p1["tasks"]), 2)
@@ -157,7 +187,13 @@ class Batch7RankedIdsPaginationCacheTests(unittest.TestCase):
 
                     # Different offset, limit, and summary=False within prefix reuse cache (0 SQL rank).
                     p2 = store.list_tasks(
-                        desk="goldbach", status="all", sort="newest", summary=False, limit=3, offset=2
+                        desk="goldbach",
+                        status="all",
+                        sort="newest",
+                        summary=False,
+                        limit=3,
+                        offset=2,
+                        use_ranked_cache=True,
                     )
                     self.assertEqual(p2["total"], 12)
                     self.assertEqual(len(p2["tasks"]), 3)
@@ -168,7 +204,13 @@ class Batch7RankedIdsPaginationCacheTests(unittest.TestCase):
 
                     # Deep page beyond prefix triggers ONE full-IDs load (limit=None).
                     p3 = store.list_tasks(
-                        desk="goldbach", status="all", sort="newest", summary=True, limit=3, offset=6
+                        desk="goldbach",
+                        status="all",
+                        sort="newest",
+                        summary=True,
+                        limit=3,
+                        offset=6,
+                        use_ranked_cache=True,
                     )
                     self.assertEqual(p3["total"], 12)
                     self.assertEqual(len(p3["tasks"]), 3)
@@ -176,10 +218,22 @@ class Batch7RankedIdsPaginationCacheTests(unittest.TestCase):
 
                     # Remaining pages and past-end offset all hit cached full tuple.
                     p4 = store.list_tasks(
-                        desk="goldbach", status="all", sort="newest", summary=True, limit=3, offset=9
+                        desk="goldbach",
+                        status="all",
+                        sort="newest",
+                        summary=True,
+                        limit=3,
+                        offset=9,
+                        use_ranked_cache=True,
                     )
                     p5 = store.list_tasks(
-                        desk="goldbach", status="all", sort="newest", summary=True, limit=3, offset=12
+                        desk="goldbach",
+                        status="all",
+                        sort="newest",
+                        summary=True,
+                        limit=3,
+                        offset=12,
+                        use_ranked_cache=True,
                     )
                     self.assertEqual(len(p4["tasks"]), 3)
                     self.assertEqual(p5["tasks"], [])
@@ -188,14 +242,27 @@ class Batch7RankedIdsPaginationCacheTests(unittest.TestCase):
                     # Operational write (catalogue=False) must NOT invalidate ranked IDs cache.
                     store._invalidate_read_caches(catalogue=False)
                     p4_again = store.list_tasks(
-                        desk="goldbach", status="all", sort="newest", summary=True, limit=3, offset=9
+                        desk="goldbach",
+                        status="all",
+                        sort="newest",
+                        summary=True,
+                        limit=3,
+                        offset=9,
+                        use_ranked_cache=True,
                     )
                     self.assertEqual([t["id"] for t in p4_again["tasks"]], [t["id"] for t in p4["tasks"]])
                     self.assertEqual(seen_limits, [5, None])
 
                     # Search queries and reserve visibility must bypass public ranked IDs cache.
                     store.list_tasks(
-                        desk="goldbach", status="all", sort="newest", summary=True, query="b7-01", limit=5, offset=0
+                        desk="goldbach",
+                        status="all",
+                        sort="newest",
+                        summary=True,
+                        query="b7-01",
+                        limit=5,
+                        offset=0,
+                        use_ranked_cache=True,
                     )
                     store.list_tasks(
                         desk="goldbach",
@@ -206,22 +273,84 @@ class Batch7RankedIdsPaginationCacheTests(unittest.TestCase):
                         can_view_reserve=True,
                         limit=5,
                         offset=0,
+                        use_ranked_cache=True,
                     )
                     self.assertEqual(seen_limits, [5, None, 5, 5])
 
                     # Catalogue invalidation clears ranked IDs cache immediately.
                     store._invalidate_read_caches(catalogue=True)
                     store.list_tasks(
-                        desk="goldbach", status="all", sort="newest", summary=True, limit=2, offset=0
+                        desk="goldbach",
+                        status="all",
+                        sort="newest",
+                        summary=True,
+                        limit=2,
+                        offset=0,
+                        use_ranked_cache=True,
                     )
                     self.assertEqual(seen_limits, [5, None, 5, 5, 5])
 
                     # set_ci_closing clears ranked IDs cache immediately.
                     store.set_ci_closing({"L-goldbach-b7-00": "sha-00"})
                     store.list_tasks(
-                        desk="goldbach", status="open", sort="newest", summary=True, limit=2, offset=0
+                        desk="goldbach",
+                        status="open",
+                        sort="newest",
+                        summary=True,
+                        limit=2,
+                        offset=0,
+                        use_ranked_cache=True,
                     )
                     self.assertEqual(seen_limits, [5, None, 5, 5, 5, 5])
+            finally:
+                store.close()
+
+    def test_public_http_route_list_tasks_reuses_ranked_ids_cache_across_offsets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = self._seed_store(Path(folder), count=12)
+            try:
+                plane = ControlPlane(store, public_origin="https://example.test", start_ci_v4_dispatcher=False)
+                plane._authenticate_task_reader = lambda _h: {"scopes": []}
+                store._pg_task_read_cache_enabled = lambda: True
+                orig_ranked = _task_reads.ranked_ids
+                seen_limits: list[int | None] = []
+
+                def counting_ranked(*args, **kwargs):
+                    seen_limits.append(kwargs.get("limit"))
+                    return orig_ranked(*args, **kwargs)
+
+                def call_route(offset: int, limit: int = 2) -> dict:
+                    h = _CaptureHandler()
+                    task_routes.list_tasks(
+                        Request(
+                            plane=plane,
+                            handler=h,
+                            method="GET",
+                            path="/api/v1/tasks",
+                            query={
+                                "desk": ["goldbach"],
+                                "status": ["all"],
+                                "sort": ["newest"],
+                                "summary": ["1"],
+                                "limit": [str(limit)],
+                                "offset": [str(offset)],
+                            },
+                        )
+                    )
+                    self.assertEqual(h.replies[0][0], 200)
+                    return json.loads(h.replies[0][1].decode("utf-8"))
+
+                with (
+                    mock.patch.object(store_mod, "TASK_RANKED_IDS_PREFIX_LIMIT", 5),
+                    mock.patch.object(_task_reads, "ranked_ids", side_effect=counting_ranked),
+                ):
+                    p0 = call_route(0, 2)
+                    p2 = call_route(2, 3)
+                    p6 = call_route(6, 3)
+                    p9 = call_route(9, 3)
+                    self.assertEqual(p0["total"], 12)
+                    self.assertEqual([len(p["tasks"]) for p in (p0, p2, p6, p9)], [2, 3, 3, 3])
+                    self.assertEqual(seen_limits, [5, None])
             finally:
                 store.close()
 
@@ -251,7 +380,13 @@ class Batch7RankedIdsPaginationCacheTests(unittest.TestCase):
 
                 def fetch_page(off: int):
                     out = store.list_tasks(
-                        desk="goldbach", status="all", sort="newest", summary=True, limit=2, offset=off
+                        desk="goldbach",
+                        status="all",
+                        sort="newest",
+                        summary=True,
+                        limit=2,
+                        offset=off,
+                        use_ranked_cache=True,
                     )
                     with res_lock:
                         results.append(out)
