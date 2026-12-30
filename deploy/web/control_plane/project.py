@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import re
 
-from ..projects import CI_LIMITS, GUIDES, roadmap_text, task_view, reward_guide, project_mission
+from ..projects import (
+    CI_LIMITS, GUIDES, project_mission, project_reuse_guide, reward_guide, roadmap_text, task_view,
+)
 from .errors import StoreError
 from .. import project_rewards as rewards, project_claims as claims
 
@@ -212,7 +214,7 @@ class Project:
                                     for t in tasks if t["state"] == "done"],
                       instructions={lang: "\n".join(filter(None, [
                                               project_mission(self.slug, lang) if self.config["phase"] == "active" else "",
-                                              roadmap_text(self.slug, lang), reward_guide(lang),
+                                              project_reuse_guide(lang), roadmap_text(self.slug, lang), reward_guide(lang),
                                               *(role+" · "+pair[i] for role, pair in GUIDES.items())]))
                                     for i, lang in enumerate(("zh", "en"))},
                       actions=actions, action=actions[0], papers=self.config["papers"], ci_limits=CI_LIMITS,
