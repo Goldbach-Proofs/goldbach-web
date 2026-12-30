@@ -762,6 +762,9 @@ class RankingsAntiStampedeAndRefreshCatchUpTests(unittest.TestCase):
 
     def test_trigger_background_refresh_catches_up_after_mid_build_soft_verdict(self):
         cache = BoardCache()
+        # Exercise the real cooldown without racing its 3s production minimum
+        # against this test's 3s deadline for the second build.
+        cache.refresh_coalesce_s = cache.refresh_coalesce_max_s = 0.05
 
         class _Desk:
             slug = "goldbach"
