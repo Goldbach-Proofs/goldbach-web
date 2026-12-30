@@ -170,6 +170,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._rating_board = RatingBoard()
         self._write_epoch: int = 0
         self._catalogue_epoch: int = 0
+        self._points_epoch: int = 0
         # isolation_level=None => autocommit mode so every transaction is explicitly BEGIN IMMEDIATE / COMMIT / ROLLBACK
         if self.three_db_lifecycle is not None:
             from .three_db import connect_store
@@ -246,11 +247,12 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             changes = -1
         return (self._catalogue_epoch, changes)
 
-    def _invalidate_read_caches(self, *, catalogue: bool = True) -> None:
+    def _invalidate_read_caches(self, *, catalogue: bool = True, points: bool = False) -> None:
         self._write_epoch += 1
         self._pending_counts_cache = None
         if catalogue:
             self._catalogue_epoch += 1
+            self._points_epoch += 1
             self._overview_cache = {}
             with self._battle_topology_lock:
                 self._battle_topology_cache.clear()
@@ -267,13 +269,16 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 self._cp_impact_totals_cache = None
         else:
             # Operational writes (submissions, jobs, CI progress/rejections, tokens, projects)
-            # do not modify desks, tasks, verified_proofs, hard flags, or battle topologies.
-            # Keep catalogue caches warm while refreshing live queue/overview/points caches.
+            # do not modify desks, tasks, verified_proofs, hard flags, battle topologies, or
+            # accepted contributor points. Keep catalogue and points caches warm unless a
+            # points-mutating write (e.g. post-commit impact settlement) explicitly sets points=True.
             proofs_entry = self._overview_cache.get("proofs")
             self._overview_cache = {"proofs": proofs_entry} if proofs_entry is not None else {}
-            with self._scoring_cache_lock:
-                self._cp_points_cache.clear()
-                self._cp_impact_totals_cache = None
+            if points:
+                self._points_epoch += 1
+                with self._scoring_cache_lock:
+                    self._cp_points_cache.clear()
+                    self._cp_impact_totals_cache = None
 
     def _pg_task_read_cache_enabled(self) -> bool:
         return (
@@ -473,6 +478,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         after_commit=None,
         changed: Callable[[], bool] | None = None,
         catalogue: bool | Callable[[], bool] = True,
+        points: bool | Callable[[], bool] = False,
     ) -> Iterator[None]:
         """Explicit BEGIN IMMEDIATE write transaction with guaranteed ROLLBACK on error."""
         with self._lock:
@@ -490,7 +496,8 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                 self._tx_thread = None
             if changed is None or changed():
                 did_catalogue = catalogue() if callable(catalogue) else bool(catalogue)
-                self._invalidate_read_caches(catalogue=did_catalogue)
+                did_points = points() if callable(points) else bool(points)
+                self._invalidate_read_caches(catalogue=did_catalogue, points=did_points)
             if after_commit is not None:
                 after_commit()
             if self.three_db_lifecycle is not None:
@@ -2163,7 +2170,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             # in the same bundle are excluded as own_modules by direct_imports()).
             sub_dir = self.submissions_dir / submission_id
             sources = {rel: policy.safe_join(sub_dir, rel) for rel in files}
-            with self._tx(catalogue=False):
+            with self._tx(catalogue=False, points=True):
                 return impact_score.settle(
                     self._conn, desk=desk, task_id=task_id,
                     statement_sha256=statement_sha256, proof_submission_id=submission_id,
@@ -3367,18 +3374,18 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     imp_cached = self._cp_impact_totals_cache
                     if imp_cached is not None and now_mono < imp_cached[0]:
                         impact_totals = imp_cached[1]
-                start_epoch = self._write_epoch
+                start_points_epoch = self._points_epoch
                 with self._read_core(short=True) as db:
                     if impact_totals is None:
                         impact_totals = impact_score.handle_totals(db, int(time.time()))
                         done_mono = time.monotonic()
                         with self._scoring_cache_lock:
-                            if self._write_epoch == start_epoch:
+                            if self._points_epoch == start_points_epoch:
                                 self._cp_impact_totals_cache = (done_mono + ttl, impact_totals)
                     cp_pts = self._cp_contributor_points_on_conn(db, norm, impact_totals=impact_totals)
                 done_mono = time.monotonic()
                 with self._scoring_cache_lock:
-                    if self._write_epoch == start_epoch:
+                    if self._points_epoch == start_points_epoch:
                         if len(self._cp_points_cache) >= 4096:
                             self._cp_points_cache.clear()
                         self._cp_points_cache[norm] = (done_mono + ttl, cp_pts)

@@ -67,7 +67,10 @@ class Request:
         self.plane._send_json(self.handler, status, payload)
 
     def require_auth(self, scope: str | None = None) -> dict[str, Any]:
-        return self.store.authenticate_token(self.plane._bearer_token(self.handler), required_scope=scope)
+        token = self.plane._bearer_token(self.handler)
+        if self.method in ("GET", "HEAD") and hasattr(self.store, "authenticate_token_read_only"):
+            return self.store.authenticate_token_read_only(token, required_scope=scope)
+        return self.store.authenticate_token(token, required_scope=scope)
 
     def require_token_manager(self) -> dict[str, Any]:
         scope = "super_admin" if self.store.has_active_super_admin() else "admin"
