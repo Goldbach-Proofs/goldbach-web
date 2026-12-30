@@ -462,6 +462,7 @@ class ProjectTest(unittest.TestCase):
         from deploy.web.control_plane.project_bridge import record_review
         self.roles()
         p = self.p
+        p.join(4, "Other")  # The historical approval at t=105 needs a valid membership.
         p.register(5, "a"*40, 1, self.path, self.spec)
         p.now += LEASE + 1
         self.assertEqual(p.join(4, "Other")["roles"], self.cfg["roles"])

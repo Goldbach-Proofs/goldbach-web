@@ -128,11 +128,24 @@ class Project:
         # Old leases may still contain a fixed role and contributor directory.
         return dict(uid=uid, handle=m["handle"], joined=m["joined"], expires=m["expires"], roles=list(GUIDES))
 
+    def review_member(self, uid, submitted):
+        """Check the lease at GitHub submission time, independent of polling delay."""
+        member = self.get("member", uid)
+        if not member:
+            return False
+        if submitted >= member["joined"]:
+            return submitted < member["expires"]
+        return any(start <= submitted < end for start, end in self.get("review_windows", uid) or ())
+
     def join(self, uid, handle):
         old = self.get("member", uid)
         if old and old["expires"] > self.now:
             return self.member(uid)
         require(type(uid) is int and uid > 0 and re.fullmatch(r"[A-Za-z0-9-]{1,39}", handle), "github_required")
+        if old:
+            windows = self.get("review_windows", uid) or []
+            windows.append([old["joined"], old["expires"]])
+            self.save("review_windows", uid, windows)
         self.extend_claim(uid, self.now + LEASE)
         return self.save("member", uid, dict(uid=uid, handle=handle, roles=list(GUIDES),
                                              joined=self.now, expires=self.now + LEASE))
@@ -334,7 +347,10 @@ class Project:
         p = self.get("pr", number)
         require(p and p["sha"] == sha and p["state"] in ("review", "changes", "ci", "verified"), "stale_revision")
         require(uid != p["author"], "self_review")
-        self.member(uid)
+        if submitted:
+            require(submitted >= p["registered"] and self.review_member(uid, submitted), "join_required")
+        else:
+            self.member(uid)
         require(decision in ("approve", "changes") and isinstance(evidence, str) and evidence.strip())
         p.setdefault("review_stop", min(self.now, submitted) if submitted else self.now)
         p["reviews"][str(uid)] = dict(decision=decision, evidence=evidence)
