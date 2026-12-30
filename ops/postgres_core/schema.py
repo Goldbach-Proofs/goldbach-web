@@ -135,6 +135,27 @@ def submissions_active_index_ddl():
     return sqlite_schema._sections()["submissions-active-state"].strip().rstrip(";")
 
 
+def batch4_perf_index_ddls():
+    return {
+        "idx_submissions_accepted_lower_handle": (
+            "CREATE INDEX IF NOT EXISTS idx_submissions_accepted_lower_handle "
+            "ON submissions(lower(handle)) WHERE state = 'accepted'"
+        ),
+        "idx_submissions_created_id": (
+            "CREATE INDEX IF NOT EXISTS idx_submissions_created_id "
+            "ON submissions(created_at DESC, id DESC)"
+        ),
+        "idx_task_hard_flags_approved_lower_flagger": (
+            "CREATE INDEX IF NOT EXISTS idx_task_hard_flags_approved_lower_flagger "
+            "ON task_hard_flags(lower(flagger_handle)) WHERE status = 'approved' AND points_awarded > 0"
+        ),
+        "goldbach_leases_direct_uid_time": (
+            "CREATE INDEX IF NOT EXISTS goldbach_leases_direct_uid_time "
+            "ON goldbach_leases(desk, github_uid, claimed_at DESC) WHERE direct_submission = 1"
+        ),
+    }
+
+
 def proofmesh_layout():
     with closing(sqlite3.connect(':memory:')) as db:
         sqlite_schema.create_proofmesh(db)
@@ -162,6 +183,7 @@ def read_schema(db):
         | sqlite_schema.PROOFMESH_OBJECTS
         | sqlite_schema.LECK_OBSERVATION_OBJECTS
         | sqlite_schema.SUBMISSIONS_ACTIVE_INDEX_OBJECTS
+        | sqlite_schema.BATCH4_PERF_INDEX_OBJECTS
     )
     historical = {kind: {name: ddl for name, ddl in objects.items()
                          if (kind, name) not in optional_objects}
@@ -175,6 +197,7 @@ def read_schema(db):
         sqlite_schema.validate_proofmesh(db)
         sqlite_schema.validate_leck_observation(db)
         sqlite_schema.validate_submissions_active_index(db)
+        sqlite_schema.validate_batch4_perf_indexes(db)
     except ValueError as exc:
         raise ValueError(f"Unsupported Goldbach schema {signature}") from exc
     if (schema_signature(historical) not in SCHEMA_SIGNATURES

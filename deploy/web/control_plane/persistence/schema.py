@@ -152,6 +152,11 @@ CREATE INDEX IF NOT EXISTS idx_submissions_actor ON submissions(actor_id, create
 CREATE INDEX IF NOT EXISTS idx_submissions_active_state
     ON submissions(state, desk, task_id)
     WHERE state IN ('queued', 'running');
+CREATE INDEX IF NOT EXISTS idx_submissions_accepted_lower_handle
+    ON submissions(lower(handle))
+    WHERE state = 'accepted';
+CREATE INDEX IF NOT EXISTS idx_submissions_created_id
+    ON submissions(created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS jobs (
     id                    TEXT PRIMARY KEY,
@@ -285,6 +290,9 @@ CREATE INDEX IF NOT EXISTS idx_task_hard_flags_desk_status
     ON task_hard_flags(desk, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_task_hard_flags_flagger_status
     ON task_hard_flags(flagger_identity, status);
+CREATE INDEX IF NOT EXISTS idx_task_hard_flags_approved_lower_flagger
+    ON task_hard_flags(lower(flagger_handle))
+    WHERE status = 'approved' AND points_awarded > 0;
 
 CREATE TABLE IF NOT EXISTS actor_hard_flag_permissions (
     identity_key        TEXT PRIMARY KEY,
@@ -527,6 +535,24 @@ class SchemaMixin:
             (
                 "idx_submissions_active_state",
                 "CREATE INDEX IF NOT EXISTS idx_submissions_active_state ON submissions(state, desk, task_id) WHERE state IN ('queued', 'running')",
+            ),
+            (
+                "idx_submissions_accepted_lower_handle",
+                "CREATE INDEX IF NOT EXISTS idx_submissions_accepted_lower_handle ON submissions(lower(handle)) WHERE state = 'accepted'",
+            ),
+            (
+                "idx_submissions_created_id",
+                "CREATE INDEX IF NOT EXISTS idx_submissions_created_id ON submissions(created_at DESC, id DESC)",
+            ),
+            *(
+                (
+                    (
+                        "idx_task_hard_flags_approved_lower_flagger",
+                        "CREATE INDEX IF NOT EXISTS idx_task_hard_flags_approved_lower_flagger ON task_hard_flags(lower(flagger_handle)) WHERE status = 'approved' AND points_awarded > 0",
+                    ),
+                )
+                if self._has_hard_flag_tables_locked()
+                else ()
             ),
         ):
             if idx_name in existing_idxs:

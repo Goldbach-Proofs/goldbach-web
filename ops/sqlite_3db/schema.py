@@ -143,12 +143,60 @@ LECK_OBSERVATION_OBJECTS = frozenset({
 SUBMISSIONS_ACTIVE_INDEX_OBJECTS = frozenset({
     ("index", "idx_submissions_active_state"),
 })
+BATCH4_PERF_INDEX_OBJECTS = frozenset({
+    ("index", "idx_submissions_accepted_lower_handle"),
+    ("index", "idx_submissions_created_id"),
+    ("index", "idx_task_hard_flags_approved_lower_flagger"),
+    ("index", "goldbach_leases_direct_uid_time"),
+})
 
 
 def create_submissions_active_index(conn):
     for statement in _sections()["submissions-active-state"].split(";"):
         if statement.strip():
             conn.execute(statement)
+
+
+def create_batch4_perf_indexes(conn, *, include_hard_flags=True, include_desk_direct_uid=False):
+    for section in (
+        "submissions-perf-indexes",
+        *(("hard-flags-perf-indexes",) if include_hard_flags else ()),
+        *(("direct-uid-index",) if include_desk_direct_uid else ()),
+    ):
+        for statement in _sections()[section].split(";"):
+            if statement.strip():
+                conn.execute(statement)
+
+
+@lru_cache(maxsize=1)
+def _expected_batch4_perf_indexes():
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE submissions (id TEXT, handle TEXT, state TEXT, created_at INTEGER)")
+        db.execute("CREATE TABLE task_hard_flags (flagger_handle TEXT, status TEXT, points_awarded INTEGER)")
+        db.execute("CREATE TABLE goldbach_leases (desk TEXT, github_uid INTEGER, claimed_at INTEGER, direct_submission INTEGER)")
+        create_batch4_perf_indexes(db, include_hard_flags=True, include_desk_direct_uid=False)
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS goldbach_leases_direct_uid_time "
+            "ON goldbach_leases(desk, github_uid, claimed_at DESC) WHERE direct_submission = 1"
+        )
+        return {
+            key: item for key, item in _catalog(db).items()
+            if key in BATCH4_PERF_INDEX_OBJECTS
+        }
+
+
+def validate_batch4_perf_indexes(conn):
+    actual = {
+        key: item for key, item in _catalog(conn).items()
+        if key in BATCH4_PERF_INDEX_OBJECTS
+    }
+    if not actual:
+        return False
+    expected = _expected_batch4_perf_indexes()
+    for key, item in actual.items():
+        if expected.get(key) != item:
+            raise ValueError(f"batch4 perf index schema mismatch: {key[1]}")
+    return True
 
 
 @lru_cache(maxsize=1)
@@ -501,6 +549,13 @@ def validate(conn, name):
         sections.append("submission-telemetry")
     if name == "platform" and ("index", "idx_submissions_active_state") in actual:
         sections.append("submissions-active-state")
+    if name == "platform" and {
+        ("index", "idx_submissions_accepted_lower_handle"),
+        ("index", "idx_submissions_created_id"),
+    }.issubset(actual):
+        sections.append("submissions-perf-indexes")
+    if name == "platform" and ("index", "idx_task_hard_flags_approved_lower_flagger") in actual:
+        sections.append("hard-flags-perf-indexes")
     unopened = False
     if name in ALL_DESKS:
         sections = ["desk"]
@@ -510,6 +565,8 @@ def validate(conn, name):
             sections.append("lease-telemetry")
         if ("index", "goldbach_leases_open_gap") in actual:
             sections.append("open-gap")
+        if ("index", "goldbach_leases_direct_uid_time") in actual:
+            sections.append("direct-uid-index")
         # Existing desks keep their exact historical inventory. Fresh dev creates
         # recovery challenges and none of the four retired tables. A partial loss
         # (e.g. just the replay table) must not be mistaken for a version upgrade.
