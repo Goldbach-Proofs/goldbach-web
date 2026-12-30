@@ -45,6 +45,8 @@ class PromptsParityTestCase(unittest.TestCase):
             for lang in ("zh", "en"):
                 text = prompts.render_home_prompt("https://www.goldbach.tech/", slug, lang)
                 expected_url = prompts.guide_url("https://www.goldbach.tech/", slug, lang)
+                self.assertIn("import ResearchSupport.DeltaGln.NativeMain", text)
+                self.assertIn("https://ci.goldbach.tech/monitor/?tab=status", text)
                 self.assertIn(expected_url, text)
                 self.assertIn(f" {expected_url} ", text)
                 self.assertIn(f" {prompts.CLI_REPO_URL} ", text)
@@ -87,6 +89,10 @@ class PromptsParityTestCase(unittest.TestCase):
             flag = "" if slug == "goldbach" else f" --problem {slug}"
             for lang in ("zh", "en"):
                 guide = prompts.render_join_guide("https://staging.goldbach.tech/", slug, lang, meta)
+                self.assertIn("import ResearchSupport.DeltaGln.NativeMain", guide)
+                for entry in ("AnalyticNumberTheory", "BuchstabSwitching", "AllEvenOnePlusFour", "TateCurvesTheta"):
+                    self.assertIn(entry, guide)
+                self.assertIn("https://ci.goldbach.tech/monitor/?tab=status", guide)
                 self.assertIn(f"tasks{flag} --limit 20", guide)
                 self.assertIn(f"prepare ID{flag}", guide)
                 self.assertIn(f"report ID{flag}", guide)
