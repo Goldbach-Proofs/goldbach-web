@@ -736,14 +736,146 @@ class VerdictsMixin:
                     copy_key=f'{self.slug}:{run}:{attempt}:{head}:{copy_revision}',
                     copy_input=(statement, copy_context))
 
+    def certificate_eligible_keys(self, conn, records_with_keys):
+        """Batch certificate eligibility check for a page of verdict rows."""
+        candidates = []
+        for run, attempt, record in records_with_keys:
+            if not isinstance(record, dict):
+                continue
+            if record.get("verdict") != "ACCEPTED" or record.get("kind", "prove") != "prove":
+                continue
+            if "manifest" not in record and not record.get("has_manifest"):
+                continue
+            candidates.append((run, attempt, record))
+        if not candidates:
+            return set()
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='verdicts'").fetchone():
+            return set()
+
+        need_body_runs = list(dict.fromkeys(
+            run for run, _attempt, record in candidates if "manifest" not in record
+        ))
+        fetched_bodies = {}
+        if need_body_runs:
+            marks = ",".join("?" for _ in need_body_runs)
+            for row in conn.execute(
+                f"SELECT run_id, attempt, body FROM verdicts WHERE run_id IN ({marks})",
+                need_body_runs,
+            ).fetchall():
+                fetched_bodies[(row[0], row[1])] = row[2]
+
+        valid_records = []
+        for run, attempt, record in candidates:
+            full = record
+            if "manifest" not in full:
+                raw_body = fetched_bodies.get((run, attempt))
+                if raw_body is None:
+                    continue
+                full = json.loads(raw_body)
+            task_id, head, manifest = (full.get(key) for key in ("lemma_id", "head_sha", "manifest"))
+            if (
+                full.get("verdict") != "ACCEPTED" or full.get("kind", "prove") != "prove"
+                or not isinstance(task_id, str) or not isinstance(head, str) or not HEAD.fullmatch(head)
+                or not isinstance(manifest, dict) or not isinstance(manifest.get("rests_on"), list)
+                or not manifest["rests_on"] or not isinstance(manifest.get("defs"), list)
+            ):
+                continue
+            valid_records.append((run, attempt, task_id, head))
+        if not valid_records:
+            return set()
+
+        lease_runs = list(dict.fromkeys(run for run, _attempt, _tid, _head in valid_records))
+        lmarks = ",".join("?" for _ in lease_runs)
+        leases_by_key = {}
+        for row in conn.execute(
+            f"""
+            SELECT run_id, gap, head, published_sha, github_uid, handle, finished_at, statement_sha256, target_module
+            FROM goldbach_leases
+            WHERE run_id IN ({lmarks}) AND kind='prove' AND verdict='ACCEPTED' AND pr>=0
+            """,
+            lease_runs,
+        ).fetchall():
+            leases_by_key.setdefault((row[0], row[1]), []).append(row)
+
+        matched_entries = []
+        for run, attempt, task_id, head in valid_records:
+            matched = [
+                row for row in leases_by_key.get((run, task_id), ())
+                if row[2] == head or row[3] == head
+            ]
+            if len(matched) != 1:
+                continue
+            _, _, _, _, uid, handle, finished_at, statement_sha256, target_module = matched[0]
+            handle = canonical_handle(handle)
+            if not handle or not positive_id(uid) or not positive_id(finished_at, 253402300799):
+                continue
+            matched_entries.append((run, attempt, task_id, statement_sha256, target_module))
+        if not matched_entries:
+            return set()
+
+        needed_task_ids = list(dict.fromkeys(tid for _, _, tid, _, _ in matched_entries))
+        if hasattr(conn, "certificate_tasks"):
+            allowed_tasks = conn.certificate_tasks(needed_task_ids)
+        elif hasattr(conn, "certificate_task"):
+            allowed_tasks = {tid for tid in needed_task_ids if conn.certificate_task(tid)}
+        else:
+            allowed_tasks = None
+
+        cut_descriptors = {}
+        missing_gaps = [
+            tid for tid in needed_task_ids
+            if tid not in self.gaps and (allowed_tasks is None or tid in allowed_tasks)
+        ]
+        if missing_gaps:
+            cmarks = ",".join("?" for _ in missing_gaps)
+            for row in conn.execute(
+                f"SELECT id, descriptor FROM cut_tasks WHERE id IN ({cmarks})",
+                missing_gaps,
+            ).fetchall():
+                if row[1] is not None:
+                    cut_descriptors[row[0]] = reductions.cut_descriptor(row[1])
+
+        eligible = set()
+        for run, attempt, task_id, statement_sha256, target_module in matched_entries:
+            if allowed_tasks is not None and task_id not in allowed_tasks:
+                continue
+            gap = self.gaps.get(task_id)
+            if gap is None:
+                gap = cut_descriptors.get(task_id)
+                if gap is None:
+                    continue
+            statement = gap.get("statement")
+            if (
+                not isinstance(statement, str) or not statement.strip()
+                or reductions.digest(statement) != statement_sha256
+                or not target_module or gap.get("module") != target_module
+            ):
+                continue
+            eligible.add((run, attempt))
+        return eligible
+
     @staticmethod
     def annotate_verdicts(records, conn):
         """Attach attribution via the authorized run, without changing signed verdict bytes."""
+        if not records:
+            return
+        run_ids = list(dict.fromkeys(
+            record["run_id"] for record in records if record.get("run_id") is not None
+        ))
+        by_key = {}
+        if run_ids:
+            marks = ",".join("?" for _ in run_ids)
+            for row in conn.execute(
+                f"""
+                SELECT run_id, gap, model, harness, harness_version, agent_reported
+                FROM goldbach_leases
+                WHERE run_id IN ({marks}) AND pr IS NOT NULL AND head IS NOT NULL
+                """,
+                run_ids,
+            ).fetchall():
+                by_key.setdefault((row[0], row[1]), row[2:])
         for record in records:
-            row = conn.execute("""
-                SELECT model, harness, harness_version, agent_reported FROM goldbach_leases
-                WHERE run_id = ? AND gap = ? AND pr IS NOT NULL AND head IS NOT NULL
-            """, (record["run_id"], record["lemma_id"])).fetchone()
+            row = by_key.get((record.get("run_id"), record.get("lemma_id")))
             record["agent"] = (
                 dict(zip(("model", "harness", "harness_version"), row[:3]))
                 if row

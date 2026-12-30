@@ -445,12 +445,39 @@ class GetRoutesMixin:
         page_num = int(page_param[0]) if page_param else 1
         cursor = tuple(map(int, before[0].split("-"))) if before else ()
         try:
+            app = getattr(self, "APP", None)
+            cache = getattr(app, "BOARD_CACHE", None) if app is not None else None
             with desk.transaction() as conn:
                 rows = []
                 total = 0
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name='verdicts'").fetchone():
-                    source, params = public_verdicts(conn)
-                    total = conn.execute(f"SELECT COUNT(*) FROM {source}", params).fetchone()[0]
+                    hidden = conn.hidden_task_ids() if hasattr(conn, "hidden_task_ids") else ()
+                    source, params = public_verdicts(conn, hidden=hidden)
+                    total_cached = None
+                    cache_key = None
+                    if cache is not None and isinstance(getattr(cache, "verdict_gen", None), dict):
+                        vgen = cache.verdict_gen.get(desk, 0)
+                        cache_key = (desk, vgen, hidden)
+                        totals_map = getattr(cache, "_records_total_cache", None)
+                        if isinstance(totals_map, dict):
+                            entry = totals_map.get(cache_key)
+                            if entry is not None and entry[0] > time.monotonic():
+                                total_cached = entry[1]
+                    if total_cached is not None:
+                        total = total_cached
+                    else:
+                        total = conn.execute(f"SELECT COUNT(*) FROM {source}", params).fetchone()[0]
+                        if cache_key is not None:
+                            refresh_lock = getattr(cache, "refresh_lock", None)
+                            if refresh_lock is not None:
+                                with refresh_lock:
+                                    totals_map = getattr(cache, "_records_total_cache", None)
+                                    if not isinstance(totals_map, dict):
+                                        totals_map = {}
+                                        cache._records_total_cache = totals_map
+                                    elif len(totals_map) >= 128:
+                                        totals_map.clear()
+                                    totals_map[cache_key] = (time.monotonic() + 15.0, total)
                     if use_page:
                         total_pages = max(1, (total + limit - 1) // limit)
                         page_num = min(page_num, total_pages)
@@ -469,17 +496,27 @@ class GetRoutesMixin:
                         ).fetchall()
                 results = [json.loads(row[2]) for row in rows[:limit]]
                 desk.annotate_verdicts(results, conn)
-                for result, (run, attempt, _) in zip(results, rows):
-                    result["certificate"] = (
-                        result.get("verdict") == "ACCEPTED"
-                        and result.get("kind", "prove") == "prove"
-                        and desk.certificate_record(conn, run, attempt) is not None
+                if hasattr(desk, "certificate_eligible_keys"):
+                    eligible = desk.certificate_eligible_keys(
+                        conn,
+                        [(row[0], row[1], result) for result, row in zip(results, rows)],
                     )
+                    for result, (run, attempt, _) in zip(results, rows):
+                        result["certificate"] = (run, attempt) in eligible
+                else:
+                    for result, (run, attempt, _) in zip(results, rows):
+                        result["certificate"] = (
+                            result.get("verdict") == "ACCEPTED"
+                            and result.get("kind", "prove") == "prove"
+                            and desk.certificate_record(conn, run, attempt) is not None
+                        )
             following = f"{rows[limit - 1][0]}-{rows[limit - 1][1]}" if len(rows) > limit else None
             payload = {"results": results, "next": following, "total": total}
             if use_page:
                 total_pages = max(1, (total + limit - 1) // limit)
                 payload.update({"page": min(page_num, total_pages), "limit": limit, "pages": total_pages})
+            if hasattr(self, "public_json"):
+                return self.public_json(payload, cache="public, max-age=10")
             body = json.dumps(payload, ensure_ascii=False).encode()
             if accepts_gzip(self.headers.get("Accept-Encoding", "")):
                 return self.reply(200, gzip.compress(body, compresslevel=3), encoding="gzip")
