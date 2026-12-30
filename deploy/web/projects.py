@@ -1,7 +1,7 @@
 """Opt-in project desks. No implicit conversion of existing task desks."""
 from __future__ import annotations
 
-from .liuxiv_route import retarget
+from . import liuxiv_route
 from .project_rewards import DEVELOP, REVIEW
 
 # Project planning caps fit a standard CI v4 bundle including its temporary import root.
@@ -12,10 +12,7 @@ PROJECTS = {
         "repository": "CGandGameEngineLearner/goldbach-proofs",
         "root": "lean/Conjectures/Liuxiv",
         "title": {"zh": "刘济豪 liuxiv 论文形式化研究台", "en": "Jihao Liu · liuxiv Paper Formalization"},
-        "papers": [{"id": "2612.0205v2", "url": "https://jihaoliu.org/abs/2612.0205v2/",
-                    "title": "Global Langlands reciprocity and functoriality over function fields"}],
-        "archive": [{"id": "2612.0205v1", "original": "https://jihaoliu.org/abs/2612.0205/",
-                     "url": "https://jihaoliu.org/abs/2612.0205v1/"}],
+        "papers": [liuxiv_route.PAPER],
         "roles": ["architect", "developer", "reviewer"],
         "discussion": {"url": "https://github.com/CGandGameEngineLearner/goldbach-proofs/discussions/15692",
                        "desk_label": "刘济豪研究台", "type_label": "工程制研究台"},
@@ -27,23 +24,23 @@ PROJECTS = {
 ROADMAPS = {
     "liuxiv": {
         "zh": dict(
-            title="v2 · 定理 1.2　整体函子性",
+            title="v1 · 定理 1.1　整体函子性",
             goal="对函数域上的连通约化群 G、H（H 拟分裂），给定容许同态 r 和 G 的不可约自守表示 π，构造 H 的同一个不可约自守表示 Π，使每个输入良好位点 v 的 Πᵥ 都有非零超特殊不变向量且 Satake 参数满足 sᵥ(Πᵥ) = rᵥ(sᵥ(πᵥ))。",
             steps=[
-                "统一定义（设定 2.1）。明确函数域、Weil 参数与 Satake 归一化。U 恰含 G、H 非分歧、a 在惯性群上平凡且 πᵥ 有非零超特殊不变向量的全部位点。",
-                "先做归约。由命题 2.4(1) 取得 π 的参数，经命题 2.5 和式 (25.11) 转移，核对分裂群作用的商映射及 U 的包含关系，再用定理 1.3 推出 1.2。显式列出尚未证明的前提。",
-                "补全互反性。按群型拆分定理 25.6，结合命题 3.8 证明拟分裂群的定理 1.3，保留中心化子条件下的尖点结论。消去归约的全部前提后再验收主定理。",
+                "按第 2–4 页定理 1.1 和 2.1 统一定义。采用几何 Frobenius、正平方根和体积为 1 的超特殊子群。U 包含且仅包含 G、H 非分歧、a 在惯性群上平凡且 πᵥ 有非零超特殊不变向量的全部位点。",
+                "按第 4–8 页定理 2.1 的证明，结合定理 3.1、3.3、4.1 和 6.3，在整个 U 上取得同一个匹配参数，再用定理 3.4 在极小 Levi 中归一化。逐项列出尚未证明的前提。",
+                "按第 4 页表格和第 2 节的分支核对群型、特征与图作用。结合定理 4.2、4.3、6.3 做中心下降与归一化诱导，用定理 3.2 核对自守性。消去全部前提，由定理 2.1 推出 1.1。",
             ],
-            transition="新公告引用 v2 页码和命题，优先复用已合入接口。未完成的旧任务已按 v2 标出对照目标，原题见 original_spec 和公告 PR。核对新版实际用途，按原签名及验收条件交付。改变命题须另提公告并独立审查。"),
+            transition="新公告只引用 2612.0205v1 的页码与命题。既有任务保留原公告和验收条件，复用前须核对其在 v1 中的用途。其他版本的记录仅供追溯，改变命题须另提公告并独立审查。"),
         "en": dict(
-            title="v2 · Theorem 1.2 · Global functoriality",
+            title="v1 · Theorem 1.1 · Global functoriality",
             goal="For connected reductive G and quasi-split connected reductive H over a function field, given admissible r and irreducible automorphic π of G, find one irreducible automorphic Π of H with nonzero hyperspecial fixed vectors and sᵥ(Πᵥ) = rᵥ(sᵥ(πᵥ)) at every good input place v.",
             steps=[
-                "Set-up 2.1. Fix the function field, Weil parameters and Satake normalization. U consists of all places with G and H unramified, a trivial on inertia and nonzero hyperspecial invariants of πᵥ.",
-                "First prove the reduction. Obtain the parameter of π by Proposition 2.4(1), transfer by Proposition 2.5 and (25.11), check the quotient of the splitting action and inclusion of U, then apply Theorem 1.3 to prove 1.2. Keep outstanding hypotheses explicit.",
-                "Prove reciprocity. Split Theorem 25.6 by group type and apply Proposition 3.8 for quasi-split reciprocity (1.3), retaining cuspidality under the centralizer condition. Discharge all intermediate assumptions before final acceptance.",
+                "Use Theorems 1.1 and 2.1 (pp. 2–4). Fix geometric Frobenius, positive square roots and hyperspecial volume one. U consists of all places where G and H are unramified, a is trivial on inertia and πᵥ has nonzero hyperspecial invariants.",
+                "Follow Theorem 2.1 (pp. 4–8). Use Theorems 3.1, 3.3, 4.1 and 6.3 to obtain one matching parameter on all of U. Normalize it in a minimal Levi by Theorem 3.4. List every outstanding hypothesis.",
+                "Check each group type, characteristic and diagram action against the table on p. 4 and the cases in §2. Use Theorems 4.2, 4.3 and 6.3 for central descent and normalized induction, then Theorem 3.2 for automorphy. Discharge all assumptions and deduce 1.1 from 2.1.",
             ],
-            transition="Cite v2 pages and statements in new proposals. Reuse merged interfaces. For retargeted open work, check the v2 use against original_spec and the proposal PR. Keep the approved signature and acceptance criteria. Changed statements require a new independently reviewed proposal."),
+            transition="Cite only 2612.0205v1 pages and statements in new proposals. Keep approved specifications and check their use in v1 before reuse. Other editions are retained for provenance only. Changed statements require a new independently reviewed proposal."),
     },
 }
 
@@ -57,10 +54,21 @@ def roadmap_text(slug, lang):
                       *(f"{p['id']} · {p['url']}" for p in archives)])
 
 
+def citation_history(slug, cfg):
+    """Retain old PR citations without advertising them for new proposals."""
+    archive = cfg.get("archive", ())
+    urls = [p["original"] for p in archive]
+    ids = [p["id"] for p in archive]
+    if slug == "liuxiv" and liuxiv_route.PAPER in cfg["papers"]:
+        urls.extend((liuxiv_route.MOVING_URL, liuxiv_route.V2_URL))
+        ids.append(liuxiv_route.V2_ID)
+    return urls, ids
+
+
 def task_view(slug, cfg, spec):
     """Keep revision, acceptance, signature, dependencies and review state authoritative."""
     view = dict(spec, **paper_reference(cfg, spec))
-    return retarget(view) if slug == "liuxiv" else view
+    return liuxiv_route.reference(view) if slug == "liuxiv" else view
 
 
 def paper_reference(cfg, spec):
