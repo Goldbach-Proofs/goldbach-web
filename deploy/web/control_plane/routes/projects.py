@@ -13,7 +13,7 @@ from ...project_rewards import enrich, review, DEVELOP, REVIEW
 from ..project import Project, entries, imports
 from .request import Request
 
-PROJECT_OVERVIEW_CACHE_TTL_S = 5.0
+PROJECT_OVERVIEW_CACHE_TTL_S = 15.0
 PROJECT_OVERVIEW_CACHE_MAX = 64
 _PROJECT_CACHE_INIT_LOCK = threading.Lock()
 
@@ -42,7 +42,7 @@ def _cached_project_overview_json(store, key, builder):
     lock, cache, inflight = _project_cache_state(store)
     now = time.monotonic()
     with lock:
-        epoch = getattr(store, "_write_epoch", 0)
+        epoch = getattr(store, "_project_epoch", getattr(store, "_catalogue_epoch", 0))
         entry = cache.get(key)
         if entry is not None and entry[0] == epoch and now < entry[1]:
             cache.move_to_end(key)
@@ -58,7 +58,7 @@ def _cached_project_overview_json(store, key, builder):
         with key_lock:
             now = time.monotonic()
             with lock:
-                epoch = getattr(store, "_write_epoch", 0)
+                epoch = getattr(store, "_project_epoch", getattr(store, "_catalogue_epoch", 0))
                 entry = cache.get(key)
                 if entry is not None and entry[0] == epoch and now < entry[1]:
                     cache.move_to_end(key)
@@ -68,7 +68,7 @@ def _cached_project_overview_json(store, key, builder):
             etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
             done = time.monotonic()
             with lock:
-                if getattr(store, "_write_epoch", 0) == start_epoch:
+                if getattr(store, "_project_epoch", getattr(store, "_catalogue_epoch", 0)) == start_epoch:
                     cache[key] = (start_epoch, done + ttl, raw, etag)
                     cache.move_to_end(key)
                     while len(cache) > PROJECT_OVERVIEW_CACHE_MAX:
@@ -219,7 +219,7 @@ def participant(req: Request, slug: str, action: str):
             result = project.work(uid, allow_create_draft=False)
         if result is not None:
             return req.send_json(200, result)
-    with req.store._tx(catalogue=False):
+    with req.store._tx(catalogue=False, project=True):
         project = Project(req.store._conn, slug, cfg, int(time.time()))
         if action == "join":
             project.join(uid, ident["handle"])
