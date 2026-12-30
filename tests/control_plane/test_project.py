@@ -171,71 +171,77 @@ class ProjectTest(unittest.TestCase):
         p.claim(2, "T000001")
         self.assertIn("## Alignment", p.work(2)["required_pr_body"])
 
-    def test_versioned_route_and_registered_v1_revision(self):
+    def test_liuxiv_v1_route_and_new_proposal_citations(self):
         self.roles()
         p = self.p
         work = p.work(1)
-        url = "https://jihaoliu.org/abs/2612.0205v2/"
+        url = "https://jihaoliu.org/abs/2612.0205v1/"
         self.assertEqual(work["template"]["source"], url)
+        self.assertEqual(work["papers"], [dict(id="2612.0205v1", url=url,
+            title="Global Langlands functoriality over function fields")])
         for lang in ("en", "zh"):
-            for text in (work["instructions"][lang], render_home_prompt(None, "liuxiv", lang)):
-                for marker in ("1.2", "2.4(1)", "2.5", "1.3", "25.6", "3.8", "25.11"):
+            prompt = render_home_prompt(None, "liuxiv", lang)
+            self.assertIn(url, prompt)
+            for text in (work["instructions"][lang], prompt):
+                for marker in ("2612.0205v1", "1.1", "2.1", "3.4", "6.3", "3.2"):
                     self.assertIn(marker, text)
-        v1 = dict(self.spec, source="https://jihaoliu.org/abs/2612.0205/", location="2612.0205v1 §1")
-        with self.assertRaisesRegex(StoreError, "current paper url"):
-            p.register(5, "a"*40, 1, self.path, v1)
+                for marker in ("2612.0205v2", "25.11", "25.6", "original_spec"):
+                    self.assertNotIn(marker, text)
+        for suffix in ("", "v2"):
+            with self.assertRaisesRegex(StoreError, "current paper url"):
+                p.register(5, "a"*40, 1, self.path, dict(self.spec,
+                           source=f"https://jihaoliu.org/abs/2612.0205{suffix}/"))
         with self.assertRaisesRegex(StoreError, "current paper in location"):
-            p.register(5, "a"*40, 1, self.path, dict(v1, source=url))
-        legacy = Project(p.db, p.slug, dict(self.cfg, papers=[dict(url=v1["source"])], archive=[]), 99)
-        legacy.register(5, "a"*40, 1, self.path, v1)
-        p.register(5, "b"*40, 1, self.path, v1)
+            p.register(5, "a"*40, 1, self.path, dict(self.spec, location="2612.0205v2 §1"))
+        p.register(5, "a"*40, 1, self.path, dict(self.spec, location="2612.0205v1 §1"))
+
+    def test_registered_v2_is_historical_without_rewriting_the_statement(self):
+        from deploy.web.projects import task_view
+
+        self.roles()
+        p = self.p
+        url = "https://jihaoliu.org/abs/2612.0205v2/"
+        v2 = dict(self.spec, source=url, location="2612.0205v2 §1")
+        legacy = Project(p.db, p.slug, dict(self.cfg, papers=[dict(url=url)]), 99)
+        legacy.register(5, "a"*40, 1, self.path, v2)
+        p.register(5, "b"*40, 1, self.path, v2)
         p.review(5, "b"*40, 3, "approve", "checked original")
         p.verify(5, "b"*40, True)
         p.merged(5, "b"*40, 7)
         task = p.work(2)["ready"][0]
         self.assertTrue(task["archived"])
-        self.assertEqual(task["reference_url"], "https://jihaoliu.org/abs/2612.0205v1/")
+        self.assertEqual(task["reference_url"], url)
+        self.assertEqual(task["paper_id"], "2612.0205v2")
         p.claim(2, "T000001")
-        self.assertEqual(p.work(2)["task"]["source"], v1["source"])
+        self.assertEqual(p.work(2)["task"]["source"], url)
         self.assertNotIn("archived", p.get("task", "T000001"))
+        self.assertEqual(task_view("second", self.cfg, v2), v2)
 
-    def test_open_v1_targets_are_versioned_without_mutating_approved_work(self):
+    def test_unversioned_v1_keeps_original_goal_and_pins_the_link(self):
         from deploy.web.projects import task_view
-        from deploy.web.liuxiv_route import OPEN_TARGETS
 
         p = self.p
         self.roles()
         v1 = dict(self.spec, module="GlobalFunctionFieldPlace", location="2612.0205v1 §1",
                   source="https://jihaoliu.org/abs/2612.0205/")
-        legacy = Project(p.db, p.slug, dict(self.cfg, papers=[dict(url=v1["source"])], archive=[]), 99)
+        legacy = Project(p.db, p.slug, dict(self.cfg, papers=[dict(url=v1["source"])]), 99)
         legacy.register(5, "a"*40, 1, self.path, v1)
-        goal = p.work(2)["pending"][0]["goal"]
-        self.assertIn("剩余域", goal)
-        p.review(5, "a"*40, 3, "approve", "checked original")
-        p.verify(5, "a"*40, True)
-        p.merged(5, "a"*40, 7)
-        self.assertEqual(p.work(2)["ready"][0]["goal"], goal)
-        self.assertEqual(p.work(2)["existing"][0]["goal"], goal)
+        p.register(5, "b"*40, 1, self.path, v1)
+        self.assertEqual(p.work(2)["pending"][0]["goal"], v1["goal"])
+        p.review(5, "b"*40, 3, "approve", "checked original")
+        p.verify(5, "b"*40, True)
+        p.merged(5, "b"*40, 7)
+        self.assertEqual(p.work(2)["ready"][0]["goal"], v1["goal"])
+        self.assertEqual(p.work(2)["existing"][0]["goal"], v1["goal"])
         t = p.claim(2, "T000001")
-        viewed = p.work(2)["task"]
-        self.assertEqual(viewed["goal"], goal)
-        self.assertEqual(viewed["original_spec"]["goal"], v1["goal"])
-        self.assertEqual(viewed["source"], self.spec["source"])
-        self.assertEqual(viewed["reference_url"], self.spec["source"])
-        self.assertIn("设定 2.1(1)", viewed["location"])
-        for key in ("revision", "plan", "acceptance", "dependencies"):
-            self.assertEqual(viewed[key], t[key])
-        self.assertEqual(p.get("task", t["id"])["goal"], v1["goal"])
-        for module in OPEN_TARGETS:
-            old = dict(t, module=module)
-            self.assertEqual(task_view("liuxiv", self.cfg, old)["paper_id"], "2612.0205v2")
-            self.assertEqual(task_view("second", self.cfg, old)["goal"], old["goal"])
-            done = task_view("liuxiv", self.cfg, dict(old, state="done"))
-            self.assertEqual(done["goal"], v1["goal"])
-            self.assertEqual(done["paper_id"], "2612.0205v1")
-            self.assertNotIn("original_spec", done)
-            current = dict(old, source=self.spec["source"], location="v2")
-            self.assertEqual(task_view("liuxiv", self.cfg, current)["goal"], old["goal"])
+        for viewed in (p.work(2)["task"], task_view("liuxiv", self.cfg, dict(t, state="done"))):
+            for key in ("source", "location", "goal", "revision", "plan", "acceptance", "dependencies"):
+                self.assertEqual(viewed[key], t[key])
+            self.assertEqual(viewed["reference_url"], self.spec["source"])
+            self.assertEqual(viewed["paper_id"], "2612.0205v1")
+            self.assertFalse(viewed.get("archived"))
+            self.assertNotIn("original_spec", viewed)
+        self.assertEqual(task_view("second", self.cfg, v1), v1)
 
     def test_legacy_proposal_and_implementation_still_work(self):
         self.roles()

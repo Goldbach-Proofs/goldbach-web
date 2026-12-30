@@ -21,20 +21,30 @@ VALID_SORTS = ("points_desc", "points_asc", "newest", "updated_desc")
 POINT_STEP_SECONDS = 180
 
 
-def settled_at_sql(pg: bool, alias: str = "t") -> str:
-    """Return SQL expression for a non-open task's immutable settlement timestamp."""
+def _meta_settled_sql(pg: bool, alias: str = "t") -> str:
     if pg:
-        meta_settled = (
+        return (
             f"CASE WHEN {alias}.metadata_json LIKE '%settled_at%' "
             f"AND (NULLIF({alias}.metadata_json, '')::jsonb ->> 'settled_at') ~ '^[0-9]+$' "
             f"THEN NULLIF((NULLIF({alias}.metadata_json, '')::jsonb ->> 'settled_at')::bigint, 0) "
             f"ELSE NULL END"
         )
-    else:
-        meta_settled = (
-            f"CASE WHEN {alias}.metadata_json LIKE '%settled_at%' AND json_valid({alias}.metadata_json) "
-            f"THEN NULLIF(CAST(json_extract({alias}.metadata_json, '$.settled_at') AS INTEGER), 0) "
-            f"ELSE NULL END"
+    return (
+        f"CASE WHEN {alias}.metadata_json LIKE '%settled_at%' AND json_valid({alias}.metadata_json) "
+        f"THEN NULLIF(CAST(json_extract({alias}.metadata_json, '$.settled_at') AS INTEGER), 0) "
+        f"ELSE NULL END"
+    )
+
+
+def settled_at_sql(pg: bool, alias: str = "t", *, vp_alias: str | None = None) -> str:
+    """Return SQL expression for a non-open task's immutable settlement timestamp."""
+    meta_settled = _meta_settled_sql(pg, alias)
+    if vp_alias:
+        return (
+            f"COALESCE("
+            f"NULLIF({vp_alias}.verified_at, 0), "
+            f"{meta_settled}, "
+            f"NULLIF({alias}.updated_at, 0))"
         )
     return (
         f"COALESCE("
@@ -45,13 +55,13 @@ def settled_at_sql(pg: bool, alias: str = "t") -> str:
     )
 
 
-def _points_sql(pg: bool, *, open_only: bool = False) -> str:
+def _points_sql(pg: bool, *, open_only: bool = False, vp_alias: str | None = None) -> str:
     if open_only:
         return (
             f"MAX(1, COALESCE(t.points_base, 1)) + "
             f"COALESCE(MAX(0, (? - COALESCE(NULLIF(t.opened_at, 0), ?)) / {POINT_STEP_SECONDS}), 0)"
         )
-    settled = settled_at_sql(pg, "t")
+    settled = settled_at_sql(pg, "t", vp_alias=vp_alias)
     return (
         f"MAX(1, COALESCE(t.points_base, 1)) + "
         f"COALESCE(MAX(0, (CASE WHEN t.status='open' THEN ? ELSE {settled} END "
@@ -83,12 +93,18 @@ def _exclude_challenges_clause(pg: bool) -> str:
     return f"{_challenge_only_expr(False)} = 0"
 
 
-def _sort_spec(sort: str, *, pg: bool = False, open_only: bool = False) -> tuple[str, str, bool]:
+def _sort_spec(
+    sort: str,
+    *,
+    pg: bool = False,
+    open_only: bool = False,
+    vp_alias: str | None = None,
+) -> tuple[str, str, bool]:
     """Return (sql_expr, sql_dir, uses_points_args) for a validated sort key."""
     if sort == "points_desc":
-        return _points_sql(pg, open_only=open_only), "DESC", True
+        return _points_sql(pg, open_only=open_only, vp_alias=vp_alias), "DESC", True
     if sort == "points_asc":
-        return _points_sql(pg, open_only=open_only), "ASC", True
+        return _points_sql(pg, open_only=open_only, vp_alias=vp_alias), "ASC", True
     if sort == "newest":
         return "COALESCE(NULLIF(t.opened_at, 0), t.created_at, 0)", "DESC", False
     if sort == "updated_desc":
@@ -111,16 +127,62 @@ def _postgres_ranked_ids(db, where, args, ready_only, offset, limit, *,
                          sort: str = "points_desc", open_only: bool = False):
     # Separate dependency-free tasks (~89% of the open catalogue) from the
     # small subset that needs LATERAL JSON expansion + dependency joins + GROUP BY.
-    # Avoid redundant full sorts on intermediate CTEs so PostgreSQL uses a Top-N
-    # heap sort on `ready` for the common first-page queries.
-    sort_expr, sort_dir, _ = _sort_spec(sort, pg=True, open_only=open_only)
+    # For non-open points sorts, LEFT JOIN verified_proofs once instead of running a
+    # correlated subquery per row (up to 39k PK lookups per full-catalogue query).
+    needs_vp_join = (not open_only) and sort in ("points_desc", "points_asc")
+    sort_expr, sort_dir, _ = _sort_spec(
+        sort, pg=True, open_only=open_only, vp_alias="vp" if needs_vp_join else None
+    )
+    source = (
+        f"{_SOURCE} LEFT JOIN verified_proofs vp "
+        f"ON t.status != 'open' AND t.resolved_module != '' AND vp.module = t.resolved_module"
+        if needs_vp_join
+        else _SOURCE
+    )
+    if limit is None:
+        final_select = (
+            f"SELECT id FROM ranked WHERE readiness=0 ORDER BY sort_key {sort_dir}, id"
+            if ready_only
+            else f"SELECT id FROM ranked ORDER BY readiness, sort_key {sort_dir}, id"
+        )
+        rows = db.execute(f"""
+            WITH candidates AS MATERIALIZED (
+                SELECT t.id COLLATE "C" AS id, t.depends_on_json, {sort_expr} AS sort_key
+                {source} WHERE {where}
+            ), dep_ranked AS (
+                SELECT t.id, t.sort_key,
+                       MAX(CASE WHEN item.ord IS NULL THEN 0
+                                WHEN dep.status='proved' THEN 0
+                                WHEN dep.status='refuted' THEN 2
+                                ELSE 1 END) AS readiness
+                FROM candidates t
+                LEFT JOIN LATERAL json_array_elements_text(
+                    CASE WHEN t.depends_on_json NOT IN ('[]', '') THEN t.depends_on_json::json END
+                ) WITH ORDINALITY item(value, ord) ON TRUE
+                LEFT JOIN tasks dep ON dep.id = item.value
+                WHERE COALESCE(t.depends_on_json, '') NOT IN ('[]', '')
+                GROUP BY t.id, t.sort_key
+            ), ranked AS (
+                SELECT id, sort_key, 0 AS readiness
+                FROM candidates
+                WHERE COALESCE(depends_on_json, '') IN ('[]', '')
+                UNION ALL
+                SELECT id, sort_key, readiness
+                FROM dep_ranked
+            )
+            {final_select}
+        """, args).fetchall()
+        ids = [row[0] for row in rows if row[0] is not None]
+        total = len(ids)
+        return total, ids[offset:] if offset else ids
+
     needed = min(offset + limit, 2**63 - 1)
     tally = "ranked WHERE readiness=0" if ready_only else "candidates"
     order = f"ORDER BY readiness, sort_key {sort_dir}, id"
     rows = db.execute(f"""
         WITH candidates AS MATERIALIZED (
             SELECT t.id COLLATE "C" AS id, t.depends_on_json, {sort_expr} AS sort_key
-            {_SOURCE} WHERE {where}
+            {source} WHERE {where}
         ), dep_ranked AS (
             SELECT t.id, t.sort_key,
                    MAX(CASE WHEN item.ord IS NULL THEN 0
@@ -162,7 +224,7 @@ def _postgres_ranked_ids(db, where, args, ready_only, offset, limit, *,
 
 
 def ranked_ids(store, clauses: list[str], params: list[Any], *, ready_only: bool,
-               now: int, offset: int, limit: int, exclude_challenges: bool = False,
+               now: int, offset: int, limit: int | None, exclude_challenges: bool = False,
                sort: str = "points_desc", open_only: bool = False) -> tuple[int, list[str]]:
     """Rank narrow rows using one consistent snapshot, even across desks."""
     with store._read_core() as db:
@@ -202,7 +264,8 @@ def ranked_ids(store, clauses: list[str], params: list[Any], *, ready_only: bool
         if not ready_only or not rank:
             ranked.append((rank, sign * int(sort_val or 0), task_id))
     ranked.sort()
-    return len(ranked), [item[2] for item in ranked[offset:offset + limit]]
+    page = ranked[offset:] if limit is None else ranked[offset:offset + limit]
+    return len(ranked), [item[2] for item in page]
 
 
 def task_rows(db, clauses: list[str], params: list[Any], *, flags: bool, ratings: bool = False, summary: bool = False,

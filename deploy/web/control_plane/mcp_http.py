@@ -362,6 +362,7 @@ def _call_tool(
                 offset=offset,
                 visibility="public",
                 can_view_reserve=can_view_reserve,
+                use_ranked_cache=True,
             )
             tasks = list(res.get("tasks") or [])
             total = int(res.get("total") or 0)

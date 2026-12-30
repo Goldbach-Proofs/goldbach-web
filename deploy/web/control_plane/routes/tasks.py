@@ -79,6 +79,7 @@ def list_tasks(req: Request) -> None:
                 can_view_deleted=False,
                 limit=limit,
                 offset=offset,
+                use_ranked_cache=True,
             ),
         )
         req.plane._send_conditional_raw_json(req.handler, raw, etag)

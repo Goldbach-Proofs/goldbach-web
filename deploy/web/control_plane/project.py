@@ -5,7 +5,7 @@ import json
 import re
 
 from ..projects import (
-    CI_LIMITS, GUIDES, project_mission, project_reuse_guide, reward_guide, roadmap_text, task_view,
+    CI_LIMITS, GUIDES, citation_history, project_mission, project_reuse_guide, reward_guide, roadmap_text, task_view,
 )
 from .errors import StoreError
 from .. import project_rewards as rewards, project_claims as claims
@@ -334,13 +334,14 @@ class Project:
             require(not t and files == [f"research/projects/{self.slug}/tasks/{task}.json"])
             # A registered proposal can keep its original citation while being revised.
             source = spec.get("source")
-            require(source in [p["url"] for p in self.config["papers"]] or
-                    (old and source == old["spec"]["source"] and
-                     any(source == p["original"] for p in self.config.get("archive", ()))),
+            previous_urls, previous_ids = citation_history(self.slug, self.config)
+            current_urls = [p["url"] for p in self.config["papers"]]
+            require(source in current_urls or
+                    (old and source == old["spec"]["source"] and source in previous_urls),
                     "use_current_paper_url_from_template")
             require(all(isinstance(spec.get(k), str) and spec[k].strip() for k in ("goal", "location", "acceptance")))
-            if source in [p["url"] for p in self.config["papers"]]:
-                require(not any(p["id"] in spec["location"] for p in self.config.get("archive", ())),
+            if source in current_urls:
+                require(not any(pid in spec["location"] for pid in previous_ids),
                         "cite_current_paper_in_location")
             # Keep already-registered legacy announcements revisable during rollout.
             if not old or "plan" in old["spec"] or "plan" in spec:
