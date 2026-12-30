@@ -288,7 +288,10 @@ def _load_site(snapshot, work):
         class Site(app.Handler):
             @staticmethod
             def warm_board():
-                app.board_snapshot(app.DESK)
+                if hasattr(app, "warm_boards"):
+                    app.warm_boards()
+                else:
+                    app.board_snapshot(app.DESK)
 
             def handle_one_request(self):
                 lookup = getattr(dispatch_timing, "lookup", None)

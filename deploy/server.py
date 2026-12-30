@@ -307,6 +307,7 @@ CERTIFICATE_JOBS = (_certificate_jobs.CertificateJobs(STATE_ROOT / 'certificate-
                                                      on_event=_logging_util.emit_event)
                     if os.getenv('MINIMAX_MPLAN_API_KEY', '').strip() else None)
 _CERTIFICATE_THREAD = None
+_PREWARM_THREAD = None
 
 
 def discover_certificate_jobs(desk, cursor):
@@ -394,6 +395,8 @@ def start_background_threads():
 
 def stop_background_threads(timeout=2.0, *, close_analytics=True):
     _PRESENCE_STOP.set()
+    if _PREWARM_THREAD is not None:
+        _PREWARM_THREAD.join(timeout=2.0 if timeout is None else timeout)
     if _ATLAS_PUBLISHER is not None:
         _ATLAS_PUBLISHER.thread.join(timeout=2.0 if timeout is None else timeout)
     if close_analytics:
@@ -665,13 +668,28 @@ def share_card_payload(desk, identity, lang):
 research_status = lambda desk=DESK, *, compact=False, board=False, index=False, cache=None: _board.research_status(
     _APP, desk, compact=compact, board=board, index=index, cache=cache
 )
-invalidate_desk_cache = lambda desk, *, verdicts=False, soft=False, dependent_only=True: _APP.BOARD_CACHE.invalidate(
-    desk, verdicts=verdicts, desks=DESKS, soft=soft, dependent_only=dependent_only
+invalidate_desk_cache = lambda desk, *, verdicts=False, soft=False, dependent_only=True, preserve_graph=False: _APP.BOARD_CACHE.invalidate(
+    desk, verdicts=verdicts, desks=DESKS, soft=soft, dependent_only=dependent_only, preserve_graph=preserve_graph
 )
+invalidate_rankings_cache = lambda desk, *, soft=True: _APP.BOARD_CACHE.invalidate_rankings(desk, soft=soft)
 invalidate_rejection = lambda desk: _APP.BOARD_CACHE.invalidate_rejection(desk, DESKS)
 desk_claim_counts = lambda desk: _board.desk_claim_counts(_APP.BOARD_CACHE, desk)
 board_snapshot_bundle = lambda desk: _board.board_snapshot_bundle(_APP, desk)
 board_snapshot = lambda desk: _board.board_snapshot(_APP, desk)
+
+
+def warm_boards(*, sync_budget_s=_board.PREWARM_SYNC_BUDGET_S, sync_max_desks=_board.PREWARM_SYNC_MAX_DESKS, background=True):
+    global _PREWARM_THREAD
+    thread = _board.warm_desks(
+        _APP,
+        sync_budget_s=sync_budget_s,
+        sync_max_desks=sync_max_desks,
+        background=background,
+        stop_event=_PRESENCE_STOP,
+    )
+    if thread is not None:
+        _PREWARM_THREAD = thread
+    return thread
 available_tasks_cached = lambda desk, limit, offset=0, **kw: _board.available_tasks_cached(_APP, desk, limit, offset, **kw)
 task_detail_cached = lambda desk, gap_id: _board.task_detail_cached(_APP, desk, gap_id)
 map_route = lambda desk, gap: _board.map_route(DESK, desk, gap)

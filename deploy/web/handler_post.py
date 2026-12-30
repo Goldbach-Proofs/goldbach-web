@@ -226,7 +226,11 @@ class PostRoutesMixin:
                     and path in {"/api/desk/display-register", "/api/desk/display-renew"}
                     and result.get("credited_now")
                 ):
-                    app.invalidate_desk_cache(desk, soft=True)
+                    inv_rankings = getattr(app, "invalidate_rankings_cache", None)
+                    if callable(inv_rankings):
+                        inv_rankings(desk, soft=True)
+                    else:
+                        app.invalidate_desk_cache(desk, soft=True)
                 elif status in (200, 201) and path in {
                     "/api/desk/claim",
                     "/api/desk/submit",
