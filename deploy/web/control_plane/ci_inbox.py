@@ -23,7 +23,7 @@ def _row(body, now):
         raise StoreError("invalid_webhook", "invalid CI receipt identity", status=422)
     if "archive_status" in body:
         kind = ARCHIVES.get(str(body["archive_status"]))
-        if ("event_type" in body or not body.get("module")
+        if ("event_type" in body or not isinstance(body.get("module"), str) or not body["module"].strip()
                 or (kind == "ci4.win" and not re.fullmatch("[0-9a-fA-F]{40}", str(body.get("commit_sha"))))):
             kind = None
     else:
@@ -151,10 +151,43 @@ class CiInbox:
             result = self.store.apply_ci_v4_event(body)
             self.plane._handle_ci_v4_event_outcome(body, result, raise_on_recovery_busy=True)
 
+    def _audit_batch(self, rows):
+        """Alternative and duplicate archives only produce a receipt and an audit entry."""
+        bodies = [json.loads(row["payload_json"]) for row in rows]
+        now = int(time.time())
+        args = [(b["event_id"], b["job_id"], "archive:" + b["archive_status"], now) for b in bodies]
+        values = ",".join("(?,?,?,?)" for _ in args)
+        with self.store._tx(changed=lambda: False):
+            db = self.store._conn
+            inserted = db.execute(f"""INSERT INTO ci_v4_events(event_id,job_id,event_type,received_at)
+                VALUES {values} ON CONFLICT(event_id) DO NOTHING RETURNING event_id""",
+                tuple(x for a in args for x in a)).fetchall()
+            fresh = {r["event_id"] for r in inserted}
+            audit = []
+            for b in bodies:
+                if b["event_id"] in fresh:
+                    fresh.remove(b["event_id"])
+                    audit.append(("proof.archive_" + b["archive_status"], "ci-v4", b["module"],
+                                  json.dumps({"job_id": b["job_id"]}), now))
+            if audit:
+                values = ",".join("(?,?,?,?,?)" for _ in audit)
+                db.execute(f"""INSERT INTO audit_log(action,actor_handle,target,detail_json,created_at)
+                    VALUES {values}""", tuple(x for a in audit for x in a))
+
     def drain(self, telemetry=False):
         rows = self._pick(telemetry)
         done = {}
+        audit = [r for r in rows if r["kind"] == "ci4.archive"
+                 and json.loads(r["payload_json"])["archive_status"] in ("alternative", "duplicate")]
+        if len(audit) > 1 and not self.stop.is_set():
+            try:
+                self._audit_batch(audit)
+                done.update((r["event_id"], r["seq"]) for r in audit)
+            except Exception:
+                LOG.exception("CI audit batch failed, isolating receipts")
         for row in rows:
+            if row["event_id"] in done:
+                continue
             if self.stop.is_set():
                 break
             try:

@@ -99,12 +99,13 @@ class ControlPlane:
         self.project_workers = {}
         if start_ci_v4_dispatcher:
             from .project_worker import start_workers
-            self.project_workers = start_workers(store, self.public_origin)
             if getattr(store, "three_db_lifecycle", None) is not None:
                 from .ci_inbox import CiInbox
                 self.ci_inbox = CiInbox(self)
-                self.ci_inbox.start()
+            self.project_workers = start_workers(store, self.public_origin)
             self.ci_v4_dispatcher.start()
+            if self.ci_inbox is not None:
+                self.ci_inbox.start()
 
     def dispatch_mode(self) -> str:
         return self.store.current_dispatch_mode()
@@ -405,10 +406,10 @@ class ControlPlane:
         # Drain any running dispatch and background refresh before allowing maintenance to copy the database.
         for worker in self.project_workers.values():
             worker.stop.set()
-        for worker in self.project_workers.values():
-            worker.thread.join()
         if self.ci_inbox is not None:
             self.ci_inbox.close()
+        for worker in self.project_workers.values():
+            worker.thread.join()
         self.ci_v4_dispatcher.stop(timeout=None)
         stop_points_refresh = getattr(self.store, "_stop_scoring_points_refresh", None)
         if callable(stop_points_refresh):

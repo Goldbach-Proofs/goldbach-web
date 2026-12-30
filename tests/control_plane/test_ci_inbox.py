@@ -114,6 +114,24 @@ class InboxTests(unittest.TestCase):
     def test_postgres_fence_and_order(self):
         self.setup_store(postgres=True)
         self.check_fence()
+        self.queue.accept([dict(self.win, event_id=f"alt-{i}", archive_status="alternative") for i in range(3)])
+        with patch.object(self.queue, "_apply") as single:
+            self.assertEqual(self.queue.drain(), 3)
+            single.assert_not_called()
+
+    def test_batch_audit_survives_checkpoint_loss(self):
+        self.setup_store()
+        events = [dict(self.win, event_id=str(i), job_id=f"j{i}",
+                       archive_status="duplicate" if i % 2 else "alternative") for i in range(16)]
+        self.queue.accept(events)
+        self.queue._audit_batch(self.queue._pick(False))
+        with patch.object(self.queue, "_apply") as single:
+            self.assertEqual(self.queue.drain(), 16)
+            single.assert_not_called()
+        db = self.store._conn
+        self.assertEqual(db.execute("SELECT count(*) FROM ci_v4_events").fetchone()[0], 16)
+        self.assertEqual(db.execute("SELECT count(*) FROM audit_log WHERE action LIKE 'proof.archive_%'").fetchone()[0], 16)
+        self.assertEqual(self.store.get_task("g")["status"], "open")
 
     def test_telemetry_isolated_and_receipt_replay(self):
         self.setup_store()
