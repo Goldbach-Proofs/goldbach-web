@@ -27,7 +27,7 @@ from ..desk.models import submission_telemetry
 from ..desk.protocol import task_discussion_links
 from ..desk.schema import ensure_submission_telemetry_columns
 from .. import impact as impact_score
-from . import _queue_reads, ci_v4, policy
+from . import _queue_reads, _task_reads, ci_v4, policy
 from ._rating_board import RatingBoard
 from ._queue_reads import _PUBLIC_SUBMISSION, _PUBLIC_SUBMISSIONS_SCAN
 from .errors import StoreError
@@ -157,7 +157,7 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         self._task_list_cache: OrderedDict[tuple[Any, ...], tuple[int, float, bytes, str]] = OrderedDict()
         self._task_list_inflight: dict[tuple[Any, ...], tuple[threading.Lock, int]] = {}
         self._task_ranked_ids_cache: OrderedDict[
-            tuple[Any, ...], tuple[int, float, int, tuple[str, ...], bool]
+            tuple[Any, ...], tuple[int, float, _task_reads.TaskCounts, tuple[str, ...], bool]
         ] = OrderedDict()
         self._task_ranked_ids_inflight: dict[tuple[Any, ...], tuple[threading.Lock, int]] = {}
         self._task_detail_cache: OrderedDict[tuple[Any, ...], tuple[int, float, dict[str, Any], bytes]] = OrderedDict()
@@ -432,12 +432,12 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
         *,
         offset: int,
         limit: int,
-        loader: Callable[[int | None], tuple[int, list[str]]],
-    ) -> tuple[int, list[str]]:
+        loader: Callable[[int | None], tuple[_task_reads.TaskCounts, list[str]]],
+    ) -> tuple[_task_reads.TaskCounts, list[str]]:
         ttl = float(getattr(self, "_task_ranked_ids_cache_ttl_s", 0.0) or 0.0)
         if ttl <= 0.0 or not self._pg_task_read_cache_enabled():
-            total, ids = loader(offset + limit)
-            return total, ids[offset:offset + limit]
+            counts, ids = loader(offset + limit)
+            return counts, ids[offset:offset + limit]
 
         needed = offset + limit
         now = time.monotonic()
@@ -445,10 +445,10 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
             epoch = self._catalogue_epoch
             entry = self._task_ranked_ids_cache.get(key)
             if entry is not None and entry[0] == epoch and now < entry[1]:
-                total, ids_tuple, complete = entry[2], entry[3], entry[4]
+                counts, ids_tuple, complete = entry[2], entry[3], entry[4]
                 if complete or needed <= len(ids_tuple):
                     self._task_ranked_ids_cache.move_to_end(key)
-                    return total, list(ids_tuple[offset:needed])
+                    return counts, list(ids_tuple[offset:needed])
             flight = self._task_ranked_ids_inflight.get(key)
             if flight is None:
                 key_lock = threading.Lock()
@@ -464,33 +464,33 @@ class PlatformStore(SchemaMixin, TokenMixin, DeskMixin, TaskMixin, AssemblyMixin
                     epoch = self._catalogue_epoch
                     entry = self._task_ranked_ids_cache.get(key)
                     if entry is not None and entry[0] == epoch and now < entry[1]:
-                        total, ids_tuple, complete = entry[2], entry[3], entry[4]
+                        counts, ids_tuple, complete = entry[2], entry[3], entry[4]
                         if complete or needed <= len(ids_tuple):
                             self._task_ranked_ids_cache.move_to_end(key)
-                            return total, list(ids_tuple[offset:needed])
+                            return counts, list(ids_tuple[offset:needed])
                     start_epoch = epoch
                 fetch_limit = (
                     TASK_RANKED_IDS_PREFIX_LIMIT
                     if needed <= TASK_RANKED_IDS_PREFIX_LIMIT
                     else None
                 )
-                total, fetched_ids = loader(fetch_limit)
+                counts, fetched_ids = loader(fetch_limit)
                 ids_tuple = tuple(fetched_ids)
-                complete = fetch_limit is None or len(ids_tuple) >= total
+                complete = fetch_limit is None or len(ids_tuple) >= counts.total
                 done = time.monotonic()
                 with self._task_read_cache_lock:
                     if self._catalogue_epoch == start_epoch:
                         self._task_ranked_ids_cache[key] = (
                             start_epoch,
                             done + ttl,
-                            total,
+                            counts,
                             ids_tuple,
                             complete,
                         )
                         self._task_ranked_ids_cache.move_to_end(key)
                         while len(self._task_ranked_ids_cache) > TASK_RANKED_IDS_CACHE_MAX:
                             self._task_ranked_ids_cache.popitem(last=False)
-                return total, list(ids_tuple[offset:needed])
+                return counts, list(ids_tuple[offset:needed])
         finally:
             with self._task_read_cache_lock:
                 flight = self._task_ranked_ids_inflight.get(key)

@@ -51,7 +51,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "exclude_challenges": {
                         "type": "boolean",
                         "default": False,
-                        "description": "When true, omit challenge_only=true tasks from results and total.",
+                        "description": "Omit challenges from results and total, reporting their count as excluded_challenge_count.",
                     },
                     "sort": {
                         "type": "string",
@@ -365,6 +365,13 @@ def _call_tool(
                 use_ranked_cache=True,
             )
             tasks = list(res.get("tasks") or [])
+            excluded = res["excluded_challenge_count"] if exclude_challenges else 0
+            challenge_hint = ""
+            if excluded:
+                challenge_hint = (
+                    f"Excluded {excluded} matching challenge task{'s' if excluded != 1 else ''}. "
+                    "Set exclude_challenges=false and offset=0 to include challenges."
+                )
             total = int(res.get("total") or 0)
             returned = len(tasks)
             has_more = (offset + returned) < total
@@ -377,7 +384,8 @@ def _call_tool(
                 "has_more": has_more,
                 "next_offset": next_offset,
                 "pagination_hint": agent_exchange.build_pagination_hint(
-                    entity="tasks",
+                    entity="ordinary tasks" if exclude_challenges else "tasks",
+                    extra=challenge_hint,
                     total=total,
                     offset=offset,
                     returned=returned,
@@ -387,6 +395,8 @@ def _call_tool(
                 ),
                 "tasks": tasks,
             }
+            if exclude_challenges:
+                payload["excluded_challenge_count"] = excluded
             return payload, False
 
         if name == "goldbach_get_task":

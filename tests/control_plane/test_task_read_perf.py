@@ -295,6 +295,52 @@ class CatalogueChecks:
                 raise RuntimeError("rollback")
         self.assertEqual(self.store.list_tasks(summary=True), before)
 
+    def test_excluded_challenges_use_the_same_scope_and_readiness_before_paging(self):
+        # 4 is ready, 8 has an open prerequisite, 12 has a refuted prerequisite.
+        with self.store._tx():
+            db = self.store._conn
+            db.execute("UPDATE tasks SET metadata_json=? WHERE id IN (?,?,?,?,?,?)",
+                       (json.dumps({"challenge_only": True, "brief": {"en": "needle"}}),
+                        tid(4), tid(8), tid(12), tid(16), tid(20), tid(6)))
+            db.execute("UPDATE tasks SET visibility='reserve' WHERE id=?", (tid(16),))
+            db.execute("UPDATE desks SET visibility='reserve' WHERE slug='erdos'")
+
+        for filters, expected in (
+            ({}, 3), ({"ready_only": True}, 1), ({"query": tid(8), "ready_only": True}, 0),
+            ({"desk": "erdos"}, 0), ({"status": "proved"}, 1),
+            ({"visibility": "reserve", "can_view_reserve": True}, 2),
+            ({"visibility": "all", "can_view_reserve": False}, 3),
+        ):
+            with self.subTest(**filters):
+                args = {"query": "needle", **filters}
+                all_tasks = self.store.list_tasks(**args)
+                self.assertNotIn("excluded_challenge_count", all_tasks)
+                self.assertEqual(all_tasks["total"], expected)
+                for summary in (False, True):
+                    page = self.store.list_tasks(**args, exclude_challenges=True, summary=summary, limit=1)
+                    self.assertEqual((page["total"], page["tasks"]), (0, []))
+                    self.assertEqual(page["excluded_challenge_count"], expected)
+
+    def test_excluded_challenges_survive_rank_cache_prefix_and_full_load(self):
+        with self.store._tx():
+            self.store._conn.execute("UPDATE tasks SET metadata_json=? WHERE id IN (?,?)",
+                                     (json.dumps({"challenge_only": True}), tid(4), tid(8)))
+        # PostgreSQL's three-DB fixture also seeds two legacy tasks.
+        ordinary_total = self.store.list_tasks(summary=True)["total"] - 2
+        with (
+            patch.object(self.store, "_pg_task_read_cache_enabled", return_value=True),
+            patch("deploy.web.control_plane.store.TASK_RANKED_IDS_PREFIX_LIMIT", 2),
+            patch.object(_task_reads, "ranked_ids", wraps=_task_reads.ranked_ids) as rank,
+        ):
+            args = dict(exclude_challenges=True, limit=1, use_ranked_cache=True)
+            for offset in (0, 1, 3, 100):
+                page = self.store.list_tasks(**args, offset=offset, summary=bool(offset))
+                self.assertEqual((page["total"], page["excluded_challenge_count"]), (ordinary_total, 2))
+                self.assertEqual(len(page["tasks"]), int(offset < ordinary_total))
+            self.assertEqual([call.kwargs["limit"] for call in rank.call_args_list], [2, None])
+            self.store.set_ci_closing({tid(4): self.store.get_task(tid(4))["statement_sha256"]})
+            self.assertEqual(self.store.list_tasks(**args)["excluded_challenge_count"], 1)
+
     def test_exclude_challenges_and_sort_modes_match_python(self):
         with self.store._tx():
             db = self.store._conn
@@ -324,6 +370,7 @@ class CatalogueChecks:
         self.assertFalse(by_id[tid(12)]["challenge_only"])
         summary_regular = self.store.list_tasks(summary=True, exclude_challenges=True, limit=200)
         self.assertEqual(summary_regular["total"], summary_all["total"] - 2)
+        self.assertEqual(summary_regular["excluded_challenge_count"], 2)
         self.assertFalse(any(row["challenge_only"] for row in summary_regular["tasks"]))
         with self.assertRaises(StoreError) as bad_sort:
             self.store.list_tasks(sort="bogus")
@@ -440,6 +487,18 @@ class SQLiteCatalogueTests(CatalogueChecks, unittest.TestCase):
             self.store.list_tasks(limit=4, summary=True)
             self.assertEqual(len(reads), 2)
             self.assertFalse(any("task_hard_flags" in sql or "t.*" in sql or ", t.metadata_json" in sql for sql in reads))
+        finally:
+            self.store._conn.set_trace_callback(None)
+
+    def test_excluded_count_reuses_the_ranking_query(self):
+        reads = []
+        self.store._conn.set_trace_callback(reads.append)
+        try:
+            self.store.list_tasks(summary=True, exclude_challenges=True, limit=1)
+            self.assertEqual(len(reads), 2)  # ranking and page hydration
+            reads.clear()
+            self.store.list_tasks(summary=True, exclude_challenges=True, query="no-such-task")
+            self.assertEqual(len(reads), 1)
         finally:
             self.store._conn.set_trace_callback(None)
 

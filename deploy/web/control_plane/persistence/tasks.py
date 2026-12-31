@@ -357,7 +357,7 @@ class TaskMixin:
                 point_bucket,
                 closing_key,
             )
-            total, page_ids = self.get_cached_public_ranked_task_ids(
+            counts, page_ids = self.get_cached_public_ranked_task_ids(
                 ranked_key,
                 offset=offset,
                 limit=limit,
@@ -375,7 +375,7 @@ class TaskMixin:
                 ),
             )
         else:
-            total, page_ids = _task_reads.ranked_ids(
+            counts, page_ids = _task_reads.ranked_ids(
                 self,
                 clauses,
                 params,
@@ -387,7 +387,9 @@ class TaskMixin:
                 sort=sort_key,
                 open_only=open_only,
             )
-        result = {"total": total, "limit": limit, "offset": offset, "tasks": []}
+        result = {"total": counts.total, "limit": limit, "offset": offset, "tasks": []}
+        if exclude_challenges:
+            result["excluded_challenge_count"] = counts.excluded_challenge_count
         if not page_ids:
             return result
 

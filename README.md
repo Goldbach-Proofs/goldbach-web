@@ -28,7 +28,9 @@ The independent data timer fetches branch refs into a bare Git store. It publish
 
 ## Polling task lists
 
-Use `GET /api/v1/tasks?summary=1&limit=100` for polling. The envelope, filters, permissions and order are the same as the full list. Each task contains `id`, `desk`, `status`, `statement_sha256`, `updated_at`, `points` and `readiness`. Fetch `GET /api/v1/tasks/{id}` for the statement, metadata and flags. Omitting `summary` preserves the full list response.
+Use `GET /api/v1/tasks?summary=1&limit=100` for polling. The envelope, filters, permissions and order are the same as the full list. Each task contains `id`, `desk`, `status`, `statement_sha256`, `updated_at`, `points`, `readiness` and `challenge_only`. Fetch `GET /api/v1/tasks/{id}` for the statement, metadata and flags. Omitting `summary` preserves the full list response.
+
+With `exclude_challenges=1`, the response also reports `excluded_challenge_count`, the number of challenges that match the same permissions, desk, status, search and readiness filters before pagination. `total` counts only ordinary tasks. If `total` is zero and `excluded_challenge_count` is positive, omit `exclude_challenges` to see those challenges. The MCP tool `goldbach_list_tasks` exposes the same field when `exclude_challenges` is true.
 
 `GET /api/catalogue-status` reports `proved`, `resolved`, `refuted` and `claims_closed` for each gap. A proof of the contrary statement can resolve a gap with `proved: false`. Only a verified refutation sets `refuted`. A task can be closed to claims while still unresolved.
 

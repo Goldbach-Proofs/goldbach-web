@@ -295,7 +295,7 @@ class Batch3PostgresSqlAndArchiveTests(unittest.TestCase):
 
         class _FakeCursor:
             def fetchall(self):
-                return [(0, None)]
+                return [(0, 0, None)]
 
         class _FakeDb:
             def execute(self, sql, params):
@@ -303,10 +303,10 @@ class Batch3PostgresSqlAndArchiveTests(unittest.TestCase):
                 captured["params"] = params
                 return _FakeCursor()
 
-        total, ids = _task_reads._postgres_ranked_ids(
+        counts, ids = _task_reads._postgres_ranked_ids(
             _FakeDb(), "t.status = ?", (1000, 1000, "open"), False, 0, 10, sort="points_desc", open_only=True
         )
-        self.assertEqual((total, ids), (0, []))
+        self.assertEqual((counts, ids), (_task_reads.TaskCounts(0), []))
         sql = captured["sql"]
         self.assertIn("dep_ranked AS (", sql)
         self.assertIn("WHERE COALESCE(depends_on_json, '') IN ('[]', '')", sql)
