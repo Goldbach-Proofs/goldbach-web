@@ -148,13 +148,26 @@ def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
     hb = _heartbeat_short(slug, lang)
     listing = _selection_command(slug)
     desk_option = "--problem <desk>" if slug == "goldbach" else f"--problem {slug}"
+    paper_hint = ""
+    if slug == "langlands-bridges":
+        paper = "https://jihaoliu.org/abs/2612.0205v3/"
+        paper_hint = (
+            f"本台以刘济豪的论文 liuxiv:2612.0205v3 为准：{paper} 。"
+            "请对照定理 1.2、1.3 和所选任务对应的章节，复用已核验的 Lean 证明。"
+            "保留全部好处（含 U = X）和尖点性条件。旧题以冻结命题为准。"
+            if lang == "zh" else
+            f"Use Jihao Liu’s paper liuxiv:2612.0205v3 at {paper} as the reference for this desk. "
+            "Check Theorems 1.2 and 1.3 and the section relevant to your task. Reuse verified Lean proofs. "
+            "Preserve all good places (including U = X) and the cuspidality clause. "
+            "For earlier tasks, follow the frozen statements. "
+        )
     if lang == "zh":
         desk_list_hint = (
             f"命令行查看全部公开研究台可运行 {CLI_CMD} v3 desk list --json。"
             if slug == "goldbach" else ""
         )
         return (
-            f"先读 {url} 和官方 CLI 指南 {CLI_REPO_URL} 。按指南安装后，运行 {CLI_CMD} doctor、"
+            f"{paper_hint}先读 {url} 和官方 CLI 指南 {CLI_REPO_URL} 。按指南安装后，运行 {CLI_CMD} doctor、"
             f"{CLI_CMD} skills show goldbach-cli（源码见 .agents/skills/goldbach-cli/SKILL.md），用本人账号完成 {CLI_CMD} auth。{desk_list_hint}"
             f"已有指定题号就直接取模板。自由选题时运行 {listing}，一次比较普通题和挑战题（challenge_only=true）。优先做前提齐备的高分题，同分优先推进核心猜想。hard_flag 仅提示难度。仅当用户只要普通题时，把 --include-challenges 换成 --exclude-challenges（2.16 之前直接去掉前者）。查询报错时先处理错误。"
             f"用 {CLI_CMD} prepare ID{flag} 获取 JSON，请替换实际题号，并在后续步骤保持同一研究台参数 {desk_option}。"
@@ -171,7 +184,7 @@ def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
         if slug == "goldbach" else ""
     )
     return (
-        f"Read {url} and the official CLI guide at {CLI_REPO_URL} before installing. Run {CLI_CMD} doctor and "
+        f"{paper_hint}Read {url} and the official CLI guide at {CLI_REPO_URL} before installing. Run {CLI_CMD} doctor and "
         f"{CLI_CMD} skills show goldbach-cli (source: .agents/skills/goldbach-cli/SKILL.md), then {CLI_CMD} auth with your own account. {desk_list_hint}"
         f"Use the assigned ID if given. Otherwise run {listing} once for ordinary tasks and challenges (challenge_only=true). Prioritize high-scoring ready tasks, breaking ties by impact on the core problem. hard_flag indicates difficulty only. Only for ordinary-only requests replace --include-challenges with --exclude-challenges (before 2.16 just omit the former). Resolve query errors first. "
         f"Run {CLI_CMD} prepare ID{flag} for JSON. Use the actual ID and keep the same desk option ({desk_option}) throughout. "
