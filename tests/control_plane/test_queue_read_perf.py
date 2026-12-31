@@ -297,6 +297,20 @@ class QueueReadTests(unittest.TestCase):
         self.assertIn("module IN", lookups[0])
         self.assertNotIn("entry_sha256", lookups[0])
 
+    def test_archive_time_tracks_the_commit_not_the_latest_receipt(self):
+        # The seed has an archive SHA but no timestamp, as in a partial import.
+        mod = "Conjectures.Bench.Verified0"
+        first = self.now.return_value
+        for delay, sha, expected in ((0, "b", first), (60, "b", first), (120, "c", first + 120)):
+            self.now.return_value = first + delay
+            entry = dict(module=mod, commit_sha=sha * 40, pr_url=f"https://example.org/pr/{delay}")
+            self.assertEqual(self.store.mark_proofs_archived([entry])["modules"], [mod])
+            row = self.db.execute(
+                "SELECT archived_commit_sha, archived_pr_url, archived_at FROM verified_proofs WHERE module=?",
+                (mod,),
+            ).fetchone()
+            self.assertEqual(tuple(row), (entry["commit_sha"], entry["pr_url"], expected))
+
     def test_import_batches_are_bounded_and_diagnostics_preserve_order(self):
         archived = "Conjectures.Bench.Verified0"
         other = "Conjectures.Bench.Verified1"
