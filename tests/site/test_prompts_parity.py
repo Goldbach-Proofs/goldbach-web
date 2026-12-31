@@ -10,6 +10,18 @@ from tests import ROOT
 
 
 class PromptsParityTestCase(unittest.TestCase):
+    def test_langlands_bridges_uses_pinned_v3_only_on_that_desk(self):
+        paper = "https://jihaoliu.org/abs/2612.0205v3/"
+        for lang in ("zh", "en"):
+            text = prompts.render_home_prompt(None, "langlands-bridges", lang)
+            self.assertEqual(text.count(paper), 1)
+            for expected in ("1.2", "1.3", "U = X", "--problem langlands-bridges", "--dry-run",
+                             "尖点性" if lang == "zh" else "cuspidality"):
+                self.assertIn(expected, text)
+            self.assertNotIn("2612.0205v2", text)
+            for other in ("goldbach", "liuxiv", "twin-primes"):
+                self.assertNotIn(paper, prompts.render_home_prompt(None, other, lang))
+
     def test_one_mixed_query_on_the_selected_desk(self):
         for slug in ("goldbach", "antimagic-graphs"):
             flag = "" if slug == "goldbach" else f" --problem {slug}"
