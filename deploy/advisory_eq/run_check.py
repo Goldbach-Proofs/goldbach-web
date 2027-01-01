@@ -105,9 +105,32 @@ def _nonneg_int(name):
 # Layer 0 / layer 1 hint rows
 # --------------------------------------------------------------------------- #
 
-def _hint_row(parent_id, ids, statements, level, relation):
+# Identity sentinel for the SYNTHETIC cross-parent hint context. A real
+# `parent_task_id` may legally be spelled "cross-parent" (manifest ids allow
+# hyphens), so the synthetic context must never be a string: identity on this
+# sentinel separates it from every real parent id in each internal decision
+# (ancestor scoping, relation naming, dedup keys, probe-pair routing). Only
+# the boundaries that produce report data (`_hint_row`, `join_hint_pairs`,
+# `environment_mismatch_rows`) translate it back to the public label below;
+# the report schema itself is unchanged.
+_CROSS_PARENT = object()
+_CROSS_PARENT_LABEL = "cross-parent"
+
+
+def _hint_pair_ids(probe_pairs):
+    """Public probe-pair triples from collect_hints' internal contexts.
+
+    Callers consume (parent_task_id, id_i, id_j) triples; translate the
+    sentinel back to its display label at this boundary so the public shape of
+    probe_pair_ids is unchanged while internal identity stays unambiguous.
+    """
+    return [(_CROSS_PARENT_LABEL if context is _CROSS_PARENT else context, id_i, id_j)
+            for context, id_i, id_j in probe_pairs]
+
+
+def _hint_row(context, ids, statements, level, relation):
     return {
-        "parent_task_id": parent_id,
+        "parent_task_id": _CROSS_PARENT_LABEL if context is _CROSS_PARENT else context,
         "relation": relation,
         "child_ids": list(ids),
         "check_level": level,
@@ -117,14 +140,17 @@ def _hint_row(parent_id, ids, statements, level, relation):
     }
 
 
-def _relation_for(ids, parent_id, ancestor_ids):
+def _relation_for(ids, context, ancestor_ids):
     """Name the relation a hint group expresses.
 
     Ids come from candidates, ancestors and the parent itself (a premise equal
     to its parent is a finding too), so an exact group is not always
-    premise-vs-premise.
+    premise-vs-premise. The synthetic cross-parent context has no parent of
+    its own, so it never names a premise-vs-parent row -- not even when a
+    statement id is literally spelled "cross-parent"; only a real parent
+    context (its manifest id) can.
     """
-    if parent_id in ids:
+    if context is not _CROSS_PARENT and context in ids:
         return "premise-vs-parent"
     if any(item_id in ancestor_ids for item_id in ids):
         return "premise-vs-ancestor"
@@ -188,12 +214,19 @@ def _parent_of(doc):
 
 
 def _cross_parent_context(occurrences, id_i, id_j, timeout=DEFAULT_TIMEOUT):
-    """Resolve the report label without shadowing a real `cross-parent` ID."""
+    """Resolve the parent context for a synthetic cross-parent hint.
+
+    Only ever consulted for `_CROSS_PARENT` triples (identity, not label).
+    A pair that co-occurs under a real parent named "cross-parent" was
+    registered under that parent, not here; the guard below keeps such an id
+    from shadowing the synthetic context even if a caller builds triples by
+    hand.
+    """
     left, right = occurrences[id_i], occurrences[id_j]
     # collect_hints emits a triple per shared parent. A real parent with
     # this name must retain its own imports even if another parent came first.
     for parent in left:
-        if parent["parent_task_id"] == "cross-parent" and parent in right:
+        if parent["parent_task_id"] == _CROSS_PARENT_LABEL and parent in right:
             return parent
     # A synthetic cross-parent hint was selected only if every context agrees.
     if len({_effective_env(parent, timeout) for parent in left + right}) != 1:
@@ -205,9 +238,14 @@ def collect_hints(doc, timeout=DEFAULT_TIMEOUT):
     """Layer 0 + layer 1 hint rows and the pairs they enqueue.
 
     Returns (rows, probe_pair_ids, incompatible_pairs). probe_pair_ids are
-    (parent_task_id, id_i, id_j) triples: the same id pair co-occurring under
-    two parents is kept once per parent with that parent's context, so the
-    join stage never has to guess a context from traversal order. All
+    (parent_task_id, id_i, id_j) triples in the existing public shape, where
+    synthetic cross-parent hints carry the display label "cross-parent";
+    inside collect_hints(and inside join_hint_pairs on the way back in) those
+    hints are keyed by the `_CROSS_PARENT` sentinel, never by that string, so
+    a real manifest parent id spelled "cross-parent" cannot shadow them. The
+    same id pair co-occurring under two parents is kept once per parent with
+    that parent's context, so the join stage never has to guess a context from
+    traversal order. All
     statements (candidates, ancestors and the parent itself) participate: a
     premise byte-identical to its parent is itself a finding.
 
@@ -241,23 +279,28 @@ def collect_hints(doc, timeout=DEFAULT_TIMEOUT):
     by_id = {item_id: text for item_id, text in manifest_mod.iter_statements(doc)}
     # Ancestors are scoped per parent: a candidate pair under P is only
     # premise-vs-ancestor when one of its ids is P's own ancestor, never
-    # because another parent Q carries that id as an ancestor.
+    # because another parent Q carries that id as an ancestor. The synthetic
+    # cross-parent context is keyed by the `_CROSS_PARENT` sentinel, never by
+    # a string, so a real parent id spelled "cross-parent" cannot shadow it.
     ancestors_by_parent = {p["parent_task_id"]: {a["task_id"] for a in p.get("ancestors") or []}
                            for p in doc["parents"]}
 
-    def ancestors_for(parent_id):
-        if parent_id in ancestors_by_parent:
-            return ancestors_by_parent[parent_id]
-        # The synthetic "cross-parent" label has no parent entry of its own.
-        return set().union(*ancestors_by_parent.values()) if ancestors_by_parent else set()
+    def ancestors_for(context):
+        if context is _CROSS_PARENT:
+            # The synthetic cross-parent context has no parent entry of its
+            # own: every parent's ancestors are candidates for its label.
+            return set().union(*ancestors_by_parent.values()) if ancestors_by_parent else set()
+        # A real parent context (its manifest id, whatever it is spelled):
+        # only that parent's own scoped ancestor set.
+        return ancestors_by_parent[context]
 
-    def emit(level, pair, parent_id):
+    def emit(level, pair, context):
         ids = sorted(pair)
         if level in ("exact", "token-pattern"):
-            rows.append(_hint_row(parent_id, ids, by_id, level,
-                                  _relation_for(ids, parent_id, ancestors_for(parent_id))))
+            rows.append(_hint_row(context, ids, by_id, level,
+                                  _relation_for(ids, context, ancestors_for(context))))
         if level != "exact":
-            probe_pairs.append((parent_id, ids[0], ids[1]))
+            probe_pairs.append((context, ids[0], ids[1]))
 
     def register_same_parent(level, id_i, id_j, parent):
         if id_i == id_j:
@@ -283,11 +326,11 @@ def collect_hints(doc, timeout=DEFAULT_TIMEOUT):
         cross_done.add(pair)
         envs = {_effective_env(parent, timeout) for combo in combos for parent in combo}
         if len(envs) == 1:
-            key = ("cross-parent", pair)
+            key = (_CROSS_PARENT, pair)
             if key in seen:
                 return
             seen.add(key)
-            emit(level, pair, "cross-parent")
+            emit(level, pair, _CROSS_PARENT)
         else:
             key = ("incompatible", pair)
             if key in seen:
@@ -341,13 +384,15 @@ def collect_hints(doc, timeout=DEFAULT_TIMEOUT):
             ids.append(item_id)
         if len(ids) < 2:
             continue
-        # The row's parent is the union of all occurrence parents of the
-        # group's ids: a single parent when the group lives entirely under
-        # it, otherwise "cross-parent" (never the first parent by traversal).
+        # The row's context is the union of all occurrence parents of the
+        # group's ids: a single real parent when the group lives entirely
+        # under it (looked up by its true id), otherwise the synthetic
+        # cross-parent sentinel (never the first parent by traversal, never
+        # a label string a real manifest id could shadow).
         parents = sorted(occurrence_parents)
-        parent_id = parents[0] if len(parents) == 1 else "cross-parent"
-        rows.append(_hint_row(parent_id, ids, by_id, "exact",
-                              _relation_for(ids, parent_id, ancestors_for(parent_id))))
+        context = parents[0] if len(parents) == 1 else _CROSS_PARENT
+        rows.append(_hint_row(context, ids, by_id, "exact",
+                              _relation_for(ids, context, ancestors_for(context))))
         for a in range(len(ids)):
             for b in range(a + 1, len(ids)):
                 exact_pairs.add(frozenset((ids[a], ids[b])))
@@ -368,7 +413,7 @@ def collect_hints(doc, timeout=DEFAULT_TIMEOUT):
                                []).append((parent, item_id))
     for _fp, members in sorted(mask_groups.items()):
         register_group(members, "token-pattern")
-    return rows, probe_pairs, incompatible_pairs
+    return rows, _hint_pair_ids(probe_pairs), incompatible_pairs
 
 
 def environment_mismatch_rows(incompatible_pairs, doc):
@@ -384,7 +429,7 @@ def environment_mismatch_rows(incompatible_pairs, doc):
     rows = []
     for id_i, id_j in incompatible_pairs:
         rows.append(report_mod.pair_row(
-            "cross-parent", "premise-vs-premise", id_i, id_j,
+            _CROSS_PARENT_LABEL, "premise-vs-premise", id_i, id_j,
             "unknown", "environment-mismatch", stmt_by_id[id_i], stmt_by_id[id_j],
             extra={"hinted": True}))
     return rows
@@ -393,16 +438,23 @@ def environment_mismatch_rows(incompatible_pairs, doc):
 def join_hint_pairs(lean_pairs, hint_pair_ids, doc, timeout=DEFAULT_TIMEOUT):
     """Merge hint pairs into the lean stage with their inherited contexts.
 
-    hint_pair_ids are (parent_task_id, id_i, id_j) triples from collect_hints;
-    dedup is per (parent, pair), so the same id pair co-occurring under two
-    parents yields one probe per parent with that parent's ordered
-    imports/probe config — never guessed from traversal order. Cross-parent
-    pairs were enqueued only under one identical effective environment, so
-    either parent's config is the same. Manifest pairs keep their docs §5
-    priority; a hint pair already covered by a manifest pair under the same
-    parent is not duplicated. Environment mismatches never reach this list
-    (collect_hints routes them to incompatible_pairs; run() records them
-    separately).
+    hint_pair_ids are the (parent_task_id, id_i, id_j) triples returned by
+    collect_hints: a real parent id or the display label "cross-parent" for a
+    synthetic hint. The synthetic label is converted back to the `_CROSS_PARENT`
+    sentinel before any routing decision. The two are told apart by
+    CO-OCCURRENCE -- a pair that appears under a real parent named
+    "cross-parent" keeps that parent as its context (and its id for the dedup
+    key), while every other label-keyed pair is synthetic; a real
+    "cross-parent" parent elsewhere in the document never swallows synthetic
+    routing. Dedup is per (context, pair), so the same id pair
+    co-occurring under two parents yields one probe per parent with that
+    parent's ordered imports/probe config — never guessed from traversal order.
+    Cross-parent pairs were enqueued only under one identical effective
+    environment, so either parent's config is the same. Manifest pairs keep
+    their docs §5 priority; a hint pair already covered by a manifest pair
+    under the same parent is not duplicated. Environment mismatches never
+    reach this list (collect_hints routes them to incompatible_pairs; run()
+    records them separately).
 
     `timeout` must be the same CLI timeout collect_hints was given: the
     cross-parent re-check below keys on the effective environment, so a
@@ -413,16 +465,28 @@ def join_hint_pairs(lean_pairs, hint_pair_ids, doc, timeout=DEFAULT_TIMEOUT):
     stmt_by_id = {item_id: text for item_id, text in manifest_mod.iter_statements(doc)}
     seen = {(pair["parent_task_id"], frozenset(pair["ids"])) for pair in lean_pairs}
     out = list(lean_pairs)
-    for parent_id, id_i, id_j in hint_pair_ids:
-        key = (parent_id, frozenset((id_i, id_j)))
+    for label, id_i, id_j in hint_pair_ids:
+        # The label "cross-parent" is the synthetic hint's display value; a
+        # real parent with that id is distinguished by CO-OCCURRENCE (the
+        # pair appearing under that parent), never by the id's existence in
+        # the manifest -- a real "cross-parent" parent elsewhere in the
+        # document must not swallow the synthetic routing.
+        cooccurring = any(parent in occurrences[id_i] and parent in occurrences[id_j]
+                          and parent["parent_task_id"] == _CROSS_PARENT_LABEL
+                          for parent in occurrences[id_i])
+        context = (_CROSS_PARENT
+                   if label == _CROSS_PARENT_LABEL and not cooccurring else label)
+        key = (context, frozenset((id_i, id_j)))
         if key in seen:
             continue
         seen.add(key)
-        parent = (_cross_parent_context(occurrences, id_i, id_j, timeout)
-                  if parent_id == "cross-parent" else parents_by_pid[parent_id])
+        if context is _CROSS_PARENT:
+            parent = _cross_parent_context(occurrences, id_i, id_j, timeout)
+        else:
+            parent = parents_by_pid[context]
         out.append({
             "relation": "premise-vs-premise",
-            "parent_task_id": parent_id,
+            "parent_task_id": label,
             "ids": [id_i, id_j],
             "statements": [stmt_by_id[id_i], stmt_by_id[id_j]],
             "imports": list(parent.get("imports", [])),

@@ -521,6 +521,289 @@ class HintContextTests(unittest.TestCase):
         self.assertEqual(incompatible, [])
 
 
+class CrossParentIdCollisionTests(unittest.TestCase):
+    """A real parent id may legally be spelled "cross-parent".
+
+    The synthetic cross-parent context must be a distinct internal identity,
+    never the display label: with a real parent literally named "cross-parent"
+    in the manifest, the label lookups the pre-57f3c387-2 code used would
+    silently give synthetic rows that parent's scoped ancestor set and turn
+    relation labels / probe routing into a function of an unrelated third
+    parent's NAME. Every test here builds one manifest with R under a plain
+    id and one with R renamed to "cross-parent" and requires the reports for
+    P/Q (and their pairs) to be identical.
+    """
+
+    @staticmethod
+    def _manifests(r_id, b_statement="2 = 2"):
+        # P carries ancestor A and candidate C (byte-identical to A's text, so
+        # C/A settles exact under P); Q carries B (digit-masked twin of A/B, so
+        # the cross A/B pair exists at token-pattern); R is the third parent
+        # whose only role is to carry the id under test. Ancestors are declared
+        # with sha256 digests as the loader requires them.
+        digest = run_check.report_mod.statement_digest
+        ancestor = [{"task_id": "A", "statement": "1 = 1",
+                     "statement_sha256": digest("1 = 1")}]
+        parents = [
+            {"parent_task_id": "P", "candidates": [
+                {"task_id": "C", "statement": "1 = 1",
+                 "statement_sha256": digest("1 = 1")}],
+             "ancestors": ancestor},
+            parent("Q", [("B", b_statement)]),
+            parent(r_id, [("D", "False")]),
+        ]
+        return manifest(parents)
+
+    def _relations(self, doc):
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        relations = {(row["parent_task_id"], tuple(sorted(row["child_ids"]))):
+                     (row["check_level"], row["relation"]) for row in rows}
+        return relations, probe_pairs, incompatible
+
+    # -- A: relation labels must not depend on an unrelated parent's NAME -- #
+
+    def test_relation_labels_stable_when_third_parent_is_named_cross_parent(self):
+        # Statement shapes: A = C = "1 = 1" (P's ancestor and candidate),
+        # B = "2 = 2" (Q's candidate, digit-masked twin of A), D = "False"
+        # (shares no masked pattern with the others, so D never enters a
+        # pair). The synthetic A/B row must read A through the UNION of all
+        # ancestor sets (P carries A) and stay premise-vs-ancestor when R is
+        # renamed "cross-parent" -- the pre-fix code looked the label up in
+        # ancestors_by_parent, found R's empty set, and turned the row into
+        # premise-vs-premise.
+        plain = self._manifests("R")
+        renamed = self._manifests("cross-parent")
+        manifest_mod.parse_manifest(plain)
+        manifest_mod.parse_manifest(renamed)
+        for label, doc in (("R", plain), ("cross-parent", renamed)):
+            with self.subTest(r_id=label):
+                relations, _probe_pairs, _incompatible = self._relations(doc)
+                # P's own row: C is byte-identical to P's ancestor A -> exact,
+                # premise-vs-ancestor, scoped to P's ancestors only.
+                self.assertEqual(relations[("P", ("A", "C"))],
+                                 ("exact", "premise-vs-ancestor"))
+                # Synthetic cross rows keep the union-ancestor semantics.
+                self.assertEqual(relations[("cross-parent", ("A", "B"))],
+                                 ("token-pattern", "premise-vs-ancestor"))
+                self.assertEqual(relations[("cross-parent", ("B", "C"))],
+                                 ("token-pattern", "premise-vs-premise"))
+                # No row is keyed under the third parent's id: D shares no
+                # masked pattern with A/B/C, whatever R is named. (Under the
+                # rename the synthetic rows share the label, which is why
+                # they are asserted explicitly above.)
+                self.assertEqual([key for key in relations if key[0] == label]
+                                 if label != "cross-parent" else [],
+                                 [])
+
+    def test_reports_identical_under_both_third_parent_ids(self):
+        plain = self._manifests("R")
+        renamed = self._manifests("cross-parent")
+        manifest_mod.parse_manifest(plain)
+        manifest_mod.parse_manifest(renamed)
+        plain_rel, plain_pairs, plain_inc = self._relations(plain)
+        renamed_rel, renamed_pairs, renamed_inc = self._relations(renamed)
+        # D pairs with nothing, so the whole hint stage output is identical
+        # under both third-parent ids -- relations, probe pairs, mismatches.
+        self.assertEqual(plain_rel, renamed_rel)
+        self.assertEqual(plain_pairs, renamed_pairs)
+        self.assertEqual(plain_inc, renamed_inc)
+
+    def test_synthetic_context_uses_union_of_all_ancestor_sets(self):
+        # The synthetic cross-parent context keeps its documented ancestor
+        # semantics: the union of every parent's ancestor set. Give Q an
+        # ancestor and check the cross rows under both third-parent names.
+        plain = self._manifests("R")
+        renamed = self._manifests("cross-parent")
+        for doc in (plain, renamed):
+            doc["parents"][1]["ancestors"] = [
+                {"task_id": "Z", "statement": "9 = 9",
+                 "statement_sha256": run_check.report_mod.statement_digest("9 = 9")}]
+            manifest_mod.parse_manifest(doc)
+            relations, _probe_pairs, _incompatible = self._relations(doc)
+            # A (ancestor of P), Z (ancestor of Q): both reach their rows via
+            # the union; B and C belong to no ancestor set anywhere.
+            self.assertEqual(relations[("P", ("A", "C"))],
+                             ("exact", "premise-vs-ancestor"))
+            self.assertEqual(relations[("Q", ("B", "Z"))],
+                             ("token-pattern", "premise-vs-ancestor"))
+            self.assertEqual(relations[("cross-parent", ("A", "B"))],
+                             ("token-pattern", "premise-vs-ancestor"))
+            self.assertEqual(relations[("cross-parent", ("A", "Z"))],
+                             ("token-pattern", "premise-vs-ancestor"))
+            self.assertEqual(relations[("cross-parent", ("B", "C"))],
+                             ("token-pattern", "premise-vs-premise"))
+            self.assertEqual(relations[("cross-parent", ("C", "Z"))],
+                             ("token-pattern", "premise-vs-ancestor"))
+
+    # -- B: token-pattern path (probe pairs / dedup) -- #
+
+    def test_token_pattern_pairs_stable_when_third_parent_is_named_cross_parent(self):
+        plain = self._manifests("R")
+        renamed = self._manifests("cross-parent")
+        manifest_mod.parse_manifest(plain)
+        manifest_mod.parse_manifest(renamed)
+        _plain_rel, plain_pairs, _plain_inc = self._relations(plain)
+        _renamed_rel, renamed_pairs, _renamed_inc = self._relations(renamed)
+        # The synthetic A/B and B/C pairs are enqueued once each under the
+        # display label in both manifests; no duplicate, no loss, and the
+        # renamed third parent contributes no pair of its own (D pairs with
+        # nothing), so the probe targets are identical too.
+        self.assertEqual(plain_pairs, [("cross-parent", "A", "B"),
+                                       ("cross-parent", "B", "C")])
+        self.assertEqual(renamed_pairs, [("cross-parent", "A", "B"),
+                                         ("cross-parent", "B", "C")])
+        for pairs in (plain_pairs, renamed_pairs):
+            self.assertEqual(len(pairs), len(set(pairs)))
+
+    def test_token_pattern_rows_and_probes_under_both_ids(self):
+        # Full wiring: same manifest, both third-parent names, --no-lean run.
+        # D pairs with nothing, so the two reports must be byte-identical.
+        plain = self._manifests("R")
+        renamed = self._manifests("cross-parent")
+        manifest_mod.parse_manifest(plain)
+        manifest_mod.parse_manifest(renamed)
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = []
+            for doc in (plain, renamed):
+                path = Path(tmp) / f"manifest-{len(reports)}.json"
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                out = Path(tmp) / f"report-{len(reports)}.json"
+                code = run_check.run(["--manifest", str(path), "--no-lean",
+                                      "--out", str(out),
+                                      "--probe-dir", str(Path(tmp) / "probes")])
+                self.assertEqual(code, 0)
+                reports.append(json.loads(out.read_text(encoding="utf-8")))
+        self.assertEqual(reports[0]["pairs"], reports[1]["pairs"])
+
+    # -- C: exact digest branch spanning parents -- #
+
+    def test_exact_cross_parent_stable_when_third_parent_is_named_cross_parent(self):
+        # B becomes byte-identical to A/C: the digest group spans P and Q and
+        # takes the multi-parent exact branch, whose synthetic context must
+        # also survive a real parent named "cross-parent". One row for the
+        # whole group (A is P's ancestor -> premise-vs-ancestor via the
+        # union; the pre-fix code looked up the label, found R's empty
+        # ancestor set, and downgraded the row to premise-vs-premise).
+        plain = self._manifests("R", b_statement="1 = 1")
+        renamed = self._manifests("cross-parent", b_statement="1 = 1")
+        manifest_mod.parse_manifest(plain)
+        manifest_mod.parse_manifest(renamed)
+        for label, doc in (("R", plain), ("cross-parent", renamed)):
+            with self.subTest(r_id=label):
+                relations, probe_pairs, incompatible = self._relations(doc)
+                self.assertEqual(relations[("cross-parent", ("A", "B", "C"))],
+                                 ("exact", "premise-vs-ancestor"))
+                # exact never probes and never conflicts.
+                self.assertEqual(probe_pairs, [])
+                self.assertEqual(incompatible, [])
+                if label != "cross-parent":
+                    # No row is keyed under the third parent's id when it is
+                    # not itself the label (under the rename the one exact
+                    # row shares the label, asserted above).
+                    self.assertEqual([key for key in relations
+                                      if key[0] == label], [])
+
+    def test_real_cross_parent_id_recognizes_its_own_ancestors(self):
+        # A parent literally named "cross-parent" must still behave as a real
+        # parent: its own scoped ancestor set names its rows' relations, and
+        # its id is never confused with the synthetic context.
+        digest = run_check.report_mod.statement_digest
+        doc = manifest([
+            {"parent_task_id": "P", "candidates": [
+                {"task_id": "C", "statement": "1 = 1",
+                 "statement_sha256": digest("1 = 1")}]},
+            {"parent_task_id": "cross-parent", "candidates": [
+                {"task_id": "B", "statement": "2 = 2",
+                 "statement_sha256": digest("2 = 2")}],
+             "ancestors": [{"task_id": "A", "statement": "1 = 1",
+                            "statement_sha256": digest("1 = 1")}]},
+        ])
+        manifest_mod.parse_manifest(doc)
+        relations, probe_pairs, incompatible = self._relations(doc)
+        # The same-parent row inside the real "cross-parent" parent keeps
+        # that parent id and reads A through ITS ancestor set
+        # (premise-vs-ancestor), exactly as it would under any other name.
+        self.assertEqual(relations[("cross-parent", ("A", "B"))],
+                         ("token-pattern", "premise-vs-ancestor"))
+        # The group A/C spans P and the real parent -> synthetic context
+        # (union ancestors = {A} -> premise-vs-ancestor); B/C is a synthetic
+        # token-pattern row.
+        self.assertEqual(relations[("cross-parent", ("A", "C"))],
+                         ("exact", "premise-vs-ancestor"))
+        self.assertEqual(relations[("cross-parent", ("B", "C"))],
+                         ("token-pattern", "premise-vs-premise"))
+        self.assertEqual(probe_pairs, [("cross-parent", "A", "B"),
+                                       ("cross-parent", "B", "C")])
+        self.assertEqual(incompatible, [])
+        # The real parent's own pair joins under that parent's context (its
+        # id is present in parents_by_pid), not the synthetic one.
+        joined = run_check.join_hint_pairs([], probe_pairs, doc)
+        self.assertEqual([pair["parent_task_id"] for pair in joined],
+                         ["cross-parent", "cross-parent"])
+        self.assertEqual(joined[0]["imports"], [])
+
+    def test_join_routes_synthetic_and_real_cross_parent_id_apart(self):
+        # Same-shape manifests: one with a synthetic cross-parent pair, one
+        # with a real parent named "cross-parent". join_hint_pairs must probe
+        # the synthetic pair under the co-occurring parents' shared effective
+        # environment and the real pair under its own parent -- never mix them
+        # up because both are spelled "cross-parent" at the boundary.
+        synthetic = manifest([parent("P", [("a", "n ≥ 0")], imports=["Init"]),
+                              parent("Q", [("b", "n ≥ 1")], imports=["Init"])])
+        real = manifest([parent("cross-parent", [("a", "n ≥ 0"), ("b", "n ≥ 1")],
+                                imports=["Mathlib"])])
+        for doc in (synthetic, real):
+            manifest_mod.parse_manifest(doc)
+        synthetic_pairs = run_check.collect_hints(synthetic)[1]
+        real_pairs = run_check.collect_hints(real)[1]
+        self.assertEqual(synthetic_pairs, [("cross-parent", "a", "b")])
+        self.assertEqual(real_pairs, [("cross-parent", "a", "b")])
+        joined_syn = run_check.join_hint_pairs([], synthetic_pairs, synthetic)
+        joined_real = run_check.join_hint_pairs([], real_pairs, real)
+        # Same display label, different inherited context: the synthetic pair
+        # carries the co-occurring parents' Init environment; the real pair
+        # carries its own parent's Mathlib.
+        self.assertEqual(joined_syn[0]["parent_task_id"], "cross-parent")
+        self.assertEqual(joined_syn[0]["imports"], ["Init"])
+        self.assertEqual(joined_real[0]["parent_task_id"], "cross-parent")
+        self.assertEqual(joined_real[0]["imports"], ["Mathlib"])
+
+    def test_join_synthetic_pair_ignores_unrelated_cross_parent_named_parent(self):
+        # The combined shape: a real parent named "cross-parent" coexists with
+        # a synthetic cross pair from two OTHER parents. Existence of that id
+        # must not hand the synthetic pair the real parent's environment: the
+        # synthetic pair inherits the co-occurring parents' shared effective
+        # environment (P/Q default Mathlib here, R spells Init).
+        doc = manifest([parent("P", [("a", "n ≥ 0")]),
+                        parent("Q", [("b", "n ≥ 1")]),
+                        parent("cross-parent", [("d", "False")], imports=["Init"])])
+        manifest_mod.parse_manifest(doc)
+        pairs = run_check.collect_hints(doc)[1]
+        self.assertEqual(pairs, [("cross-parent", "a", "b")])
+        joined = run_check.join_hint_pairs([], pairs, doc)
+        self.assertEqual(joined[0]["parent_task_id"], "cross-parent")
+        # P's context (omitted imports -> Mathlib at render time), never R's
+        # explicit Init.
+        self.assertEqual(joined[0]["imports"], [])
+        self.assertEqual(joined[0]["probe"], {})
+
+    def test_real_cross_parent_dedup_against_manifest_pair_survives_rename(self):
+        # A hint pair inside a real parent named "cross-parent" that is also
+        # an explicit_pairs entry under that same parent must not duplicate:
+        # the co-occurrence discriminator keeps that pair label-keyed, so the
+        # manifest-pair coverage dedup still sees it.
+        doc = manifest([parent("cross-parent", [("a", "n ≥ 0"), ("b", "n ≥ 1")],
+                               imports=["Mathlib"], explicit_pairs=[["a", "b"]])])
+        manifest_mod.parse_manifest(doc)
+        lean_pairs = run_check._probeable_pairs(run_check.collect_lean_pairs(doc))
+        pairs = run_check.collect_hints(doc)[1]
+        self.assertEqual(pairs, [("cross-parent", "a", "b")])
+        joined = run_check.join_hint_pairs(lean_pairs, pairs, doc)
+        self.assertEqual(len(joined), 1)
+        self.assertEqual(joined[0]["relation"], "explicit-pair")
+        self.assertEqual(joined[0]["parent_task_id"], "cross-parent")
+
+
 class RunWiringTests(unittest.TestCase):
     def run_no_lean(self, doc, extra_args=()):
         with tempfile.TemporaryDirectory() as tmp:
