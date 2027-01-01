@@ -41,7 +41,9 @@ class WriterAssetTests(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
-            CREATE TABLE verified_proofs(entry_file, entry_sha256, files_json);
+            CREATE TABLE verified_proofs(entry_file, entry_sha256, files_json,
+                submission_id DEFAULT 'sub_demo', module, desk, task_id, decl_name DEFAULT '', ci_backend,
+                manifest_json, archived_commit_sha, archived_pr_url, verified_at, archived_at);
             CREATE TABLE submissions(id, state, entry_file, files_json, file_count, total_bytes, bundle_sha256);
             CREATE TABLE jobs(kind, target_id, state);
             INSERT INTO jobs VALUES ('assembly','asm','running'),('verify','old','completed');
@@ -56,7 +58,8 @@ class WriterAssetTests(unittest.TestCase):
         self.manifest = json.dumps([dict(path='lean/X.lean', bytes=1, sha256=sha(b'x'))])
         self.bundle = sha(('lean/X.lean\0' + sha(b'x') + '\n').encode())
         with self.db:
-            self.db.execute("INSERT INTO verified_proofs VALUES ('lean/X.lean',?,?)", (sha(b'x'), self.manifest))
+            self.db.execute("INSERT INTO verified_proofs(entry_file,entry_sha256,files_json) VALUES ('lean/X.lean',?,?)",
+                            (sha(b'x'), self.manifest))
             self.db.execute("INSERT INTO submissions VALUES ('sub_1','running','lean/X.lean',?,1,1,?)",
                             (self.manifest, self.bundle))
 
@@ -107,6 +110,27 @@ class WriterAssetTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'digest mismatch'):
                     self.check()
                 path.write_bytes(b'x')
+
+    def test_assembly_index_never_exempts_local_or_pending_files(self):
+        from ops import import_assembly
+        from tests.submissions.test_import_assembly import receipt
+
+        doc = receipt()
+        with self.db:
+            import_assembly.insert(self.db, doc, doc['exports'] | doc['support'], 123)
+            self.db.execute("UPDATE verified_proofs SET manifest_json='not JSON' WHERE submission_id='sub_demo'")
+        self.check()
+        for path in (self.proof, self.sub):
+            path.write_bytes(b'y')
+            with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+                self.check()
+            path.write_bytes(b'x')
+        with self.db:
+            self.db.execute("UPDATE submissions SET id=?,files_json=? WHERE id='sub_1'",
+                            (f"lib:assembly:{doc['pr']}:{doc['head']}",
+                             json.dumps([dict(path='lean/X.lean', sha256=sha(b'x'))])))
+        with self.assertRaisesRegex(ValueError, 'manifest entry'):
+            self.check()
 
     def test_rejects_links_and_traversal(self):
         folder = self.proof.parent
@@ -188,7 +212,7 @@ class WriterAssetTests(unittest.TestCase):
         manifest = json.dumps([dict(path='lean/Conjectures/Goldbach/Cached.lean', bytes=len(body), sha256=sha(body))])
         with self.db:
             self.db.execute(
-                "INSERT INTO verified_proofs VALUES ('lean/Conjectures/Goldbach/Cached.lean',?,?)",
+                "INSERT INTO verified_proofs(entry_file,entry_sha256,files_json) VALUES ('lean/Conjectures/Goldbach/Cached.lean',?,?)",
                 (sha(body), manifest),
             )
 
@@ -264,7 +288,7 @@ class WriterAssetTests(unittest.TestCase):
             (self.cp / 'proofs' / name).write_bytes(b'x')
             rows.append((name, sha(b'x'), json.dumps([shared, dict(shared, path=name)])))
         with self.db:
-            self.db.executemany('INSERT INTO verified_proofs VALUES (?,?,?)', rows)
+            self.db.executemany('INSERT INTO verified_proofs(entry_file,entry_sha256,files_json) VALUES (?,?,?)', rows)
 
         # Exercise the PG adapter's cursor contract against the same offline snapshot.
         source = sqlite3.connect(self.core.as_uri() + '?mode=ro', uri=True)
@@ -387,7 +411,7 @@ class WriterAssetTests(unittest.TestCase):
                 'id': f'L-{mod}', 'module': f'Conjectures.Goldbach.{mod}', 'depends_on': [],
             }
         with self.db:
-            self.db.executemany('INSERT INTO verified_proofs VALUES (?,?,?)', rows)
+            self.db.executemany('INSERT INTO verified_proofs(entry_file,entry_sha256,files_json) VALUES (?,?,?)', rows)
 
         future_ns = time.time_ns() + 10_000_000_000
         cache = {}
