@@ -252,8 +252,12 @@ def sanitize_output(output, max_chars=MAX_OUTPUT_CHARS):
 
     This is defense in depth: the sandbox already keeps host files
     unreadable, so a probe cannot emit a host secret in the first place.
-    Sanitizing here guarantees that even a misconfigured or unsandboxed run
-    cannot quietly copy host paths into the report.
+    The scrub is a best-effort prefix redaction, not a guarantee: it matches
+    exactly three consecutive ``[A-Za-z0-9_.-]`` segments, so a longer path
+    keeps its tail (``/<path>/probes/pair-x.lean``) and segments with spaces
+    or non-ASCII characters do not match at all. It hides the common shape of
+    a host layout in a diagnostic line; it does not make an unsandboxed
+    probe's output safe to publish.
     """
     if not output:
         return ""
