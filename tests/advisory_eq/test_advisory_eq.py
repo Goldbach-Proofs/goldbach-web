@@ -874,6 +874,45 @@ class SanitizeOutputTests(unittest.TestCase):
         self.assertNotIn(".ssh/id_rsa", out)
         self.assertIn("<path>", out)
 
+    def test_distinct_paths_get_distinct_placeholders(self):
+        # Distinct host paths must not fold onto one placeholder: the defeq
+        # evidence gate compares diagnostic locations to tell the generated
+        # `#print axioms` fallout (same file) from an unrelated second error.
+        text = ("/home/leanuser/adv-pair-a-defeq.lean:9:44: error: Type mismatch\n"
+                "/home/leanuser/adv-pair-b-defeq.lean:11:14: error: unknown constant")
+        out = lean_probe.sanitize_output(text)
+        first, second = out.splitlines()
+        self.assertTrue(first.startswith("/<path>:"), first)
+        self.assertTrue(second.startswith("/<path_2>:"), second)
+
+    def test_repeated_path_keeps_one_placeholder(self):
+        # The same original path is the same file: every occurrence inside one
+        # call maps to the placeholder minted for its first appearance.
+        path = "/home/leanuser/adv-pair-a-defeq.lean"
+        out = lean_probe.sanitize_output(
+            f"{path}:9:44: error: Type mismatch\n"
+            f"{path}:11:14: error: unknown constant")
+        self.assertEqual([line.split(":")[0] for line in out.splitlines()],
+                         ["/<path>", "/<path>"])
+
+    def test_placeholder_numbers_increase_per_new_path(self):
+        out = lean_probe.sanitize_output("/a/one/x.lean:1:0: error\n"
+                                         "/b/two/y.lean:2:0: error\n"
+                                         "/c/three/z.lean:3:0: error")
+        self.assertEqual(out.splitlines(), ["/<path>:1:0: error",
+                                            "/<path_2>:2:0: error",
+                                            "/<path_3>:3:0: error"])
+
+    def test_no_raw_path_segment_survives(self):
+        # Identity-preserving placeholders must not weaken the redaction: no
+        # segment of any scrubbed path may reach the report.
+        out = lean_probe.sanitize_output("/home/leanuser/adv-pair-a-defeq.lean:9:44: error\n"
+                                         "/srv/build/adv-pair-b-defeq.lean:11:14: error")
+        for segment in ("home", "leanuser", "adv-pair-a-defeq", "srv", "build",
+                        "adv-pair-b-defeq"):
+            self.assertNotIn(segment, out)
+        self.assertIn("<path>", out)
+
     def test_run_probe_sanitizes(self):
         # The result dict is what reaches the report; a failed probe's raw
         # host paths must never survive into it.

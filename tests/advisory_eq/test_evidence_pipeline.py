@@ -126,6 +126,105 @@ class EvidencePipelineTests(unittest.TestCase):
         self.assertIsNone(row["proof_artifact"])
         self.assertFalse(report["audit_success"])
 
+    def _defeq_mismatch_at(self, path, line):
+        """Calibrated Lean 4.36 Iff.rfl mismatch, located at an absolute path."""
+        return (f"{path}:{line}:44: error: Type mismatch\n  Iff.rfl\nhas type\n"
+                "  ?m.1 ↔ ?m.1\nbut is expected to have type\n"
+                "  adv_left ↔ adv_right\n")
+
+    def _defeq_probe_line(self, path):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        return next(i for i, s in enumerate(lines, 1) if s.startswith("theorem adv_defeq"))
+
+    def _probe_path(self, path):
+        """Absolute synthetic probe path with exactly three segments.
+
+        Three segments is the shortest shape the scrubber treats as a path, so
+        two files in the same directory differ ONLY in the segment a collapsing
+        scrubber overwrites.
+        """
+        return f"/advprobe/probeart/{path.name}"
+
+    def _raw_probe_needles(self, path):
+        """Every raw text a stored transcript must not leak back out."""
+        synthetic = self._probe_path(path)
+        return [synthetic, synthetic.rsplit("/", 1)[1], "advprobe", "probeart",
+                str(path), path.name, path.stem]
+
+    def test_same_file_print_axioms_companion_stays_a_defeq_observation(self):
+        # The generated `#print axioms adv_defeq` sits two lines below the
+        # theorem in the SAME file: that companion is the mismatch's own
+        # fallout, so the pair keeps its not-defeq observation — the row stays
+        # unknown and this is explicitly not an infrastructure failure.
+        def transcript(path):
+            if path.name.endswith("-iff.lean"):
+                return 1, f"{self._probe_path(path)}:13:2: error: unsolved goals\n"
+            line = self._defeq_probe_line(path)
+            probe = self._probe_path(path)
+            return 1, (self._defeq_mismatch_at(probe, line)
+                       + f"{probe}:{line + 2}:14: error: unknown constant 'adv_defeq'\n")
+
+        _, report, _ = self.check_run(transcript)
+        row, = [r for r in report["pairs"] if r["check_level"] not in ("exact", "token-pattern")]
+        defeq = row["detail"]["defeq_probe"]
+        self.assertEqual(row["check_level"], "unknown")
+        self.assertEqual(defeq["reason"], "not-defeq")
+        self.assertEqual(row["detail"]["reason"], "not-defeq")
+        self.assertTrue(report["process_success"])
+        self.assertFalse(report["audit_success"])
+        self.assertIn("<path>", defeq["output"])
+
+    def test_foreign_file_companion_is_a_tool_failure_not_a_defeq_observation(self):
+        # Same diagnostic shape, but the second error comes from a DIFFERENT
+        # file at the same depth. Sanitizing must keep the two files
+        # distinguishable: fold both onto one placeholder and the evidence gate
+        # reads a foreign diagnostic as its own print fallout.
+        def transcript(path):
+            if path.name.endswith("-iff.lean"):
+                return 1, f"{self._probe_path(path)}:13:2: error: unsolved goals\n"
+            line = self._defeq_probe_line(path)
+            other = self._probe_path(path).replace("-defeq.lean", "-other.lean")
+            return 1, (self._defeq_mismatch_at(self._probe_path(path), line)
+                       + f"{other}:{line + 2}:14: error: unknown constant 'adv_defeq'\n")
+
+        _, report, _ = self.check_run(transcript)
+        row, = [r for r in report["pairs"] if r["check_level"] not in ("exact", "token-pattern")]
+        defeq = row["detail"]["defeq_probe"]
+        self.assertEqual(defeq["outcome"], "failed")
+        self.assertEqual(defeq["reason"], "tool-failed")
+        self.assertEqual(row["check_level"], "unknown")
+        self.assertEqual(row["detail"]["reason"], "tool-failed")
+        self.assertFalse(report["process_success"])
+        self.assertFalse(report["coverage_complete"])
+
+    def test_report_and_cache_hold_no_raw_probe_path(self):
+        # The sanitized copy is what reaches disk: neither the report nor the
+        # diagnostic cache may carry the probe's absolute path or its segments.
+        cache_file = self.root / "cache.json"
+        # Keep the defeq probe in play (no user-supplied proof) so its sanitized
+        # output is what the report and the cache store.
+        self.parent["explicit_pairs"] = [["a", "b"]]
+
+        def transcript(path):
+            if path.name.endswith("-iff.lean"):
+                return 1, f"{self._probe_path(path)}:13:2: error: unsolved goals\n"
+            line = self._defeq_probe_line(path)
+            probe = self._probe_path(path)
+            return 1, (self._defeq_mismatch_at(probe, line)
+                       + f"{probe}:{line + 2}:14: error: unknown constant 'adv_defeq'\n")
+
+        _, report, calls = self.check_run(transcript, "--cache-file", str(cache_file))
+        defeq_path, = [path for path, _ in calls if path.name.endswith("-defeq.lean")]
+        needles = self._raw_probe_needles(defeq_path) + [str(self.probes.resolve())]
+        row, = [r for r in report["pairs"] if r["check_level"] not in ("exact", "token-pattern")]
+        stored = row["detail"]["defeq_probe"]["output"]
+        self.assertIn("<path>", stored)
+        for label, payload in (("report.json", self.out), ("cache.json", cache_file)):
+            with self.subTest(label=label):
+                text = payload.read_text(encoding="utf-8")
+                for needle in needles:
+                    self.assertNotIn(needle, text, f"{label} leaks {needle}")
+
     def test_failure_needs_the_exact_diagnostic_and_a_normal_lean_exit(self):
         mismatch = ("error: Type mismatch\n  Iff.rfl\nhas type\n  ?m.1 ↔ ?m.1\n"
                     "but is expected to have type\n  adv_left ↔ adv_right\n")

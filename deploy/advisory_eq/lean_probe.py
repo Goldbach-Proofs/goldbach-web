@@ -240,6 +240,16 @@ def sanitize_output(output, max_chars=MAX_OUTPUT_CHARS):
       and would leak the host environment). Path traversal sequences are
       flattened as well.
 
+    Each distinct path keeps its own identity: the first path seen becomes
+    ``/<path>``, the next new one ``/<path_2>``, then ``/<path_3>`` and so on,
+    and one path always maps to the same placeholder within a call. Collapsing
+    every path onto ``/<path>`` would merge two different files into one token,
+    which is exactly what the defeq evidence gate must not lose — it compares
+    diagnostic locations to tell the generated `#print axioms adv_defeq`
+    fallout (same file) from an unrelated second error in another file. The
+    placeholders carry no path segment of their own, so nothing is revealed
+    that the single-placeholder form hid.
+
     This is defense in depth: the sandbox already keeps host files
     unreadable, so a probe cannot emit a host secret in the first place.
     Sanitizing here guarantees that even a misconfigured or unsandboxed run
@@ -248,7 +258,16 @@ def sanitize_output(output, max_chars=MAX_OUTPUT_CHARS):
     if not output:
         return ""
     scrubbed = re.sub(r"(?:\.{2,}[/\\])+", "/", output)
-    scrubbed = re.sub(r"(?:[/\\][A-Za-z0-9_.-]+){3}", "/<path>", scrubbed)
+    placeholders = {}
+
+    def _placeholder(match):
+        raw = match.group(0)
+        if raw not in placeholders:
+            index = len(placeholders) + 1
+            placeholders[raw] = "/<path>" if index == 1 else f"/<path_{index}>"
+        return placeholders[raw]
+
+    scrubbed = re.sub(r"(?:[/\\][A-Za-z0-9_.-]+){3}", _placeholder, scrubbed)
     if len(scrubbed) > max_chars:
         scrubbed = scrubbed[:max_chars] + f"\n... [truncated: {len(output)} chars total]"
     return scrubbed
