@@ -33,10 +33,11 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from deploy.advisory_eq import lean_probe
+from deploy.advisory_eq import lean_probe, run_check
 from deploy.advisory_eq import manifest as manifest_mod
-from deploy.advisory_eq import run_check
+from deploy.advisory_eq import sandbox as sandbox_mod
 
 
 def manifest(parents):
@@ -352,6 +353,73 @@ class HintContextTests(unittest.TestCase):
                           ("P", "a2", "b1"), ("P", "a2", "b2")])
         self.assertEqual(incompatible, [])
 
+    def test_same_parent_hint_target_keeps_context_auto_and_explicit(self):
+        # A whitespace variant is auto-selected as a probe target; the pair
+        # must inherit the full parent context (ordered imports + probe
+        # config) both without and with explicit_pairs, and listing the pair
+        # explicitly must not create a second target.
+        imports = ["Conjectures.Fixtures"]
+        probe = {"max_heartbeats": 12345, "timeout_seconds": 7}
+        for explicit in (False, True):
+            extra = {"imports": imports, "probe": probe}
+            if explicit:
+                extra["explicit_pairs"] = [["A", "B"]]
+            with self.subTest(explicit=explicit):
+                doc = manifest([parent("P", [("A", "1 = 1"), ("B", "1  = 1")],
+                                       **extra)])
+                manifest_mod.parse_manifest(doc)
+                rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+                self.assertEqual(rows, [])
+                self.assertEqual(probe_pairs, [("P", "A", "B")])
+                self.assertEqual(incompatible, [])
+                lean_pairs = run_check._probeable_pairs(
+                    run_check.collect_lean_pairs(doc))
+                joined = run_check.join_hint_pairs(lean_pairs, probe_pairs, doc)
+                self.assertEqual(len(joined), 1)
+                pair = joined[0]
+                self.assertEqual(pair["parent_task_id"], "P")
+                self.assertEqual(pair["relation"],
+                                 "explicit-pair" if explicit else "premise-vs-premise")
+                self.assertEqual(pair["ids"], ["A", "B"])
+                self.assertEqual(pair["imports"], imports)
+                self.assertEqual(pair["probe"], probe)
+
+    def test_cross_parent_review_pair_is_incompatible_not_probed(self):
+        # The same two candidates split across parents with different
+        # effective environments: no probe target, an incompatible pair row,
+        # and join_hint_pairs leaves the empty probe list alone.
+        doc = manifest([parent("P", [("A", "1 = 1")], imports=["Init"]),
+                        parent("Q", [("B", "1  = 1")],
+                               imports=["Conjectures.Fixtures"])])
+        manifest_mod.parse_manifest(doc)
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        self.assertEqual(rows, [])
+        self.assertEqual(probe_pairs, [])
+        self.assertEqual(incompatible, [("A", "B")])
+        self.assertEqual(run_check.join_hint_pairs([], probe_pairs, doc), [])
+
+    def test_exact_duplicate_does_not_swallow_whitespace_variant(self):
+        # A and C are byte-identical (exact), B is a whitespace variant of
+        # both: exact stays [A, C], and B is still paired with both A and C
+        # at the fingerprint layer; the exact pair (A, C) is never probed.
+        doc = manifest([parent("P", [("A", "1 = 1"), ("B", "1  = 1"),
+                                     ("C", "1 = 1")])])
+        manifest_mod.parse_manifest(doc)
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        exact = [row["child_ids"] for row in rows
+                 if row["check_level"] == "exact"]
+        self.assertEqual(exact, [["A", "C"]])
+        self.assertEqual(sorted(probe_pairs),
+                         [("P", "A", "B"), ("P", "B", "C")])
+        self.assertEqual(incompatible, [])
+        joined = run_check.join_hint_pairs([], probe_pairs, doc)
+        targets = [(pair["parent_task_id"], tuple(pair["ids"]))
+                   for pair in joined]
+        self.assertEqual(sorted(targets),
+                         [("P", ("A", "B")), ("P", ("B", "C"))])
+        self.assertTrue(any("B" in pair["ids"] for pair in joined))
+        self.assertNotIn(("P", ("A", "C")), targets)
+
     def test_pair_under_two_parents_keeps_one_probe_per_parent(self):
         # The same id pair co-occurs under P and Q (same ids, same texts).
         # Each parent provides its own comparison context: P's hint must not
@@ -427,6 +495,59 @@ class RunWiringTests(unittest.TestCase):
         self.assertEqual(len(mismatch), 1)
         self.assertEqual(mismatch[0]["check_level"], "unknown")
         self.assertEqual(sorted(mismatch[0]["child_ids"]), ["c1", "q1"])
+
+    def run_probed_unisolated(self, doc):
+        """Run the full probe pipeline with mocked Lean and no OS sandbox."""
+        calls = []
+
+        def fake_run(_cmd, path, timeout, cwd=None, sandbox=None):
+            calls.append({"path": Path(path),
+                          "text": Path(path).read_text(encoding="utf-8"),
+                          "timeout": timeout, "sandbox": sandbox})
+            if str(path).endswith("-defeq.lean"):
+                return {"outcome": "ok", "reason": None, "exit_code": 0,
+                        "output": "", "duration_s": 0.01}
+            return {"outcome": "failed", "reason": "probe-failed",
+                    "exit_code": 1, "output": "error", "duration_s": 0.01}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest_path = Path(tmp) / "manifest.json"
+            manifest_path.write_text(json.dumps(doc), encoding="utf-8")
+            out = Path(tmp) / "report.json"
+            with mock.patch.object(sandbox_mod.BubblewrapSandbox, "available",
+                                   return_value=False), \
+                    mock.patch.object(run_check, "_lean_version",
+                                      return_value="Lean (test fixture)"), \
+                    mock.patch.object(lean_probe, "run_probe", side_effect=fake_run):
+                code = run_check.run(["--manifest", str(manifest_path),
+                                      "--allow-unisolated-lean",
+                                      "--out", str(out),
+                                      "--probe-dir", str(Path(tmp) / "probes")])
+            self.assertEqual(code, 0)
+        return calls
+
+    def test_probe_files_use_same_parent_imports_and_probe_budget(self):
+        # The written defeq/iff files carry the parent's import and heartbeat
+        # budget and run_probe gets the parent's timeout, for both the
+        # auto-selected and the explicit-pair target (one pair, no duplicate).
+        for explicit in (False, True):
+            extra = {"imports": ["Conjectures.Fixtures"],
+                     "probe": {"max_heartbeats": 12345, "timeout_seconds": 7}}
+            if explicit:
+                extra["explicit_pairs"] = [["A", "B"]]
+            doc = manifest([parent("P", [("A", "1 = 1"), ("B", "1  = 1")],
+                                   **extra)])
+            manifest_mod.parse_manifest(doc)
+            with self.subTest(explicit=explicit):
+                calls = self.run_probed_unisolated(doc)
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(calls[0]["path"].name.endswith("-defeq.lean"))
+                self.assertTrue(calls[1]["path"].name.endswith("-iff.lean"))
+                for call in calls:
+                    self.assertIsNone(call["sandbox"])
+                    self.assertEqual(call["timeout"], 7)
+                    self.assertIn("import Conjectures.Fixtures", call["text"])
+                    self.assertIn("set_option maxHeartbeats 12345", call["text"])
 
     def test_no_lean_report_has_no_duplicate_pair_rows(self):
         doc = manifest([parent("P", [("c1", "x^2 ≤ 4"), ("c2", "x^2 ≤ 4"),
