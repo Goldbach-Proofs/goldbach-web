@@ -339,7 +339,7 @@ def audit_adoption(audit):
 
 def _historical_removal_only(audit, conn, parent):
     """True when every reductions row for this parent is a lawful parent_removed record."""
-    rows = [(run, row) for run, row in audit.runs.items() if row["parent"] == parent]
+    rows = audit.runs_by_parent.get(parent, [])
     if not rows or parent in audit.referenced:
         return False
     if conn.execute("SELECT 1 FROM assembled_proofs WHERE gap=? LIMIT 1", (parent,)).fetchone():
@@ -349,6 +349,12 @@ def _historical_removal_only(audit, conn, parent):
 
 
 def audit_live_shape(audit, conn, counts):
+    # Group reductions rows by parent in one pass so _historical_removal_only is
+    # a table lookup instead of a full audit.runs rescan per unknown parent.
+    audit.runs_by_parent = {}
+    for run, row in audit.runs.items():
+        audit.runs_by_parent.setdefault(row["parent"], []).append((run, row))
+
     edges = {}
     for parent, child in conn.execute(
             "SELECT r.parent, p.child FROM reductions r JOIN cut_premises p ON p.run=r.run WHERE r.state='live'"):

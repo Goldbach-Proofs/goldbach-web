@@ -629,6 +629,70 @@ class GraphStructure(AuditCase):
         self.assertIn("parent_unknown", found, output)
         self.assertNotIn("parent_removed_history", found, output)
 
+    def test_removed_parent_scan_is_linear_in_runs(self):
+        # Review finding (deploy/audit_cut_graph.py _historical_removal_only): the
+        # old implementation re-scanned audit.runs once per unknown parent, so P
+        # removed parents over N runs cost P x N entry visits. The parent rows are
+        # aggregated in a single pass instead. This guard counts how many
+        # (run, row) pairs are yielded from audit.runs.items() during one audit:
+        # with 16 removed parents the quadratic version visits >= 20 x N entries,
+        # while the linear version only performs the five fixed passes the audit
+        # already does (premises, adoption, parent map, leases, assemblies), so
+        # the 8 x N bound separates them.
+        path, fix = self.fixture("linear-scan.sqlite3")
+        fix.healthy()
+        removed = 16
+        for index in range(removed):
+            run = 100 + index
+            fix.lease(run, f"L-goldbach-removed-{index}")
+            fix.reduction(run, f"L-goldbach-removed-{index}", state="surplus", reason="parent_removed")
+        fix.conn.commit()
+
+        class CountingRuns(dict):
+            """Dict whose .items() counts every (run, row) pair yielded."""
+
+            def __init__(self, source):
+                super().__init__(source)
+                self.visits = 0
+
+            def items(self):
+                entries = super().items()
+
+                def counted():
+                    for entry in entries:
+                        self.visits += 1
+                        yield entry
+                return counted()
+
+        original = tool.audit_states
+        captured = {}
+
+        def counting_audit_states(audit, conn, counts):
+            runs = original(audit, conn, counts)
+            counted = CountingRuns(runs)
+            captured["runs"] = counted
+            audit.runs = counted
+            return runs
+
+        with patch.object(tool, "audit_states", counting_audit_states):
+            gaps = self.write_minimal_gaps()
+            code, output = run_tool(path, "--json", "--gaps", str(gaps))
+            counted = captured["runs"]
+        entries = len(counted)
+
+        # Behaviour is unchanged: every removed parent still reports as info.
+        self.assertEqual(code, 0, output)
+        report = json.loads(output)
+        history = [a for a in report["alerts"] if a["rule"] == "parent_removed_history"]
+        self.assertEqual(len(history), removed, output)
+        self.assertTrue(all(a["severity"] == "info" for a in history), output)
+        self.assertGreaterEqual(entries, 3 + removed)
+        # Linear bound: the audit makes five fixed passes over runs; any
+        # per-parent rescan would add P full passes on top (old: >= 20x N).
+        self.assertLessEqual(counted.visits, 8 * entries,
+                             f"{counted.visits} entry visits over {entries} runs with "
+                             f"{removed} removed parents — the per-parent rescan is back")
+
     def test_static_parent_without_gaps_is_unverified(self):
         path, fix = self.fixture()
         fix.lease(47, "L-goldbach-root")
@@ -849,9 +913,12 @@ class GapsPathHandling(AuditCase):
         return path
 
     def run_cli(self, *args):
+        # The child writes messages that embed temp paths (which may be non-ASCII)
+        # to stderr; force UTF-8 on both sides instead of the locale default
+        # (ACP=CP936 on Windows would raise UnicodeDecodeError under text=True).
         return subprocess.run(
-            [sys.executable, "-m", "deploy.audit_cut_graph", *args],
-            cwd=ROOT, capture_output=True, text=True)
+            [sys.executable, "-X", "utf8", "-m", "deploy.audit_cut_graph", *args],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
 
     def test_without_gaps_no_catalogue_is_supplied(self):
         path = self.static_fixture()
@@ -896,7 +963,9 @@ class GapsPathHandling(AuditCase):
 
     def test_missing_gaps_file_still_fails_closed(self):
         path = self.static_fixture()
-        done = self.run_cli("--db", str(path), "--gaps", str(self.dir / "no-such-gaps.json"))
+        # The missing-file message embeds this path: a non-ASCII temp name must
+        # survive the subprocess round trip no matter the OS locale (ACP=CP936).
+        done = self.run_cli("--db", str(path), "--gaps", str(self.dir / "缺口-no-such-gaps.json"))
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
         self.assertIn("--gaps file unreadable", done.stderr)
 
