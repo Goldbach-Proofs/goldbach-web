@@ -150,13 +150,13 @@ def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
     desk_option = "--problem <desk>" if slug == "goldbach" else f"--problem {slug}"
     paper_hint = ""
     if slug == "langlands-bridges":
-        paper = "https://jihaoliu.org/abs/2612.0205v3/"
+        paper = "https://jihaoliu.org/abs/2612.0205v4/"
         paper_hint = (
-            f"本台以刘济豪的论文 liuxiv:2612.0205v3 为准：{paper} 。"
+            f"本台以刘济豪的论文 liuxiv:2612.0205v4 为准：{paper} 。"
             "请对照定理 1.2、1.3 和所选任务对应的章节，复用已核验的 Lean 证明。"
             "保留全部好处（含 U = X）和尖点性条件。旧题以冻结命题为准。"
             if lang == "zh" else
-            f"Use Jihao Liu’s paper liuxiv:2612.0205v3 at {paper} as the reference for this desk. "
+            f"Use Jihao Liu’s paper liuxiv:2612.0205v4 at {paper} as the reference for this desk. "
             "Check Theorems 1.2 and 1.3 and the section relevant to your task. Reuse verified Lean proofs. "
             "Preserve all good places (including U = X) and the cuspidality clause. "
             "For earlier tasks, follow the frozen statements. "
