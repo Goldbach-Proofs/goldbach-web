@@ -225,7 +225,7 @@ class VaultMixin:
         *,
         actor_handle: str = "merge-train",
     ) -> dict[str, Any]:
-        """Idempotently record Git warehouse commit SHA & PR URL for archived proofs."""
+        """Record archive metadata, keeping the first archive time for the same commit."""
         if not isinstance(entries, list) or not entries:
             raise StoreError("invalid_entries", "archived entries list is required")
         now = int(time.time())
@@ -242,10 +242,11 @@ class VaultMixin:
                 cur = self._conn.execute(
                     """
                     UPDATE verified_proofs
-                    SET archived_commit_sha = ?, archived_pr_url = ?, archived_at = ?
+                    SET archived_commit_sha = ?, archived_pr_url = ?,
+                        archived_at = COALESCE(CASE WHEN archived_commit_sha = ? THEN archived_at END, ?)
                     WHERE module = ?
                     """,
-                    (sha, pr_url, now, mod),
+                    (sha, pr_url, sha, now, mod),
                 )
                 if cur.rowcount:
                     updated_modules.append(mod)

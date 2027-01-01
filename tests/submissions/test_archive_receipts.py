@@ -75,14 +75,19 @@ class ArchiveReceiptTests(fixture.BridgeFixture):
             self.assertIsNone(self.db.execute(query).fetchone())
         with self.store._tx():
             self.db.execute("UPDATE verified_proofs SET entry_sha256=? WHERE module=?", (fixture.SHA, last))
-        with patch.object(bridge, "_bound_submission", wraps=bridge._bound_submission) as bind:
+        first = fixture.FINISHED + 10
+        with patch("time.time", return_value=first) as clock, \
+                patch.object(bridge, "_bound_submission", wraps=bridge._bound_submission) as bind:
             self.assertEqual(self.store.apply_ci_v4_archived(self.event)["archived"], len(self.modules))
             self.assertEqual(bind.call_count, 2)  # Recheck after publishing the lease.
             bind.reset_mock()
             self.assertTrue(self.store.apply_ci_v4_archived(self.event)["duplicate"])
             bind.assert_not_called()
+            clock.return_value += 60
             self.store.apply_ci_v4_archived(dict(self.event, event_id="replay"))
             bind.assert_called_once()
+        archived = self.db.execute("SELECT module, archived_at FROM verified_proofs")
+        self.assertEqual({r[0]: r[1] for r in archived}, dict.fromkeys(self.modules, first))
         entries = self.db.execute("SELECT target FROM audit_log WHERE action='proof.archived' ORDER BY seq")
         self.assertEqual([r[0] for r in entries], self.modules * 2)
         leases = self.db.execute("SELECT desk,published_sha FROM goldbach_leases WHERE published_sha IS NOT NULL")

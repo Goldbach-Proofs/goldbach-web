@@ -531,8 +531,10 @@ def archive_job(store, job_id, module, payload, now):
         raise StoreError('invalid_archive', 'module or previous archive does not match job', status=409)
     entries = []
     for name in modules:
-        db.execute("""UPDATE verified_proofs SET archived_commit_sha=?,archived_pr_url=?,archived_at=?
-            WHERE module=? AND desk=? AND submission_id=?""", (sha, url, now, name, job['desk'], ref))
+        # A new receipt ID may replay the same commit. Audit it without moving the archive time.
+        db.execute("""UPDATE verified_proofs SET archived_commit_sha=?,archived_pr_url=?,
+            archived_at=COALESCE(CASE WHEN archived_commit_sha=? THEN archived_at END, ?)
+            WHERE module=? AND desk=? AND submission_id=?""", (sha, url, sha, now, name, job['desk'], ref))
         audit_detail = {'commit_sha': sha, 'pr_url': url}
         if reconciled_race:
             audit_detail['source_job_id'] = job_id
