@@ -237,6 +237,27 @@ class CutLifecycleTests(DeskFixture):
         self.assertEqual((scores["route"]["points"], scores["route"]["cuts"]), (1, 1))
         self.assertNotIn("reroute", scores)
 
+    def test_cut_limit_keeps_priority_over_refuted_premise(self):
+        # Publish A under the sibling parent so its frozen task ID exists to refute.
+        self.lease(OTHER, "cut", "seed", [A, C])()
+        a, _ = self.board()[OTHER]["cuts"][0]["children"]
+        leases = [self.lease(PARENT, "cut", handle, children) for handle, children in
+                  (("one", [B, C]), ("two", [C, D]), ("three", [B, D]), ("retry", [B, A]))]
+        self.lease(a, "refute", "refuter", None)()
+        for lease in leases[:3]:
+            lease()
+        leases[3]()
+        cuts = self.board()[PARENT]["cuts"]
+        self.assertEqual([(c["status"], c.get("reason"), len(c["children"])) for c in cuts],
+                         [("live", None, 2), ("live", None, 2), ("live", None, 2),
+                          ("surplus", "cut_limit", 0)])
+        self.assert_lifecycle_invariant()
+        self.assertEqual(self.adopted_identity(PARENT), [c["run_id"] for c in cuts[:3]])
+        scores = self.scores()
+        for handle in ("one", "two", "three"):
+            self.assertEqual((scores[handle]["points"], scores[handle]["cuts"]), (1, 1))
+        self.assertNotIn("retry", scores)
+
     def test_cross_parent_sets_are_independent(self):
         self.lease(PARENT, "cut", "left", [A, B])()
         self.lease(OTHER, "cut", "right", [A, B])()
