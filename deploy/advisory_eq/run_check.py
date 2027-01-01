@@ -416,30 +416,52 @@ def join_hint_pairs(lean_pairs, hint_pair_ids, doc, timeout=DEFAULT_TIMEOUT):
 
 def collect_lean_pairs(doc):
     """Pairs the lean stage must check: premise-vs-parent, premise-vs-ancestor,
-    and manifest explicit_pairs (with optional user-supplied iff proofs)."""
+    and manifest explicit_pairs (with optional user-supplied iff proofs).
+
+    A manifest may re-list the same candidate / ancestor / explicit entry with
+    the same text (manifest.py allows it: a desk dump can reference one premise
+    from several cut rows). Each repeat used to append its own pair, so the same
+    comparison was counted once per repeat in `target_count` and consumed that
+    many `--max-pairs` slots, crowding a different target out of the run.
+
+    Requests are therefore deduplicated stably, keeping the first occurrence in
+    document order, on the identity of what is being asked: the parent context,
+    the relation, the ORDERED pair of task ids, and the user-supplied iff proof.
+    Statements need not be in the key — id binding is manifest-global (one id
+    names exactly one text, `_bind_statement` rejects a re-bind at load time) —
+    so same parent plus same ordered ids already means the same two statements.
+    Anything that differs on a key component stays a separate target: a
+    different parent (its own imports/probe context), a different relation (a
+    different question about the same ids), a reversed pair (the ordered ids are
+    the request), or a different iff proof.
+    """
     pairs = []
+    enqueued = set()
+
+    def enqueue(relation, pid, ids, statements, parent, iff_proof):
+        key = (pid, relation, tuple(ids), iff_proof)
+        if key in enqueued:
+            return
+        enqueued.add(key)
+        pairs.append({
+            "relation": relation, "parent_task_id": pid,
+            "ids": list(ids),
+            "statements": list(statements),
+            "imports": parent.get("imports", []),
+            "probe": parent.get("probe", {}),
+            "iff_proof": iff_proof,
+        })
+
     for parent in doc["parents"]:
         pid = parent["parent_task_id"]
         parent_stmt = parent.get("statement")
         for cand in parent["candidates"]:
             if parent_stmt:
-                pairs.append({
-                    "relation": "premise-vs-parent", "parent_task_id": pid,
-                    "ids": [cand["task_id"], pid],
-                    "statements": [cand["statement"], parent_stmt],
-                    "imports": parent.get("imports", []),
-                    "probe": parent.get("probe", {}),
-                    "iff_proof": None,
-                })
+                enqueue("premise-vs-parent", pid, (cand["task_id"], pid),
+                        (cand["statement"], parent_stmt), parent, None)
             for anc in parent.get("ancestors") or []:
-                pairs.append({
-                    "relation": "premise-vs-ancestor", "parent_task_id": pid,
-                    "ids": [cand["task_id"], anc["task_id"]],
-                    "statements": [cand["statement"], anc["statement"]],
-                    "imports": parent.get("imports", []),
-                    "probe": parent.get("probe", {}),
-                    "iff_proof": None,
-                })
+                enqueue("premise-vs-ancestor", pid, (cand["task_id"], anc["task_id"]),
+                        (cand["statement"], anc["statement"]), parent, None)
         for entry in parent.get("explicit_pairs") or []:
             if isinstance(entry, list):
                 entry = {"pair": entry}
@@ -453,14 +475,8 @@ def collect_lean_pairs(doc):
                 raise manifest_mod.ManifestError(
                     f"parent {pid}: explicit_pair references unknown task id "
                     f"({id_i!r}, {id_j!r})")
-            pairs.append({
-                "relation": "explicit-pair", "parent_task_id": pid,
-                "ids": [id_i, id_j],
-                "statements": [stmt[id_i], stmt[id_j]],
-                "imports": parent.get("imports", []),
-                "probe": parent.get("probe", {}),
-                "iff_proof": entry.get("iff_proof"),
-            })
+            enqueue("explicit-pair", pid, (id_i, id_j), (stmt[id_i], stmt[id_j]),
+                    parent, entry.get("iff_proof"))
     return pairs
 
 

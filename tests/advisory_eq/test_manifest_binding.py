@@ -106,6 +106,17 @@ class IdBindingTests(unittest.TestCase):
             manifest_mod.parse_manifest(doc)
 
 
+class DuplicateParentIdTests(unittest.TestCase):
+    """A parent_task_id names one parent group: the same id twice is refused."""
+
+    def test_duplicate_parent_task_id_rejected(self):
+        doc = doc_of(parent("L-p", candidates=[{"task_id": "L-p-c1", "statement": "True"}]),
+                     parent("L-p", candidates=[{"task_id": "L-p-c2", "statement": "False"}]))
+        with self.assertRaises(manifest_mod.ManifestError) as caught:
+            manifest_mod.parse_manifest(doc)
+        self.assertIn("duplicate parent", str(caught.exception))
+
+
 class StatementSha256Tests(unittest.TestCase):
     """Supplied statement hashes are verified, never ignored."""
 

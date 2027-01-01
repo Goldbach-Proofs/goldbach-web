@@ -1,12 +1,33 @@
 """Status-field tests for report.finalize_report (process/coverage/audit).
 
+Also pins the lean-stage target dedup contract (collect_lean_pairs): a
+manifest may re-list the same candidate / ancestor / explicit pair, and the
+targets it enqueues must not be counted or probed twice.
+
 Run from the repository root:
   python -m unittest tests.advisory_eq.test_status
 """
 
+import io
+import json
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
 
+from deploy.advisory_eq import MANIFEST_SCHEMA, run_check
 from deploy.advisory_eq import report as report_mod
+
+# A repeat manifest: one parent, candidate `x` listed twice with the same
+# text, candidate `y` listed once.
+REPEAT_MANIFEST = {
+    "schema": MANIFEST_SCHEMA,
+    "parents": [{"parent_task_id": "P", "statement": "True", "imports": ["Init"],
+                 "candidates": [{"task_id": "x", "statement": "(True)"},
+                                {"task_id": "x", "statement": "(True)"},
+                                {"task_id": "y", "statement": "False"}]}],
+}
 
 S1 = "∀ n : ℕ, n + 0 = n"
 S2 = "∀ m : ℕ, m + 0 = m"
@@ -58,6 +79,244 @@ def finalize(report, *, lean_enabled=True, target_count=None):
                            if row["check_level"] not in report_mod.HINT_LEVELS)
     return report_mod.finalize_report(report, lean_enabled=lean_enabled,
                                       target_count=target_count)
+
+
+class LeanPairDedupTests(unittest.TestCase):
+    """collect_lean_pairs must enqueue each comparison target once.
+
+    manifest.py allows re-listing the same candidate with the same text (a desk
+    dump may reference one premise from several cut rows), so a repeated id is a
+    legal input, not an error. Each repeat used to append its own pair, so the
+    same target was counted in target_count and consumed a --max-pairs slot
+    more than once, crowding a different target out of the cap.
+
+    Dedup key: same parent, same relation, same ORDERED ids, same iff_proof.
+    Anything that differs on one of those axes is a different request and must
+    survive — including the reversed (directed) form of a pair.
+    """
+
+    def pairs(self, doc):
+        return run_check.collect_lean_pairs(doc)
+
+    def keys(self, pairs):
+        return [(pair["parent_task_id"], pair["relation"], tuple(pair["ids"]),
+                 pair["iff_proof"]) for pair in pairs]
+
+    def test_repeat_manifest_has_exactly_two_targets(self):
+        # The repeated shape under one parent: x, x, y.
+        pairs = self.pairs(json.loads(json.dumps(REPEAT_MANIFEST)))
+        self.assertEqual(self.keys(pairs),
+                         [("P", "premise-vs-parent", ("x", "P"), None),
+                          ("P", "premise-vs-parent", ("y", "P"), None)])
+
+    def test_repeated_ancestor_and_explicit_rows_collapse_once(self):
+        doc = json.loads(json.dumps(REPEAT_MANIFEST))
+        entry = doc["parents"][0]
+        entry["ancestors"] = [{"task_id": "A1", "statement": "0 = 1"}]
+        entry["explicit_pairs"] = [["x", "y"], ["x", "y"], ["y", "A1"]]
+        pairs = self.pairs(doc)
+        # Document order is preserved per candidate (parent pair, then that
+        # candidate's ancestor pairs), then the explicit entries.
+        self.assertEqual(self.keys(pairs),
+                         [("P", "premise-vs-parent", ("x", "P"), None),
+                          ("P", "premise-vs-ancestor", ("x", "A1"), None),
+                          ("P", "premise-vs-parent", ("y", "P"), None),
+                          ("P", "premise-vs-ancestor", ("y", "A1"), None),
+                          ("P", "explicit-pair", ("x", "y"), None),
+                          ("P", "explicit-pair", ("y", "A1"), None)])
+
+    def test_dedup_keeps_the_first_occurrence_in_document_order(self):
+        # "Stable" means the surviving request is the first one listed, so the
+        # parent's ordered imports/probe context of that entry is what runs.
+        doc = json.loads(json.dumps(REPEAT_MANIFEST))
+        doc["parents"][0]["candidates"] = [
+            {"task_id": "x", "statement": "(True)"},
+            {"task_id": "y", "statement": "False"},
+            {"task_id": "x", "statement": "(True)"},
+        ]
+        self.assertEqual([tuple(pair["ids"]) for pair in self.pairs(doc)],
+                         [("x", "P"), ("y", "P")])
+
+    def test_different_parents_are_not_merged(self):
+        # Same relation and ids under two parents: two contexts, two targets.
+        doc = {"schema": MANIFEST_SCHEMA, "parents": [
+            {"parent_task_id": "P", "statement": "True",
+             "candidates": [{"task_id": "x", "statement": "(True)"}]},
+            {"parent_task_id": "Q", "statement": "True",
+             "candidates": [{"task_id": "x", "statement": "(True)"}]}]}
+        self.assertEqual(self.keys(self.pairs(doc)),
+                         [("P", "premise-vs-parent", ("x", "P"), None),
+                          ("Q", "premise-vs-parent", ("x", "Q"), None)])
+
+    def test_different_parents_same_explicit_pair_are_not_merged(self):
+        # Guard for the parent component of the dedup key. The "different
+        # parents" cases above cannot prove it: their ids are (candidate,
+        # parent), so the parent id is already part of the ordered ids and the
+        # two requests differ even with no parent in the key. An explicit pair
+        # names the same two ids under both parents, so only the parent in the
+        # key keeps both targets alive.
+        doc = {"schema": MANIFEST_SCHEMA, "parents": [
+            {"parent_task_id": "P",
+             "candidates": [{"task_id": "a", "statement": "0 = 0"},
+                            {"task_id": "b", "statement": "1 = 1"}],
+             "explicit_pairs": [["a", "b"]]},
+            {"parent_task_id": "Q",
+             "candidates": [{"task_id": "a", "statement": "0 = 0"},
+                            {"task_id": "b", "statement": "1 = 1"}],
+             "explicit_pairs": [["a", "b"]]}]}
+        self.assertEqual(self.keys(self.pairs(doc)),
+                         [("P", "explicit-pair", ("a", "b"), None),
+                          ("Q", "explicit-pair", ("a", "b"), None)])
+
+    def test_different_relations_are_not_merged(self):
+        # The same ids reached by two relations are two questions.
+        doc = {"schema": MANIFEST_SCHEMA, "parents": [
+            {"parent_task_id": "P", "statement": "True",
+             "candidates": [{"task_id": "x", "statement": "(True)"}],
+             "explicit_pairs": [["x", "P"]]}]}
+        self.assertEqual(self.keys(self.pairs(doc)),
+                         [("P", "premise-vs-parent", ("x", "P"), None),
+                          ("P", "explicit-pair", ("x", "P"), None)])
+
+    def test_directed_pair_requests_are_not_swallowed(self):
+        # Reversed ids are a different ordered request; the statements differ
+        # in order too, so both must reach the lean stage.
+        doc = {"schema": MANIFEST_SCHEMA, "parents": [
+            {"parent_task_id": "P",
+             "candidates": [{"task_id": "a", "statement": "0 = 0"},
+                            {"task_id": "b", "statement": "1 = 1"}],
+             "explicit_pairs": [["a", "b"], ["b", "a"]]}]}
+        pairs = self.pairs(doc)
+        self.assertEqual([(tuple(pair["ids"]), pair["statements"]) for pair in pairs
+                          if pair["relation"] == "explicit-pair"],
+                         [(("a", "b"), ["0 = 0", "1 = 1"]),
+                          (("b", "a"), ["1 = 1", "0 = 0"])])
+
+    def test_same_ids_with_different_iff_proof_are_kept(self):
+        # A user-supplied proof changes what is asked: the bare pair and the
+        # kernel-checked proof pair are separate targets.
+        doc = {"schema": MANIFEST_SCHEMA, "parents": [
+            {"parent_task_id": "P",
+             "candidates": [{"task_id": "a", "statement": "0 = 0"},
+                            {"task_id": "b", "statement": "1 = 1"}],
+             "explicit_pairs": [{"pair": ["a", "b"]},
+                                {"pair": ["a", "b"], "iff_proof": "exact Iff.rfl"}]}]}
+        self.assertEqual(self.keys(self.pairs(doc)),
+                         [("P", "explicit-pair", ("a", "b"), None),
+                          ("P", "explicit-pair", ("a", "b"), "exact Iff.rfl")])
+
+
+class LeanPairDedupRunTests(unittest.TestCase):
+    """The dedup reaches the report: one target each, no cap theft.
+
+    Both the layers-0/1 (--no-lean) run and a mocked lean execution with
+    --max-pairs 2 must see x and y once each with no `skipped-cap` row — on the
+    unfixed code the duplicate x occupied a second cap slot and pushed y out of
+    the run entirely.
+
+    Lean itself is never invoked: `lean_probe.run_probe` is mocked (as in
+    test_cache_replay) and the run is declared unisolated, so the case is
+    platform-independent.
+    """
+
+    def write_manifest(self, tmp, doc):
+        path = Path(tmp) / "manifest.json"
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        return path
+
+    def argv(self, tmp, manifest, out):
+        return ["--manifest", str(manifest), "--out", str(out),
+                "--lean-dir", str(Path(tmp) / "lean"),
+                "--probe-dir", str(Path(tmp) / "probes"),
+                "--allow-unisolated-lean"]
+
+    def run_no_lean(self, doc):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.json"
+            with redirect_stdout(io.StringIO()):
+                code = run_check.run(self.argv(tmp, self.write_manifest(tmp, doc), out)
+                                     + ["--no-lean"])
+            self.assertEqual(code, 0)
+            return json.loads(out.read_text(encoding="utf-8"))
+
+    def run_with_mocked_lean(self, doc, max_pairs):
+        calls = []
+
+        def fake_probe(_lean_cmd, path, _timeout, cwd=None, sandbox=None):
+            calls.append(Path(path))
+            name = "adv_defeq" if str(path).endswith("-defeq.lean") else "adv_iff"
+            return {"outcome": "ok", "reason": None, "exit_code": 0,
+                    "output": f"'{name}' does not depend on any axioms\n",
+                    "duration_s": 0.01, "sandbox": "none"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report.json"
+            with mock.patch.object(run_check, "_lean_version", return_value="Lean v-test"), \
+                    mock.patch.object(run_check.sandbox_mod.BubblewrapSandbox,
+                                      "available", return_value=False), \
+                    mock.patch.object(run_check.lean_probe, "run_probe",
+                                      side_effect=fake_probe), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = run_check.run(self.argv(tmp, self.write_manifest(tmp, doc), out)
+                                     + ["--max-pairs", str(max_pairs)])
+            self.assertEqual(code, 0)
+            return json.loads(out.read_text(encoding="utf-8")), calls
+
+    def target_rows(self, report):
+        return [row for row in report["pairs"]
+                if row["check_level"] not in report_mod.HINT_LEVELS]
+
+    def reasons(self, report):
+        return [row.get("detail", {}).get("reason") for row in report["pairs"]]
+
+    def test_no_lean_report_counts_each_target_once(self):
+        # A --no-lean run has no pair rows: targets appear only in coverage, so
+        # the duplicate used to inflate target_count (and unproven/skipped).
+        report = self.run_no_lean(json.loads(json.dumps(REPEAT_MANIFEST)))
+        cov = report["coverage"]
+        self.assertEqual(cov["target_count"], 2)
+        self.assertEqual(cov["skipped"], 2)
+        self.assertEqual(cov["unproven"], 2)
+        self.assertNotIn("skipped-cap", self.reasons(report))
+
+    def test_mocked_run_with_cap_two_probes_both_targets_once(self):
+        report, calls = self.run_with_mocked_lean(
+            json.loads(json.dumps(REPEAT_MANIFEST)), max_pairs=2)
+        self.assertEqual([tuple(row["child_ids"]) for row in self.target_rows(report)],
+                         [("x", "P"), ("y", "P")])
+        self.assertEqual(report["coverage"]["target_count"], 2)
+        self.assertEqual(len(calls), 4)  # two targets, each defeq + iff
+        self.assertEqual(sorted(row["check_level"] for row in self.target_rows(report)),
+                         ["defeq", "defeq"])
+        self.assertNotIn("skipped-cap", self.reasons(report))
+        self.assertTrue(report["coverage_complete"])
+
+    def test_cap_still_reports_skipped_when_targets_exceed_it(self):
+        # Guard: the fix removes duplicates, it must not disable the cap.
+        doc = json.loads(json.dumps(REPEAT_MANIFEST))
+        doc["parents"][0]["candidates"].append({"task_id": "z", "statement": "1 = 1"})
+        report, calls = self.run_with_mocked_lean(doc, max_pairs=2)
+        self.assertEqual(report["coverage"]["target_count"], 3)
+        self.assertEqual(len(calls), 4)  # two probed targets, one capped away
+        self.assertIn("skipped-cap", self.reasons(report))
+        self.assertEqual(len(self.target_rows(report)), 3)
+        self.assertFalse(report["coverage_complete"])
+
+    def test_cross_parent_targets_survive_dedup(self):
+        # Two parents carrying the same repeated candidate keep their own
+        # targets; dedup is within a parent's request, never across parents.
+        doc = {"schema": MANIFEST_SCHEMA, "parents": [
+            {"parent_task_id": "P", "statement": "True", "imports": ["Init"],
+             "candidates": [{"task_id": "x", "statement": "(True)"},
+                            {"task_id": "x", "statement": "(True)"}]},
+            {"parent_task_id": "Q", "statement": "True", "imports": ["Init"],
+             "candidates": [{"task_id": "x", "statement": "(True)"},
+                            {"task_id": "w", "statement": "1 = 1"}]}]}
+        pairs = run_check.collect_lean_pairs(doc)
+        self.assertEqual([(pair["parent_task_id"], tuple(pair["ids"])) for pair in pairs],
+                         [("P", ("x", "P")), ("Q", ("x", "Q")), ("Q", ("w", "Q"))])
+        # And the layers-0/1 report sees the same three targets.
+        self.assertEqual(self.run_no_lean(doc)["coverage"]["target_count"], 3)
 
 
 class PairLevelPrecedenceTests(unittest.TestCase):
