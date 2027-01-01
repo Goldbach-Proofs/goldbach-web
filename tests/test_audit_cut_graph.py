@@ -325,6 +325,57 @@ class ProductionWriter(AuditCase):
         self.assertNotIn("premise_positions", found)
         self.assertNotIn("provenance_inconsistent", found)
 
+    def test_register_parent_removed_is_clean_and_read_only(self):
+        path, fix = self.fixture()
+        run = 8
+        gone = "L-goldbach-removed-root"
+        lease = {"run_id": run, "gap": gone, "pr": PR, "head": HEAD_A,
+                 "target_module": "Conjectures.Fixtures", "finished_at": 1000}
+        with patch.object(reductions, "cuts_enabled", return_value=True):
+            reductions.register(fix.conn, None, lease, ["removed child a", "removed child b"],
+                                {}, SLUG, set(), set())
+        fix.lease(run, gone)
+        fix.verdict(run, gone, kind="cut")
+        fix.conn.commit()
+        self.assertEqual(
+            fix.conn.execute("SELECT state, reason FROM reductions WHERE run=?", (run,)).fetchone(),
+            ("surplus", "parent_removed"))
+        self.assertEqual(
+            fix.conn.execute("SELECT count(*) FROM cut_premises WHERE run=?", (run,)).fetchone()[0], 0)
+        before = sha256_file(path)
+        code, found, report, output = self.run_json(path)
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("unknown_reason", found, output)
+        self.assertNotIn("parent_unknown", found, output)
+        self.assertIn("parent_unverified", found, output)
+        self.assertEqual(found, {"parent_unverified"}, output)
+        self.assertEqual(before, sha256_file(path))
+
+    def test_register_parent_removed_history_is_info_with_catalogue(self):
+        path, fix = self.fixture()
+        run = 9
+        gone = "L-goldbach-removed-root"
+        lease = {"run_id": run, "gap": gone, "pr": PR, "head": HEAD_A,
+                 "target_module": "Conjectures.Fixtures", "finished_at": 1000}
+        with patch.object(reductions, "cuts_enabled", return_value=True):
+            reductions.register(fix.conn, None, lease, ["removed child a", "removed child b"],
+                                {}, SLUG, set(), set())
+        fix.lease(run, gone)
+        fix.verdict(run, gone, kind="cut")
+        fix.conn.commit()
+        before = sha256_file(path)
+        code, found, report, output = self.run_json(
+            path, "--gaps", str(self.write_minimal_gaps()))
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("parent_unknown", found, output)
+        self.assertEqual(found, {"parent_removed_history"}, output)
+        alerts = [a for a in report["alerts"] if a["rule"] == "parent_removed_history"]
+        self.assertEqual(len(alerts), 1, output)
+        self.assertEqual(alerts[0]["severity"], "info")
+        self.assertEqual(alerts[0]["parent"], gone)
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(before, sha256_file(path))
+
 
 class ReadOnlyGuarantee(AuditCase):
     def test_hash_invariant_plain_journal(self):
@@ -558,6 +609,25 @@ class GraphStructure(AuditCase):
         fix.reduction(42, "L-goldbach-not-anywhere")
         fix.conn.commit()
         self.assert_codes(path, "parent_unknown", extra=("--gaps", str(gaps)))
+
+    def test_removed_parent_with_live_cut_is_still_unknown(self):
+        path, fix = self.fixture()
+        parent = "L-goldbach-removed-parent"
+        children = [fix.task("live child a", origin_run=30),
+                    fix.task("live child b", origin_run=30, origin_position=2)]
+        for child in children:
+            fix.opening(child)
+        fix.lease(30, parent)
+        fix.reduction(30, parent)
+        for slot, child in enumerate(children):
+            fix.premise(30, slot, child)
+        fix.lease(31, parent)
+        fix.reduction(31, parent, state="surplus", reason="parent_removed")
+        fix.conn.commit()
+        code, found, report, output = self.run_json(path, "--gaps", str(self.write_minimal_gaps()))
+        self.assertEqual(code, 1, output)
+        self.assertIn("parent_unknown", found, output)
+        self.assertNotIn("parent_removed_history", found, output)
 
     def test_static_parent_without_gaps_is_unverified(self):
         path, fix = self.fixture()
@@ -848,6 +918,21 @@ class StateConsistency(AuditCase):
         fix.reduction(12, "L-goldbach-root", state="surplus")  # surplus without a reason
         fix.conn.commit()
         self.assert_codes(path, "unknown_state", "reason_state_mismatch")
+
+    def test_unknown_reason_is_still_warned(self):
+        path, fix = self.fixture()
+        fix.healthy()
+        reason = "never_recorded_reason"
+        self.assertNotIn(reason, tool.REASONS)
+        fix.lease(18, "L-goldbach-root")
+        fix.reduction(18, "L-goldbach-root", state="surplus", reason=reason)
+        fix.conn.commit()
+        code, found, report, output = self.run_json(path)
+        self.assertEqual(code, 1, output)
+        self.assertIn("unknown_reason", found, output)
+        alerts = [a for a in report["alerts"] if a["rule"] == "unknown_reason"]
+        self.assertEqual(len(alerts), 1, output)
+        self.assertEqual(alerts[0]["severity"], "warning")
 
     def test_surplus_must_not_reference_children(self):
         path, fix = self.fixture()

@@ -46,7 +46,7 @@ from deploy.reductions import GENERATED_ID, MAX_DEPTH, MAX_LIVE, digest, inactiv
 
 STATES = {"live", "surplus", "refuted", "completed", "superseded"}
 REASONS = {"cuts_closed", "cut_depth_limit", "cut_limit", "cut_inactive", "numeric_instance_series",
-           "cyclic_cut", "duplicate_cut", "premise_refuted", "settled"}
+           "cyclic_cut", "duplicate_cut", "parent_removed", "premise_refuted", "settled"}
 ASSEMBLY_MODULE = "Conjectures.Cuts.Assembly"
 REQUIRED_TABLES = {
     "cut_tasks": ("id", "descriptor"),
@@ -337,6 +337,17 @@ def audit_adoption(audit):
                             parent=parent, runs=runs_out)
 
 
+def _historical_removal_only(audit, conn, parent):
+    """True when every reductions row for this parent is a lawful parent_removed record."""
+    rows = [(run, row) for run, row in audit.runs.items() if row["parent"] == parent]
+    if not rows or parent in audit.referenced:
+        return False
+    if conn.execute("SELECT 1 FROM assembled_proofs WHERE gap=? LIMIT 1", (parent,)).fetchone():
+        return False
+    return all(row["state"] == "surplus" and row["reason"] == "parent_removed"
+               and not audit.premises.get(run) for run, row in rows)
+
+
 def audit_live_shape(audit, conn, counts):
     edges = {}
     for parent, child in conn.execute(
@@ -374,6 +385,10 @@ def audit_live_shape(audit, conn, counts):
             audit.alert("parent_unverified", "unverified",
                         "parent cannot be confirmed without --gaps", parent=parent)
             unverified += 1
+        elif _historical_removal_only(audit, conn, parent):
+            audit.alert("parent_removed_history", "info",
+                        "parent was removed before its cut was registered; recorded as a historical removal",
+                        parent=parent)
         else:
             audit.alert("parent_unknown", "error", "parent is neither a cut task nor a static gap",
                         parent=parent)
