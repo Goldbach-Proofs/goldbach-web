@@ -171,29 +171,29 @@ class ProjectTest(unittest.TestCase):
         p.claim(2, "T000001")
         self.assertIn("## Alignment", p.work(2)["required_pr_body"])
 
-    def test_liuxiv_v4_route_and_new_proposal_citations(self):
+    def test_liuxiv_v1_route_and_new_proposal_citations(self):
         self.roles()
         p = self.p
         work = p.work(1)
-        url = "https://jihaoliu.org/abs/2612.0205v4/"
+        url = "https://jihaoliu.org/abs/2612.0205v1/"
         self.assertEqual(work["template"]["source"], url)
-        self.assertEqual(work["papers"], [dict(id="2612.0205v4", url=url,
-            title="Global Langlands reciprocity and functoriality over function fields")])
+        self.assertEqual(work["papers"], [dict(id="2612.0205v1", url=url,
+            title="Global Langlands functoriality over function fields")])
         for lang in ("en", "zh"):
             prompt = render_home_prompt(None, "liuxiv", lang)
             self.assertIn(url, prompt)
             for text in (work["instructions"][lang], prompt):
-                for marker in ("2612.0205v4", "1.2", "1.3", "3.3", "25.7", "U = X"):
+                for marker in ("2612.0205v1", "1.1", "2.1", "3.4", "6.3", "3.2"):
                     self.assertIn(marker, text)
-                for marker in ("2612.0205v1", "2612.0205v2", "2612.0205v3", "original_spec"):
+                for marker in ("2612.0205v2", "25.11", "25.6", "original_spec"):
                     self.assertNotIn(marker, text)
-        for suffix in ("", "v1", "v2", "v3"):
+        for suffix in ("", "v2"):
             with self.assertRaisesRegex(StoreError, "current paper url"):
                 p.register(5, "a"*40, 1, self.path, dict(self.spec,
                            source=f"https://jihaoliu.org/abs/2612.0205{suffix}/"))
         with self.assertRaisesRegex(StoreError, "current paper in location"):
             p.register(5, "a"*40, 1, self.path, dict(self.spec, location="2612.0205v2 §1"))
-        p.register(5, "a"*40, 1, self.path, dict(self.spec, location="2612.0205v4 §1"))
+        p.register(5, "a"*40, 1, self.path, dict(self.spec, location="2612.0205v1 §1"))
 
     def test_registered_v2_is_historical_without_rewriting_the_statement(self):
         from deploy.web.projects import task_view
@@ -237,9 +237,9 @@ class ProjectTest(unittest.TestCase):
         for viewed in (p.work(2)["task"], task_view("liuxiv", self.cfg, dict(t, state="done"))):
             for key in ("source", "location", "goal", "revision", "plan", "acceptance", "dependencies"):
                 self.assertEqual(viewed[key], t[key])
-            self.assertEqual(viewed["reference_url"], "https://jihaoliu.org/abs/2612.0205v1/")
+            self.assertEqual(viewed["reference_url"], self.spec["source"])
             self.assertEqual(viewed["paper_id"], "2612.0205v1")
-            self.assertTrue(viewed.get("archived"))
+            self.assertFalse(viewed.get("archived"))
             self.assertNotIn("original_spec", viewed)
         self.assertEqual(task_view("second", self.cfg, v1), v1)
 
