@@ -1,0 +1,166 @@
+# Advisory Lean-level equivalence hints for cut premises.
+#
+# Review support only, never a gate on cut acceptance, task identity, credits or
+# proof assembly. The default unit suite runs on every PR touching these files;
+# the Lean/bubblewrap fixture matrix is opt-in via workflow_dispatch and checks out
+# the upstream proof repository's pinned Lean checkout (goldbach-web no longer
+# carries lean/ or Mathlib sources).
+name: advisory-eq
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_pairs:
+        description: "Maximum premise pairs the Lean stage may probe"
+        required: false
+        default: "200"
+  pull_request:
+    paths:
+      - "deploy/advisory_eq/**"
+      - "tests/advisory_eq/**"
+      - ".github/workflows/advisory-eq.yml"
+      - "docs/advisory-eq.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisory-eq-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: advisory-eq/python-unit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Unit tests (stdlib only; layers 0/1 and sandbox command construction)
+        run: python3 -m unittest discover -s tests/advisory_eq -t . -p 'test_*.py' -v
+
+  lean-matrix:
+    name: advisory-eq/lean-matrix
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Check out the upstream pinned Lean checkout
+        uses: actions/checkout@v4
+        with:
+          repository: CGandGameEngineLearner/goldbach-proofs
+          # Default is a verified immutable commit (Mathlib v4.36.0 era), not the
+          # floating `main`, so a report stays replayable and a moved HEAD cannot
+          # silently change the toolchain under a run. ADVISORY_EQ_PROOF_REF still
+          # overrides it.
+          ref: ${{ vars.ADVISORY_EQ_PROOF_REF || '3f89d034b6a78a440af82b2a05a4b685a1b43054' }}
+          path: proof-checkout
+          persist-credentials: false
+
+      - name: Record the actual proof checkout SHA
+        run: |
+          set -eu
+          sha="$(git -C proof-checkout rev-parse HEAD)"
+          echo "proof-checkout SHA: $sha"
+          echo "proof_checkout_sha=$sha" >> "$GITHUB_ENV"
+
+      - name: Install the bubblewrap probe sandbox
+        run: |
+          set -eu
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --version
+          bwrap --unshare-all --die-with-parent --ro-bind / / --proc /proc --dev /dev -- /usr/bin/true
+
+      - name: Sandbox integration tests (Linux + bubblewrap)
+        run: python3 -m unittest discover -s tests/advisory_eq -t . -p 'test_*.py' -v
+
+      - name: Install the pinned Lean toolchain
+        run: |
+          set -eu
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat proof-checkout/lean/lean-toolchain)"
+
+      - name: Fetch the prebuilt Mathlib
+        working-directory: proof-checkout/lean
+        run: lake exe cache get
+
+      - name: Swap space for the probes
+        run: |
+          set -eu
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          d=$(df -m --output=avail,target / /mnt 2>/dev/null | awk 'NR>1' | sort -rn | awk 'NR==1{print $2}')
+          mb=$(( $(df -m --output=avail "$d" | awk 'NR==2{print $1}') - 6144 ))
+          [ "$mb" -le 12288 ] || mb=12288
+          if [ "$mb" -ge 1024 ]; then
+            f="${d%/}/advisory-eq-swap"
+            sudo fallocate -l "${mb}M" "$f" && sudo chmod 600 "$f"
+            sudo mkswap -q "$f" && sudo swapon "$f"
+          fi
+          free -m
+
+      - name: Run the fixture matrix through all four layers
+        env:
+          # Passed through the environment, never interpolated into the shell
+          # text, so a dispatch input cannot inject commands; run_check still
+          # rejects a non-integer / negative value with exit 2.
+          MAX_PAIRS: ${{ github.event.inputs.max_pairs || '200' }}
+        run: |
+          set -u
+          set +e
+          python3 -m deploy.advisory_eq.run_check \
+            --fixtures \
+            --strict-fixtures \
+            --out advisory-report.json \
+            --probe-dir advisory-probes \
+            --lean-dir proof-checkout/lean \
+            --lean-cmd "lake env lean" \
+            --timeout 120 \
+            --max-pairs "$MAX_PAIRS" \
+            --jobs 4 \
+            --cache-file advisory-cache.json
+          advisory_exit=$?
+          # Render the CLI's audited statuses, not a second verdict derived from
+          # the fixture pass count. The process exit code is preserved below.
+          python3 - <<'PY' || echo "advisory-eq: summary step failed" >&2
+          import json, os
+          from deploy.advisory_eq.report import render_text
+
+          with open("advisory-report.json", encoding="utf-8") as fh:
+              report = json.load(fh)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              print("## advisory-eq report", "", "```", sep="\n", file=fh)
+              print("proof checkout:", os.environ["proof_checkout_sha"], file=fh)
+              print(render_text(report, max_rows=len(report["pairs"])), file=fh)
+              print("```", file=fh)
+          PY
+          exit "$advisory_exit"
+
+      - name: Replay cache modes and check the axiom policy with real Lean
+        env:
+          ADVISORY_EQ_LEAN_DIR: proof-checkout/lean
+        run: python3 -m unittest -v tests.advisory_eq.test_lean_replay
+
+      - name: Upload report and probe artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: advisory-eq-report
+          path: |
+            advisory-report.json
+            advisory-probes/
+          if-no-files-found: warn
