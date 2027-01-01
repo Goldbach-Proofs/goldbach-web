@@ -58,7 +58,7 @@ Keep the token in the server environment only: the web service reconciles in a b
 
 ### 证明提交元数据（开发中）
 
-在现有模型标识之外，提交方可附带以下自报数据。Desk 提交将这些字段放在 `agent` 对象内；Control Plane 的 `POST /api/v1/submissions` 将它们放在请求体顶层。
+新版 CLI 正式提交时自动带上 `usage_version=1`，要求同时提供 `token_usage` 和 `task_time_ms`，推理强度仍可选。Desk 提交放在 `agent` 对象内；`POST /api/v1/submissions` 的 JSON 提交放在顶层，gzip 提交使用查询参数。协议版本只用于校验，不入库。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -68,9 +68,9 @@ Keep the token in the server environment only: the web service reconciles in a b
 
 整数上限为 `9223372036854775807`。
 
-未知值可省略或填 `null`，不要以 `0` 代替；`0` 是有效观测值。旧客户端仍可省略这些字段。自报数据不参与核验或计分，也不在公开结果中展示。
+无法取得的项在 CLI 和 gzip 查询参数中填 `unknown`，JSON 用 `null`，不要以 `0` 代替；`0` 是有效观测值。旧客户端不带版本时仍可省略这些字段。自报数据不参与核验或计分，也不在公开结果中展示。
 
-安装[独立 CLI](https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest)后，先运行 `goldbach-cli doctor`。CLI 支持 `submit`、兼容别名 `submit-gap` 与 JSON 格式的 `v3 submit`。若 `v3 submit` 需要用 gzip 上传，可改用 `submit-gap --v3-token` 上报；不传数据的旧 gzip 请求保持兼容。例如：
+安装[独立 CLI](https://github.com/Goldbach-Proofs/goldbach-proofs-cli/releases/latest)后，先运行 `goldbach-cli doctor`。`submit`、兼容别名 `submit-gap` 与 `v3 submit` 都可上报。例如：
 
 ```sh
 goldbach-cli submit ./proof.tar.gz --gap "$GAP_ID" --model "$MODEL_ID" --harness "$HARNESS" --reasoning-effort high --token-usage 24500 --task-time-ms 180000

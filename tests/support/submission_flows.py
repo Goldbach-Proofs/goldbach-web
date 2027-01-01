@@ -192,9 +192,11 @@ class SubmissionFlows:
                 }).encode("utf-8"),
             )
 
+        st, _, raw = submit_direct(usage_version=2)
+        self.assertEqual(st, 400, raw)
         st, _, raw = submit_direct(task_time_ms=-1)
         self.assertEqual(st, 400, raw)
-        st, _, raw = submit_direct()
+        st, _, raw = submit_direct(usage_version=1)
         self.assertEqual(st, 200, raw)
         receipt = json.loads(raw)
         st, _, raw = submit_direct(token_usage=1)

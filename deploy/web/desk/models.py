@@ -900,6 +900,19 @@ def model_catalog_payload(observed_models=(), query="", provider="", offset=0, l
 
 
 REASONING_EFFORTS = frozenset(("none", "minimal", "low", "medium", "high", "xhigh", "max"))
+USAGE_FIELDS = ("token_usage", "task_time_ms")
+
+
+def validate_usage_version(metadata):
+    """Check presence before normalizing nulls. The wire version is not persisted."""
+    if "usage_version" not in metadata:
+        return
+    version = metadata["usage_version"]
+    if type(version) is not int or version != 1:
+        raise ValueError("unsupported_usage_version")
+    for field in USAGE_FIELDS:
+        if field not in metadata:
+            raise ValueError(f"missing_{field}")
 
 
 def submission_telemetry(*, reasoning_effort=None, token_usage=None, task_time_ms=None):
@@ -917,9 +930,10 @@ def agent_metadata(value):
     """Normalize self-reported identifiers; missing data stays explicitly unknown."""
     if not isinstance(value, dict) or not {"model", "harness"} <= value.keys():
         raise ValueError("agent_model_and_harness_required")
-    fields = ("reasoning_effort", "token_usage", "task_time_ms")
-    if set(value) - {"model", "harness", "harness_version", *fields}:
+    fields = ("reasoning_effort", *USAGE_FIELDS)
+    if set(value) - {"model", "harness", "harness_version", "usage_version", *fields}:
         raise ValueError("invalid_agent_metadata")
+    validate_usage_version(value)
     result = {}
     for key in ("model", "harness", "harness_version"):
         label = value.get(key, "unknown")

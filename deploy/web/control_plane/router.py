@@ -1084,7 +1084,9 @@ class ControlPlane:
     def handle_request(self, handler: Any, method: str) -> None:
         parsed = urlparse(handler.path)
         path = unquote(parsed.path).rstrip("/") or "/"
-        req = Request(self, handler, method, path, parse_qs(parsed.query))
+        # An explicitly blank usage_version must not silently select the legacy protocol.
+        submission = method == "POST" and path == "/api/v1/submissions"
+        req = Request(self, handler, method, path, parse_qs(parsed.query, keep_blank_values=submission))
         try:
             dispatch(req)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):

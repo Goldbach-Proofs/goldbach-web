@@ -88,6 +88,7 @@ class PromptsParityTestCase(unittest.TestCase):
                 self.assertIn("status_cmd", text)
                 self.assertNotIn("goldbach_cli.py", text)
                 self.assertIn(f"status --gap ID{flag} --wait", text)
+                self.assertIn("--token-usage TOKENS --task-time-ms MS", text)
                 self.assertNotIn("DESK_SLUG", text)
                 self.assertNotIn("movan.tech", text)
 
@@ -110,6 +111,9 @@ class PromptsParityTestCase(unittest.TestCase):
                 self.assertIn(f"report ID{flag}", guide)
                 self.assertIn(f"renew-report LEASE_ID --problem {slug}", guide)
                 self.assertIn(f"submit --gap ID{flag} --model MODEL_ID --harness HARNESS", guide)
+                for line in guide.splitlines():
+                    if "goldbach-cli submit " in line and "--model MODEL_ID" in line:
+                        self.assertIn("--token-usage TOKENS --task-time-ms MS", line)
                 self.assertNotIn(f"submit --gap ID{flag} --no-kproof", guide)
                 self.assertIn(f"status --gap ID{flag} --wait", guide)
                 self.assertIn(f"\n  goldbach-cli claim TASK_ID{flag}\n", guide)

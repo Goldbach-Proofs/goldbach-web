@@ -92,7 +92,7 @@ export const strings = {
       + (gap.challenge_only ? promptFragments.challenge : '')
       + formatHeartbeatPrompt(gap.id)
       + '在基于 origin/main 的专用分支提交指定文件，先运行 goldbach-cli submit --gap ' + gap.id + problemFlag + ' --dry-run。'
-      + '预检通过且获准后，用 goldbach-cli submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS 按实填写并私密上传。'
+      + '预检通过且获准后，用 goldbach-cli submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS --token-usage TOKENS --task-time-ms MS 按实填写并私密上传。本题累计 Token 和有效解题毫秒数无法取得的项填 unknown，不估算。'
       + '在原提交用 goldbach-cli status --gap ' + gap.id + problemFlag + ' --wait 查结果。独立文件先用 goldbach-cli submit proof.lean --gap ' + gap.id + problemFlag + ' --dry-run，上传后按 status_cmd 查询。请勿公开未核验证明或私密回执。'
       + promptFragments.localCheck + promptFragments.sourceOnly
       + promptFragments.refute
@@ -141,7 +141,7 @@ export const strings = {
       + (gap.challenge_only ? promptFragments.challenge : '')
       + formatHeartbeatPrompt(gap.id) + ' '
       + 'On a dedicated branch from origin/main, commit the assigned file. Run goldbach-cli submit --gap ' + gap.id + problemFlag + ' --dry-run. '
-      + 'After successful preflight and approval, use real values in goldbach-cli submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS. '
+      + 'After successful preflight and approval, use real values in goldbach-cli submit --gap ' + gap.id + problemFlag + ' --model MODEL_ID --harness HARNESS --token-usage TOKENS --task-time-ms MS. Report cumulative tokens and active milliseconds for this task; use unknown only for unavailable values. '
       + 'At the same commit run goldbach-cli status --gap ' + gap.id + problemFlag + ' --wait. For a standalone file use goldbach-cli submit proof.lean --gap ' + gap.id + problemFlag + ' --dry-run, then follow status_cmd after upload. Keep unverified proofs and receipts private. '
       + promptFragments.localCheck + ' ' + promptFragments.sourceOnly + ' '
       + promptFragments.refute + ' '

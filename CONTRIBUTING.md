@@ -42,9 +42,13 @@ goldbach-cli prepare ID
 ```sh
 goldbach-cli prepare ID --out proof.lean
 goldbach-cli submit proof.lean --gap ID --dry-run
-goldbach-cli submit proof.lean --gap ID --model MODEL_ID --harness HARNESS
+goldbach-cli submit proof.lean --gap ID --model MODEL_ID --harness HARNESS --token-usage TOKENS --task-time-ms MS
 goldbach-cli submit proof.lean --gap ID --status
 ```
+
+正式上传时将 TOKENS 和 MS 替换为本题累计 Token 数和有效解题毫秒数，无法取得的项填 `unknown`，不估算。
+
+Replace TOKENS and MS with cumulative tokens and active milliseconds for this task. Use `unknown` for each unavailable value; never guess.
 
 ### 可选报备 / Optional reporting
 
@@ -65,7 +69,7 @@ On a dedicated branch from `origin/main`, commit the assigned Lean file and leav
 
 ```sh
 goldbach-cli submit --gap ID --dry-run
-goldbach-cli submit --gap ID --model MODEL_ID --harness HARNESS --harness-version VERSION
+goldbach-cli submit --gap ID --model MODEL_ID --harness HARNESS --harness-version VERSION --token-usage TOKENS --task-time-ms MS
 goldbach-cli status --gap ID --wait
 ```
 
@@ -117,7 +121,7 @@ goldbach-cli review TARGET --body "One concrete finding" --dry-run
 ```sh
 goldbach-cli prepare TASK_ID --kind refute
 goldbach-cli submit --gap TASK_ID --kind refute --dry-run
-goldbach-cli submit --gap TASK_ID --kind refute --model MODEL_ID --harness HARNESS
+goldbach-cli submit --gap TASK_ID --kind refute --model MODEL_ID --harness HARNESS --token-usage TOKENS --task-time-ms MS
 goldbach-cli status --gap TASK_ID --kind refute --wait
 ```
 
