@@ -16,6 +16,7 @@ from deploy.web.control_plane import PlatformStore
 from deploy.web.desk.three_db_lifecycle import Lifecycle
 from deploy.web.verified_imports import VerifiedImports
 from ops import import_assembly as cli
+from ops.phase1_assets import _load_targets
 from tests.support.http_site import ThreeDatabaseHTTPFixture
 from tests.support.postgres import TEST_DSN, PostgresFixture
 from tests.support.sqlite import bootstrap, raw_copy
@@ -142,6 +143,46 @@ class AssemblyTests(unittest.TestCase):
         self.assertEqual(row["archived_commit_sha"], doc["merge"])
         self.assertEqual(json.loads(row["manifest_json"])["role"], "support")
         self.assertEqual(self.unrelated(), before)
+        # Crosses the asset read batch boundary. No fake local proof files are needed.
+        self.assertEqual(_load_targets(self.store._conn), {})
+
+    def test_release_rejects_partial_or_inconsistent_index_rows(self):
+        self.intake(receipt())
+        db = self.store._conn
+        row = dict(db.execute("SELECT * FROM verified_proofs WHERE module=?", (MODULE,)).fetchone())
+        manifest = json.loads(row["manifest_json"])
+        file = json.loads(row["files_json"])[0]
+
+        def rejected(field, value):
+            with self.subTest(field=field, value=value):
+                db.execute(f"UPDATE verified_proofs SET {field}=? WHERE module=?", (value, MODULE))
+                try:
+                    with self.assertRaises(ValueError):
+                        _load_targets(db)
+                finally:
+                    db.execute(f"UPDATE verified_proofs SET {field}=? WHERE module=?", (row[field], MODULE))
+
+        for field, value in (
+            ("submission_id", "sub_ordinary"), ("submission_id", "lib:other"),
+            ("submission_id", row["submission_id"] + "0"), ("task_id", "g"), ("desk", "goldbach"),
+            ("decl_name", "solved"), ("ci_backend", "v3"), ("archived_at", None), ("verified_at", 0),
+            ("archived_commit_sha", "d" * 40), ("archived_pr_url", row["archived_pr_url"] + "0"),
+            ("entry_file", "lean/../X.lean"), ("entry_sha256", "d" * 64),
+            ("manifest_json", "{}"), ("manifest_json", '{"role":"export",' + row["manifest_json"][1:]),
+            ("files_json", '[{"path":"different",' + row["files_json"][2:]),
+        ):
+            rejected(field, value)
+        for files in ([], [file, file], [file | {"path": "lean/X.lean"}], [file | {"sha256": "d" * 64}],
+                      [file | {"bytes": 0}]):
+            rejected("files_json", json.dumps(files))
+        for change in (
+            {"repo": "unrelated"}, {"owner": 1}, {"pr": 16515}, {"head": "d" * 40},
+            {"merge": "e" * 40}, {"base": manifest["head"]}, {"approval_id": True}, {"audit_sha256": ""},
+            {"assembly_root": "Conjectures.Other.Assembly"}, {"kind": "other"}, {"role": "support"},
+            {"role": "other"}, {"module": MODULE + "X"}, {"entry_sha256": "e" * 64}, {"extra": 1},
+        ):
+            rejected("manifest_json", json.dumps(manifest | change))
+        self.assertEqual(_load_targets(db), {})
 
     def test_conflict_unarchived_and_reserved(self):
         doc = receipt(support={})
@@ -257,3 +298,5 @@ class AssemblyPostgresTests(PostgresFixture, ThreeDatabaseHTTPFixture):
             result = cli.run(service, doc, {}, index, lambda: None, apply=True)
             self.assertEqual(result["new_exports"], count)
         self.assertEqual(json.loads(index.read_bytes())[MODULE], SHA)
+        with service._db(service.core_path) as db:
+            self.assertEqual(_load_targets(db), {})

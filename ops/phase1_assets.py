@@ -154,8 +154,26 @@ def _index_files(targets, files, *, pending):
 def _load_targets(db):
     """Keep one expectation per unique path. No filesystem lookups during the read transaction."""
     targets = {}
-    for entry, digest, manifest in _manifest_rows(db,
-            'SELECT entry_file,entry_sha256,files_json FROM verified_proofs'):
+    # One scan and one snapshot. Keep bulky manifest_json and archive metadata
+    # out of the result for ordinary proofs. A reserved ID alone is never enough:
+    # inconsistent attribution yields a NULL manifest and fails validation.
+    archive_columns = ', '.join(
+        f"CASE WHEN substr(submission_id,1,13)='lib:assembly:' THEN {column} END"
+        for column in (
+            'submission_id', 'module',
+            "CASE WHEN desk='' AND task_id='' AND decl_name='' AND ci_backend='v4' THEN manifest_json END",
+            'archived_commit_sha', 'archived_pr_url', 'verified_at', 'archived_at',
+        )
+    )
+    for row in _manifest_rows(db, f'SELECT entry_file,entry_sha256,files_json,{archive_columns} FROM verified_proofs'):
+        entry, digest, manifest, sid = row[:4]
+        if sid is not None:
+            if __package__:
+                from deploy.web.control_plane.assembly_archive import check_index_row
+            else:
+                from web.control_plane.assembly_archive import check_index_row
+            check_index_row(*row)
+            continue
         files = _parse_manifest('control-plane/proofs', manifest, entry)
         _require(files[entry][2] == digest, 'Verified proof entry digest mismatch')
         _index_files(targets, files, pending=False)
