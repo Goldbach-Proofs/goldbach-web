@@ -361,19 +361,39 @@ supplied", not "not a duplicate".
 Report (schema `advisory-eq/report@2`; report@1 readers see the same fields
 plus this additive section): top-level `schema`, `generated_at`, `checker`
 (advisory/normalizer/probe versions, Lean version, Mathlib manifest SHA-256),
-`resource_limits`, `production_records`, then `pairs` rows with exactly the
-fields the PR plan asks for: `parent_task_id`, `child_ids` (candidate
-children), `relation` (`premise-vs-premise` / `premise-vs-parent` /
-`premise-vs-ancestor` / `explicit-pair`), `check_level` (one of `exact` /
-`token-pattern` / `defeq` / `iff-proved` / `unknown`), `statement_sha256`,
-`proof_artifact` (the winning defeq or iff file, with `proof_artifact_sha256`),
-`explanation`,
-`detail.reason` (for unknown: `not-defeq`, `probe-failed`, `parse-failed`,
-`resource-limit`, `timeout`, `unsafe-embedding`, `sorry-detected`,
-`sandbox-failed`, `tool-unavailable`, `skipped-cap`; plus probe durations,
-outcome, the sandbox mode used, and `detail.probe_config` when the manifest
-overrode the global limits for that parent). `resource_limits.sandbox` records the
-isolation mode, its note, and the active limits.
+`resource_limits`, `disclaimer`, `provenance`, `production_records`, `pairs`;
+once the run is finalized the top level also carries `coverage`,
+`coverage_complete`, `process_success`, `audit_success`, and
+`expectation_check` on fixture runs. A `pairs` row carries `parent_task_id`,
+`child_ids` (the compared task ids), `relation` (`premise-vs-premise` /
+`premise-vs-parent` / `premise-vs-ancestor` / `explicit-pair`), `check_level`
+(one of `exact` / `token-pattern` / `defeq` / `iff-proved` / `unknown`),
+`statement_sha256` (`statement_sha256[k]` is the digest of the statement of
+`child_ids[k]`; same index order), `proof_artifact` (the winning defeq or iff
+file) plus `proof_artifact_sha256` and `proof_success` on a row holding a
+positive kernel-checked proof, `explanation`, and `detail` where one exists:
+`detail.reason` (for unknown, one of the keys of `report.py`'s `_REASONS`:
+`not-defeq`, `probe-failed`, `tool-failed`, `axiom-report-missing`,
+`axiom-report-ambiguous`, `axiom-list-malformed`, `unexpected-axiom`,
+`artifact-mismatch`, `parse-failed`, `resource-limit`, `timeout`,
+`subprocess-timeout`, `signal-kill`, `unsafe-embedding`, `sorry-detected`,
+`sandbox-failed`, `tool-unavailable`, `environment-mismatch`, `skipped-cap`),
+`detail.imports`, `detail.hinted` on hint-stage rows, `detail.iff_proof` on
+user-proof rows, `detail.probe_config` when the manifest overrode the global
+limits for that parent, and the retained `detail.defeq_probe` /
+`detail.iff_probe` records (outcome, reason, exit code, duration, the sandbox
+mode used, the theorem and its axiom list, and truncated output for a failed
+probe). `resource_limits.sandbox` records the isolation mode, its note, and
+the active limits.
+
+`parent_task_id` names the parent context a row was produced under. For a
+hint pair whose members co-occur under more than one parent — and for the
+`environment-mismatch` rows built from such pairs — it is the synthetic label
+`cross-parent`, not a task id; when such a pair is probed, its imports and
+probe budget are resolved from the co-occurring parents by
+`_cross_parent_context` instead of looked up under the label. A real manifest
+parent may legitimately be named `cross-parent`; its rows carry the same
+string and keep their own environment.
 
 `--cache-file` is a diagnostic record only. Neither a matching environment
 fingerprint nor a cached success, failure or artifact path can replace fresh
@@ -392,6 +412,11 @@ check the artifact digest; a digest identifies bytes, not their validity.
 - `coverage_complete`: all selected, non-identical targets were checked in
   the declared scope. A cap, missing environment, skipped Lean stage or
   resource stop is not a completed check. `coverage` gives the counts.
+  The buckets overlap and must not be summed: `incomplete` counts every
+  target without a terminal verdict, so timeout, infrastructure-failed,
+  skipped and non-terminal (parse/budget) rows are tallied in their own
+  buckets at the same time; and a row proved on one layer still appears in
+  `timeout` / `infra_failed` when the other probe broke there.
 - `audit_success`: the stricter, nonempty, isolated selected-pair audit:
   successful processing, complete coverage and a proof for every target.
   This is not an audit of omitted pairs or the authenticity of the dataset.
@@ -406,7 +431,11 @@ including `--fixtures --no-lean`; `--strict-fixtures` is accepted for
 compatibility. The regression check is binding for this tool, not a cut
 verdict. Invalid CLI or manifest input and refusal to start exit 2. The
 table states the expected outcome per case; the `expectation_check` in the
-report records what actually happened on the last run.
+report records what actually happened on the last run. A row that timed out
+or otherwise never reached a verdict satisfies its case only when the case
+pins that reason explicitly (`expect_reason`, or a per-pair `reason` in
+`expect_pairs`); a bare level expectation does not absorb it, and the fixture
+run exits 1.
 
 | case | statement pair (shape) | defeq probe | iff probe | level |
 |---|---|---|---|---|

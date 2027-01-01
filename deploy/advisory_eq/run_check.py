@@ -21,8 +21,11 @@ Exit codes (a status of the run, never a mathematical verdict):
      non-positive --timeout / --jobs), or a manifest that refuses to start
      without OS isolation.
 
-The report is written and printed before the process exits, whatever the code,
-so a failing run is still the evidence for why it failed. A green fixture
+Exits 0 and 1 always write the report and print the digest first, so a failing
+run is still the evidence for why it failed. Exit 2 prints an error message
+only and writes no report: the run refused to start (a manifest that will not
+load, or a manifest probe run without OS isolation) or argparse rejected the
+CLI input before any report existed. A green fixture
 matrix is not a mathematical audit: it shows the lint behaves as designed on
 hand-built cases, and says nothing about the cuts a manifest describes.
 
@@ -1048,7 +1051,11 @@ def _parse_args(argv):
     parser.add_argument("--jobs", type=_pos_int("--jobs"), default=DEFAULT_JOBS,
                         help=f"parallel probes, capped at {MAX_JOBS} (default {DEFAULT_JOBS}; must be >= 1)")
     parser.add_argument("--cache-file", default=None,
-                        help="probe result cache (invalidated on any environment change)")
+                        help="diagnostic probe-outcome record: every pair is "
+                             "re-probed on every run and the file is never read "
+                             "back to short-circuit a probe; entries written "
+                             "against a different environment fingerprint are "
+                             "discarded on load")
     parser.add_argument("--strict-fixtures", action="store_true",
                         help="compatibility flag: a fixture mismatch already exits 1 "
                              "by default; this flag changes nothing")

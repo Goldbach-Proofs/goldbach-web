@@ -10,9 +10,14 @@ Report vocabulary. `check_level` is exactly one of:
                  equality of the elaborated premises (stronger than iff)
   iff-proved     layer 3: kernel-checked iff artifact exists; logical
                  equivalence, replayable from the referenced .lean file
-  unknown        everything else; `detail.reason` says why: not-defeq (layer 2
+  unknown        everything else; `detail.reason` says why, and is one of the
+                 keys of `_REASONS` below: not-defeq (layer 2
                  probe mismatch, not a proof of inequality), probe-failed (searcher found
-                 nothing), parse-failed, resource-limit, timeout,
+                 nothing), tool-failed (no usable Lean diagnostic),
+                 axiom-report-missing, axiom-report-ambiguous,
+                 axiom-list-malformed, unexpected-axiom, artifact-mismatch,
+                 parse-failed, resource-limit, timeout,
+                 subprocess-timeout, signal-kill,
                  unsafe-embedding, sorry-detected, sandbox-failed,
                  tool-unavailable, environment-mismatch, skipped-cap
 
