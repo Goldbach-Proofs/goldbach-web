@@ -10,10 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir, redirect_stdout
 from io import StringIO
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 from unittest import skipUnless
 
-from tests import ROOT
 from tests.support.legacy_site import DeskServerTestCase, PROBLEMS
 
 if "GOLDBACH_TEST_CI_TREE" not in os.environ:
@@ -132,15 +131,15 @@ class CutFlow(DeskServerTestCase):
             subprocess.run(["node", CI_TREE / ".github/scripts/outside-guard.mjs", operation, *paths],
                            check=True, stdout=subprocess.DEVNULL)
         with tempfile.TemporaryDirectory() as directory, patch("prepare_proof.guard", native_guard), patch(
-                "prepare_proof.os.chown"), patch.dict(os.environ, {
+                "prepare_proof.os.chown", create=True), patch.dict(os.environ, {
                     "GOLDBACH_DESK_URL": f"https://127.0.0.1:{self.port}/api/desk",
                     "SSL_CERT_FILE": str(self.published / "fullchain.pem") }):
             work = Path(directory)
-            self.assertEqual(prepare(app, self.i, head, ROOT, work), gap["file"])
+            self.assertEqual(prepare(app, self.i, head, CI_TREE, work), gap["file"])
             self.assertEqual((work / "task.kind").read_text(), kind)
             self.assertEqual((work / "gap.id").read_text().strip(), gap["id"])
-            self.assertEqual((work / "statement.txt").read_text(), gap["statement"])
-            self.assertEqual((work / "proof.lean").read_text(), source)
+            self.assertEqual((work / "statement.txt").read_text(encoding="utf-8"), gap["statement"])
+            self.assertEqual((work / "proof.lean").read_bytes(), encoded)
             return self.compile(module, source, gap["statement"], mode_for(work))
 
     def compile(self, module, source, statement, mode):
@@ -221,6 +220,15 @@ class CutFlow(DeskServerTestCase):
 
     def test_desk_flow(self):
         self.exercise(False)
+
+    def test_prepare_cut(self):
+        # Exercise the real guard and desk lookup without requiring a built Lean project.
+        self.i = 1
+        gap = self.request(DESK + "claim", {"gap": PARENT, "kind": "cut", "handle": "split-one"},
+                           expected=201)["gap"]
+        with patch.object(self, "compile") as compile_proof:
+            self.replay(gap, "cut", [A, B])
+        compile_proof.assert_called_once_with(gap["module"], ANY, gap["statement"], "reduce")
 
     def test_runner_interruption_allows_retry_on_same_head(self):
         receipt = self.request(DESK + "claim", {"gap": PARENT, "kind": "cut", "handle": "retry-user"}, expected=201)
