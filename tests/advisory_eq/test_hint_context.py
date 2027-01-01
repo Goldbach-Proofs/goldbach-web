@@ -420,6 +420,54 @@ class HintContextTests(unittest.TestCase):
         self.assertTrue(any("B" in pair["ids"] for pair in joined))
         self.assertNotIn(("P", ("A", "C")), targets)
 
+    def test_candidate_pair_relation_scoped_to_its_own_parent(self):
+        # The ancestor set that names a hint row's relation belongs to THAT
+        # row's parent. A is P's candidate and Q's ancestor; P's candidate pair
+        # A/B must stay `premise-vs-premise` no matter what Q declares, because
+        # the probe target join_hint_pairs enqueues for (P, A, B) is always
+        # labelled `premise-vs-premise`. Q's own row A/C keeps
+        # `premise-vs-ancestor`: per-parent scoping must not lose a real
+        # ancestor relation. C is a digit-masked twin of A so the Q-side group
+        # exists at all (a literal `True` shares no masked pattern with
+        # `1 = 1`).
+        p_only = manifest([parent("P", [("A", "1 = 1"), ("B", "2 = 2")])])
+        p_plus_q = manifest([
+            parent("P", [("A", "1 = 1"), ("B", "2 = 2")]),
+            parent("Q", [("C", "3 = 3")],
+                   ancestors=[{"task_id": "A", "statement": "1 = 1"}]),
+        ])
+        for label, doc in (("P only", p_only), ("P + Q", p_plus_q)):
+            manifest_mod.parse_manifest(doc)
+            with self.subTest(doc=label):
+                rows, _probe_pairs, _incompatible = run_check.collect_hints(doc)
+                relations = {(row["parent_task_id"], tuple(sorted(row["child_ids"]))):
+                             row["relation"] for row in rows
+                             if row["check_level"] == "token-pattern"}
+                self.assertEqual(relations[("P", ("A", "B"))], "premise-vs-premise")
+                if label == "P + Q":
+                    self.assertEqual(relations[("Q", ("A", "C"))], "premise-vs-ancestor")
+
+    def test_candidate_pair_relation_independent_of_parent_order(self):
+        # Swapping P and Q must not move P's A/B row off
+        # `premise-vs-premise`: the mislabel came from a document-order
+        # independent global union of every parent's ancestors.
+        forward = manifest([
+            parent("P", [("A", "1 = 1"), ("B", "2 = 2")]),
+            parent("Q", [("C", "3 = 3")],
+                   ancestors=[{"task_id": "A", "statement": "1 = 1"}]),
+        ])
+        swapped = manifest(list(reversed(forward["parents"])))
+        relations = []
+        for doc in (forward, swapped):
+            manifest_mod.parse_manifest(doc)
+            rows, _probe_pairs, _incompatible = run_check.collect_hints(doc)
+            relations.append({(row["parent_task_id"], tuple(sorted(row["child_ids"]))):
+                              row["relation"] for row in rows
+                              if row["check_level"] == "token-pattern"})
+        self.assertEqual(relations[0], relations[1])
+        self.assertEqual(relations[0][("P", ("A", "B"))], "premise-vs-premise")
+        self.assertEqual(relations[0][("Q", ("A", "C"))], "premise-vs-ancestor")
+
     def test_pair_under_two_parents_keeps_one_probe_per_parent(self):
         # The same id pair co-occurs under P and Q (same ids, same texts).
         # Each parent provides its own comparison context: P's hint must not

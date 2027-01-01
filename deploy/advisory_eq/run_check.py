@@ -239,15 +239,23 @@ def collect_hints(doc, timeout=DEFAULT_TIMEOUT):
     cross_done = set()
     occs = list(_occurrences(doc))
     by_id = {item_id: text for item_id, text in manifest_mod.iter_statements(doc)}
-    ancestor_ids = {anc["task_id"]
-                    for parent in doc["parents"]
-                    for anc in parent.get("ancestors") or []}
+    # Ancestors are scoped per parent: a candidate pair under P is only
+    # premise-vs-ancestor when one of its ids is P's own ancestor, never
+    # because another parent Q carries that id as an ancestor.
+    ancestors_by_parent = {p["parent_task_id"]: {a["task_id"] for a in p.get("ancestors") or []}
+                           for p in doc["parents"]}
+
+    def ancestors_for(parent_id):
+        if parent_id in ancestors_by_parent:
+            return ancestors_by_parent[parent_id]
+        # The synthetic "cross-parent" label has no parent entry of its own.
+        return set().union(*ancestors_by_parent.values()) if ancestors_by_parent else set()
 
     def emit(level, pair, parent_id):
         ids = sorted(pair)
         if level in ("exact", "token-pattern"):
             rows.append(_hint_row(parent_id, ids, by_id, level,
-                                  _relation_for(ids, parent_id, ancestor_ids)))
+                                  _relation_for(ids, parent_id, ancestors_for(parent_id))))
         if level != "exact":
             probe_pairs.append((parent_id, ids[0], ids[1]))
 
@@ -339,7 +347,7 @@ def collect_hints(doc, timeout=DEFAULT_TIMEOUT):
         parents = sorted(occurrence_parents)
         parent_id = parents[0] if len(parents) == 1 else "cross-parent"
         rows.append(_hint_row(parent_id, ids, by_id, "exact",
-                              _relation_for(ids, parent_id, ancestor_ids)))
+                              _relation_for(ids, parent_id, ancestors_for(parent_id))))
         for a in range(len(ids)):
             for b in range(a + 1, len(ids)):
                 exact_pairs.add(frozenset((ids[a], ids[b])))
