@@ -121,7 +121,7 @@ def _relation_for(ids, parent_id, ancestor_ids):
     return "premise-vs-premise"
 
 
-def _effective_env(parent):
+def _effective_env(parent, timeout=DEFAULT_TIMEOUT):
     """The environment a parent's statements are elaborated in.
 
     Both sides of a pair are elaborated in ONE environment (docs §4, layer 2:
@@ -130,10 +130,24 @@ def _effective_env(parent):
     manifest field. lean_probe._prelude renders an empty import list as
     `import Mathlib`, so an omitted `imports` field and `imports=[]` are the
     same environment as an explicit ["Mathlib"].
+
+    The probe half of the key holds the values `_probe_pair` actually applies
+    -- `max_heartbeats` / `max_rec_depth` default to the lean_probe constants
+    and `timeout_seconds` falls back to the run's CLI timeout (argparse default
+    `DEFAULT_TIMEOUT`) -- so an omitted bound, `probe={}` and the bound spelled
+    out are one environment. The parent's raw `probe` dict is never rewritten:
+    it still rides through to the probe stage, which re-applies the same
+    defaults. `timeout` is the caller's CLI timeout so both compatibility
+    judgments partition a manifest the same way.
     """
     imports = tuple(parent.get("imports") or ())
-    return (imports or ("Mathlib",),
-            tuple(sorted((parent.get("probe") or {}).items())))
+    probe = parent.get("probe") or {}
+    effective = {
+        "max_heartbeats": probe.get("max_heartbeats", lean_probe.DEFAULT_MAX_HEARTBEATS),
+        "max_rec_depth": probe.get("max_rec_depth", lean_probe.DEFAULT_MAX_REC_DEPTH),
+        "timeout_seconds": probe.get("timeout_seconds", timeout),
+    }
+    return (imports or ("Mathlib",), tuple(sorted(effective.items())))
 
 
 def _occurrences(doc):
@@ -163,7 +177,7 @@ def _parent_of(doc):
     return occurrences
 
 
-def _cross_parent_context(occurrences, id_i, id_j):
+def _cross_parent_context(occurrences, id_i, id_j, timeout=DEFAULT_TIMEOUT):
     """Resolve the report label without shadowing a real `cross-parent` ID."""
     left, right = occurrences[id_i], occurrences[id_j]
     # collect_hints emits a triple per shared parent. A real parent with
@@ -172,12 +186,12 @@ def _cross_parent_context(occurrences, id_i, id_j):
         if parent["parent_task_id"] == "cross-parent" and parent in right:
             return parent
     # A synthetic cross-parent hint was selected only if every context agrees.
-    if len({_effective_env(parent) for parent in left + right}) != 1:
+    if len({_effective_env(parent, timeout) for parent in left + right}) != 1:
         raise manifest_mod.ManifestError("incompatible hint reached the Lean stage")
     return left[0]
 
 
-def collect_hints(doc):
+def collect_hints(doc, timeout=DEFAULT_TIMEOUT):
     """Layer 0 + layer 1 hint rows and the pairs they enqueue.
 
     Returns (rows, probe_pair_ids, incompatible_pairs). probe_pair_ids are
@@ -202,6 +216,11 @@ def collect_hints(doc):
     (id_i, id_j) tuples for the caller to record as
     `unknown` / `environment-mismatch` rows — never silently defaulted to
     Mathlib.
+
+    `timeout` is the run's CLI probe timeout: a parent that spells no
+    `probe.timeout_seconds` is elaborated under it, so it is part of the
+    effective environment the cross-parent comparison keys on. It defaults to
+    `DEFAULT_TIMEOUT`, the argparse default, so existing callers are unchanged.
     """
     rows, probe_pairs, incompatible_pairs = [], [], []
     seen = set()
@@ -244,7 +263,7 @@ def collect_hints(doc):
         if pair in cross_done:
             return
         cross_done.add(pair)
-        envs = {_effective_env(parent) for combo in combos for parent in combo}
+        envs = {_effective_env(parent, timeout) for combo in combos for parent in combo}
         if len(envs) == 1:
             key = ("cross-parent", pair)
             if key in seen:
@@ -353,7 +372,7 @@ def environment_mismatch_rows(incompatible_pairs, doc):
     return rows
 
 
-def join_hint_pairs(lean_pairs, hint_pair_ids, doc):
+def join_hint_pairs(lean_pairs, hint_pair_ids, doc, timeout=DEFAULT_TIMEOUT):
     """Merge hint pairs into the lean stage with their inherited contexts.
 
     hint_pair_ids are (parent_task_id, id_i, id_j) triples from collect_hints;
@@ -366,6 +385,10 @@ def join_hint_pairs(lean_pairs, hint_pair_ids, doc):
     parent is not duplicated. Environment mismatches never reach this list
     (collect_hints routes them to incompatible_pairs; run() records them
     separately).
+
+    `timeout` must be the same CLI timeout collect_hints was given: the
+    cross-parent re-check below keys on the effective environment, so a
+    different value here would make the two compatibility judgments disagree.
     """
     parents_by_pid = {parent["parent_task_id"]: parent for parent in doc["parents"]}
     occurrences = _parent_of(doc)
@@ -377,7 +400,7 @@ def join_hint_pairs(lean_pairs, hint_pair_ids, doc):
         if key in seen:
             continue
         seen.add(key)
-        parent = (_cross_parent_context(occurrences, id_i, id_j)
+        parent = (_cross_parent_context(occurrences, id_i, id_j, timeout)
                   if parent_id == "cross-parent" else parents_by_pid[parent_id])
         out.append({
             "relation": "premise-vs-premise",
@@ -828,13 +851,16 @@ def run(argv=None):
         limits), "production_records": production_records, "pairs": []}
 
     report["provenance"] = provenance
-    hint_rows, hint_pair_ids, incompatible_pairs = collect_hints(doc)
+    # Both compatibility judgments key on the same effective environment, so
+    # both get the run's actual CLI timeout: a parent without an explicit
+    # probe.timeout_seconds is elaborated under args.timeout.
+    hint_rows, hint_pair_ids, incompatible_pairs = collect_hints(doc, args.timeout)
     report["pairs"].extend(hint_rows)
     report["pairs"].extend(environment_mismatch_rows(incompatible_pairs, doc))
 
     # Count the same targets even when Lean is disabled or the cap is zero.
     lean_pairs = _probeable_pairs(collect_lean_pairs(doc))
-    lean_pairs = join_hint_pairs(lean_pairs, hint_pair_ids, doc)
+    lean_pairs = join_hint_pairs(lean_pairs, hint_pair_ids, doc, args.timeout)
     target_count = len(lean_pairs) + len(incompatible_pairs)
 
     def finish():

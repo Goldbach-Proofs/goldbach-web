@@ -17,7 +17,13 @@ and the cross-parent environment-mismatch channel must jointly satisfy:
   rows, never a Mathlib-defaulted probe, and appear in layers 0/1 reports too;
 - the same task id may occur under several parents (same id, same text); the
   comparison context is the co-occurring parent, never a later-write
-  overwrite.
+  overwrite;
+- the environment key holds the values that actually take effect during a
+  probe (`_probe_pair` defaults `max_heartbeats` / `max_rec_depth` to the
+  lean_probe constants and falls back to the CLI `--timeout` when a parent
+  spells no `timeout_seconds`), not the raw manifest `probe` dict. Both
+  compatibility judgments -- the hint stage and the cross-parent join -- must
+  derive from that one key with the same CLI timeout.
 
 Run from the repository root:
   python -m unittest tests.advisory_eq.test_hint_context
@@ -28,6 +34,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from deploy.advisory_eq import lean_probe
 from deploy.advisory_eq import manifest as manifest_mod
 from deploy.advisory_eq import run_check
 
@@ -41,6 +48,29 @@ def parent(pid, candidates, **extra):
             "candidates": [{"task_id": tid, "statement": text}
                            for tid, text in candidates],
             **extra}
+
+
+def three_way_manifest(heartbeats=None, rec_depth=None):
+    """A three-parent manifest built to differ only in spelled-out probe bounds.
+
+    P spells no `probe` block, Q spells the probe defaults out plus a
+    `timeout_seconds` equal to the CLI default, R overrides only
+    `timeout_seconds`. The statements are digit-masked variants, so every pair
+    reaches the cross-parent channel and the effective environment alone
+    decides comparability. `heartbeats` / `rec_depth` let a case move Q off the
+    default bound to check the boundary still isolates.
+    """
+    hb = (lean_probe.DEFAULT_MAX_HEARTBEATS if heartbeats is None else heartbeats)
+    rd = (lean_probe.DEFAULT_MAX_REC_DEPTH if rec_depth is None else rec_depth)
+    return manifest([
+        parent("P", [("x", "0 = 0")], imports=["Init"]),
+        parent("Q", [("y", "1 = 1")], imports=["Init"],
+               probe={"max_heartbeats": hb,
+                      "max_rec_depth": rd,
+                      "timeout_seconds": run_check.DEFAULT_TIMEOUT}),
+        parent("R", [("z", "2 = 2")], imports=["Init"],
+               probe={"timeout_seconds": 45}),
+    ])
 
 
 class HintContextTests(unittest.TestCase):
@@ -209,6 +239,87 @@ class HintContextTests(unittest.TestCase):
         self.assertEqual(incompatible, [])
         self.assertEqual(len(rows), 3)  # one token-pattern row per cross pair
 
+    def test_effective_env_compares_effective_probe_values_not_raw_dict(self):
+        # The key must hold the values _probe_pair actually applies: omitted
+        # bounds fall back to the lean_probe defaults and the CLI timeout, so a
+        # spelled-out default equals an omitted field (the raw `probe` dict
+        # comparison decided otherwise).
+        bare = parent("P", [("c1", "n ≥ 0")], imports=["Init"])
+        spelled = parent("Q", [("c2", "n ≥ 1")], imports=["Init"],
+                         probe={"max_heartbeats": lean_probe.DEFAULT_MAX_HEARTBEATS,
+                                "max_rec_depth": lean_probe.DEFAULT_MAX_REC_DEPTH,
+                                "timeout_seconds": run_check.DEFAULT_TIMEOUT})
+        self.assertEqual(run_check._effective_env(bare),
+                         run_check._effective_env(spelled))
+        # The timeout slot is the run's actual CLI timeout, so two CLI values
+        # partition the same manifest differently.
+        self.assertNotEqual(run_check._effective_env(bare, 45),
+                            run_check._effective_env(bare))
+        # Non-default bounds stay isolated whatever the CLI timeout is.
+        hb = parent("R", [("c3", "n ≥ 2")], imports=["Init"],
+                    probe={"max_heartbeats": lean_probe.DEFAULT_MAX_HEARTBEATS + 1000})
+        self.assertNotEqual(run_check._effective_env(bare),
+                            run_check._effective_env(hb))
+        rd = parent("S", [("c4", "n ≥ 3")], imports=["Init"],
+                    probe={"max_rec_depth": 64})
+        self.assertNotEqual(run_check._effective_env(bare),
+                            run_check._effective_env(rd))
+
+    def test_three_way_default_check_fixture_partitions_by_cli_timeout(self):
+        # Three parents differing only in how the probe bounds are spelled: an
+        # omitted probe (P), the defaults spelled out with timeout=DEFAULT_TIMEOUT
+        # (Q) and a timeout=45 override (R).
+        doc = three_way_manifest()
+        # An existing call without the new argument means the CLI default, so
+        # P's omitted timeout is DEFAULT_TIMEOUT = Q's spelled one: only x/y
+        # share an environment.
+        rows, probe_pairs, incompatible = run_check.collect_hints(doc)
+        self.assertEqual(sorted(probe_pairs), [("cross-parent", "x", "y")])
+        self.assertEqual(sorted(incompatible), [("x", "z"), ("y", "z")])
+        tokens = [sorted(row["child_ids"]) for row in rows
+                  if row["check_level"] == "token-pattern"]
+        self.assertEqual(tokens, [["x", "y"]])
+        # Under `--timeout 45` the omitted timeout means 45: only x/z match.
+        _rows45, probe45, incompatible45 = run_check.collect_hints(doc, 45)
+        self.assertEqual(sorted(probe45), [("cross-parent", "x", "z")])
+        self.assertEqual(sorted(incompatible45), [("x", "y"), ("y", "z")])
+        # Non-default heartbeat / recursion bounds keep the parent they belong
+        # to isolated whatever the CLI timeout is: no pair naming y is ever
+        # probed, because Q's bound differs from P's and R's defaults.
+        for off_default in ({"heartbeats": lean_probe.DEFAULT_MAX_HEARTBEATS + 1000},
+                            {"rec_depth": 64}):
+            doc_off = three_way_manifest(**off_default)
+            _r, pairs, mismatched = run_check.collect_hints(doc_off)
+            self.assertEqual(pairs, [])
+            self.assertEqual(sorted(mismatched), [("x", "y"), ("x", "z"), ("y", "z")])
+            _r, pairs45, mismatched45 = run_check.collect_hints(doc_off, 45)
+            self.assertEqual(sorted(pairs45), [("cross-parent", "x", "z")])
+            self.assertEqual(sorted(mismatched45), [("x", "y"), ("y", "z")])
+
+    def test_join_and_hint_stage_share_one_compatibility_judgment(self):
+        doc = three_way_manifest()
+        # The hint stage admits x/y under the CLI default timeout; the
+        # cross-parent join re-checks with the same timeout, must not raise,
+        # and the joined pair keeps the context parent's RAW probe content
+        # (None -> {}), never a rewrite to the comparison key.
+        _rows, probe_pairs, _incompatible = run_check.collect_hints(doc)
+        self.assertEqual(sorted(probe_pairs), [("cross-parent", "x", "y")])
+        joined = run_check.join_hint_pairs([], probe_pairs, doc)
+        self.assertEqual([(pair["parent_task_id"], pair["ids"]) for pair in joined],
+                         [("cross-parent", ["x", "y"])])
+        self.assertEqual(joined[0]["probe"], {})
+        self.assertEqual(joined[0]["imports"], ["Init"])
+        # The same manifest is partitioned differently under `--timeout 45`.
+        _rows45, probe45, _inc45 = run_check.collect_hints(doc, 45)
+        self.assertEqual(sorted(probe45), [("cross-parent", "x", "z")])
+        # The two judgments must agree: a join consulted with a timeout the
+        # hint stage did not use is a disagreement, and the guard fires
+        # (ManifestError) instead of silently probing under one parent's bounds.
+        with self.assertRaises(manifest_mod.ManifestError):
+            run_check.join_hint_pairs([], probe45, doc)
+        with self.assertRaises(manifest_mod.ManifestError):
+            run_check.join_hint_pairs([], probe_pairs, doc, 45)
+
     def test_byte_identical_cross_parent_is_exact_regardless_of_environment(self):
         # exact qualifies byte identity only: differing environments never
         # downgrade a byte-identical pair.
@@ -295,14 +406,15 @@ class HintContextTests(unittest.TestCase):
 
 
 class RunWiringTests(unittest.TestCase):
-    def run_no_lean(self, doc):
+    def run_no_lean(self, doc, extra_args=()):
         with tempfile.TemporaryDirectory() as tmp:
             manifest_path = Path(tmp) / "manifest.json"
             manifest_path.write_text(json.dumps(doc), encoding="utf-8")
             out = Path(tmp) / "report.json"
             code = run_check.run(["--manifest", str(manifest_path),
                                   "--no-lean", "--out", str(out),
-                                  "--probe-dir", str(Path(tmp) / "probes")])
+                                  "--probe-dir", str(Path(tmp) / "probes"),
+                                  *extra_args])
             self.assertEqual(code, 0)
             return json.loads(out.read_text(encoding="utf-8"))
 
@@ -322,6 +434,30 @@ class RunWiringTests(unittest.TestCase):
         report = self.run_no_lean(doc)
         pair_keys = [frozenset(row["child_ids"]) for row in report["pairs"]]
         self.assertEqual(len(pair_keys), len(set(pair_keys)))
+
+    def _wiring_partition(self, extra_args, want_hint, want_mismatch):
+        # Real `run --no-lean --timeout N` wiring on the three-parent manifest:
+        # one token-pattern row for the compatible pair, independent
+        # environment-mismatch rows for the other two, and all three counted
+        # as targets. run() feeds args.timeout to BOTH compatibility
+        # judgments (hint stage + cross-parent join), so a divergent wiring
+        # surfaces here as a raise, not a silent re-label.
+        report = self.run_no_lean(three_way_manifest(), extra_args)
+        hints = [sorted(row["child_ids"]) for row in report["pairs"]
+                 if row["check_level"] == "token-pattern"]
+        mismatch = [sorted(row["child_ids"]) for row in report["pairs"]
+                    if row.get("detail", {}).get("reason") == "environment-mismatch"]
+        self.assertEqual(hints, [want_hint])
+        self.assertEqual(sorted(mismatch), sorted(want_mismatch))
+        self.assertEqual(report["coverage"]["target_count"], 3)
+
+    def test_wiring_default_cli_timeout_only_x_y_compatible(self):
+        self._wiring_partition(["--timeout", str(run_check.DEFAULT_TIMEOUT)], ["x", "y"],
+                               [["x", "z"], ["y", "z"]])
+
+    def test_wiring_timeout_45_only_x_z_compatible(self):
+        self._wiring_partition(["--timeout", "45"], ["x", "z"],
+                               [["x", "y"], ["y", "z"]])
 
 
 if __name__ == "__main__":
