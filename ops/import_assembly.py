@@ -5,46 +5,21 @@ import hashlib
 import hmac
 import json
 import os
-import re
 import sys
 import time
 from pathlib import Path
 
 from deploy.web.control_plane import ci_v4, policy
+from deploy.web.control_plane.assembly_archive import (
+    COMMIT, PROVENANCE, REPO, check_module, check_provenance, require, unique_object, valid,
+)
 from deploy.web.control_plane.persistence import vault
 from deploy.web.desk.three_db_lifecycle import Lifecycle
 from ops import phase1_writer
-from ops.import_owner_proof import REPO, require
 
 DOMAIN = b"goldbach-assembly-v1\0"
 LIMIT = 16 * 1024 * 1024
-FIELDS = {
-    "repo",
-    "pr",
-    "owner",
-    "head",
-    "merge",
-    "base",
-    "approval_id",
-    "assembly_root",
-    "exports",
-    "support",
-    "audit_sha256",
-}
-COMMIT = re.compile(r"[0-9a-f]{40}")
-DIGEST = re.compile(r"[0-9a-f]{64}")
-# Existing support modules can be nested deeper than *new submission* paths.
-SUPPORT = re.compile(r"Conjectures(?:\.[A-Za-z_][A-Za-z0-9_]*){2,32}")
-
-
-def unique_object(items):
-    result = dict(items)
-    require(len(result) == len(items), "duplicate receipt field or module")
-    return result
-
-
-def valid(pattern, value):
-    return isinstance(value, str) and bool(pattern.fullmatch(value)) and bool(value.strip("0"))
+FIELDS = PROVENANCE | {"exports", "support"}
 
 
 def validate(raw, key):
@@ -56,22 +31,7 @@ def validate(raw, key):
     )
     data = json.loads(body.decode("utf-8"), object_pairs_hook=unique_object)
     require(isinstance(data, dict) and data.keys() == FIELDS, "unexpected assembly fields")
-    require(data["repo"] == REPO and data["owner"] == 103875245, "unexpected repository")
-    require(
-        all(type(data[k]) is int and 0 < data[k] < 2**63 for k in ("pr", "approval_id", "owner")),
-        "missing approval or PR",
-    )
-    require(
-        all(valid(COMMIT, data[k]) for k in ("base", "head", "merge"))
-        and data["base"] not in (data["head"], data["merge"]),
-        "invalid revision",
-    )
-    require(valid(DIGEST, data["audit_sha256"]), "invalid audit hash")
-    root = data["assembly_root"]
-    require(
-        isinstance(root, str) and policy.PROOF_MODULE_RE.fullmatch(root) and root.endswith(".Assembly"),
-        "invalid assembly namespace",
-    )
+    check_provenance(data)
     exports, support = data["exports"], data["support"]
     require(
         isinstance(exports, dict)
@@ -80,14 +40,9 @@ def validate(raw, key):
         and len(exports) + len(support) <= 50000,
         "invalid module count",
     )
-    for name in exports:
-        require(name.startswith(root + ".") and policy.PROOF_MODULE_RE.fullmatch(name), "invalid export")
-    for name in support:
-        require(
-            SUPPORT.fullmatch(name) and name != root and not name.startswith(root + "."), "invalid support"
-        )
-    for name, sha in (exports | support).items():
-        require(len(name) <= 512 and valid(DIGEST, sha), "invalid module or digest")
+    for role, modules in (("export", exports), ("support", support)):
+        for name, sha in modules.items():
+            check_module(data["assembly_root"], role, name, sha)
     return data
 
 
