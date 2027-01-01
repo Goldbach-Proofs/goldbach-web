@@ -392,11 +392,19 @@ class DeskTests(DeskFixture):
     def test_pr_submission_persists_and_freezes_private_telemetry(self):
         token = self.claim()
         agent = {"model": "test-model", "harness": "codex", "reasoning_effort": "low",
-                 "token_usage": 0, "task_time_ms": None}
+                 "usage_version": 1, "token_usage": 0, "task_time_ms": None}
         body = {"pr": 8, "head": "a" * 40, "agent": agent}
+        for key in ("token_usage", "task_time_ms"):
+            missing = {k: v for k, v in agent.items() if k != key}
+            self.assertEqual(self.request("submit", {**body, "agent": missing}, token=token),
+                             (400, {"error": f"missing_{key}"}))
+        self.assertEqual(self.request("submit", {**body, "agent": {**agent, "usage_version": True}}, token=token),
+                         (400, {"error": "unsupported_usage_version"}))
         self.assertEqual(self.request("submit", {**body, "agent": {**agent, "token_usage": -1}}, token=token),
                          (400, {"error": "invalid_token_usage"}))
         self.assertEqual(self.request("submit", body, token=token)[0], 200)
+        # The wire version is not part of frozen proof metadata.
+        agent.pop("usage_version")
         self.assertEqual(self.request("submit", {**body, "agent": {**agent, "token_usage": 1}}, token=token),
                          (409, {"error": "submission_metadata_frozen"}))
         self.assertEqual(self.request("submit", body, token=token)[0], 200)
