@@ -11,11 +11,13 @@ Exit codes (a status of the run, never a mathematical verdict):
      expectation matched. A manifest run reaches 0 even when every row came
      back `unknown` -- `unknown` is an observation, not a failure.
   1  a `--fixtures` run whose matrix is not genuinely green: an expectation
-     mismatch, an empty/edited-out expectation set, or a Lean stage that could
+     mismatch, an empty/edited-out expectation set, a Lean stage that could
      not finish (tool absent, sandbox died, pairs capped away) leaving rows no
-     bare `unknown` expectation may absorb. Any `--fixtures` run does this, with
-     or without `--strict-fixtures` (kept for compatibility, now a no-op) and
-     with or without `--no-lean`. A `--manifest` run never takes this path:
+     bare `unknown` expectation may absorb, or a row that reached no verdict --
+     a timeout or a non-terminal stop such as `parse-failed` -- that no case
+     pinned with an explicit `expect_reason`. Any `--fixtures` run does this,
+     with or without `--strict-fixtures` (kept for compatibility, now a no-op)
+     and with or without `--no-lean`. A `--manifest` run never takes this path:
      unknown rows there stay advisory and exit 0.
   2  bad CLI input (a negative --max-pairs / --sandbox-memory-mb, or a
      non-positive --timeout / --jobs), or a manifest that refuses to start
@@ -66,6 +68,11 @@ RELATION_PRIORITY = {
 }
 # A cap or infrastructure failure is not a fixture's expected `unknown`.
 NON_VERDICT_REASONS = report_mod.INFRA_REASONS | {"skipped-cap"}
+# A probe that timed out or stopped on a non-terminal outcome never reached a
+# verdict either, so it cannot stand in for the completed-but-inconclusive
+# check a bare `unknown` expectation describes. Only an explicit `expect_reason`
+# makes one of these reasons the expected outcome (fixtures 07/08/12-17/21-23).
+UNFINISHED_REASONS = report_mod.TIMEOUT_REASONS | report_mod.NONTERMINAL_REASONS
 
 
 def _pos_int(name):
@@ -948,6 +955,11 @@ def _fixture_exit_code(report):
     exits 1: a mismatch, an empty expectation set, or a row whose reason shows
     the pair was capped away or the tooling failed (the run was truncated or
     never really probed, which must not read as a green fixture matrix).
+    Rows that reached no verdict -- a timeout or a non-terminal outcome such
+    as `parse-failed` -- are the same kind of false green: they exit 1 through
+    `expectation_check.unpinned_unfinished` unless some case pinned that exact
+    reason. A report without that key (an older or synthetic check) reads as
+    "nothing unpinned".
     `--strict-fixtures` no longer changes this; it is accepted for
     compatibility with existing callers.
     """
@@ -962,6 +974,12 @@ def _fixture_exit_code(report):
                      & NON_VERDICT_REASONS)
     if blocked:
         print(f"fixture run incomplete, pairs not checked ({', '.join(blocked)}): "
+              "exiting 1", file=sys.stderr)
+        return 1
+    unpinned = check.get("unpinned_unfinished") or []
+    if unpinned:
+        print(f"fixture run incomplete, rows that reached no verdict and match no "
+              f"expected reason (report pairs {', '.join(str(i) for i in unpinned)}): "
               "exiting 1", file=sys.stderr)
         return 1
     if report.get("process_success") is False:
@@ -984,10 +1002,25 @@ def _check_expectations(fixture_doc, report):
     us nothing", so a row whose reason shows the pair was never checked
     (`skipped-cap`) or whose tooling failed (`tool-unavailable`,
     `sandbox-failed`) does not satisfy it: a cap or an infrastructure problem
-    must not read as a passed case.
+    must not read as a passed case. Neither does a row that reached no verdict
+    -- a timeout or a non-terminal stop such as `parse-failed`
+    (`UNFINISHED_REASONS`): the check did not complete, which is a different
+    observation from a completed check that concluded nothing. Such a reason is
+    legitimate only where a case pins it explicitly (`expect_reason`), and only
+    for the case that pinned it: every unfinished row that satisfies no
+    explicit pin is recorded in `unpinned_unfinished`, as its ascending list of
+    indices into `report["pairs"]`, and keeps the matrix from exiting 0. The key
+    is absent when nothing is unpinned, so an unchanged matrix checks
+    byte-identically.
     """
     expectations = manifest_mod.fixture_expectations(fixture_doc)
     mismatches, passed = [], 0
+    # Rows that satisfied an expectation carrying an explicit reason: there the
+    # unfinished reason IS the expected outcome, so it is not a coverage gap.
+    pinned = set()
+    # Reasons a bare `unknown` never absorbs: never checked, tooling broken,
+    # or checked but never reaching a verdict.
+    not_bare_unknown = NON_VERDICT_REASONS | UNFINISHED_REASONS
 
     def reason_of(row):
         reason = row.get("detail", {}).get("reason")
@@ -998,17 +1031,25 @@ def _check_expectations(fixture_doc, report):
             return False
         if want_reason:
             return reason_of(row) == want_reason
-        return reason_of(row) not in NON_VERDICT_REASONS
+        return reason_of(row) not in not_bare_unknown
 
     for case, expected in sorted(expectations.items()):
         parent_id = f"fixture-{case}"
-        rows = [row for row in report["pairs"]
+        rows = [(index, row) for index, row in enumerate(report["pairs"])
                 if row["parent_task_id"] == parent_id]
         if expected["pairs"]:
             for want in expected["pairs"]:
                 want_ids = sorted(want["ids"])
-                got = [row for row in rows if sorted(row["child_ids"]) == want_ids]
-                if any(matches(row, want["level"], want.get("reason")) for row in got):
+                want_reason = want.get("reason")
+                got = [(index, row) for index, row in rows
+                       if sorted(row["child_ids"]) == want_ids]
+                hits = [index for index, row in got
+                        if matches(row, want["level"], want_reason)]
+                if want_reason:
+                    # Every row that satisfies this pin is a countable one: the
+                    # pin names the unfinished reason as the expected outcome.
+                    pinned.update(hits)
+                if hits:
                     passed += 1
                 else:
                     mismatches.append({
@@ -1016,20 +1057,30 @@ def _check_expectations(fixture_doc, report):
                         "pair": want_ids,
                         "expected": want["level"]
                         + (f":{want['reason']}" if want.get("reason") else ""),
-                        "got": [f"{row['check_level']}:{reason_of(row)}" for row in got]
+                        "got": [f"{row['check_level']}:{reason_of(row)}"
+                                for _index, row in got]
                         or ["none"],
                     })
             continue
         want_level, want_reason = expected["level"], expected.get("reason")
-        if any(matches(row, want_level, want_reason) for row in rows):
+        hits = [index for index, row in rows
+                if matches(row, want_level, want_reason)]
+        if want_reason:
+            pinned.update(hits)
+        if hits:
             passed += 1
         else:
             mismatches.append({
                 "case": case,
                 "expected": want_level + (f":{want_reason}" if want_reason else ""),
-                "got": sorted({row["check_level"] for row in rows}) or ["none"],
+                "got": sorted({row["check_level"] for _index, row in rows}) or ["none"],
             })
-    return {"pass": passed, "fail": len(mismatches), "mismatches": mismatches}
+    check = {"pass": passed, "fail": len(mismatches), "mismatches": mismatches}
+    unfinished = [index for index, row in enumerate(report["pairs"])
+                  if reason_of(row) in UNFINISHED_REASONS and index not in pinned]
+    if unfinished:
+        check["unpinned_unfinished"] = unfinished
+    return check
 
 
 def _parse_args(argv):

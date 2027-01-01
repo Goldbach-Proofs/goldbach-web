@@ -6,7 +6,9 @@ These tests pin the *status of the run*, never a mathematical verdict:
      every expectation was genuinely met;
   1  a fixture expectation mismatch -- with or without --strict-fixtures and
      with or without --no-lean -- or a fixture run that could not finish
-     (capped, tool absent, sandbox died) masquerading as green;
+     (capped, tool absent, sandbox died) masquerading as green, or a row that
+     reached no verdict (a timeout or a non-terminal outcome such as
+     parse-failed) that no explicit expect_reason pinned;
   2  bad CLI input, or a manifest that refuses to start unisolated.
 
 No Lean is required: the end-to-end cases use --no-lean or a mocked probe, and
@@ -164,6 +166,200 @@ class ExpectationAntiMasqueradeTests(unittest.TestCase):
         check = run_check._check_expectations(doc, report)
         self.assertEqual(check["pass"], 1)
         self.assertEqual(check["fail"], 0)
+
+
+class UnfinishedRowAntiMasqueradeTests(unittest.TestCase):
+    """A row that reached no verdict is not a completed check.
+
+    A bare `unknown` expectation means "the probe ran and told us nothing", so
+    a row whose reason shows the probe never reached a verdict -- a timeout
+    (``timeout``, ``subprocess-timeout``, ``signal-kill``) or a non-terminal
+    outcome (``parse-failed``, ``resource-limit``, ``unexpected-axiom``,
+    ``unsafe-embedding``) -- must not satisfy it either. Such a reason is only
+    legitimate where a case pins it with an explicit ``expect_reason`` (the
+    fixture matrix does: case 08 a 1 s budget, 07/21/22 parse failures, 12-17
+    embedding refusals, 23 a recursion budget). Any other unfinished row is
+    recorded in ``expectation_check.unpinned_unfinished`` as its index in
+    ``report["pairs"]`` and exits 1, because the matrix is then not genuinely
+    green even where another row happened to satisfy the expectation.
+    """
+
+    def _bare_unknown_doc(self, case="99"):
+        return {"fixtures": [{"case": case, "expect_level": "unknown"}]}
+
+    def _finish(self, doc, rows):
+        """Expectation check plus the exit code that follows from it."""
+        check = run_check._check_expectations(doc, {"pairs": rows})
+        code = run_check._fixture_exit_code(
+            {"pairs": rows, "expectation_check": check})
+        return check, code
+
+    def _only_row_check(self, reason, level="unknown"):
+        return self._finish(self._bare_unknown_doc(),
+                            [_row("fixture-99", "a", "b", level, reason)])
+
+    # -- (i) an unfinished row cannot satisfy a bare `unknown` expectation -- #
+
+    def test_bare_unknown_with_timeout_row_is_a_mismatch_and_exits_one(self):
+        check, code = self._only_row_check("timeout")
+        self.assertEqual(check["fail"], 1)
+        self.assertEqual(check["pass"], 0)
+        self.assertEqual(check.get("unpinned_unfinished"), [0])
+        self.assertEqual(code, 1)
+
+    def test_bare_unknown_with_subprocess_timeout_row_is_a_mismatch_and_exits_one(self):
+        check, code = self._only_row_check("subprocess-timeout")
+        self.assertEqual(check["fail"], 1)
+        self.assertEqual(check["pass"], 0)
+        self.assertEqual(check.get("unpinned_unfinished"), [0])
+        self.assertEqual(code, 1)
+
+    def test_bare_unknown_with_signal_kill_row_is_a_mismatch_and_exits_one(self):
+        check, code = self._only_row_check("signal-kill")
+        self.assertEqual(check["fail"], 1)
+        self.assertEqual(check["pass"], 0)
+        self.assertEqual(check.get("unpinned_unfinished"), [0])
+        self.assertEqual(code, 1)
+
+    def test_bare_unknown_with_parse_failed_row_is_a_mismatch_and_exits_one(self):
+        check, code = self._only_row_check("parse-failed")
+        self.assertEqual(check["fail"], 1)
+        self.assertEqual(check["pass"], 0)
+        self.assertEqual(check.get("unpinned_unfinished"), [0])
+        self.assertEqual(code, 1)
+
+    def test_bare_unknown_with_resource_limit_row_is_a_mismatch_and_exits_one(self):
+        check, code = self._only_row_check("resource-limit")
+        self.assertEqual(check["fail"], 1)
+        self.assertEqual(check["pass"], 0)
+        self.assertEqual(check.get("unpinned_unfinished"), [0])
+        self.assertEqual(code, 1)
+
+    def test_bare_unknown_with_unexpected_axiom_row_is_a_mismatch_and_exits_one(self):
+        check, code = self._only_row_check("unexpected-axiom")
+        self.assertEqual(check["fail"], 1)
+        self.assertEqual(check["pass"], 0)
+        self.assertEqual(check.get("unpinned_unfinished"), [0])
+        self.assertEqual(code, 1)
+
+    def test_bare_unknown_with_unsafe_embedding_row_is_a_mismatch_and_exits_one(self):
+        check, code = self._only_row_check("unsafe-embedding")
+        self.assertEqual(check["fail"], 1)
+        self.assertEqual(check["pass"], 0)
+        self.assertEqual(check.get("unpinned_unfinished"), [0])
+        self.assertEqual(code, 1)
+
+    # -- (ii) another row satisfying the case does not excuse the unfinished -- #
+
+    def test_absorbed_case_still_exits_one_when_an_unfinished_row_is_unpinned(self):
+        # not-defeq satisfies the bare `unknown`, so the case passes; the
+        # timeout row reached no verdict and nothing pinned it, so the matrix
+        # is not green.
+        rows = [_row("fixture-99", "a", "b", "unknown", "not-defeq"),
+                _row("fixture-99", "a", "c", "unknown", "timeout")]
+        check, code = self._finish(self._bare_unknown_doc(), rows)
+        self.assertEqual(check["fail"], 0)
+        self.assertEqual(check["pass"], 1)
+        self.assertEqual(check.get("unpinned_unfinished"), [1])
+        self.assertEqual(code, 1)
+
+    def test_unpinned_unfinished_indices_are_ascending_across_cases(self):
+        # Indices are positions in report["pairs"], reported in ascending order
+        # no matter which case each unfinished row belongs to.
+        doc = {"fixtures": [{"case": "99", "expect_level": "unknown"},
+                            {"case": "98", "expect_level": "unknown"}]}
+        rows = [_row("fixture-99", "a", "b", "unknown", "not-defeq"),
+                _row("fixture-99", "a", "c", "unknown", "timeout"),
+                _row("fixture-98", "d", "e", "unknown", "resource-limit")]
+        check, code = self._finish(doc, rows)
+        self.assertEqual(check["pass"], 1)
+        self.assertEqual(check["fail"], 1)
+        self.assertEqual(check.get("unpinned_unfinished"), [1, 2])
+        self.assertEqual(code, 1)
+
+    # -- (iii) guards: pinned unfinished reasons and terminal unknowns work -- #
+
+    def _pinned(self, reason):
+        doc = {"fixtures": [{"case": "99", "expect_level": "unknown",
+                             "expect_reason": reason}]}
+        return self._finish(doc, [_row("fixture-99", "a", "b", "unknown", reason)])
+
+    def test_pinned_timeout_case_still_passes_and_exits_zero(self):
+        # The shape of fixture case 08: a 1 s budget is the expected outcome.
+        check, code = self._pinned("timeout")
+        self.assertEqual(check["pass"], 1)
+        self.assertEqual(check["fail"], 0)
+        self.assertEqual(check.get("unpinned_unfinished") or [], [])
+        self.assertEqual(code, 0)
+
+    def test_pinned_resource_limit_case_still_passes_and_exits_zero(self):
+        # The shape of case 23.
+        check, code = self._pinned("resource-limit")
+        self.assertEqual(check["pass"], 1)
+        self.assertEqual(check["fail"], 0)
+        self.assertEqual(check.get("unpinned_unfinished") or [], [])
+        self.assertEqual(code, 0)
+
+    def test_pinned_parse_failed_case_still_passes_and_exits_zero(self):
+        # The shape of cases 07/21/22.
+        check, code = self._pinned("parse-failed")
+        self.assertEqual(check["pass"], 1)
+        self.assertEqual(check["fail"], 0)
+        self.assertEqual(check.get("unpinned_unfinished") or [], [])
+        self.assertEqual(code, 0)
+
+    def test_pinned_unsafe_embedding_case_still_passes_and_exits_zero(self):
+        # The shape of cases 12-17.
+        check, code = self._pinned("unsafe-embedding")
+        self.assertEqual(check["pass"], 1)
+        self.assertEqual(check["fail"], 0)
+        self.assertEqual(check.get("unpinned_unfinished") or [], [])
+        self.assertEqual(code, 0)
+
+    def test_pinned_pair_expectation_does_not_excuse_another_pair(self):
+        # Per-pair pins keep working: the pinned parse-failed pair is fine, the
+        # sibling pair that timed out reached no verdict and nothing pinned it.
+        doc = {"fixtures": [{"case": "99", "expect_pairs": [
+            {"ids": ["a", "b"], "level": "unknown", "reason": "parse-failed"}]}]}
+        rows = [_row("fixture-99", "a", "b", "unknown", "parse-failed"),
+                _row("fixture-99", "a", "c", "unknown", "timeout")]
+        check, code = self._finish(doc, rows)
+        self.assertEqual(check["pass"], 1)
+        self.assertEqual(check["fail"], 0)
+        self.assertEqual(check.get("unpinned_unfinished"), [1])
+        self.assertEqual(code, 1)
+
+    def test_explicit_reason_still_matches_only_that_reason(self):
+        # Explicit pins stay exact: a pinned parse-failed is not satisfied by a
+        # timeout row.
+        doc = {"fixtures": [{"case": "99", "expect_level": "unknown",
+                             "expect_reason": "parse-failed"}]}
+        check, code = self._finish(doc, [_row("fixture-99", "a", "b", "unknown",
+                                              "timeout")])
+        self.assertEqual(check["pass"], 0)
+        self.assertEqual(check["fail"], 1)
+        self.assertEqual(code, 1)
+
+    def test_terminal_unknown_reasons_still_satisfy_bare_unknown(self):
+        # not-defeq / probe-failed / sorry-detected are completed checks that
+        # reached no equivalence: a bare `unknown` still absorbs them, and with
+        # every case satisfied the matrix stays green.
+        rows = [_row("fixture-99", "a", "b", "unknown", "not-defeq"),
+                _row("fixture-99", "a", "c", "unknown", "probe-failed"),
+                _row("fixture-99", "a", "d", "unknown", "sorry-detected")]
+        check, code = self._finish(self._bare_unknown_doc(), rows)
+        self.assertEqual(check["pass"], 1)
+        self.assertEqual(check["fail"], 0)
+        self.assertEqual(check.get("unpinned_unfinished") or [], [])
+        self.assertEqual(code, 0)
+
+    def test_exit_code_tolerates_a_report_without_the_new_key(self):
+        # Synthetic finished reports (and older writers) carry no
+        # unpinned_unfinished key: absent means "nothing unpinned".
+        report = {"pairs": [_row("fixture-01", "a", "b", "exact")],
+                  "expectation_check": {"pass": 1, "fail": 0, "mismatches": []}}
+        self.assertNotIn("unpinned_unfinished", report["expectation_check"])
+        self.assertEqual(run_check._fixture_exit_code(report), 0)
 
 
 class FixtureNoLeanEndToEndTests(unittest.TestCase):
