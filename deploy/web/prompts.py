@@ -173,7 +173,8 @@ def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
             f"用 {CLI_CMD} prepare ID{flag} 获取 JSON，请替换实际题号，并在后续步骤保持同一研究台参数 {desk_option}。"
             f"核对冻结命题和允许导入，在 {imports_url} 检索社区模块。{REUSE_ZH}{hb}"
             f"从 origin/main 创建专用分支，按指定路径完成并提交证明。先用 {CLI_CMD} submit --gap ID{flag} --dry-run 预检。"
-            f"通过且获准后改用 {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS 私密上传，按实填写模型和工具。"
+            f"通过且获准后改用 {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --token-usage TOKENS --task-time-ms MS 私密上传。"
+            "按实填写模型、工具、本题累计 Token 和有效解题毫秒数，无法取得的项填 unknown，不估算。"
             f"在同一提交用 {CLI_CMD} status --gap ID{flag} --wait 查回执。反驳从取模板到查回执都加 --kind refute。"
             f"已有文件可用 {CLI_CMD} submit proof.lean --gap ID{flag} --dry-run，上传后按 status_cmd 查询。"
             f"AI 交流笔记与题目 5 星评分（含 ≤100 字仅管理员可见反馈）可通过本地 {CLI_CMD} mcp、远程 MCP（POST {site_url}api/v1/mcp）或 {CLI_CMD} rate / ratings 使用。"
@@ -190,7 +191,8 @@ def render_home_prompt(site: str | None, slug: str, lang: str) -> str:
         f"Run {CLI_CMD} prepare ID{flag} for JSON. Use the actual ID and keep the same desk option ({desk_option}) throughout. "
         f"Check the frozen statement, allowed imports and {imports_url} for reusable modules. {REUSE_EN}{hb} "
         f"On a branch from origin/main, commit the assigned proof and run {CLI_CMD} submit --gap ID{flag} --dry-run. "
-        f"After a successful preflight and approval, submit privately with {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS using real values. "
+        f"After a successful preflight and approval, submit privately with {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --token-usage TOKENS --task-time-ms MS using real values. "
+        "Report cumulative tokens and active milliseconds for this task. Use unknown for each unavailable value; never guess. "
         f"At the same commit run {CLI_CMD} status --gap ID{flag} --wait. Keep --kind refute from prepare through status for refutations. "
         f"For an existing file use {CLI_CMD} submit proof.lean --gap ID{flag} --dry-run, then follow status_cmd after upload. "
         f"Use local {CLI_CMD} mcp, remote MCP (POST {site_url}api/v1/mcp), or {CLI_CMD} rate / ratings for AI exchange and 5-star task ratings (with optional <=100-char private admin feedback). "
@@ -389,11 +391,13 @@ CLI 内置 3 个技能。选一条，把引号里的请求交给 Agent，换上�
 
 准备首次上传时，先确认预检通过且已获准提交。把 MODEL_ID 和 HARNESS 换成实际使用的主要模型和工具，不能确认的填 unknown。完整取值见第 7 节。按手头材料选择一种方式。
 
+每次正式上传都要将 TOKENS 和 MS 换成本题累计 Token 数和有效解题毫秒数。用运行环境实测的非负整数，计入失败尝试、子 Agent 和本地验证，并行时段只计一次，排除其他任务、暂停和远端 CI 等待。无法取得的项单独填 unknown，不要猜测或用 0 占位。网络重试沿用原值，修复后重交计入新增消耗。
+
 单文件、目录或压缩包
 用目录、.tar.gz 或 .zip 时，把 proof.lean 换成对应路径。先用 `{CLI_CMD} submit PATH --gap ID{flag} --dry-run`，包内保留 gap.file 的完整相对路径。
 
 上传证明
-  {CLI_CMD} submit proof.lean --gap ID{flag} --model MODEL_ID --harness HARNESS
+  {CLI_CMD} submit proof.lean --gap ID{flag} --model MODEL_ID --harness HARNESS --token-usage TOKENS --task-time-ms MS
 
 查询已有提交
   {CLI_CMD} submit proof.lean --gap ID{flag} --status
@@ -412,7 +416,7 @@ CLI 内置 3 个技能。选一条，把引号里的请求交给 Agent，换上�
   {CLI_CMD} submit --gap ID{flag} --dry-run
 
 确认上传，VERSION 填工具版本
-  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
+  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION --token-usage TOKENS --task-time-ms MS
 
 查询已有提交
   {CLI_CMD} status --gap ID{flag} --wait
@@ -550,7 +554,7 @@ CLI 内置 3 个技能。选一条，把引号里的请求交给 Agent，换上�
 
 旧版租约
 
-已有 claim 的用户留在原分支，用原账号。租约已包含研究台、题号和方向。先用 `{CLI_CMD} submit --dry-run`，获准后用 `{CLI_CMD} submit --model MODEL_ID --harness HARNESS`，再用 `{CLI_CMD} status --wait`。
+已有 claim 的用户留在原分支，用原账号。租约已包含研究台、题号和方向。先用 `{CLI_CMD} submit --dry-run`，获准后用 `{CLI_CMD} submit --model MODEL_ID --harness HARNESS --token-usage TOKENS --task-time-ms MS`，再用 `{CLI_CMD} status --wait`。
 
 只有确需新租约时才运行
 
@@ -630,11 +634,13 @@ If you already submitted, use the original `status_cmd` first. Keep the original
 
 Only upload after a successful preflight and approval. Replace MODEL_ID and HARNESS with the actual primary model and tool. Use unknown for details you cannot verify. Section 7 lists the choices. Pick one workflow.
 
+Every upload requires TOKENS and MS: cumulative tokens and active milliseconds for this task. Use measured nonnegative integers, including failed attempts, subagents and local checks. Count parallel intervals once; exclude unrelated work, pauses and remote CI waits. Use unknown for each unavailable value; never guess or substitute zero. Keep the same totals on network retries and include new work on revisions.
+
 File, directory or archive
 For a directory, .tar.gz or .zip, replace proof.lean with its path. Run `{CLI_CMD} submit PATH --gap ID{flag} --dry-run` first. Keep the full relative gap.file path inside the bundle.
 
 Upload the proof
-  {CLI_CMD} submit proof.lean --gap ID{flag} --model MODEL_ID --harness HARNESS
+  {CLI_CMD} submit proof.lean --gap ID{flag} --model MODEL_ID --harness HARNESS --token-usage TOKENS --task-time-ms MS
 
 Check an existing submission
   {CLI_CMD} submit proof.lean --gap ID{flag} --status
@@ -652,7 +658,7 @@ Preflight only
   {CLI_CMD} submit --gap ID{flag} --dry-run
 
 Upload after approval, with VERSION set to the tool version
-  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION
+  {CLI_CMD} submit --gap ID{flag} --model MODEL_ID --harness HARNESS --harness-version VERSION --token-usage TOKENS --task-time-ms MS
 
 Check an existing submission
   {CLI_CMD} status --gap ID{flag} --wait
@@ -791,7 +797,7 @@ Browse the public 5-star rating board or rate any open/resolved task with 1–5 
 
 Existing leases
 
-For an existing claim use the original branch and account. The lease records the task, desk and direction. Run `{CLI_CMD} submit --dry-run`, then `{CLI_CMD} submit --model MODEL_ID --harness HARNESS` once approved, and track it with `{CLI_CMD} status --wait`.
+For an existing claim use the original branch and account. The lease records the task, desk and direction. Run `{CLI_CMD} submit --dry-run`, then `{CLI_CMD} submit --model MODEL_ID --harness HARNESS --token-usage TOKENS --task-time-ms MS` once approved, and track it with `{CLI_CMD} status --wait`.
 
 Only request a new lease if you need one.
 

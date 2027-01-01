@@ -21,6 +21,7 @@ from typing import Any
 import zlib
 from pathlib import Path
 
+from ..desk.models import USAGE_FIELDS, validate_usage_version
 from . import policy
 from .errors import StoreError
 
@@ -150,14 +151,48 @@ def _register_case_safe_path(
     seen_folded[folded] = rel
 
 
+def _check_usage_version(meta):
+    try:
+        validate_usage_version(meta)
+    except ValueError as exc:
+        raise StoreError(str(exc), str(exc)) from exc
+
+
+def _query_telemetry(qs: dict[str, list[str]]) -> dict[str, Any]:
+    """Convert gzip query parameters to the same typed fields as JSON."""
+    meta: dict[str, Any] = {}
+    for key in ("usage_version", "reasoning_effort", *USAGE_FIELDS):
+        if key not in qs:
+            continue
+        if len(qs[key]) != 1:
+            raise StoreError(f"invalid_{key}", f"expected one {key}")
+        value = qs[key][0]
+        if key == "usage_version":
+            if value != "1":
+                raise StoreError("unsupported_usage_version", "expected usage_version=1")
+            meta[key] = 1
+        elif value == "unknown":
+            meta[key] = None
+        elif key == "reasoning_effort":
+            meta[key] = value
+        else:
+            digits = value.lstrip("0") or "0"
+            if not value.isascii() or not value.isdecimal() or len(digits) > 19:
+                raise StoreError(f"invalid_{key}", f"expected a nonnegative integer or unknown for {key}")
+            meta[key] = int(digits)
+    _check_usage_version(meta)
+    return meta
+
+
 def _json_files(raw_body: bytes | Any, limits, *, temp_dir: Path | None = None):
     try:
         raw = raw_body if isinstance(raw_body, bytes) else raw_body.read()
         body = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except ValueError as exc:
         raise StoreError("invalid_json", f"invalid JSON body: {exc}") from exc
     if not isinstance(body, dict):
         raise StoreError("invalid_json", "JSON body must be an object")
+    _check_usage_version(body)
     items = body.get("files")
     explicit_files = isinstance(items, list)
     if not explicit_files:
@@ -422,6 +457,7 @@ def parse_submission_payload(
         "task_id", "model", "harness", "harness_version", "compile_profile", "no_priority", "priority"
     )}
     meta["kind"] = (qs.get("kind") or ["prove"])[0]
+    meta.update(_query_telemetry(qs))
     if not isinstance(raw_body, bytes):
         raw_body.seek(0)
     with _gzip_reader(raw_body, limits.max_decompressed_bytes) as read:

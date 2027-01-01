@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import json
 import sqlite3
+import struct
 import time
 from contextlib import closing
 from io import BytesIO
@@ -514,7 +515,11 @@ class VisibilityContract:
         first = json.loads(self.call(path, 201, method="POST", scope="submit", **proof))
         for fields in ({"reasoning_effort": "private reasoning text"}, {"token_usage": -1},
                        {"token_usage": False}, {"token_usage": "1"}, {"task_time_ms": 1.5},
-                       {"task_time_ms": 2**63}):
+                       {"task_time_ms": 2**63}, {"usage_version": 1},
+                       {"usage_version": 1, "token_usage": None}, {"usage_version": 1, "task_time_ms": 0},
+                       {"usage_version": 1, "token_usage": "unknown", "task_time_ms": 1},
+                       *({"usage_version": v, "token_usage": 1, "task_time_ms": 2}
+                         for v in (None, True, "1", 1.0, 2))):
             with self.subTest(fields=fields):
                 self.call(path, 400, method="POST", scope="submit", **proof, **fields)
         with self.store._lock:
@@ -522,6 +527,11 @@ class VisibilityContract:
                                            (first["submission_id"],)).fetchone()
         self.assertEqual(row["state"], first["state"])
         for fields, expected in (({}, (None, None, None)),
+                                 ({"token_usage": 7}, (None, 7, None)),
+                                 ({"usage_version": 1, "token_usage": None, "task_time_ms": None},
+                                  (None, None, None)),
+                                 ({"usage_version": 1, "token_usage": 2**63-1, "task_time_ms": 1234},
+                                  (None, 2**63-1, 1234)),
                                  ({"reasoning_effort": "none", "token_usage": None, "task_time_ms": 0},
                                   ("none", None, 0))):
             sub = json.loads(self.call(path, 201, method="POST", scope="submit", **proof, **fields))
@@ -532,6 +542,31 @@ class VisibilityContract:
                 ).fetchone()
             self.assertEqual(tuple(row), ("test-model", *expected))
             self.assertTrue({"reasoning_effort", "token_usage", "task_time_ms"}.isdisjoint(sub))
+
+    def test_gzip_submission_persists_usage_and_rejects_invalid_queries(self):
+        path = "/api/v1/submissions?" + urlencode({"task_id": self.tid})
+        proof = b"theorem solved_demo : True := by trivial"
+        body = gzip.compress(b"GBDL\x01" + struct.pack("<I", len(proof)) + proof)
+        headers = {"Content-Type": "application/gzip", "Authorization": "Bearer " + self.tokens["submit"]}
+        for query in ("usage_version=", "usage_version=1&task_time_ms=1", "usage_version=1&token_usage=1",
+                      "usage_version=2&task_time_ms=0&token_usage=0", "token_usage=-1", "token_usage=0.1",
+                      "token_usage=1&token_usage=2", "task_time_ms=9223372036854775808", "reasoning_effort=bad"):
+            with self.subTest(query=query):
+                st, _, raw = self._req("POST", path + "&" + query, headers=headers, body=body)
+                self.assertEqual(st, 400, raw)
+        for query, expected in (("", (None, None, None)),
+                                ("&usage_version=1&token_usage=unknown&task_time_ms=0&reasoning_effort=unknown",
+                                 (None, None, 0)),
+                                ("&usage_version=1&token_usage=5000&task_time_ms=unknown&reasoning_effort=high",
+                                 ("high", 5000, None))):
+            st, _, raw = self._req("POST", path + query, headers=headers, body=body)
+            self.assertEqual(st, 201, raw)
+            with self.store._lock:
+                row = self.store._conn.execute(
+                    "SELECT reasoning_effort, token_usage, task_time_ms FROM submissions WHERE id=?",
+                    (json.loads(raw)["submission_id"],),
+                ).fetchone()
+            self.assertEqual(tuple(row), expected)
 
     def test_submission_accepts_a_hidden_task_by_id(self):
         desk_path = "/api/v1/desks/erdos/visibility"

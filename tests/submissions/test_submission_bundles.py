@@ -45,6 +45,9 @@ class BundleDecodingTests(unittest.TestCase):
         raw = gzip.compress(body)
         self.assertEqual(bundles.parse_ticket_files(raw, ticket), dict(rows))
         self.assertEqual(bundles.parse_submission_payload("application/gzip", raw, {})[1], dict(rows))
+        query = {"usage_version": ["1"], "token_usage": ["0017"], "task_time_ms": ["unknown"]}
+        meta, files = bundles.parse_submission_payload("application/octet-stream", raw, query)
+        self.assertEqual((meta["token_usage"], meta["task_time_ms"], files), (17, None, dict(rows)))
         self.assert_error("source_sha256_mismatch", bundles.parse_ticket_files,
                           gzip.compress(gbdl2(rows[::-1])), ticket)
         invalid = gzip.compress(body[:-1] + b"0")
