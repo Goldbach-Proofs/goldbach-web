@@ -113,9 +113,11 @@ class WriterAssetTests(unittest.TestCase):
 
     def test_assembly_index_never_exempts_local_or_pending_files(self):
         from ops import import_assembly
-        from tests.submissions.test_import_assembly import receipt
 
-        doc = receipt()
+        root = 'Conjectures.Goldbach.Assembly'
+        doc = dict(repo=import_assembly.REPO, owner=103875245, pr=123, approval_id=42,
+                   base='a' * 40, head='b' * 40, merge='c' * 40, audit_sha256='d' * 64,
+                   assembly_root=root, exports={root + '.Demo': sha(b'demo')}, support={})
         with self.db:
             import_assembly.insert(self.db, doc, doc['exports'] | doc['support'], 123)
             self.db.execute("UPDATE verified_proofs SET manifest_json='not JSON' WHERE submission_id='sub_demo'")
