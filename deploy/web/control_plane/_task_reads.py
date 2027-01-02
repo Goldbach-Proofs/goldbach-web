@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, NamedTuple
 
 
 _SOURCE = "FROM tasks t JOIN desks d ON d.slug=t.desk"
@@ -123,8 +123,14 @@ def _readiness(db, deps: str) -> str:
     """
 
 
+class TaskCounts(NamedTuple):
+    total: int
+    excluded_challenge_count: int = 0
+
+
 def _postgres_ranked_ids(db, where, args, ready_only, offset, limit, *,
-                         sort: str = "points_desc", open_only: bool = False):
+                         sort: str = "points_desc", open_only: bool = False,
+                         exclude_challenges: bool = False) -> tuple[TaskCounts, list[str]]:
     # Separate dependency-free tasks (~89% of the open catalogue) from the
     # small subset that needs LATERAL JSON expansion + dependency joins + GROUP BY.
     # For non-open points sorts, LEFT JOIN verified_proofs once instead of running a
@@ -139,52 +145,16 @@ def _postgres_ranked_ids(db, where, args, ready_only, offset, limit, *,
         if needs_vp_join
         else _SOURCE
     )
-    if limit is None:
-        final_select = (
-            f"SELECT id FROM ranked WHERE readiness=0 ORDER BY sort_key {sort_dir}, id"
-            if ready_only
-            else f"SELECT id FROM ranked ORDER BY readiness, sort_key {sort_dir}, id"
-        )
-        rows = db.execute(f"""
-            WITH candidates AS MATERIALIZED (
-                SELECT t.id COLLATE "C" AS id, t.depends_on_json, {sort_expr} AS sort_key
-                {source} WHERE {where}
-            ), dep_ranked AS (
-                SELECT t.id, t.sort_key,
-                       MAX(CASE WHEN item.ord IS NULL THEN 0
-                                WHEN dep.status='proved' THEN 0
-                                WHEN dep.status='refuted' THEN 2
-                                ELSE 1 END) AS readiness
-                FROM candidates t
-                LEFT JOIN LATERAL json_array_elements_text(
-                    CASE WHEN t.depends_on_json NOT IN ('[]', '') THEN t.depends_on_json::json END
-                ) WITH ORDINALITY item(value, ord) ON TRUE
-                LEFT JOIN tasks dep ON dep.id = item.value
-                WHERE COALESCE(t.depends_on_json, '') NOT IN ('[]', '')
-                GROUP BY t.id, t.sort_key
-            ), ranked AS (
-                SELECT id, sort_key, 0 AS readiness
-                FROM candidates
-                WHERE COALESCE(depends_on_json, '') IN ('[]', '')
-                UNION ALL
-                SELECT id, sort_key, readiness
-                FROM dep_ranked
-            )
-            {final_select}
-        """, args).fetchall()
-        ids = [row[0] for row in rows if row[0] is not None]
-        total = len(ids)
-        return total, ids[offset:] if offset else ids
-
-    needed = min(offset + limit, 2**63 - 1)
-    tally = "ranked WHERE readiness=0" if ready_only else "candidates"
-    order = f"ORDER BY readiness, sort_key {sort_dir}, id"
-    rows = db.execute(f"""
+    # Classify only authorized candidates. Keep the flag through readiness so the
+    # two counts describe the same snapshot, even for empty or past-end pages.
+    excluded = _challenge_only_expr(True) if exclude_challenges else "FALSE"
+    ranked_sql = f"""
         WITH candidates AS MATERIALIZED (
-            SELECT t.id COLLATE "C" AS id, t.depends_on_json, {sort_expr} AS sort_key
+            SELECT t.id COLLATE "C" AS id, t.depends_on_json, {sort_expr} AS sort_key,
+                   {excluded} AS excluded
             {source} WHERE {where}
         ), dep_ranked AS (
-            SELECT t.id, t.sort_key,
+            SELECT t.id, t.sort_key, t.excluded,
                    MAX(CASE WHEN item.ord IS NULL THEN 0
                             WHEN dep.status='proved' THEN 0
                             WHEN dep.status='refuted' THEN 2
@@ -195,55 +165,74 @@ def _postgres_ranked_ids(db, where, args, ready_only, offset, limit, *,
             ) WITH ORDINALITY item(value, ord) ON TRUE
             LEFT JOIN tasks dep ON dep.id = item.value
             WHERE COALESCE(t.depends_on_json, '') NOT IN ('[]', '')
-            GROUP BY t.id, t.sort_key
-        ), ranked AS MATERIALIZED (
-            SELECT id, sort_key, 0 AS readiness
+            GROUP BY t.id, t.sort_key, t.excluded
+        ), ranked AS {"MATERIALIZED" if limit is not None else ""} (
+            SELECT id, sort_key, excluded, 0 AS readiness
             FROM candidates
             WHERE COALESCE(depends_on_json, '') IN ('[]', '')
             UNION ALL
-            SELECT id, sort_key, readiness
+            SELECT id, sort_key, excluded, readiness
             FROM dep_ranked
-        ), ready AS MATERIALIZED (
+        )
+    """
+    order = f"ORDER BY readiness, sort_key {sort_dir}, id"
+    if limit is None:
+        condition = "WHERE readiness=0" if ready_only else ""
+        rows = db.execute(f"""
+            {ranked_sql}
+            SELECT id, excluded FROM ranked {condition} {order}
+        """, args).fetchall()
+        ids = [row[0] for row in rows if not row[1]]
+        return TaskCounts(len(ids), len(rows) - len(ids)), ids[offset:] if offset else ids
+
+    needed = min(offset + limit, 2**63 - 1)
+    tally = "ranked WHERE readiness=0" if ready_only else "candidates"
+    rows = db.execute(f"""
+        {ranked_sql}, ready AS MATERIALIZED (
             SELECT id, sort_key, readiness
-            FROM ranked WHERE readiness=0
+            FROM ranked WHERE readiness=0 AND NOT excluded
             ORDER BY sort_key {sort_dir}, id
             LIMIT ?
         )
-        SELECT total, id
-        FROM (SELECT COUNT(*) AS total FROM {tally}) tally
+        SELECT total, excluded_challenge_count, id
+        FROM (SELECT COUNT(*) FILTER (WHERE NOT excluded) AS total,
+                     COUNT(*) FILTER (WHERE excluded) AS excluded_challenge_count
+              FROM {tally}) tally
         LEFT JOIN (
             SELECT * FROM (
                 SELECT * FROM ready
                 UNION ALL
-                SELECT * FROM ranked WHERE readiness<>0 AND NOT ? AND (SELECT COUNT(*) FROM ready) < ?
+                SELECT id, sort_key, readiness FROM ranked
+                WHERE readiness<>0 AND NOT excluded AND NOT ? AND (SELECT COUNT(*) FROM ready) < ?
             ) choices {order} LIMIT ? OFFSET ?
         ) page ON TRUE
         {order}
     """, (*args, needed, ready_only, needed, limit, min(offset, needed))).fetchall()
-    return rows[0][0], [row[1] for row in rows if row[1] is not None]
+    return TaskCounts(rows[0][0], rows[0][1]), [row[2] for row in rows if row[2] is not None]
 
 
 def ranked_ids(store, clauses: list[str], params: list[Any], *, ready_only: bool,
                now: int, offset: int, limit: int | None, exclude_challenges: bool = False,
-               sort: str = "points_desc", open_only: bool = False) -> tuple[int, list[str]]:
+               sort: str = "points_desc", open_only: bool = False) -> tuple[TaskCounts, list[str]]:
     """Rank narrow rows using one consistent snapshot, even across desks."""
     with store._read_core() as db:
         pg = hasattr(db, "pg")
         sort_expr, sort_dir, uses_points_args = _sort_spec(sort, pg=pg, open_only=open_only)
-        effective_clauses = [*clauses, _exclude_challenges_clause(pg)] if exclude_challenges else clauses
-        where = " AND ".join(effective_clauses) or "TRUE"
+        where = " AND ".join(clauses) or "TRUE"
         args = (now, now, *params) if uses_points_args else tuple(params)
         if pg:
             return _postgres_ranked_ids(
-                db, where, args, ready_only, offset, limit, sort=sort, open_only=open_only
+                db, where, args, ready_only, offset, limit, sort=sort, open_only=open_only,
+                exclude_challenges=exclude_challenges,
             )
         # On SQLite, looking up each scattered dependency evicts wide task
         # pages from the page cache. Scan once, including global dependency
         # states but only authorized candidates. Decode and sort off-lock.
+        excluded_sql = _challenge_only_expr(False) if exclude_challenges else "0"
         states_json, tasks_json = db.execute(f"""
             SELECT json_group_object(t.id, CASE WHEN t.status='refuted' THEN 2 ELSE 0 END)
                        FILTER (WHERE t.status IN ('proved','refuted')),
-                   json_group_array(json_array(t.id, t.depends_on_json, {sort_expr}))
+                   json_group_array(json_array(t.id, t.depends_on_json, {sort_expr}, {excluded_sql}))
                        FILTER (WHERE d.slug IS NOT NULL AND {where})
             FROM tasks t NOT INDEXED LEFT JOIN desks d ON d.slug=t.desk
         """, args).fetchone()
@@ -256,16 +245,21 @@ def ranked_ids(store, clauses: list[str], params: list[Any], *, ready_only: bool
     # local to the single snapshot, including negative and refuted results.
     readiness = {"[]": 0, "": 0, None: 0}
     sign = -1 if sort_dir == "DESC" else 1
-    for task_id, deps, sort_val in candidates:
+    excluded_count = 0
+    for task_id, deps, sort_val, excluded in candidates:
         rank = readiness.get(deps)
         if rank is None:
             rank = max((states.get(d, 1) for d in json.loads(deps)), default=0)
             readiness[deps] = rank
-        if not ready_only or not rank:
+        if ready_only and rank:
+            continue
+        if excluded:
+            excluded_count += 1
+        else:
             ranked.append((rank, sign * int(sort_val or 0), task_id))
     ranked.sort()
     page = ranked[offset:] if limit is None else ranked[offset:offset + limit]
-    return len(ranked), [item[2] for item in page]
+    return TaskCounts(len(ranked), excluded_count), [item[2] for item in page]
 
 
 def task_rows(db, clauses: list[str], params: list[Any], *, flags: bool, ratings: bool = False, summary: bool = False,

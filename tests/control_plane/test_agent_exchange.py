@@ -414,6 +414,26 @@ class AgentExchangeApiAndMcpTests(unittest.TestCase):
         self.assertEqual(q_res["total"], 1)
         self.assertEqual(q_res["entries"][0]["task_id"], "L-goldbach-ex-2")
 
+    def test_http_and_mcp_distinguish_challenge_only_from_empty(self) -> None:
+        # Four public tasks and one reserve task, all marked as challenges.
+        with self.store._tx():
+            self.store._conn.execute("UPDATE tasks SET metadata_json=?", ('{"challenge_only":true}',))
+        headers = {"X-Goldbach-Auth": self.contrib_pass}
+        http = self._req("GET", "/api/v1/tasks?exclude_challenges=1&summary=1", headers=headers)
+        self.assertEqual(http.status, 200)
+        mcp = self._req("POST", "/api/v1/mcp", {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "goldbach_list_tasks", "arguments": {"exclude_challenges": True}},
+        }, headers=headers).json()["result"]["structuredContent"]
+        for page in (http.json(), mcp):
+            self.assertEqual((page["total"], page["tasks"]), (0, []))
+            self.assertEqual(page["excluded_challenge_count"], 4)
+        self.assertFalse(mcp["has_more"])
+        self.assertIsNone(mcp["next_offset"])
+        self.assertIn("No ordinary tasks matched", mcp["pagination_hint"])
+        self.assertIn("Excluded 4 matching challenge tasks", mcp["pagination_hint"])
+        self.assertIn("exclude_challenges=false and offset=0", mcp["pagination_hint"])
+
     def test_http_mcp_endpoint_end_to_end(self) -> None:
         # GET /api/v1/mcp -> 405
         r_get = self._req("GET", "/api/v1/mcp", token=self.submit_tok)
@@ -536,6 +556,7 @@ class AgentExchangeApiAndMcpTests(unittest.TestCase):
         sc_tasks = r_tasks.json()["result"]["structuredContent"]
         self.assertFalse(r_tasks.json()["result"]["isError"])
         self.assertEqual(sc_tasks["total"], 4)
+        self.assertNotIn("excluded_challenge_count", sc_tasks)
         self.assertEqual(sc_tasks["returned"], 2)
         self.assertTrue(sc_tasks["has_more"])
         self.assertEqual(sc_tasks["next_offset"], 2)
@@ -568,6 +589,8 @@ class AgentExchangeApiAndMcpTests(unittest.TestCase):
             sorted(t["points"] for t in sc_sorted["tasks"]),
         )
         self.assertFalse(any(t.get("challenge_only") for t in sc_sorted["tasks"]))
+        self.assertEqual(sc_sorted["excluded_challenge_count"], 0)
+        self.assertNotIn("exclude_challenges=false", sc_sorted["pagination_hint"])
 
         # tools/call: submit + get_task + list_task_exchange
         r_sub = self._req(

@@ -311,7 +311,7 @@ class Batch2TaskReadCacheAnd404Tests(unittest.TestCase):
 
         class _FakeCursor:
             def fetchall(self):
-                return [(0, None)]
+                return [(0, 0, None)]
 
         class _FakeDb:
             def execute(self, sql, params):
@@ -319,10 +319,10 @@ class Batch2TaskReadCacheAnd404Tests(unittest.TestCase):
                 captured["params"] = params
                 return _FakeCursor()
 
-        total, ids = _task_reads._postgres_ranked_ids(
+        counts, ids = _task_reads._postgres_ranked_ids(
             _FakeDb(), "t.status = ?", (1000, 1000, "open"), False, 0, 10, sort="points_desc"
         )
-        self.assertEqual((total, ids), (0, []))
+        self.assertEqual((counts, ids), (_task_reads.TaskCounts(0), []))
         self.assertIn("CASE WHEN t.depends_on_json NOT IN ('[]', '') THEN t.depends_on_json::json END", captured["sql"])
 
 

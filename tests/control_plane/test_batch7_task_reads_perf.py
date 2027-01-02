@@ -36,7 +36,7 @@ class Batch7PostgresTaskReadsSqlTests(unittest.TestCase):
 
                 class _FakeCursor:
                     def fetchall(self):
-                        return [(0, None)] if limit is not None else []
+                        return [(0, 0, None)] if limit is not None else []
 
                 class _FakeDb:
                     def execute(self, sql, params):
@@ -44,7 +44,7 @@ class Batch7PostgresTaskReadsSqlTests(unittest.TestCase):
                         captured["params"] = params
                         return _FakeCursor()
 
-                total, ids = _task_reads._postgres_ranked_ids(
+                counts, ids = _task_reads._postgres_ranked_ids(
                     _FakeDb(),
                     "t.visibility = 'public' AND d.visibility = 'public'",
                     (1000, 1000),
@@ -54,7 +54,7 @@ class Batch7PostgresTaskReadsSqlTests(unittest.TestCase):
                     sort="points_desc",
                     open_only=False,
                 )
-                self.assertEqual((total, ids), (0, []))
+                self.assertEqual((counts, ids), (_task_reads.TaskCounts(0), []))
                 sql = captured["sql"]
                 self.assertIn(
                     "LEFT JOIN verified_proofs vp ON t.status != 'open' "
@@ -87,30 +87,46 @@ class Batch7PostgresTaskReadsSqlTests(unittest.TestCase):
                     captured["sql"] = sql
                     return _FakeCursor()
 
-            total, ids = _task_reads._postgres_ranked_ids(
+            counts, ids = _task_reads._postgres_ranked_ids(
                 _FakeDb(), "TRUE", args, False, 0, None, sort=sort_key, open_only=open_only
             )
-            self.assertEqual((total, ids), (0, []))
+            self.assertEqual((counts, ids), (_task_reads.TaskCounts(0), []))
             self.assertNotIn("verified_proofs", captured["sql"])
             translated = core_postgres.translate(captured["sql"], "core_test")
             self.assertIn("ORDER BY", translated)
+
+    def test_postgres_excluded_count_survives_an_empty_page_and_full_load(self):
+        db = mock.Mock()
+        db.execute.return_value.fetchall.return_value = [(2, 3, None)]
+        counts, ids = _task_reads._postgres_ranked_ids(
+            db, "t.desk = ?", ("goldbach",), True, 5, 2, sort="newest", exclude_challenges=True,
+        )
+        self.assertEqual((counts, ids), (_task_reads.TaskCounts(2, 3), []))
+        sql, params = db.execute.call_args.args
+        self.assertEqual(params, ("goldbach", 7, True, 7, 2, 5))
+        self.assertEqual(core_postgres.translate(sql, "core_test").count("%s"), len(params))
+        db.execute.return_value.fetchall.return_value = [("C", True), ("A", False), ("B", False)]
+        counts, ids = _task_reads._postgres_ranked_ids(
+            db, "TRUE", (), False, 1, None, sort="newest", exclude_challenges=True,
+        )
+        self.assertEqual((counts, ids), (_task_reads.TaskCounts(2, 1), ["B"]))
 
     def test_postgres_ranked_ids_full_mode_returns_total_and_slices_offset(self):
         class _FakeDb:
             def execute(self, sql, params):
                 class _Cursor:
                     def fetchall(self):
-                        return [("L-1",), ("L-2",), ("L-3",), ("L-4",)]
+                        return [(f"L-{i}", False) for i in range(1, 5)]
 
                 return _Cursor()
 
         self.assertEqual(
             _task_reads._postgres_ranked_ids(_FakeDb(), "TRUE", (), False, 0, None, sort="newest"),
-            (4, ["L-1", "L-2", "L-3", "L-4"]),
+            (_task_reads.TaskCounts(4), ["L-1", "L-2", "L-3", "L-4"]),
         )
         self.assertEqual(
             _task_reads._postgres_ranked_ids(_FakeDb(), "TRUE", (), False, 2, None, sort="newest"),
-            (4, ["L-3", "L-4"]),
+            (_task_reads.TaskCounts(4), ["L-3", "L-4"]),
         )
 
 
